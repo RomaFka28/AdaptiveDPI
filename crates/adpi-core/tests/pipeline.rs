@@ -5845,3 +5845,330 @@ fn a_local_reset_is_observed_without_a_verdict() {
     assert_eq!(metrics.counter("detect.tls_failing"), 0);
     assert_eq!(metrics.counter("detect.injected_reset"), 0);
 }
+
+// --- A. ConnEvidence -> TrafficLedger wiring -------------------------------
+
+fn traffic_key(strategy: &str) -> adpi_core::traffic::TrafficKey {
+    adpi_core::traffic::TrafficKey {
+        rule: RuleKey::domain(DomainName::parse(generate::ALLOWED_HOST).expect("host")),
+        ip: Ipv4Addr::from(generate::SERVER_IP),
+        strategy: StrategyId::new(strategy),
+    }
+}
+
+/// A full TLS flow: handshake, one server record and one client record.
+fn tls_flow_packets(client: u16, server_bytes: usize, client_bytes: usize) -> Vec<PacketRecord> {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut seq = 10;
+    let mut packets = vec![
+        outbound_on(generate::HTTPS_PORT, client, seq, 0x02, &[]),
+        inbound_on(client, 70, 0x12, &[], 59),
+    ];
+    seq += 1;
+    packets.push(outbound_on(generate::HTTPS_PORT, client, seq, 0x18, &hello));
+    packets.push(inbound_on(client, 77, 0x18, &server_hello_record(), 59));
+    if server_bytes > 0 {
+        packets.push(inbound_on(client, 78, 0x18, &tls_record(0x17, server_bytes), 59));
+    }
+    if client_bytes > 0 {
+        packets.push(outbound_on(
+            generate::HTTPS_PORT,
+            client,
+            seq + 1,
+            0x18,
+            &tls_record(0x17, client_bytes),
+        ));
+    }
+    packets.push(outbound_on(generate::HTTPS_PORT, client, seq + 2, 0x11, &[]));
+    packets.push(inbound_on(client, 79, 0x11, &[], 59));
+    packets
+}
+
+#[test]
+fn post_hello_payload_is_attributed_to_the_flow_strategy() {
+    let mut pipeline = verdict_pipeline(
+        tls_flow_packets(47_100, 500, 700),
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    drain(&mut pipeline);
+
+    let cell = pipeline
+        .traffic()
+        .get(&traffic_key("split"))
+        .expect("the flow is attributed to its strategy");
+    assert_eq!(cell.traffic.server_bytes_after_hello, 500);
+    assert_eq!(cell.traffic.server_packets, 1);
+    assert_eq!(cell.traffic.client_bytes_after_hello, 700);
+    assert_eq!(cell.traffic.client_packets, 1);
+    assert_eq!(
+        cell.traffic.attribution,
+        Some(adpi_core::selection::TrafficAttribution::Attributed)
+    );
+}
+
+#[test]
+fn a_server_hello_only_flow_is_a_measured_zero_in_the_pipeline() {
+    let mut pipeline = verdict_pipeline(
+        tls_flow_packets(47_101, 0, 0),
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    drain(&mut pipeline);
+
+    let cell = pipeline
+        .traffic()
+        .get(&traffic_key("split"))
+        .expect("a hello without bytes still creates a measured cell");
+    assert_eq!(
+        cell.traffic.attribution,
+        Some(adpi_core::selection::TrafficAttribution::Attributed)
+    );
+    assert_eq!(cell.traffic.server_bytes_after_hello, 0);
+}
+
+#[test]
+fn pre_hello_server_bytes_are_not_traffic() {
+    let client = 47_102_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            // Server data before the ServerHello record.
+            inbound_on(client, 76, 0x18, &tls_record(0x17, 400), 59),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 500), 59),
+            outbound_on(generate::HTTPS_PORT, client, 12, 0x11, &[]),
+            inbound_on(client, 79, 0x11, &[], 59),
+        ],
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    drain(&mut pipeline);
+
+    let cell = pipeline
+        .traffic()
+        .get(&traffic_key("split"))
+        .expect("cell");
+    assert_eq!(
+        cell.traffic.server_bytes_after_hello, 500,
+        "only bytes after the ServerHello record are traffic"
+    );
+}
+
+#[test]
+fn hello_copies_are_not_client_traffic() {
+    let client = 47_103_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            // The strategy splits the ClientHello into injected packets.
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            // A retransmission is a copy of the hello, not client traffic.
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            outbound_on(generate::HTTPS_PORT, client, 12, 0x11, &[]),
+            inbound_on(client, 79, 0x11, &[], 59),
+        ],
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    drain(&mut pipeline);
+
+    let cell = pipeline
+        .traffic()
+        .get(&traffic_key("split"))
+        .expect("the ServerHello makes a measured cell");
+    assert_eq!(
+        cell.traffic.client_bytes_after_hello, 0,
+        "ClientHello copies are not traffic"
+    );
+    assert_eq!(cell.traffic.server_bytes_after_hello, 0);
+}
+
+#[test]
+fn a_reused_four_tuple_flushes_traffic_under_the_old_strategy() {
+    let client = 47_104_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![
+                split_strategy(),
+                Strategy::tcp_split(StrategyId::new("second"), 5).expect("second profile"),
+            ]
+            .into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 100), 59),
+            // A new SYN with another ISN reuses the 4-tuple.
+            outbound_on(generate::HTTPS_PORT, client, 50, 0x02, &[]),
+            inbound_on(client, 80, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 51, 0x18, &hello),
+            inbound_on(client, 87, 0x18, &server_hello_record(), 59),
+            inbound_on(client, 88, 0x18, &tls_record(0x17, 200), 59),
+            outbound_on(generate::HTTPS_PORT, client, 52, 0x11, &[]),
+            inbound_on(client, 89, 0x11, &[], 59),
+        ]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply_to(generate::ALLOWED_HOST, "split"));
+
+    // Run the first incarnation up to the reuse SYN.
+    for _ in 0..5 {
+        pipeline.run_next().expect("packet");
+    }
+    // The selector switches before the second ClientHello.
+    pipeline.controller_mut().decision = Decision::Apply(StrategyId::new("second"));
+    drain(&mut pipeline);
+
+    assert_eq!(
+        pipeline
+            .traffic()
+            .get(&traffic_key("split"))
+            .expect("old cell")
+            .traffic
+            .server_bytes_after_hello,
+        100,
+        "the old flow keeps the strategy it started with"
+    );
+    assert_eq!(
+        pipeline
+            .traffic()
+            .get(&traffic_key("second"))
+            .expect("new cell")
+            .traffic
+            .server_bytes_after_hello,
+        200
+    );
+}
+
+#[test]
+fn late_server_bytes_after_a_reuse_are_a_reason_not_a_slot() {
+    let metrics = FakeMetrics::new();
+    let client = 47_105_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 100), 59),
+            // The 4-tuple is reused: the old staging is flushed.
+            outbound_on(generate::HTTPS_PORT, client, 50, 0x02, &[]),
+            // Bytes of the old incarnation arrive after its slot is gone.
+            inbound_on(client, 88, 0x18, &tls_record(0x17, 400), 59),
+        ],
+        FakeClock::new(),
+        metrics.clone(),
+    );
+    drain(&mut pipeline);
+    pipeline.prune_pending_handshakes();
+
+    assert_eq!(
+        pipeline
+            .traffic()
+            .keyless_losses()
+            .get(&adpi_core::selection::TrafficAttribution::LateEvent),
+        Some(&1),
+        "late bytes are a reason, never a new cell"
+    );
+    assert_eq!(
+        metrics.counter("detect.late_event"),
+        1,
+        "the late event is published once"
+    );
+    assert_eq!(
+        pipeline
+            .traffic()
+            .get(&traffic_key("split"))
+            .expect("old cell")
+            .traffic
+            .server_bytes_after_hello,
+        100,
+        "the measured bytes of the old flow are preserved"
+    );
+}
+
+/// The traffic ledger is write-only for decisions: poisoning it with huge,
+/// saturated or unattributed values must not change one pipeline step.
+#[cfg(debug_assertions)]
+mod traffic_property {
+    use super::*;
+
+    /// Poisons the traffic ledger between packets with every shape a
+    /// projection could misread: huge saturated counters and reasons.
+    fn poison_traffic(pipeline: &mut VerdictPipeline) {
+        let rule = RuleKey::domain(DomainName::parse(generate::ALLOWED_HOST).expect("host"));
+        let ip = Ipv4Addr::from(generate::SERVER_IP);
+        let flow = FlowKey::new(
+            IpAddr::V4(Ipv4Addr::from(generate::CLIENT_IP)),
+            IpAddr::V4(ip),
+            47_399,
+            generate::HTTPS_PORT,
+            Protocol::Tcp,
+        );
+        let ledger = pipeline.traffic_mut();
+        for reason in [
+            adpi_core::selection::TrafficAttribution::NoHello,
+            adpi_core::selection::TrafficAttribution::Unclassified,
+            adpi_core::selection::TrafficAttribution::Evicted,
+            adpi_core::selection::TrafficAttribution::IdleGap,
+            adpi_core::selection::TrafficAttribution::Ipv6,
+            adpi_core::selection::TrafficAttribution::LateEvent,
+        ] {
+            ledger.on_loss(reason);
+        }
+        ledger.on_hello(flow, &rule, ip, &StrategyId::new("split"), Duration::ZERO);
+        ledger.on_server_hello(flow, 9, 9, Duration::ZERO);
+        ledger.on_server_payload(flow, usize::MAX, Duration::ZERO);
+        ledger.on_server_payload(flow, usize::MAX, Duration::ZERO);
+        ledger.on_client_payload(flow, usize::MAX, Duration::ZERO);
+        ledger.flush();
+    }
+
+    /// Runs the same packets, poisoning traffic after the marked steps.
+    fn run_with_poison(packets: &[PacketRecord], poison: &[bool]) -> Vec<String> {
+        let mut pipeline = verdict_pipeline(
+            packets.iter().cloned(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+        );
+        let mut steps = Vec::new();
+        let mut index = 0;
+        loop {
+            let step = pipeline.run_next().expect("packet");
+            steps.push(format!("{step:?}"));
+            if step == PipelineStep::Shutdown {
+                break;
+            }
+            if poison[index % poison.len()] {
+                poison_traffic(&mut pipeline);
+            }
+            index += 1;
+        }
+        steps
+    }
+
+    proptest! {
+        #[test]
+        fn traffic_never_changes_the_candidate(poison in prop::collection::vec(any::<bool>(), 1..6)) {
+            let packets = tls_flow_packets(47_300, 500, 700);
+            let clean = run_with_poison(&packets, &vec![false; poison.len()]);
+            let poisoned = run_with_poison(&packets, &poison);
+            prop_assert_eq!(poisoned, clean);
+        }
+    }
+}

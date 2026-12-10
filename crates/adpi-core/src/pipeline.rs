@@ -76,6 +76,8 @@ use crate::metric_names::{
     HANDSHAKE_SUCCESS_METRIC,
 };
 use crate::rules::RuleKey;
+use crate::selection::TrafficAttribution;
+use crate::traffic::TrafficLedger;
 use crate::traits::{
     Clock, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics, PacketSink,
     PacketSource,
@@ -892,6 +894,10 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     /// P2-свидетельства и вердикты; pipeline только кормит события, решения
     /// принимает селектор.
     verdicts: VerdictState,
+    /// Post-hello counters aggregated by `(rule, IP, strategy)`.
+    ///
+    /// Observability only: selection and verdict code never read it.
+    traffic: TrafficLedger,
     /// Последнее опубликованное значение счётчика поздних событий.
     last_late_events: u64,
     direct_flows: HashMap<FlowKey, DirectFlow>,
@@ -983,6 +989,7 @@ where
             flows,
             health: HealthLedger::new(),
             verdicts: VerdictState::new(),
+            traffic: TrafficLedger::new(crate::traffic::DEFAULT_TRAFFIC_CELLS),
             last_late_events: 0,
             direct_flows: HashMap::new(),
             pending_handshakes: HashMap::new(),
@@ -1044,6 +1051,7 @@ where
             flows: self.flows,
             health: self.health,
             verdicts: self.verdicts,
+            traffic: self.traffic,
             last_late_events: self.last_late_events,
             direct_flows: self.direct_flows,
             pending_handshakes: self.pending_handshakes,
@@ -1207,6 +1215,22 @@ where
         &self.health
     }
 
+    /// Возвращает traffic-ledger для тестов и диагностики.
+    #[must_use]
+    pub const fn traffic(&self) -> &TrafficLedger {
+        &self.traffic
+    }
+
+    /// Test-only mutable access to the traffic ledger.
+    ///
+    /// Debug builds only: production has no way to mutate observability
+    /// counters from outside the packet path.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn traffic_mut(&mut self) -> &mut TrafficLedger {
+        &mut self.traffic
+    }
+
     /// Возвращает controller для обновления кандидатов и диагностики.
     #[must_use]
     pub fn controller_mut(&mut self) -> &mut Policy {
@@ -1278,6 +1302,7 @@ where
         self.reap_expired_handshakes(now, observed_only);
         let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
         let _ = catch_unwind(AssertUnwindSafe(|| self.verdicts.prune(now)));
+        let _ = catch_unwind(AssertUnwindSafe(|| self.traffic.prune(now)));
         // Поздние события публикуются разностью: prune не сбрасывает счётчик,
         // а метрика должна получить ровно приращение с прошлого прохода.
         let late = self.verdicts.late_events();
@@ -2279,7 +2304,10 @@ where
             let mss = view.tcp_mss();
             let ttl = view.ipv4().ttl;
             let flags = view.tcp().map_or(0, |tcp| tcp.header.flags);
-            let payload_bytes = view.tcp().map_or(0, |tcp| tcp.payload.len());
+            let payload = view.tcp().map_or(&[][..], |tcp| tcp.payload);
+            let payload_bytes = payload.len();
+            let server_hello_total =
+                looks_like_server_hello(payload).then(|| server_hello_record_total(payload));
             let alert = view.tcp().is_some_and(|tcp| is_tls_alert(tcp.payload));
             let relevant_port = matches!(
                 view.tcp().map(|tcp| tcp.header.src_port),
@@ -2353,6 +2381,16 @@ where
                         }
                         if matches!(&observation, TcpObservation::ServerHello { .. }) {
                             self.verdicts.on_server_hello(flow, started);
+                            if flow.dst_port == TLS_PORT {
+                                if let Some(total) = server_hello_total {
+                                    self.traffic.on_server_hello(
+                                        flow,
+                                        payload_bytes,
+                                        total,
+                                        started,
+                                    );
+                                }
+                            }
                         }
                     }
                     self.observe_health(observation, started);
@@ -2365,6 +2403,13 @@ where
                 }
                 if payload_bytes > 0 {
                     if matches!(flow.dst_ip, IpAddr::V4(_)) {
+                        if flow.dst_port == TLS_PORT && server_hello_total.is_none() {
+                            let staged =
+                                self.traffic.on_server_payload(flow, payload_bytes, started);
+                            if !staged && self.verdicts.is_recent_hello(&flow, started) {
+                                self.traffic.on_loss(TrafficAttribution::LateEvent);
+                            }
+                        }
                         // Поток без Hello (порт 80, IP-правило, старт службы
                         // при живых соединениях) не классифицирован: его байты
                         // не считаются поздним событием вытесненного потока.
@@ -2390,6 +2435,11 @@ where
                     );
                 }
             }
+            if flags & TCP_FLAG_RST != 0 {
+                self.traffic.on_rst(flow);
+            } else if flags & TCP_FLAG_FIN != 0 {
+                self.traffic.on_fin(flow, true, started);
+            }
             if let Some(evidence) = evidence {
                 self.record_inbound_evidence(flow, evidence, started);
             }
@@ -2410,6 +2460,16 @@ where
             None => return self.forward(packet),
         };
         let payload = tcp.payload;
+        if key.dst_port == TLS_PORT && !payload.is_empty() {
+            if matches!(key.dst_ip, IpAddr::V4(_)) {
+                let staged = self.traffic.on_client_payload(key, payload.len(), started);
+                if !staged && self.verdicts.is_recent_hello(&key, started) {
+                    self.traffic.on_loss(TrafficAttribution::LateEvent);
+                }
+            } else {
+                self.traffic.on_loss(TrafficAttribution::Ipv6);
+            }
+        }
         if tcp.header.is_syn() {
             // Сбрасываем привязку ledger до любой ветки, включая interrupt_hold.
             self.observe_health(
@@ -2423,7 +2483,9 @@ where
             if let IpAddr::V4(ip) = key.dst_ip {
                 // Новое воплощение 4-tuple: старое ConnEvidence движок
                 // удаляет сам, зеркала состояния больше нет.
-                self.verdicts.on_syn(key, ip, tcp.header.seq, started);
+                if self.verdicts.on_syn(key, ip, tcp.header.seq, started) {
+                    self.traffic.on_flow_reused(key);
+                }
             }
         }
         if key.dst_port == TLS_PORT && matches!(key.dst_ip, IpAddr::V4(_)) {
@@ -2461,6 +2523,11 @@ where
             self.observe_health(TcpObservation::ClientAbort { flow: key }, started);
         }
         if close_flags != 0 {
+            if close_flags & TCP_FLAG_RST != 0 {
+                self.traffic.on_rst(key);
+            } else {
+                self.traffic.on_fin(key, false, started);
+            }
             self.observe_close_verdicts(key, close_flags, abort_observes, started);
         }
         // B9/B13: удержанный поток не классифицируется. Контрольный флаг или
@@ -3005,6 +3072,10 @@ where
             );
             self.verdicts
                 .on_hello(key, rule_key.clone(), strategy_id.clone(), started);
+            if let IpAddr::V4(ip) = key.dst_ip {
+                self.traffic
+                    .on_hello(key, &rule_key, ip, &strategy_id, started);
+            }
         }
         self.pending_handshakes.insert(
             key,
@@ -3453,6 +3524,7 @@ where
             return;
         }
 
+        self.traffic.on_flow_reused(*key);
         self.abandon_segmented_client_hello(key);
         self.complete_flow(key);
         self.pending_handshakes.remove(key);
@@ -3978,6 +4050,12 @@ fn is_client_certificate_alert(payload: &[u8]) -> bool {
 /// на несколько TCP-сегментов, а тело для исхода не нужно. Случайный payload
 /// должен совпасть с TLS content type, major version, ненулевой длиной записи
 /// и типом ServerHello.
+fn server_hello_record_total(payload: &[u8]) -> usize {
+    debug_assert!(looks_like_server_hello(payload));
+    let record_len = u16::from_be_bytes([payload[3], payload[4]]);
+    TLS_RECORD_HEADER_LEN + usize::from(record_len)
+}
+
 fn looks_like_server_hello(payload: &[u8]) -> bool {
     if payload.len() < SERVER_HELLO_PREFIX_LEN {
         return false;

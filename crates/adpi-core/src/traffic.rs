@@ -3,14 +3,51 @@
 //! Observability only: the ledger is filled from connection evidence and read
 //! by the export. Selection and verdict code never read it, so traffic cannot
 //! change a decision.
+//!
+//! The `after_hello` boundary is the observed ServerHello record: the
+//! ClientHello, the ServerHello itself, fake/split copies and service segments
+//! are not traffic. Everything after the record counts, including the TLS 1.3
+//! encrypted handshake, but those bytes never feed `client_payload` or a
+//! verdict. Retransmitted post-hello segments are counted again, so a counter
+//! may overstate the wire bytes; the 120 s hint TTL is not extended to hide it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
-use adpi_model::StrategyId;
+use adpi_model::{FlowKey, StrategyId};
 
 use crate::rules::RuleKey;
 use crate::selection::{DomainTraffic, TrafficAttribution};
+
+/// FNV-1a hasher for the packet-path staging map.
+///
+/// The key is a fixed five-tuple, not attacker-grown data, so the default
+/// SipHash cost buys nothing here; FNV keeps the per-packet lookup cheap.
+struct FnvHasher(u64);
+
+impl Default for FnvHasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Builds the FNV hasher for the staging map.
+type FlowHasher = BuildHasherDefault<FnvHasher>;
 
 /// Identity of one traffic cell: the minimum `(host, IP, strategy)`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -21,6 +58,38 @@ pub struct TrafficKey {
     pub ip: Ipv4Addr,
     /// Strategy the flow was using, taken from its evidence.
     pub strategy: StrategyId,
+}
+
+/// Number of aggregate cells kept by the pipeline ledger.
+pub const DEFAULT_TRAFFIC_CELLS: usize = 4_096;
+
+/// Number of flows the packet path may stage before the ledger flushes one.
+pub const DEFAULT_TRAFFIC_FLOWS: usize = 4_096;
+
+/// Idle time after which a staged flow is flushed with a reason.
+///
+/// It matches the 120 s hint TTL: the ledger does not extend it, and bytes
+/// observed after it are reported as unattributed instead of a zero.
+pub const DEFAULT_TRAFFIC_IDLE: Duration = Duration::from_secs(120);
+
+/// One flow staged by the packet path.
+///
+/// The identity is captured once, at the ClientHello, so a later strategy
+/// switch cannot move the flow bytes and no packet clones a rule or
+/// strategy. Counters are plain u64 adds; the aggregate ledger is touched
+/// only when the flow is flushed.
+#[derive(Debug)]
+struct FlowTraffic {
+    key: TrafficKey,
+    /// A ServerHello record was observed; post-boundary bytes are traffic.
+    server_hello: bool,
+    /// Bytes still inside a ServerHello record that spans segments.
+    hello_tail: u64,
+    traffic: DomainTraffic,
+    losses: BTreeMap<TrafficAttribution, u64>,
+    last_seen: Duration,
+    client_fin: bool,
+    server_fin: bool,
 }
 
 /// Measured traffic of one key plus the reasons bytes were lost.
@@ -59,8 +128,14 @@ impl TrafficCell {
             self.traffic.mark_attributed();
         }
         if let Some(reason) = loss {
-            *self.losses.entry(reason).or_insert(0) += 1;
+            self.add_loss(reason, 1);
         }
+    }
+
+    /// Adds a loss tally without touching the measured counters.
+    pub fn add_loss(&mut self, reason: TrafficAttribution, count: u64) {
+        let entry = self.losses.entry(reason).or_insert(0);
+        *entry = entry.saturating_add(count);
     }
 }
 
@@ -72,17 +147,29 @@ pub struct TrafficLedger {
     sequence: u64,
     cells: BTreeMap<TrafficKey, TrafficCell>,
     keyless_losses: BTreeMap<TrafficAttribution, u64>,
+    flows: HashMap<FlowKey, FlowTraffic, FlowHasher>,
+    flow_capacity: usize,
+    idle: Duration,
 }
 
 impl TrafficLedger {
     /// Creates a ledger bounded by `capacity` (zero keeps nothing).
     #[must_use]
     pub fn new(capacity: usize) -> Self {
+        Self::with_flow_limits(capacity, DEFAULT_TRAFFIC_FLOWS, DEFAULT_TRAFFIC_IDLE)
+    }
+
+    /// Creates a ledger with explicit cell and staging bounds.
+    #[must_use]
+    pub fn with_flow_limits(capacity: usize, flow_capacity: usize, idle: Duration) -> Self {
         Self {
             capacity,
             sequence: 0,
             cells: BTreeMap::new(),
             keyless_losses: BTreeMap::new(),
+            flows: HashMap::default(),
+            flow_capacity,
+            idle,
         }
     }
 
@@ -99,7 +186,7 @@ impl TrafficLedger {
         if self.capacity == 0 || (!self.cells.contains_key(&key) && !traffic.is_attributed()) {
             // A keyless event is a reason tally, never a new slot.
             if let Some(reason) = loss {
-                *self.keyless_losses.entry(reason).or_insert(0) += 1;
+                self.note_keyless(reason, 1);
             }
             return;
         }
@@ -111,6 +198,9 @@ impl TrafficLedger {
                 .map(|(key, _)| key.clone())
             {
                 self.cells.remove(&oldest);
+                // An evicted cell is not a silent loss: the reason is global
+                // because the cell identity is gone.
+                self.note_keyless(TrafficAttribution::Evicted, 1);
             }
         }
         self.sequence += 1;
@@ -141,6 +231,264 @@ impl TrafficLedger {
     #[must_use]
     pub fn keyless_losses(&self) -> &BTreeMap<TrafficAttribution, u64> {
         &self.keyless_losses
+    }
+
+    /// Stages a flow under the identity it was classified with.
+    ///
+    /// The identity is cloned exactly once per flow, here; a repeated hello
+    /// on the same 4-tuple flushes the previous incarnation first. When the
+    /// staging is full the least recently seen flow is flushed as Evicted.
+    pub fn on_hello(
+        &mut self,
+        flow: FlowKey,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        now: Duration,
+    ) {
+        if let Some(previous) = self.flows.remove(&flow) {
+            self.flush_flow(previous, None);
+        }
+        if self.flow_capacity == 0 {
+            return;
+        }
+        if self.flows.len() >= self.flow_capacity {
+            if let Some(oldest) = self
+                .flows
+                .iter()
+                .min_by_key(|(_, pending)| pending.last_seen)
+                .map(|(flow, _)| *flow)
+            {
+                if let Some(previous) = self.flows.remove(&oldest) {
+                    self.flush_flow(previous, Some(TrafficAttribution::Evicted));
+                }
+            }
+        }
+        self.flows.insert(
+            flow,
+            FlowTraffic {
+                key: TrafficKey {
+                    rule: rule.clone(),
+                    ip,
+                    strategy: strategy.clone(),
+                },
+                server_hello: false,
+                hello_tail: 0,
+                traffic: DomainTraffic::default(),
+                losses: BTreeMap::new(),
+                last_seen: now,
+                client_fin: false,
+                server_fin: false,
+            },
+        );
+    }
+
+    /// Marks the observed ServerHello record; only bytes after it are traffic.
+    ///
+    /// `record_total` is the record header plus its declared body. Bytes of
+    /// the same segment that follow the record are traffic; a record that
+    /// spans segments leaves a tail that later payloads consume first.
+    pub fn on_server_hello(
+        &mut self,
+        flow: FlowKey,
+        payload_len: usize,
+        record_total: usize,
+        now: Duration,
+    ) {
+        let Some(pending) = self.flows.get_mut(&flow) else {
+            return;
+        };
+        pending.last_seen = now;
+        if pending.server_hello && pending.hello_tail == 0 {
+            // A retransmitted hello does not move the boundary or the bytes.
+            return;
+        }
+        pending.server_hello = true;
+        if record_total < payload_len {
+            pending.traffic.attribute_server(payload_len - record_total);
+            pending.hello_tail = 0;
+        } else {
+            pending.hello_tail = u64::try_from(record_total - payload_len).unwrap_or(u64::MAX);
+        }
+    }
+
+    /// Counts inbound payload after the ServerHello boundary.
+    ///
+    /// Returns false when the flow is no longer staged: the caller reports a
+    /// loss reason instead of inventing a slot.
+    pub fn on_server_payload(&mut self, flow: FlowKey, payload_len: usize, now: Duration) -> bool {
+        let Some(pending) = self.flows.get_mut(&flow) else {
+            return false;
+        };
+        pending.last_seen = now;
+        let mut bytes = u64::try_from(payload_len).unwrap_or(u64::MAX);
+        if pending.hello_tail > 0 {
+            let consumed = pending.hello_tail.min(bytes);
+            pending.hello_tail -= consumed;
+            bytes -= consumed;
+        }
+        if pending.server_hello && bytes > 0 {
+            pending
+                .traffic
+                .attribute_server(usize::try_from(bytes).unwrap_or(usize::MAX));
+        }
+        true
+    }
+
+    /// Counts outbound payload after the ServerHello boundary.
+    ///
+    /// Injected fake/split copies never reach this method: the packet path
+    /// feeds it captured packets only.
+    pub fn on_client_payload(&mut self, flow: FlowKey, payload_len: usize, now: Duration) -> bool {
+        let Some(pending) = self.flows.get_mut(&flow) else {
+            return false;
+        };
+        pending.last_seen = now;
+        if pending.server_hello && pending.hello_tail == 0 {
+            pending.traffic.attribute_client(payload_len);
+        }
+        true
+    }
+
+    /// Records a reason for bytes that could not be attributed.
+    ///
+    /// Without a cell the reason stays global: it is never assigned to a
+    /// domain that did not carry the bytes.
+    pub fn on_loss(&mut self, reason: TrafficAttribution) {
+        self.note_keyless(reason, 1);
+    }
+
+    /// Half-close bookkeeping: a flow is flushed once both sides sent FIN.
+    pub fn on_fin(&mut self, flow: FlowKey, from_server: bool, now: Duration) {
+        let Some(pending) = self.flows.get_mut(&flow) else {
+            return;
+        };
+        pending.last_seen = now;
+        if from_server {
+            pending.server_fin = true;
+        } else {
+            pending.client_fin = true;
+        }
+        let closed = pending.client_fin && pending.server_fin;
+        if closed {
+            if let Some(done) = self.flows.remove(&flow) {
+                self.flush_flow(done, None);
+            }
+        }
+    }
+
+    /// Aborted flow: flush what was measured and forget the staging.
+    pub fn on_rst(&mut self, flow: FlowKey) {
+        if let Some(done) = self.flows.remove(&flow) {
+            self.flush_flow(done, None);
+        }
+    }
+
+    /// A reused 4-tuple: the old flow bytes belong to its old identity.
+    pub fn on_flow_reused(&mut self, flow: FlowKey) {
+        if let Some(done) = self.flows.remove(&flow) {
+            self.flush_flow(done, None);
+        }
+    }
+
+    /// Flushes idle staging with a reason and bounds the flow map.
+    pub fn prune(&mut self, now: Duration) {
+        let idle = self.idle;
+        let flows = std::mem::take(&mut self.flows);
+        for (flow, pending) in flows {
+            if now.saturating_sub(pending.last_seen) >= idle {
+                let reason = if pending.server_hello {
+                    TrafficAttribution::IdleGap
+                } else {
+                    TrafficAttribution::NoHello
+                };
+                self.flush_flow(pending, Some(reason));
+            } else {
+                self.flows.insert(flow, pending);
+            }
+        }
+    }
+
+    /// Flushes every staged flow as measured.
+    pub fn flush(&mut self) {
+        let flows = std::mem::take(&mut self.flows);
+        for (_, pending) in flows {
+            self.flush_flow(pending, None);
+        }
+    }
+
+    /// Adds a reason tally that belongs to no cell.
+    fn note_keyless(&mut self, reason: TrafficAttribution, count: u64) {
+        let entry = self.keyless_losses.entry(reason).or_insert(0);
+        *entry = entry.saturating_add(count);
+    }
+
+    /// Moves one staged flow into the aggregate and keeps its losses apart.
+    fn flush_flow(&mut self, pending: FlowTraffic, reason: Option<TrafficAttribution>) {
+        let FlowTraffic {
+            key,
+            server_hello,
+            traffic,
+            mut losses,
+            ..
+        } = pending;
+        let mut traffic = traffic;
+        if server_hello {
+            traffic.mark_attributed();
+        }
+        let reason = reason.or(if server_hello {
+            None
+        } else {
+            Some(TrafficAttribution::NoHello)
+        });
+        if let Some(reason) = reason {
+            let entry = losses.entry(reason).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        if traffic.is_attributed() {
+            self.commit(key, traffic, losses);
+        } else {
+            for (reason, count) in losses {
+                self.note_keyless(reason, count);
+            }
+        }
+    }
+
+    /// Writes a measured flow into its cell, evicting the least recently
+    /// written cell when the bound is reached.
+    fn commit(
+        &mut self,
+        key: TrafficKey,
+        traffic: DomainTraffic,
+        losses: BTreeMap<TrafficAttribution, u64>,
+    ) {
+        if self.capacity == 0 {
+            for (reason, count) in losses {
+                self.note_keyless(reason, count);
+            }
+            return;
+        }
+        if !self.cells.contains_key(&key) && self.cells.len() >= self.capacity {
+            if let Some(oldest) = self
+                .cells
+                .iter()
+                .min_by_key(|(_, cell)| cell.last_sequence)
+                .map(|(key, _)| key.clone())
+            {
+                self.cells.remove(&oldest);
+                // The cell identity is gone, so the reason is global; it is
+                // never assigned to another domain.
+                self.note_keyless(TrafficAttribution::Evicted, 1);
+            }
+        }
+        self.sequence += 1;
+        let sequence = self.sequence;
+        let cell = self.cells.entry(key).or_default();
+        cell.observe(traffic, None);
+        for (reason, count) in losses {
+            cell.add_loss(reason, count);
+        }
+        cell.last_sequence = sequence;
     }
 }
 
@@ -218,6 +566,238 @@ mod tests {
         assert!(ledger.is_empty());
     }
 
+    fn flow(port: u16) -> FlowKey {
+        FlowKey::new(
+            Ipv4Addr::new(192, 0, 2, 10).into(),
+            Ipv4Addr::new(203, 0, 113, 7).into(),
+            port,
+            443,
+            adpi_model::Protocol::Tcp,
+        )
+    }
+
+    fn hello(ledger: &mut TrafficLedger, flow: FlowKey, strategy: &str) {
+        let key = key(strategy);
+        ledger.on_hello(flow, &key.rule, key.ip, &key.strategy, Duration::ZERO);
+    }
+
+    #[test]
+    fn bytes_before_the_server_hello_are_not_traffic() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_000);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_payload(f, 1_000, Duration::from_millis(1));
+        ledger.flush();
+        assert!(
+            ledger.get(&key("a")).is_none(),
+            "pre-hello bytes must not create an attributed cell"
+        );
+        assert_eq!(
+            ledger.keyless_losses().get(&TrafficAttribution::NoHello),
+            Some(&1),
+            "the flow ended without a ServerHello and says so"
+        );
+    }
+
+    #[test]
+    fn the_server_hello_record_is_not_traffic() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_001);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_server_payload(f, 500, Duration::from_millis(2));
+        ledger.flush();
+        let cell = ledger.get(&key("a")).expect("cell");
+        assert_eq!(cell.traffic.server_bytes_after_hello, 500);
+        assert_eq!(cell.traffic.server_packets, 1);
+    }
+
+    #[test]
+    fn a_fragmented_server_hello_is_consumed_before_counting() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_002);
+        hello(&mut ledger, f, "a");
+        // The record is 9 bytes but only 5 arrived: 4 are still inside it.
+        ledger.on_server_hello(f, 5, 9, Duration::from_millis(1));
+        ledger.on_server_payload(f, 4, Duration::from_millis(2));
+        ledger.on_server_payload(f, 100, Duration::from_millis(3));
+        ledger.flush();
+        let cell = ledger.get(&key("a")).expect("cell");
+        assert_eq!(cell.traffic.server_bytes_after_hello, 100);
+    }
+
+    #[test]
+    fn a_server_hello_only_flow_is_a_measured_zero() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_003);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.flush();
+        let cell = ledger.get(&key("a")).expect("the hello creates the cell");
+        assert_eq!(
+            cell.traffic.attribution,
+            Some(TrafficAttribution::Attributed),
+            "a hello with no bytes is measured zero, not unattributed"
+        );
+        assert_eq!(cell.traffic.server_bytes_after_hello, 0);
+    }
+
+    #[test]
+    fn client_bytes_are_counted_only_after_the_server_hello() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_004);
+        hello(&mut ledger, f, "a");
+        ledger.on_client_payload(f, 700, Duration::from_millis(1));
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(2));
+        ledger.on_client_payload(f, 700, Duration::from_millis(3));
+        ledger.flush();
+        let cell = ledger.get(&key("a")).expect("cell");
+        assert_eq!(cell.traffic.client_bytes_after_hello, 700);
+        assert_eq!(cell.traffic.client_packets, 1);
+    }
+
+    #[test]
+    fn a_new_hello_incarnation_keeps_the_old_strategy() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_005);
+        hello(&mut ledger, f, "old");
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_server_payload(f, 100, Duration::from_millis(2));
+        // The selector switched; the same 4-tuple starts a new incarnation
+        // under the new strategy.
+        hello(&mut ledger, f, "new");
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(3));
+        ledger.on_server_payload(f, 200, Duration::from_millis(4));
+        ledger.flush();
+        assert_eq!(
+            ledger
+                .get(&key("old"))
+                .expect("old cell")
+                .traffic
+                .server_bytes_after_hello,
+            100,
+            "the old flow stays under the strategy it started with"
+        );
+        assert_eq!(
+            ledger
+                .get(&key("new"))
+                .expect("new cell")
+                .traffic
+                .server_bytes_after_hello,
+            200
+        );
+    }
+
+    #[test]
+    fn an_idle_flow_is_flushed_with_a_reason_and_keeps_its_bytes() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_006);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_server_payload(f, 900, Duration::from_millis(2));
+        ledger.prune(DEFAULT_TRAFFIC_IDLE + Duration::from_millis(3));
+        let cell = ledger.get(&key("a")).expect("cell");
+        assert_eq!(cell.traffic.server_bytes_after_hello, 900);
+        assert_eq!(
+            cell.losses.get(&TrafficAttribution::IdleGap),
+            Some(&1),
+            "the idle gap is visible, not a silent drop"
+        );
+    }
+
+    #[test]
+    fn a_cleanly_closed_flow_has_no_loss_reason() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_007);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_server_payload(f, 300, Duration::from_millis(2));
+        ledger.on_fin(f, true, Duration::from_millis(3));
+        ledger.on_fin(f, false, Duration::from_millis(4));
+        let cell = ledger.get(&key("a")).expect("cell");
+        assert_eq!(cell.traffic.server_bytes_after_hello, 300);
+        assert!(cell.losses.is_empty());
+    }
+
+    #[test]
+    fn one_half_close_keeps_counting_the_other_direction() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_008);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_fin(f, true, Duration::from_millis(2));
+        ledger.on_server_payload(f, 50, Duration::from_millis(3));
+        ledger.flush();
+        assert_eq!(
+            ledger
+                .get(&key("a"))
+                .expect("cell")
+                .traffic
+                .server_bytes_after_hello,
+            50,
+            "a server FIN does not stop attribution"
+        );
+    }
+
+    #[test]
+    fn a_bounded_staging_eviction_is_visible() {
+        let mut ledger = TrafficLedger::with_flow_limits(8, 1, DEFAULT_TRAFFIC_IDLE);
+        let first = flow(40_009);
+        let second = flow(40_010);
+        hello(&mut ledger, first, "a");
+        ledger.on_server_hello(first, 9, 9, Duration::from_millis(1));
+        ledger.on_server_payload(first, 10, Duration::from_millis(2));
+        hello(&mut ledger, second, "b");
+        let cell = ledger.get(&key("a")).expect("the evicted flow is flushed");
+        assert_eq!(cell.traffic.server_bytes_after_hello, 10);
+        assert_eq!(cell.losses.get(&TrafficAttribution::Evicted), Some(&1));
+    }
+
+    #[test]
+    fn a_saturated_flow_reports_saturation() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_011);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_server_payload(f, usize::MAX, Duration::from_millis(2));
+        ledger.on_server_payload(f, usize::MAX, Duration::from_millis(3));
+        ledger.flush();
+        let cell = ledger.get(&key("a")).expect("cell");
+        assert_eq!(cell.traffic.server_bytes_after_hello, u64::MAX);
+        assert!(cell.traffic.saturated, "a clamp is flagged, not silent");
+    }
+
+    #[test]
+    fn an_ipv6_event_is_a_reason_not_a_domain() {
+        let mut ledger = TrafficLedger::new(8);
+        ledger.on_loss(TrafficAttribution::Ipv6);
+        assert!(ledger.is_empty(), "IPv6 must not invent a TLS host");
+        assert_eq!(
+            ledger.keyless_losses().get(&TrafficAttribution::Ipv6),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn a_cidr_rule_is_keyed_by_its_ipv4_rule() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_020);
+        let ip = Ipv4Addr::new(203, 0, 113, 7);
+        let rule = RuleKey::ipv4(ip);
+        ledger.on_hello(f, &rule, ip, &StrategyId::new("a"), Duration::ZERO);
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.flush();
+        let key = TrafficKey {
+            rule: RuleKey::ipv4(ip),
+            ip,
+            strategy: StrategyId::new("a"),
+        };
+        assert!(
+            ledger.get(&key).is_some(),
+            "the IPv4 rule stays an IPv4 key, not a made-up domain"
+        );
+    }
+
     #[test]
     fn the_ledger_is_bounded() {
         let mut ledger = TrafficLedger::new(2);
@@ -225,5 +805,10 @@ mod tests {
             ledger.observe(key(&index.to_string()), measured(1, 0), None);
         }
         assert_eq!(ledger.len(), 2);
+        assert_eq!(
+            ledger.keyless_losses().get(&TrafficAttribution::Evicted),
+            Some(&1),
+            "an evicted cell is reported, never silently lost"
+        );
     }
 }
