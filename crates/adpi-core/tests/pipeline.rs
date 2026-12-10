@@ -6099,6 +6099,34 @@ fn a_second_client_hello_after_a_hello_retry_request_is_not_traffic() {
 }
 
 #[test]
+fn a_half_closed_flow_keeps_attributing_the_response() {
+    let client = 47_108_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            // The client closes its sending direction.
+            outbound_on(generate::HTTPS_PORT, client, 12, 0x11, &[]),
+            // The server keeps sending the response.
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 500), 59),
+            inbound_on(client, 79, 0x11, &[], 59),
+        ],
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    drain(&mut pipeline);
+
+    let cell = pipeline.traffic().get(&traffic_key("split")).expect("cell");
+    assert_eq!(
+        cell.traffic.server_bytes_after_hello, 500,
+        "a client FIN does not end the server direction"
+    );
+}
+
+#[test]
 fn shutdown_flushes_staged_traffic() {
     let client = 47_107_u16;
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
