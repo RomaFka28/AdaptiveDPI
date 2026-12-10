@@ -227,34 +227,85 @@ pub struct DomainTraffic {
     pub server_packets: u64,
     /// Inbound payload bytes attributed after the ServerHello.
     pub server_bytes_after_hello: u64,
+    /// Whether the counters are measured or why they are not.
+    pub attribution: Option<TrafficAttribution>,
+    /// True when a counter was clamped at u64::MAX.
+    pub saturated: bool,
 }
 
 impl DomainTraffic {
-    /// Records one outbound payload observed after the ClientHello.
+    /// Records one outbound payload observed after the ServerHello.
     pub fn attribute_client(&mut self, bytes: usize) {
         self.client_packets = self.client_packets.saturating_add(1);
-        self.client_bytes_after_hello = self
+        match self
             .client_bytes_after_hello
-            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+            .checked_add(u64::try_from(bytes).unwrap_or(u64::MAX))
+        {
+            Some(total) => self.client_bytes_after_hello = total,
+            None => {
+                // A clamp is never silent: the flag tells the export that the
+                // number is a lower bound.
+                self.client_bytes_after_hello = u64::MAX;
+                self.saturated = true;
+            }
+        }
     }
 
     /// Records one inbound payload observed after the ServerHello.
     pub fn attribute_server(&mut self, bytes: usize) {
         self.server_packets = self.server_packets.saturating_add(1);
-        self.server_bytes_after_hello = self
+        match self
             .server_bytes_after_hello
-            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+            .checked_add(u64::try_from(bytes).unwrap_or(u64::MAX))
+        {
+            Some(total) => self.server_bytes_after_hello = total,
+            None => {
+                self.server_bytes_after_hello = u64::MAX;
+                self.saturated = true;
+            }
+        }
     }
 
-    /// True when any packet was attributed.
+    /// Marks the counters as measured for an attributed flow.
+    pub fn mark_attributed(&mut self) {
+        self.attribution = Some(TrafficAttribution::Attributed);
+    }
+
+    /// Records why no bytes could be attributed.
     ///
-    /// A false value means the counters are zero because nothing was
-    /// observed, not because no bytes flowed: the export reports that as
-    /// "unknown", never as a measured zero.
+    /// The counters stay zero and are never reported as a measured zero.
+    pub fn mark_unattributed(&mut self, reason: TrafficAttribution) {
+        debug_assert_ne!(reason, TrafficAttribution::Attributed);
+        self.attribution = Some(reason);
+    }
+
+    /// True only when the flow was classified and a ServerHello was observed.
+    ///
+    /// False means the counters are unknown, not zero: the export reports the
+    /// attribution reason instead of a number.
     #[must_use]
     pub const fn is_attributed(&self) -> bool {
-        self.client_packets > 0 || self.server_packets > 0
+        matches!(self.attribution, Some(TrafficAttribution::Attributed))
     }
+}
+
+/// Why a flow's post-hello bytes were or were not attributed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrafficAttribution {
+    /// Classified to an exact host+IP and a ServerHello was observed.
+    Attributed,
+    /// No ServerHello was observed for the flow.
+    NoHello,
+    /// The flow never matched an allowlist host.
+    Unclassified,
+    /// The flow state was evicted before the traffic was read.
+    Evicted,
+    /// The flow outlived its 120 s hint; bytes may be missing.
+    IdleGap,
+    /// The flow is IPv6, which the traffic ledger does not key.
+    Ipv6,
+    /// The event arrived after its flow state was dropped.
+    LateEvent,
 }
 /// Счётчики одной стратегии домена для status/doctor.
 ///
@@ -2394,7 +2445,7 @@ impl Controller for SelectorController {
 mod tests {
     use super::{
         switch_delta, DomainTraffic, SelectionPolicy, SelectionRuntime, Selector,
-        SelectorController,
+        SelectorController, TrafficAttribution,
     };
     use crate::domain_state::WouldSwitchReason;
     use crate::rules::RuleKey;
@@ -2786,6 +2837,35 @@ mod tests {
         assert_eq!(traffic.client_bytes_after_hello, 150);
         assert_eq!(traffic.server_packets, 1);
         assert_eq!(traffic.server_bytes_after_hello, 900);
+        traffic.mark_attributed();
         assert!(traffic.is_attributed());
+    }
+
+    #[test]
+    fn traffic_separates_a_measured_zero_from_an_unattributed_reason() {
+        let mut measured = DomainTraffic::default();
+        measured.mark_attributed();
+        assert!(measured.is_attributed());
+        assert_eq!(measured.attribution, Some(TrafficAttribution::Attributed));
+        assert_eq!(
+            measured.server_bytes_after_hello, 0,
+            "a hello with no post-hello bytes is a measured zero"
+        );
+
+        let mut lost = DomainTraffic::default();
+        lost.mark_unattributed(TrafficAttribution::IdleGap);
+        assert!(!lost.is_attributed());
+        assert_eq!(lost.attribution, Some(TrafficAttribution::IdleGap));
+    }
+
+    #[test]
+    fn traffic_saturation_is_flagged_not_silent() {
+        let mut traffic = DomainTraffic {
+            server_bytes_after_hello: u64::MAX,
+            ..DomainTraffic::default()
+        };
+        traffic.attribute_server(10);
+        assert_eq!(traffic.server_bytes_after_hello, u64::MAX);
+        assert!(traffic.saturated, "a clamp must be visible");
     }
 }

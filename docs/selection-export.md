@@ -37,6 +37,41 @@ shared renderer.
   deduplicates by `(domain, ipv4)` and repeats a pass when `total` or
   `config_version` changes. A cursor is future work.
 
+## Traffic semantics (fixed before wiring)
+
+1. `after_hello` starts at the observed **ServerHello**, not the ClientHello.
+   ClientHello, fake/split copies and service segments are not traffic. Packet
+   counters use the same boundary (`packets_after_hello`); SYN/SYN-ACK/connect
+   RST stay in `TcpAttempt`/`detect.*`.
+2. Everything after the ServerHello counts, including the TLS 1.3 encrypted
+   handshake (server Certificate, client Finished): this is observability, not
+   evidence. `DomainTraffic.client_bytes` is not `client_payload`, and
+   Healthy/Throttled keep coming from `ConnEvidence`/ClientPayload. Traffic
+   must never be fed into verdicts.
+3. The authoritative key is at least `(host, IP, strategy)`.
+   `DomainSelection.traffic` is a summary projection for the export; selection
+   and verdict code never read traffic. A CIDR/IPv4 rule without SNI gets no
+   TLS traffic verdict and no invented host.
+4. `is_attributed()` is true only when the flow was classified to an exact
+   host+IP **and** a ServerHello was observed; a measured zero (hello seen, no
+   post-hello bytes) is different from unattributed. Unattributed carries a
+   reason: `no_hello`, `unclassified`, `evicted`, `idle_gap`, `ipv6`,
+   `late_event`. A ClientHello alone is not attributed.
+5. The 120 s hint TTL is not extended and retransmit inflation is not fixed
+   now. Bytes lost after more than 120 s idle are reported as unattributed
+   (loss reason), never as a zero. Retransmits may inflate the counters; that is
+   documented. Saturating arithmetic is used, and saturation sets an explicit
+   flag, not a silent clamp.
+6. `SelectionView` stays lean: adding traffic must not reduce the visible
+   domains or cause `response_too_large`. Full counters live in the paginated
+   export. Test: the export returns all 31 domains while status stays bounded.
+
+Mutation tests required at the wiring step: removing attribution makes a test
+red; fake/split copies counted makes it red; pre-hello bytes counted makes it
+red; an unattributed zero reported as measured makes it red; traffic changing a
+selection candidate makes a property/replay test red. The e2e TlsFailing→switch
+test keeps its expected outcomes unchanged.
+
 ## Data
 
 Available today: RuleKey, DomainState (active, switches, reason, probe stats,
