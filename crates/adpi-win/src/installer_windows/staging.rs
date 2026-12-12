@@ -461,7 +461,7 @@ pub(super) fn delete_open_object(
     object: &OpenedObject,
     label: &str,
 ) -> Result<(), ServiceControlError> {
-    let mut info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let mut info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the handle is open with DELETE access and the structure is valid
     // for the call.
     let ok = unsafe {
@@ -754,7 +754,7 @@ pub(super) fn finish_delete(object: OpenedObject, path: &Path) -> DeleteOutcome 
 }
 
 fn delete_std_handle(file: &StdFile) -> bool {
-    let mut info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let mut info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the handle is open with DELETE access and the structure is valid.
     let ok = unsafe {
         SetFileInformationByHandle(

@@ -28,17 +28,17 @@ jobs:
         run: cargo fmt --all -- --check
 
   msrv:
-    name: MSRV 1.83
+    name: MSRV 1.85
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - name: Install MSRV toolchain
-        run: rustup toolchain install 1.83.0 --profile minimal --target x86_64-pc-windows-gnu
+        run: rustup toolchain install 1.85.0 --profile minimal --target x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: msrv-1.83
+          prefix-key: msrv-1.85
       - name: Check workspace on MSRV
-        run: cargo +1.83.0 check --workspace --locked
+        run: cargo +1.85.0 check --workspace --locked
 
   clippy:
     name: clippy

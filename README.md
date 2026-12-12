@@ -62,7 +62,7 @@ ClientHello, а YouTube — `tls_multidisorder`. `curl` через Windows SChan
 
 ## Сборка
 
-Требования: Windows 10/11, Rust 1.83+ (тулчейн репозитория — 1.100.1), target `x86_64-pc-windows-gnu`.
+Требования: Windows 10/11, Rust 1.85+ (тулчейн репозитория — 1.100.1), target `x86_64-pc-windows-gnu`.
 
 ```powershell
 cargo fmt --all -- --check
