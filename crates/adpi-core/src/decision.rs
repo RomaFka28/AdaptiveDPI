@@ -46,7 +46,7 @@ pub struct QuicPipelineConfig {
     /// Fake Initial parameters: decoy host, TTL and repeat count.
     ///
     /// None keeps UDP/443 direct while the voice branch can still be enabled
-    /// from the same opt-in UDP configuration.
+    /// from the same UDP configuration.
     pub fake: Option<QuicFakeProfile>,
     /// Domains whose decrypted QUIC SNI may trigger the fake.
     pub allowlist: RuleCandidates,
@@ -56,7 +56,7 @@ pub struct QuicPipelineConfig {
     /// datagram, so an out-of-range value assembled without configuration
     /// validation cannot distort traffic.
     pub fragment_bytes: u32,
-    /// Opt-in Discord voice fake burst.
+    /// Discord voice fake burst.
     ///
     /// None keeps every voice-port datagram on the direct path. Some(..)
     /// injects fake QUIC-looking datagrams before discovery/STUN packets on
@@ -184,8 +184,9 @@ pub struct PipelineConfig {
     /// Opt-in UDP/QUIC handling, disabled by default.
     ///
     /// None keeps every UDP datagram on the original direct path, which is the
-    /// shipped configuration. Some(..) enables only the narrow outbound UDP/443
-    /// Initial branch; the TCP path is unchanged.
+    /// default configuration. Some(..) enables the narrow outbound UDP/443
+    /// Initial branch, the Discord voice fake burst, or both; the TCP path is
+    /// unchanged.
     pub quic: Option<QuicPipelineConfig>,
     /// Opt-in upper bound for an observed TLS handshake outcome.
     ///

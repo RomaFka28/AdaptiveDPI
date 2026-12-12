@@ -151,7 +151,8 @@ fn is_false(value: &bool) -> bool {
 
 /// Packet capture filter.
 ///
-/// The MVP captures outbound IPv4 TCP only; the remaining switches exist so
+/// The MVP captures outbound IPv4 TCP and, for the voice contour, outbound
+/// IPv4 UDP on the Discord voice ports; the remaining switches exist so
 /// validation can reject an attempt to widen the filter. The Windows adapter
 /// narrows the generated WinDivert filter to outbound, non-loopback and
 /// non-impostor packets.
@@ -197,9 +198,9 @@ impl Default for FilterConfig {
 
 /// Opt-in UDP/QUIC capture and fake Initial settings.
 ///
-/// The section is absent from the shipped document, so UDP stays direct. Both
-/// filter switches and this section must agree before capture is enabled; no
-/// combination turns QUIC on by itself.
+/// The section is absent from the shipped document, so QUIC capture stays off.
+/// Both filter switches and this section must agree before capture is enabled;
+/// no combination turns QUIC on by itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuicConfig {

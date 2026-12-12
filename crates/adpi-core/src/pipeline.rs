@@ -2273,7 +2273,7 @@ where
             return self.forward(packet);
         }
 
-        // Opt-in UDP/QUIC branch. It runs before the TCP-only guard and never
+        // UDP/QUIC branch. It runs before the TCP-only guard and never
         // rewrites the captured datagram in place: fakes are separate impostor
         // packets and the original is delivered exactly once after them, unless
         // `fragment_bytes` replaces it with two IPv4 fragments.
@@ -2283,7 +2283,7 @@ where
                     if datagram.header.dst_port == QUIC_PORT {
                         return self.process_quic(packet);
                     }
-                    // Opt-in Discord voice branch: fakes are separate impostor
+                    // Discord voice branch: fakes are separate impostor
                     // datagrams and the captured packet is forwarded unchanged.
                     if let Some(profile) = config.voice {
                         // Only discovery/STUN announcements are decoyed; media
@@ -3292,7 +3292,7 @@ where
         result
     }
 
-    /// Sends the opt-in voice fake burst and then the original datagram.
+    /// Sends the voice fake burst and then the original datagram.
     ///
     /// The captured packet is never modified. An empty burst or a sink error
     /// leaves the original as the only copy, so this branch is fail-open by

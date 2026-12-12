@@ -1335,7 +1335,7 @@ struct CaptureFilterSignature {
     ports: Vec<u16>,
     /// Full QUIC opt-in; the raw udp/quic flags alone widen nothing.
     quic: bool,
-    /// Full voice opt-in; enabling it widens UDP capture to the voice ranges.
+    /// Full voice capture; enabling it widens UDP capture to the voice ranges.
     voice: bool,
     /// Configured queue capacity (at least 1); the adapter clamps it to the
     /// driver range when it opens.

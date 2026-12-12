@@ -701,10 +701,11 @@ Install-отчёт: `state` только `stopped` (или совместимо�
 loopback and tcp and tcp.DstPort == 50443
 ```
 
-Production-фильтр не меняется. Для текущего `config/service.toml` он равен:
+Production-фильтр не меняется. Для текущего `config/service.toml` он состоит из
+TCP-ветви 80/443 и UDP-ветви голосового контура Discord (`[voice]` включён):
 
 ```text
-ip and tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443))) and !loopback and !impostor
+ip and ((tcp and ((outbound and (tcp.PayloadLength > 0 or tcp.Syn or tcp.Fin or tcp.Rst) and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443)))) or (udp and outbound and ((udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 50000 and udp.DstPort <= 65535)))) and !loopback and !impostor
 ```
 
 Входящая ветвь нужна только для наблюдения handshake: входящие 80/443 не

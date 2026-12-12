@@ -31,7 +31,7 @@ pub enum ValidationCode {
     UnsafeTransport,
     /// The opt-in QUIC section is incomplete or names an invalid value.
     InvalidQuicConfig,
-    /// The opt-in voice section is incomplete or names an invalid value.
+    /// The voice section is incomplete or names an invalid value.
     InvalidVoiceConfig,
     /// The opt-in hosts pin section is incomplete or names an invalid host.
     InvalidDnsPin,
@@ -347,10 +347,10 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
     }
 }
 
-/// Validates the opt-in UDP/QUIC capture switches together.
+/// Validates the UDP/QUIC capture switches together.
 ///
-/// Capture is accepted only when both filter switches agree, the quic section
-/// is enabled, and the fake profile is complete. Every inconsistency is
+/// QUIC capture is accepted only when both filter switches agree, the quic
+/// section is enabled, and the fake profile is complete. Every inconsistency is
 /// rejected instead of silently leaving one side enabled, so a typo cannot
 /// turn capture on without the operator asking for it.
 fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<ValidationIssue>) {

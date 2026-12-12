@@ -315,7 +315,7 @@ pub enum ConfigProblem {
     ThresholdOutOfRange,
     /// Фильтр или очередь шире MVP.
     InvalidFilter,
-    /// Запрошен UDP, QUIC или IPv6.
+    /// IPv4 TCP не захватывается или запрошен IPv6.
     UnsafeTransport,
     /// Служба настроена на автозапуск.
     UnsafeStartMode,

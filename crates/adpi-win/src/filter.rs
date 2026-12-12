@@ -19,9 +19,9 @@
 //! разбор нужен только для исхода handshake. Адаптер хранит копию в pending
 //! только для reinject при close, если отправка ещё не подтверждена.
 //!
-//! UDP/QUIC захватывается только по явному opt-in и только как исходящий
+//! QUIC захватывается только по явному opt-in и только как исходящий
 //! IPv4 UDP/443 с payload не меньше 1200 байт: короткий UDP и игровой трафик
-//! не должны попадать в пользовательский процесс. Отдельный opt-in voice
+//! не должны попадать в пользовательский процесс. Отдельный voice-контур
 //! добавляет исходящий UDP только на фиксированных портах Discord.
 //!
 //! Фильтр не полагается на то, что конфигурация уже прошла `validate_bundle`:
@@ -61,7 +61,7 @@ const NARROW_INBOUND: &str = "(tcp.PayloadLength > 0 or tcp.Syn or tcp.Rst or tc
 /// predicate.
 const QUIC_CLAUSE: &str = "udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and outbound";
 
-/// Opt-in Discord voice clause over the fixed media port ranges.
+/// Discord voice clause over the fixed media port ranges.
 ///
 /// Only outbound datagrams whose destination falls inside the Discord voice
 /// ranges reach the user process; every other UDP port stays in the driver.
@@ -87,7 +87,9 @@ fn voice_clause() -> String {
 ///   ветви, а по умолчанию она остаётся широкой;
 /// * UDP-ветвь добавляется только когда QUIC полностью включён (оба флага,
 ///   секция `[quic]` и корректный fake-профиль), и ограничена `outbound`,
-///   портом 443 и длиной payload не меньше 1200 байт;
+///   портом 443 и длиной payload не меньше 1200 байт; voice-ветвь
+///   добавляется при полностью включённом голосовом контуре и ограничена
+///   портами Discord;
 /// * `!loopback` и `!impostor` добавляются всегда;
 /// * вырожденная конфигурация даёт фильтр, который не совпадает ни с одним
 ///   пакетом; пустой список TCP-портов тоже считается вырожденным и никогда
@@ -128,7 +130,7 @@ fn build_filter_with(
     if quic_capture_enabled(config) {
         transports.push(QUIC_CLAUSE.to_owned());
     }
-    // Voice is a separate opt-in: it widens UDP capture to the Discord media
+    // Voice is a separate branch: it widens UDP capture to the Discord media
     // ranges only when the section, the filter switch and the fake profile all
     // agree, so a lone flag never widens capture.
     if voice_capture_enabled(config) {

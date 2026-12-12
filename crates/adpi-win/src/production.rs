@@ -323,7 +323,7 @@ pub struct RuntimePolicy {
     /// affected domain direct. A wildcard allow or a CIDR allow is now
     /// representable, so a non-empty list is a real operator warning.
     pub skipped_rules: Vec<String>,
-    /// Opt-in UDP/QUIC handling, disabled unless the bundle enables it.
+    /// UDP/QUIC handling, disabled unless the bundle enables it.
     ///
     /// None keeps every UDP datagram direct. The allowlist is the same compiled
     /// rule set as the TCP selector, so enabling QUIC never invents a second
@@ -2597,13 +2597,14 @@ fn build_rule_index(
     index
 }
 
-/// Builds the opt-in QUIC pipeline settings from the service section.
+/// Builds the UDP/QUIC and voice pipeline settings from the service sections.
 ///
-/// Any inconsistency leaves UDP direct instead of failing startup: capture must
-/// be enabled deliberately, both filter switches must agree, the fake host must
-/// parse, and TTL/repeats must fit the profile ranges. Validation rejects the
-/// same cases earlier with a precise diagnostic; this builder is the runtime
-/// fail-closed backstop for a bundle assembled without validation.
+/// Any inconsistency leaves the affected branch direct instead of failing
+/// startup: capture must be enabled deliberately, the filter switches must
+/// agree with the enabled sections, the QUIC fake host must parse, and
+/// TTL/repeats must fit the profile ranges. Validation rejects the same cases
+/// earlier with a precise diagnostic; this builder is the runtime fail-closed
+/// backstop for a bundle assembled without validation.
 fn build_quic_policy(
     service: &ServiceConfig,
     candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
