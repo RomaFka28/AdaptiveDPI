@@ -78,7 +78,7 @@ TrafficCell 72 B + строки домена/стратегии), суммарн
 Reason-счётчики не стирают измеренные байты, вытеснение помечается Evicted.
 ## Репозиторий
 
-- `origin/main = 27e95fd` (2026-12-13): PR #7 «fix(voice): Discord voice on
+- 2026-12-13: PR #7 «fix(voice): Discord voice on
   the wide high-port range and sync local history» влит squash-мёржем;
   локальная `main` синхронизирована с ним. PR #6 «Data-path v2 milestones
   M0-M9 and live DPI bypass» влит squash-мёржем в 1f5162a. PR #3 — portable
