@@ -166,6 +166,34 @@ fn log_tail_reads_the_same_rolling_log_as_the_audit_logger() {
 }
 
 #[test]
+fn log_tail_reports_a_written_decision_line() {
+    let dir = temp_dir("rolling-decision");
+    let mut logger = AuditLogger::new(
+        RollingFileLog::new(&dir, DEFAULT_MAX_LOG_BYTES),
+        MemoryEventLog::default(),
+        PrivacyPolicy::redacted(),
+    );
+    logger
+        .record(&AuditEvent::new(1_700_000_000_123, AuditCategory::Decision))
+        .unwrap();
+
+    let app = ServiceApp::new(None).with_log_dir(&dir);
+    let tail = dispatch(&app, &request(9, Command::LogTail { lines: 5 }))
+        .result
+        .unwrap();
+
+    assert_eq!(tail["source"], serde_json::json!("rolling_log"));
+    let lines = tail["lines"].as_array().expect("lines array");
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0]
+        .as_str()
+        .unwrap()
+        .contains("\"category\":\"decision\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn ipc_pause_and_resume_are_routed_through_the_attached_control() {
     let app = ServiceApp::new(None);
     app.service_start().expect("service starts");
@@ -521,4 +549,166 @@ fn status_and_domains_never_claim_that_traffic_is_applied() {
         tail.get("applied").is_none(),
         "log-tail reports records, not traffic application: {tail}"
     );
+}
+
+#[test]
+fn status_reports_the_last_hosts_pin_pass() {
+    let app = ServiceApp::new(None);
+    let status = dispatch(&app, &request(900, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert!(
+        status["dns_pin"].is_null(),
+        "no pass has run, so the section is absent"
+    );
+
+    let config = adpi_config::DnsPinConfig {
+        enabled: true,
+        hosts: vec!["yt3.ggpht.com".to_owned()],
+        refresh_seconds: 600,
+        auto: false,
+        static_hosts: std::collections::BTreeMap::new(),
+        verify: true,
+    };
+    app.record_dns_pin_pass(
+        &config,
+        adpi_service::dns_pin::PinOutcome {
+            checked: 1,
+            pinned: 1,
+            failed: 0,
+            changed: true,
+            cancelled: false,
+        },
+    );
+
+    let status = dispatch(&app, &request(901, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["dns_pin"]["enabled"], serde_json::json!(true));
+    assert_eq!(status["dns_pin"]["mode"], serde_json::json!("periodic"));
+    assert_eq!(
+        status["dns_pin"]["hosts"],
+        serde_json::json!(["yt3.ggpht.com"])
+    );
+    assert_eq!(status["dns_pin"]["refresh_seconds"], serde_json::json!(600));
+    assert_eq!(
+        status["dns_pin"]["verify"],
+        serde_json::json!(true),
+        "certificate verification is on by default"
+    );
+    assert_eq!(
+        status["dns_pin"]["auto"],
+        serde_json::json!(false),
+        "auto discovery is off by default"
+    );
+    assert_eq!(
+        status["dns_pin"]["static_hosts"],
+        serde_json::json!({}),
+        "no explicit mappings were configured"
+    );
+    assert_eq!(status["dns_pin"]["last"]["checked"], serde_json::json!(1));
+    assert_eq!(status["dns_pin"]["last"]["pinned"], serde_json::json!(1));
+    assert_eq!(status["dns_pin"]["last"]["failed"], serde_json::json!(0));
+    assert_eq!(
+        status["dns_pin"]["last"]["changed"],
+        serde_json::json!(true)
+    );
+    let at_unix = status["dns_pin"]["last"]["at_unix"]
+        .as_u64()
+        .expect("the pass carries a timestamp");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_secs();
+    assert!(
+        now.saturating_sub(at_unix) < 300,
+        "the timestamp is the pass time, not a constant: {status}"
+    );
+
+    // A cancelled pass must not replace the recorded result.
+    app.record_dns_pin_pass(
+        &config,
+        adpi_service::dns_pin::PinOutcome {
+            checked: 0,
+            pinned: 0,
+            failed: 0,
+            changed: false,
+            cancelled: true,
+        },
+    );
+    let status = dispatch(&app, &request(9011, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["dns_pin"]["last"]["pinned"], serde_json::json!(1));
+
+    // A one-shot section reports its own mode, and a later pass replaces the
+    // last result instead of accumulating it.
+    let one_shot = adpi_config::DnsPinConfig {
+        enabled: true,
+        hosts: vec!["yt3.ggpht.com".to_owned()],
+        refresh_seconds: 0,
+        auto: false,
+        static_hosts: std::collections::BTreeMap::new(),
+        verify: true,
+    };
+    app.record_dns_pin_pass(
+        &one_shot,
+        adpi_service::dns_pin::PinOutcome {
+            checked: 2,
+            pinned: 0,
+            failed: 1,
+            changed: false,
+            cancelled: false,
+        },
+    );
+    let status = dispatch(&app, &request(902, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["dns_pin"]["mode"], serde_json::json!("one_shot"));
+    assert_eq!(status["dns_pin"]["last"]["checked"], serde_json::json!(2));
+    assert_eq!(status["dns_pin"]["last"]["failed"], serde_json::json!(1));
+    assert_eq!(
+        status["dns_pin"]["last"]["pinned"],
+        serde_json::json!(0),
+        "a failed lookup pins nothing"
+    );
+    assert_eq!(
+        status["dns_pin"]["last"]["changed"],
+        serde_json::json!(false),
+        "a failed pass does not rewrite the block"
+    );
+
+    // A disabled section still runs one clearing pass; it must not claim
+    // interval mode.
+    // The startup snapshot may carry a host list and an interval in a
+    // disabled section; neither is used while the section is off.
+    let disabled = adpi_config::DnsPinConfig {
+        enabled: false,
+        hosts: vec!["yt3.ggpht.com".to_owned()],
+        refresh_seconds: 600,
+        auto: false,
+        static_hosts: std::collections::BTreeMap::new(),
+        verify: true,
+    };
+    app.record_dns_pin_pass(
+        &disabled,
+        adpi_service::dns_pin::PinOutcome {
+            checked: 0,
+            pinned: 0,
+            failed: 0,
+            changed: true,
+            cancelled: false,
+        },
+    );
+    let status = dispatch(&app, &request(903, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["dns_pin"]["mode"], serde_json::json!("disabled"));
+    assert_eq!(status["dns_pin"]["last"]["checked"], serde_json::json!(0));
+    assert_eq!(
+        status["dns_pin"]["hosts"],
+        serde_json::json!(["yt3.ggpht.com"]),
+        "a disabled section still reports the names it carries"
+    );
+    assert_eq!(status["dns_pin"]["refresh_seconds"], serde_json::json!(600));
 }

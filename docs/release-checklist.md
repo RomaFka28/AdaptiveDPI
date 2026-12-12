@@ -158,6 +158,8 @@ protected main и сборка релиза в CI по тегу.
 
 ## Updater contract
 
+- [ ] Приватный репозиторий: `ADPI_UPDATE_TOKEN` (GitHub token с доступом к repo) задан в окружении. Без него GitHub отвечает 404 и `update --check` закрывается fail-closed. Ассеты качаются через `api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/<id>` с `Accept: application/octet-stream`: browser download URL приватного релиза анонимному и токен-клиенту возвращает 404, редирект ведёт на `release-assets.githubusercontent.com` (оба object-хоста закреплены).
+
 - [ ] Asset contract имеет единственного producer — Task 16 `scripts/release.ps1`: flat-имена (`adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`, `strategies.toml`, `verify-windivert-package.ps1`), оба бинарника из cargo `compiler-artifact`, `size` = длина упакованного файла (> 0); verifier-скрипт — единственный не-бинарный, не-TOML asset, включён в `release.json`, `checksums.txt` и attestation.
 - [ ] Updater не дублирует packaging: он только валидирует контракт и устанавливает уже упакованные assets, включая замену `adpi-cli.exe` и `adpi-service.exe`.
 - [ ] Service не заменяется файлами, пока SCM не подтвердил остановку; ошибка опроса или неэффективный stop завершаются fail-closed.

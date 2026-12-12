@@ -32,6 +32,10 @@ fn read_only() -> Vec<Command> {
         Command::Doctor,
         Command::Config(ConfigCommand::Validate),
         Command::Domains(DomainCommand::List),
+        Command::Domains(DomainCommand::ListSelection {
+            offset: 0,
+            limit: 7,
+        }),
         Command::Probe("example.com".to_owned()),
         Command::LogTail { lines: 10 },
     ]

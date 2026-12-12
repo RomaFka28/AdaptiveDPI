@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use adpi_config::{ConfigStore, FileConfigStore, SystemClock};
+use adpi_core::learned::LearnedSeed;
 use adpi_ipc::LocalEndpoint;
 use adpi_win::eventlog::{
     log_ipc_failure, log_startup_failure, EventLevel, EventLogSink, WindowsEventLog, EVENT_SOURCE,
@@ -40,6 +41,7 @@ use adpi_win::production::{self, DataPathConfig};
 use adpi_win::service::{self, ControlHandle, Lifecycle, SERVICE_NAME};
 
 use crate::app::{dispatch_payload_for, Authority, DataPathOwner, MaintenanceControl, ServiceApp};
+use crate::learned::{fingerprint_for_directory, LearnedWriter};
 use crate::owner::{resolve_validated_owner_sid, OWNER_SID_ENV};
 
 /// Result of the data-path startup hook: owner plus the policy snapshot version.
@@ -145,6 +147,12 @@ struct WindowsLifecycle {
     app: Option<Arc<ServiceApp>>,
     stop: Option<PipeStopHandle>,
     thread: Option<JoinHandle<()>>,
+    /// Handle of the optional hosts-pin retry thread, joined before a stop
+    /// removes the block.
+    pin_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Handle of the learned-state writer thread, joined after the data path
+    /// stops so its final flush sees the last rank snapshot.
+    learned_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
     event_log: Option<Box<dyn EventLogSink>>,
     /// Set after a successful start, so a later failure is a runtime failure.
     started: Arc<AtomicFlag>,
@@ -174,8 +182,48 @@ impl WindowsLifecycle {
             app: None,
             stop: None,
             thread: None,
+            pin_thread: Arc::new(Mutex::new(None)),
+            learned_thread: Arc::new(Mutex::new(None)),
             event_log,
             started: Arc::new(AtomicFlag::new(false)),
+        }
+    }
+
+    /// Stops the hosts-pin retry thread, then removes the block.
+    ///
+    /// The shutdown request wakes a retry that is waiting between attempts;
+    /// the join waits for one that is already inside a DoH lookup or a file
+    /// write. Only then is the block removed, so no retry can put it back
+    /// after a stop.
+    fn stop_dns_pin(&self, app: &Arc<ServiceApp>) {
+        app.shutdown_signal().request();
+        let handle = self
+            .pin_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        // No pin pass ran in this lifecycle, so nothing was written and the
+        // real hosts file must not be touched (unit tests rely on this).
+        let Some(handle) = handle else {
+            return;
+        };
+        let _ = handle.join();
+        clear_dns_pin(app);
+    }
+
+    /// Stops the learned-state writer and waits for its final flush.
+    ///
+    /// Called after the data path is closed and joined: the last rank snapshot
+    /// is then final, and the writer persists it before releasing the lock.
+    fn stop_learned(&self, app: &Arc<ServiceApp>) {
+        app.shutdown_signal().request();
+        let handle = self
+            .learned_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
         }
     }
 
@@ -221,6 +269,22 @@ impl WindowsLifecycle {
             .as_deref()
             .ok_or_else(|| "ProgramData environment variable is missing".to_owned())?
             .join("AdaptiveDPI");
+        // The learned rank is opened before the config store: the lock is held
+        // for the whole service lifetime and the priors must be readable
+        // before the data path starts. A busy lock or a corrupt file only
+        // disables the priors; it never fails the service start.
+        let learned_fingerprint = fingerprint_for_directory(&data_dir);
+        let (learned_writer, learned_error) =
+            match LearnedWriter::open(&data_dir, learned_fingerprint) {
+                Ok(writer) => (Some(writer), None),
+                Err(error) => (None, Some(format!("learned state: {error}"))),
+            };
+        let learned_seed = learned_writer.as_ref().and_then(|writer| {
+            writer.state().map(|state| LearnedSeed {
+                state: state.clone(),
+                fingerprint: learned_fingerprint,
+            })
+        });
         let config_store = Arc::new(
             FileConfigStore::open(data_dir, Arc::new(SystemClock::new()))
                 .map_err(|error| format!("configuration store: {error}"))?,
@@ -244,12 +308,22 @@ impl WindowsLifecycle {
             .ok_or_else(|| "service control handle is missing".to_owned())?;
 
         // log-tail reads the same rolling audit log the AuditLogger writes.
+        // One path is resolved here and used by both sides: the data path
+        // cannot drift from the reader.
+        let log_dir = adpi_win::audit::default_log_directory();
         let app = Arc::new(
             ServiceApp::new(Some(endpoint.pipe_name().to_owned()))
                 .with_config_store(config_store)
-                .with_log_dir(adpi_win::audit::default_log_directory()),
+                .with_log_dir(log_dir.clone()),
         );
+        if let Some(error) = learned_error {
+            app.record(error);
+        }
         let metrics = app.metrics();
+        let dns_pin = crate::dns_pin::effective_config(&bundle.service.dns_pin, &bundle.domains);
+        let pin_app = Arc::clone(&app);
+        let pin_thread = Arc::clone(&self.pin_thread);
+        let learned_thread = Arc::clone(&self.learned_thread);
         self.start_bound_with_data_path(
             app,
             server,
@@ -258,9 +332,27 @@ impl WindowsLifecycle {
                 let config = DataPathConfig {
                     config: bundle,
                     install_root,
+                    log_dir,
+                    learned: learned_seed,
                 };
                 let path = production::start(config, metrics)
                     .map_err(|error| format!("data path: {error}"))?;
+                if let Some(writer) = learned_writer {
+                    let runtime = path.control().selection_runtime();
+                    match LearnedWriter::spawn(writer, runtime, pin_app.shutdown_signal()) {
+                        Ok(handle) => {
+                            *learned_thread
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+                        }
+                        Err(error) => {
+                            pin_app.record(format!("learned state: writer failed: {error}"));
+                        }
+                    }
+                }
+                if let Some(handle) = spawn_dns_pin(&pin_app, &dns_pin) {
+                    *pin_thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+                }
                 Ok(Some((
                     Box::new(path) as Box<dyn DataPathOwner>,
                     Some(bundle_version),
@@ -330,9 +422,22 @@ impl WindowsLifecycle {
         // A failure here drops `server` without an IPC thread, so the pipe is
         // closed and the host never leaves Stopped. The caller reports the
         // error and the SCM sees a failed start, not a Running service.
-        if let Some((data_path, snapshot_version)) = start_data_path()? {
-            app.attach_owned_data_path_with_version(data_path, snapshot_version)
-                .map_err(|error| format!("data path attach: {error}"))?;
+        let started = match start_data_path() {
+            Ok(started) => started,
+            Err(error) => {
+                // The data path start already applied the opt-in hosts pin.
+                self.stop_dns_pin(&app);
+                self.stop_learned(&app);
+                return Err(error);
+            }
+        };
+        if let Some((data_path, snapshot_version)) = started {
+            if let Err(error) = app.attach_owned_data_path_with_version(data_path, snapshot_version)
+            {
+                self.stop_dns_pin(&app);
+                self.stop_learned(&app);
+                return Err(format!("data path attach: {error}"));
+            }
         }
         // C-1: SCM reports Running as soon as `Lifecycle::start` returns, so the
         // host must be Running before the transport can accept a client.
@@ -340,6 +445,8 @@ impl WindowsLifecycle {
         // pause/resume, and both transitions fail.
         if let Err(error) = app.service_start() {
             let cleanup = app.service_stop();
+            self.stop_dns_pin(&app);
+            self.stop_learned(&app);
             return Err(match cleanup {
                 Ok(()) => format!("service state: {error}"),
                 Err(cleanup) => format!("service state: {error}; {cleanup}"),
@@ -388,6 +495,8 @@ impl WindowsLifecycle {
                 // error is reported: a failed transport must not leave capture
                 // running behind a Stopped service.
                 let cleanup = app.service_stop();
+                self.stop_dns_pin(&app);
+                self.stop_learned(&app);
                 let mut message = format!("IPC server thread failed: {error}");
                 if let Err(cleanup) = cleanup {
                     message.push_str(&format!("; {cleanup}"));
@@ -395,6 +504,95 @@ impl WindowsLifecycle {
                 Err(message)
             }
         }
+    }
+}
+
+/// Starts the opt-in hosts pin in the background and records each pass.
+///
+/// The whole DoH pass runs off the SCM thread: a filtered `dns.google` or a
+/// stalled proxy discovery must never push `Lifecycle::start` past the SCM
+/// start window. A failed lookup keeps the block and is retried after 10 s and
+/// 45 s; with `refresh_seconds` set, a successful pass repeats on that
+/// interval, so the block follows CDN rotation. A disabled section runs one
+/// clearing pass and stops. The shutdown signal ends the thread, which checks
+/// it between hosts and while waiting, so a stop waits for at most one
+/// in-flight lookup.
+fn spawn_dns_pin(
+    app: &Arc<ServiceApp>,
+    config: &adpi_config::DnsPinConfig,
+) -> Option<JoinHandle<()>> {
+    let app = Arc::clone(app);
+    let log_app = Arc::clone(&app);
+    let config = config.clone();
+    let shutdown = app.shutdown_signal();
+    let spawned = std::thread::Builder::new()
+        .name("adpi-dns-pin".to_owned())
+        .spawn(move || {
+            // A disabled section still runs the first pass to clear a block
+            // left by an earlier run, but must not wake up every interval.
+            let refresh = if config.enabled {
+                config.refresh_seconds
+            } else {
+                0
+            };
+            let mut schedule = crate::dns_pin::PassSchedule::new(refresh);
+            loop {
+                if shutdown.is_requested() {
+                    return;
+                }
+                let failed = match crate::dns_pin::apply(&config, &|| shutdown.is_requested()) {
+                    Ok(outcome) => {
+                        app.record(format!(
+                            "dns pin: checked {} host(s), pinned {}, failed {}, block {}{}",
+                            outcome.checked,
+                            outcome.pinned,
+                            outcome.failed,
+                            if outcome.changed {
+                                "updated"
+                            } else {
+                                "unchanged"
+                            },
+                            if outcome.cancelled {
+                                " (cancelled)"
+                            } else {
+                                ""
+                            },
+                        ));
+                        // A cancelled pass stops mid-list; publishing its
+                        // partial counts would replace the last real result.
+                        if !outcome.cancelled {
+                            app.record_dns_pin_pass(&config, outcome);
+                        }
+                        outcome.failed
+                    }
+                    Err(error) => {
+                        app.record(format!("dns pin skipped: {error}"));
+                        1
+                    }
+                };
+                let Some(delay) = schedule.next_delay(failed) else {
+                    return;
+                };
+                if shutdown.wait_timeout(delay) {
+                    return;
+                }
+            }
+        });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            log_app.record(format!("dns pin retry thread failed: {error}"));
+            None
+        }
+    }
+}
+
+/// Removes the hosts block so a stopped service leaves the file as it found it.
+fn clear_dns_pin(app: &Arc<ServiceApp>) {
+    match crate::dns_pin::clear() {
+        Ok(true) => app.record("dns pin: hosts block removed"),
+        Ok(false) => {}
+        Err(error) => app.record(format!("dns pin: hosts block removal failed: {error}")),
     }
 }
 
@@ -418,6 +616,8 @@ impl Lifecycle for WindowsLifecycle {
         let data_path_error = app.close_data_path();
         self.stop_server();
         let stop_result = app.service_stop();
+        self.stop_dns_pin(&app);
+        self.stop_learned(&app);
         if let Some(message) = data_path_error {
             return Err(message);
         }
@@ -435,6 +635,8 @@ impl Lifecycle for WindowsLifecycle {
         let data_path_error = app.close_data_path();
         self.stop_server();
         let shutdown_result = app.service_shutdown();
+        self.stop_dns_pin(&app);
+        self.stop_learned(&app);
         if let Some(message) = data_path_error {
             return Err(message);
         }

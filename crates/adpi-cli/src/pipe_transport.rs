@@ -80,6 +80,19 @@ impl PipeTransport {
                 }
                 Target::Name(name) => WindowsPipeClient::connect_name(name)?,
             };
+            // The canonical pipe name is predictable: a same-user process can
+            // serve another instance with the same DACL. Only the real service
+            // pipe is pinned, by the image path the SCM records and session 0;
+            // an explicit name is the test seam.
+            if matches!(&self.target, Target::CurrentUser | Target::Owner(_)) {
+                let image =
+                    adpi_win::service_manager_windows::service_image_path().map_err(|error| {
+                        IpcServerError::ServerProcess(format!(
+                            "cannot read the service image path: {error}"
+                        ))
+                    })?;
+                client.verify_server_process(&image, true)?;
+            }
             self.client = Some(client);
         }
         self.client.as_mut().ok_or(IpcServerError::NotBound)
@@ -128,6 +141,7 @@ fn protocol_error(error: IpcServerError) -> ProtocolError {
         IpcServerError::NotBound => ProtocolError::Closed,
         IpcServerError::Acl(_) => transport_error("acl", error),
         IpcServerError::DaclMismatch(_) => transport_error("dacl", error),
+        IpcServerError::ServerProcess(_) => transport_error("server", error),
         IpcServerError::NotUserSid(_) => transport_error("owner", error),
         IpcServerError::NameInUse { .. } => transport_error("name_in_use", error),
         IpcServerError::ClientRejected(_) => transport_error("client_rejected", error),

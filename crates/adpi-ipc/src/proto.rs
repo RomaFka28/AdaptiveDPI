@@ -12,6 +12,13 @@ use serde_json::Value;
 pub const PROTOCOL_VERSION: u16 = 2;
 /// Максимальное число строк, которое может запросить log-tail.
 pub const MAX_LOG_TAIL_LINES: u32 = 10_000;
+/// Максимальное число строк на страницу selection-export.
+pub const MAX_SELECTION_PAGE: u32 = 64;
+
+/// Default selection page size when the request omits it.
+const fn default_selection_limit() -> u32 {
+    MAX_SELECTION_PAGE
+}
 /// Well-known SID группы Administrators.
 pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 
@@ -31,6 +38,15 @@ pub enum ConfigCommand {
 pub enum DomainCommand {
     /// Показать правила.
     List,
+    /// Показать полное состояние выбора с трафиком постранично.
+    ListSelection {
+        /// Смещение первой строки.
+        #[serde(default)]
+        offset: u32,
+        /// Число строк на страницу; по умолчанию максимальная страница.
+        #[serde(default = "default_selection_limit")]
+        limit: u32,
+    },
     /// Добавить домен.
     Add(String),
     /// Удалить домен.
@@ -180,6 +196,13 @@ impl TryFrom<RequestWire> for Request {
                     max: MAX_LOG_TAIL_LINES,
                     actual: lines,
                 });
+            }
+        }
+        if let Command::Domains(DomainCommand::ListSelection { limit, .. }) = command {
+            if limit == 0 || limit > MAX_SELECTION_PAGE {
+                return Err(ProtocolError::InvalidCommandShape(format!(
+                    "selection limit must be 1..={MAX_SELECTION_PAGE}"
+                )));
             }
         }
         Ok(Self {

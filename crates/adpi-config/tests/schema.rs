@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use adpi_config::{
     migrate_service_toml, quic_capture_enabled, validate_bundle, ConfigBundle, ConfigError,
-    ConfigWarning, RuleAction, StartMode, UpdateMode, UpdateSource, ValidationCode,
-    ValidationError, SCHEMA_VERSION,
+    ConfigWarning, LearningProvenance, RuleAction, StartMode, UpdateMode, UpdateSource,
+    ValidationCode, ValidationError, DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS,
+    DNS_PIN_MIN_REFRESH_SECONDS, SCHEMA_VERSION,
 };
 use adpi_model::DomainName;
 
@@ -165,6 +166,18 @@ fn default_service_config_is_safe() {
     assert!(!service.limits.auto_switch);
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);
+    assert!(
+        service.limits.passive_failover.is_none(),
+        "the legacy switch stays unset"
+    );
+    assert!(
+        service.learning.passive_failover,
+        "P4 enables passive failover for allowlist rules by default"
+    );
+    assert_eq!(
+        service.limits.passive_failover_timeout_secs, 10,
+        "the outcome bound defaults to 10 s even while the opt-in is off"
+    );
     assert_eq!(service.limits.max_probes_per_domain_per_hour, 12);
     assert_eq!(
         service.limits.max_data_packets, 0,
@@ -189,6 +202,9 @@ fn default_service_config_is_safe() {
     let parsed = valid_bundle().service;
     assert_eq!(parsed.limits.start_mode, StartMode::Demand);
     assert!(!parsed.limits.auto_switch);
+    assert!(parsed.limits.passive_failover.is_none());
+    assert!(parsed.learning.passive_failover);
+    assert_eq!(parsed.limits.passive_failover_timeout_secs, 10);
     assert_eq!(parsed.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(parsed.limits.updates.source, UpdateSource::GitHubReleases);
     assert!(parsed.filter.ipv4);
@@ -466,6 +482,31 @@ fn unsafe_mvp_settings_are_rejected() {
     let service = SERVICE.replace("mode = \"automatic\"", "mode = \"manual\"");
     let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
     assert_issue(&error, ValidationCode::UnsafeUpdatePolicy, "limits.updates");
+}
+
+#[test]
+fn narrow_inbound_is_opt_in_and_requires_ipv4_tcp_capture() {
+    let bundle = valid_bundle();
+    assert!(
+        !bundle.service.filter.narrow_inbound,
+        "the shipped default keeps the wide inbound clause"
+    );
+
+    let service = SERVICE.replace(
+        "ports = [80, 443]",
+        "narrow_inbound = true\nports = [80, 443]",
+    );
+    let bundle = bundle_with_service(&service);
+    validate_bundle(&bundle).expect("the opt-in is valid with IPv4 TCP capture");
+    assert!(bundle.service.filter.narrow_inbound);
+
+    let without_tcp = service.replace("tcp = true", "tcp = false");
+    let error = validate_bundle(&bundle_with_service(&without_tcp)).unwrap_err();
+    assert_issue(
+        &error,
+        ValidationCode::InvalidFilter,
+        "service.filter.narrow_inbound",
+    );
 }
 
 #[test]
@@ -803,6 +844,274 @@ fn a_default_quic_section_is_omitted_from_persisted_snapshots() {
 }
 
 #[test]
+fn a_default_narrow_inbound_is_omitted_from_persisted_snapshots() {
+    let service = adpi_config::ServiceConfig::default();
+    let text = toml::to_string(&service).expect("the service document serializes");
+    assert!(
+        !text.contains("narrow_inbound"),
+        "an off switch must not break rollback to a build that predates it: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("a persisted service document round-trips");
+    assert_eq!(parsed, service);
+
+    let mut narrowed = service.clone();
+    narrowed.filter.narrow_inbound = true;
+    let text = toml::to_string(&narrowed).expect("the opt-in is persisted");
+    assert!(
+        text.contains("narrow_inbound = true"),
+        "an operator-enabled switch must survive a snapshot: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("the narrowed document round-trips");
+    assert_eq!(parsed, narrowed);
+}
+
+#[test]
+fn legacy_passive_failover_stays_unset_and_round_trips() {
+    let bundle = valid_bundle();
+    assert!(
+        bundle.service.limits.passive_failover.is_none(),
+        "an absent legacy key stays unset; [learning] supplies the P4 default"
+    );
+    assert_eq!(
+        bundle.service.limits.passive_failover_timeout_secs, 10,
+        "an absent timeout key must default to 10 s"
+    );
+
+    let service = SERVICE.replace(
+        "auto_switch = false",
+        "auto_switch = false\npassive_failover = true\npassive_failover_timeout_secs = 30",
+    );
+    let bundle = bundle_with_service(&service);
+    assert_eq!(bundle.service.limits.passive_failover, Some(true));
+    assert_eq!(bundle.service.limits.passive_failover_timeout_secs, 30);
+    validate_bundle(&bundle).expect("passive failover is independent of the auto_switch gate");
+
+    let text = toml::to_string(&bundle.service).expect("service serializes");
+    assert!(
+        text.contains("passive_failover = true"),
+        "an operator-enabled opt-in must survive a snapshot: {text}"
+    );
+    assert!(
+        text.contains("passive_failover_timeout_secs = 30"),
+        "a non-default outcome bound must survive a snapshot: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("an enabled document round-trips");
+    assert_eq!(parsed, bundle.service);
+
+    // The off value is omitted so a rollback to a build without the field
+    // keeps parsing the snapshot written by this one.
+    let default = adpi_config::ServiceConfig::default();
+    let text = toml::to_string(&default).expect("the default document serializes");
+    assert!(
+        !text.contains("passive_failover"),
+        "an off switch must not break rollback to a build that predates it: {text}"
+    );
+    assert!(
+        !text.contains("passive_failover_timeout_secs"),
+        "the default bound is omitted too, so rollback keeps parsing: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("a persisted default document round-trips");
+    assert_eq!(parsed, default);
+}
+
+#[test]
+fn learning_passive_failover_is_input_only_and_legacy_off_still_wins() {
+    let config = adpi_config::ServiceConfig::default();
+    assert!(
+        config.learning.passive_failover,
+        "P4 turns passive failover on for allowlist rules by default"
+    );
+
+    // [learning] is input-only: snapshots carry the effective switch in the
+    // legacy key, which an older build already parses. The default snapshot
+    // stays free of both keys and therefore rolls back to opt-in behaviour.
+    let text = toml::to_string(&config).expect("default service serializes");
+    assert!(!text.contains("[learning]"), "input-only section: {text}");
+    assert!(
+        !text.contains("passive_failover"),
+        "no effective switch is written for the default: {text}"
+    );
+
+    let mut off = config.clone();
+    off.learning.passive_failover = false;
+    let text = toml::to_string(&off).expect("disabled service serializes");
+    assert!(
+        !text.contains("[learning]"),
+        "the section is never written to a snapshot: {text}"
+    );
+
+    // An explicit legacy value survives a snapshot and takes precedence, so a
+    // rollback and an operator's old opt-out keep working.
+    let mut legacy_off = config.clone();
+    legacy_off.limits.passive_failover = Some(false);
+    let text = toml::to_string(&legacy_off).expect("legacy off serializes");
+    assert!(text.contains("passive_failover = false"), "{text}");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("legacy off parses");
+    assert_eq!(parsed.limits.passive_failover, Some(false));
+}
+
+#[test]
+fn a_learning_kill_switch_survives_the_snapshot_and_wins_over_legacy_on() {
+    let mut config = adpi_config::ServiceConfig::default();
+    config.learning.passive_failover = false;
+    // A legacy true must not resurrect a feature the new kill switch turned off.
+    config.limits.passive_failover = Some(true);
+    config.resolve_learning();
+    assert!(!config.learning.passive_failover);
+
+    let text = toml::to_string(&config).expect("service serializes");
+    let mut parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    // The input-only section is gone; the legacy key carries the kill switch.
+    parsed.resolve_learning();
+    assert!(!parsed.learning.passive_failover);
+    assert_eq!(
+        parsed.limits.passive_failover,
+        Some(false),
+        "the kill switch is encoded in the legacy key"
+    );
+}
+
+#[test]
+fn a_learning_only_kill_switch_is_normalized_when_parsing_sources() {
+    let service = format!("{SERVICE}\n[learning]\npassive_failover = false\n");
+    let bundle = bundle_with_service(&service);
+    assert!(
+        !bundle.service.learning.passive_failover,
+        "the source switch is parsed"
+    );
+    assert_eq!(
+        bundle.service.limits.passive_failover,
+        Some(false),
+        "parsing encodes the kill switch into the legacy key"
+    );
+}
+#[test]
+fn learning_provenance_reports_learning_when_learning_turns_off() {
+    let service = SERVICE
+        .replace(
+            "auto_switch = false",
+            "auto_switch = false\npassive_failover = true",
+        )
+        .to_owned()
+        + "\n[learning]\npassive_failover = false\n";
+    let bundle = bundle_with_service(&service);
+
+    let provenance = bundle.service.effective_learning_provenance();
+    assert_eq!(provenance.source_section, "learning");
+    assert!(
+        !provenance.effective,
+        "learning off stays off over limits on"
+    );
+    assert!(!provenance.learning_value);
+    assert_eq!(provenance.limits_value, Some(true));
+    assert_eq!(bundle.service.learning_provenance, Some(provenance));
+}
+
+#[test]
+fn learning_provenance_reports_limits_kill_switch_over_learning_on() {
+    let service = SERVICE
+        .replace(
+            "auto_switch = false",
+            "auto_switch = false\npassive_failover = false",
+        )
+        .to_owned()
+        + "\n[learning]\npassive_failover = true\n";
+    let bundle = bundle_with_service(&service);
+
+    let provenance = bundle.service.effective_learning_provenance();
+    assert_eq!(provenance.source_section, "limits");
+    assert!(!provenance.effective, "the limits kill switch always wins");
+    assert!(provenance.learning_value);
+    assert_eq!(provenance.limits_value, Some(false));
+}
+
+#[test]
+fn learning_provenance_defaults_to_on() {
+    let bundle = valid_bundle();
+    let provenance = bundle.service.effective_learning_provenance();
+    assert_eq!(provenance.source_section, "default");
+    assert!(provenance.effective);
+    assert!(provenance.learning_value);
+    assert_eq!(provenance.limits_value, None);
+    assert_eq!(provenance, LearningProvenance::default());
+    assert_eq!(
+        adpi_config::ServiceConfig::default().effective_learning_provenance(),
+        LearningProvenance::default()
+    );
+}
+
+#[test]
+fn learning_provenance_survives_repeated_resolve_and_old_snapshots_still_load() {
+    let mut config = adpi_config::ServiceConfig::default();
+    config.learning.passive_failover = false;
+    config.limits.passive_failover = Some(true);
+    config.resolve_learning();
+    // Load, config apply and the store resolve in sequence; recapturing
+    // the normalised values would lose the learning source.
+    config.resolve_learning();
+    let provenance = config.effective_learning_provenance();
+    assert_eq!(provenance.source_section, "learning");
+    assert!(!provenance.effective);
+    assert_eq!(provenance.limits_value, Some(true));
+
+    // Snapshots stay byte-compatible: no provenance key is written, so a
+    // snapshot without the field (written by an older build) still loads.
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(!text.contains("learning_provenance"), "{text}");
+    assert!(!text.contains("learning_value"), "{text}");
+    assert!(!text.contains("[learning]"), "{text}");
+    let mut parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("snapshot without the field loads");
+    parsed.resolve_learning();
+    assert!(!parsed.learning.passive_failover);
+    assert_eq!(parsed.limits.passive_failover, Some(false));
+    // The snapshot cannot carry the source: the encoded kill switch
+    // re-derives as the limits source, with the effective value intact.
+    assert_eq!(
+        parsed.effective_learning_provenance().source_section,
+        "limits"
+    );
+    assert_eq!(parsed, config, "provenance must not affect bundle equality");
+
+    // A clone mutated after resolving recaptures instead of keeping the
+    // stale source: limits is still the encoded kill switch here.
+    let mut mutated = config.clone();
+    mutated.learning.passive_failover = true;
+    mutated.resolve_learning();
+    let mutated = mutated.effective_learning_provenance();
+    assert_eq!(mutated.source_section, "limits");
+    assert!(mutated.learning_value);
+}
+
+#[test]
+fn passive_failover_timeout_is_bounded() {
+    for (value, accepted) in [(0_u32, false), (1, true), (120, true), (121, false)] {
+        let service = SERVICE.replace(
+            "auto_switch = false",
+            &format!("auto_switch = false\npassive_failover = true\npassive_failover_timeout_secs = {value}"),
+        );
+        let bundle = bundle_with_service(&service);
+        if accepted {
+            validate_bundle(&bundle).unwrap_or_else(|error| {
+                panic!("{value} s must be accepted, got {error}");
+            });
+            assert_eq!(bundle.service.limits.passive_failover_timeout_secs, value);
+        } else {
+            let error = validate_bundle(&bundle).expect_err("out-of-range timeout is rejected");
+            assert_issue(
+                &error,
+                ValidationCode::ThresholdOutOfRange,
+                "service.limits.passive_failover_timeout_secs",
+            );
+        }
+    }
+}
+
+#[test]
 fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     let bundle =
         ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
@@ -818,13 +1127,39 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     assert_eq!(service.version, SCHEMA_VERSION);
     assert_eq!(service.limits.start_mode, StartMode::Demand);
     assert!(!service.limits.auto_switch);
+    assert!(service.limits.passive_failover.is_none());
+    assert!(service.learning.passive_failover);
+    assert_eq!(service.limits.passive_failover_timeout_secs, 10);
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);
+    assert!(
+        service.dns_pin.enabled,
+        "the shipped document pins the hijacked name"
+    );
+    assert_eq!(service.dns_pin.hosts, vec!["yt3.ggpht.com".to_owned()]);
+    assert_eq!(
+        service.dns_pin.refresh_seconds, 600,
+        "the shipped document re-checks the pin"
+    );
+    assert!(
+        service.dns_pin.verify,
+        "the shipped document proves its pins"
+    );
     assert!(service.filter.ipv4);
     assert!(service.filter.tcp);
     assert!(!service.filter.ipv6);
-    assert!(!service.filter.udp);
+    assert!(
+        service.filter.udp,
+        "the shipped document enables UDP capture for Discord voice"
+    );
     assert!(!service.filter.quic);
+    assert!(
+        service.voice.enabled,
+        "the shipped document enables Discord voice"
+    );
+    let voice_fake = service.voice.fake.as_ref().expect("voice fake profile");
+    assert_eq!(voice_fake.ttl, 0);
+    assert_eq!(voice_fake.repeats, 6);
     assert_eq!(service.filter.ports, vec![80, 443]);
 
     let allow: Vec<&str> = bundle
@@ -854,11 +1189,13 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
         Some(1),
         "the shipped fake TLS profile splits right after the record header"
     );
+    // A/B 2026-12-08: две копии дают тот же результат, что шесть, но без
+    // трёхкратных дублей и лишних ACK (docs/p3-experiments-2026-12-08.md).
     assert_eq!(
         fake.parameters
             .get("repeats")
             .and_then(toml::Value::as_integer),
-        Some(6)
+        Some(2)
     );
     assert_eq!(
         fake.parameters
@@ -885,6 +1222,14 @@ fn migration_defaults_missing_version_with_a_warning() {
         migrate_service_toml(&unsupported),
         Err(ConfigError::UnsupportedVersion { file, found }) if file == "service.toml" && found == 2
     ));
+
+    // A BOM is legal only at the very start, so the injected version line
+    // must go after it.
+    let with_bom = format!("\u{feff}{without_version}");
+    let (service, warnings) =
+        migrate_service_toml(&with_bom).expect("BOM legacy document migrates");
+    assert_eq!(service.version, SCHEMA_VERSION);
+    assert_eq!(warnings.len(), 1);
 }
 
 fn single_strategy(id: &str, parameters: &str) -> String {
@@ -2016,6 +2361,254 @@ fn voice_section_requires_udp_and_a_complete_fake() {
             "service.voice.fake",
         );
     }
+}
+
+#[test]
+fn dns_pin_refresh_interval_is_parsed_and_bounded() {
+    let refreshing = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\n"
+    );
+    let bundle = bundle_with_service(&refreshing);
+    assert_eq!(bundle.service.dns_pin.refresh_seconds, 600);
+    validate_bundle(&bundle).expect("a ten-minute re-check validates");
+
+    let too_long = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = {}\n",
+        DNS_PIN_MAX_REFRESH_SECONDS + 1
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&too_long)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.refresh_seconds",
+    );
+
+    // The bound is checked even when the section is disabled.
+    let disabled_too_long = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = false\nrefresh_seconds = {}\n",
+        DNS_PIN_MAX_REFRESH_SECONDS + 1
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&disabled_too_long)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.refresh_seconds",
+    );
+
+    // A non-zero interval must survive the snapshot round trip, including a
+    // disabled section, where only the interval keeps it non-default.
+    let text = toml::to_string(&bundle.service).expect("service serializes");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert_eq!(
+        parsed.dns_pin.refresh_seconds, 600,
+        "the re-check interval is persisted, not dropped with the default section"
+    );
+
+    let mut disabled = adpi_config::ServiceConfig::default();
+    disabled.dns_pin.refresh_seconds = 600;
+    assert!(
+        !disabled.dns_pin.enabled,
+        "the fixture keeps the section disabled"
+    );
+    let text = toml::to_string(&disabled).expect("service serializes");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert_eq!(
+        parsed.dns_pin.refresh_seconds, 600,
+        "a disabled section with a non-zero interval is not dropped"
+    );
+
+    // Boundaries: exactly the maximum is accepted, below the minimum is not.
+    let at_max = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = {DNS_PIN_MAX_REFRESH_SECONDS}\n"
+    );
+    validate_bundle(&bundle_with_service(&at_max)).expect("the maximum interval is accepted");
+    let too_short = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = {}\n",
+        DNS_PIN_MIN_REFRESH_SECONDS - 1
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&too_short)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.refresh_seconds",
+    );
+    let at_min = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = {DNS_PIN_MIN_REFRESH_SECONDS}\n"
+    );
+    validate_bundle(&bundle_with_service(&at_min)).expect("the minimum interval is accepted");
+}
+#[test]
+fn dns_pin_verification_defaults_on_and_is_persisted_when_off() {
+    assert!(adpi_config::DnsPinConfig::default().verify);
+    let mut config = adpi_config::ServiceConfig::default();
+    assert!(config.dns_pin.verify);
+    // The default (true) is omitted so a build without the field still reads
+    // a snapshot that only enabled pinning.
+    config.dns_pin.enabled = true;
+    config.dns_pin.hosts = vec!["yt3.ggpht.com".to_owned()];
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(!text.contains("verify ="), "the default stays out: {text}");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert!(parsed.dns_pin.verify, "an omitted verify reads back as on");
+    config.dns_pin.verify = false;
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(text.contains("verify = false"), "{text}");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert!(!parsed.dns_pin.verify);
+}
+
+#[test]
+fn a_default_pin_section_is_not_serialized() {
+    let text = toml::to_string(&adpi_config::ServiceConfig::default()).expect("service serializes");
+    assert!(
+        !text.contains("dns_pin"),
+        "an untouched section stays out of the snapshot: {text}"
+    );
+}
+#[test]
+fn auto_discovery_requires_verification_and_is_parsed() {
+    let auto_ok = format!("{SERVICE}\n[dns_pin]\nenabled = true\nauto = true\n");
+    let bundle = bundle_with_service(&auto_ok);
+    assert!(bundle.service.dns_pin.auto);
+    assert!(bundle.service.dns_pin.verify, "the default stays on");
+    validate_bundle(&bundle).expect("auto with verification validates");
+
+    let auto_unverified =
+        format!("{SERVICE}\n[dns_pin]\nenabled = true\nauto = true\nverify = false\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&auto_unverified)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.verify",
+    );
+}
+#[test]
+fn a_disabled_auto_flag_is_not_serialized() {
+    let mut config = adpi_config::ServiceConfig::default();
+    config.dns_pin.enabled = true;
+    config.dns_pin.hosts = vec!["yt3.ggpht.com".to_owned()];
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(!text.contains("auto ="), "auto stays out when off: {text}");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert!(!parsed.dns_pin.auto, "an omitted auto reads back as off");
+    config.dns_pin.auto = true;
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(text.contains("auto = true"), "{text}");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert!(parsed.dns_pin.auto, "an explicit auto round trips");
+}
+#[test]
+fn static_pin_mappings_parse_validate_and_round_trip() {
+    let text = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nstatic_hosts = {{ \"chatgpt.com\" = \"144.31.159.147\" }}\n"
+    );
+    let bundle = bundle_with_service(&text);
+    assert_eq!(
+        bundle
+            .service
+            .dns_pin
+            .static_hosts
+            .get("chatgpt.com")
+            .copied(),
+        Some(std::net::Ipv4Addr::new(144, 31, 159, 147))
+    );
+    validate_bundle(&bundle).expect("a static mapping validates");
+
+    let bad_name = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nstatic_hosts = {{ \"Bad_Name\" = \"1.1.1.1\" }}\n"
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&bad_name)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.static_hosts",
+    );
+
+    let mut many: Vec<String> = (0..DNS_PIN_MAX_HOSTS)
+        .map(|index| format!("\"h{index}.example\""))
+        .collect();
+    many.push("\"chatgpt.com\"".to_owned());
+    let union = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [{}]\nstatic_hosts = {{ \"chatgpt.com\" = \"1.1.1.1\" }}\n",
+        many.join(", ")
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&union)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.static_hosts",
+    );
+
+    // An empty map stays out of the snapshot; a used map round trips.
+    let mut config = adpi_config::ServiceConfig::default();
+    config.dns_pin.enabled = true;
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(!text.contains("static_hosts"), "{text}");
+    config.dns_pin.static_hosts.insert(
+        "chatgpt.com".to_owned(),
+        std::net::Ipv4Addr::new(144, 31, 159, 147),
+    );
+    let text = toml::to_string(&config).expect("service serializes");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert_eq!(
+        parsed.dns_pin.static_hosts, config.dns_pin.static_hosts,
+        "the mapping round trips"
+    );
+}
+#[test]
+fn a_name_cannot_be_both_doh_and_static() {
+    let text = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nstatic_hosts = {{ \"yt3.ggpht.com\" = \"192.0.2.50\" }}\n"
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&text)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.static_hosts",
+    );
+}
+#[test]
+fn dns_pin_requires_hosts_and_plain_names() {
+    let valid = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\n");
+    validate_bundle(&bundle_with_service(&valid)).expect("dns pin config must validate");
+
+    let missing = format!("{SERVICE}\n[dns_pin]\nenabled = true\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&missing)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.hosts",
+    );
+
+    let wildcard = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"*.ggpht.com\"]\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&wildcard)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.hosts[0]",
+    );
+
+    let upper = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"YT3.ggpht.com\"]\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&upper)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.hosts[0]",
+    );
+
+    let duplicate =
+        format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"a.example\", \"a.example\"]\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&duplicate)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.hosts[1]",
+    );
+
+    let many: Vec<String> = (0..=DNS_PIN_MAX_HOSTS)
+        .map(|index| format!("\"h{index}.example\""))
+        .collect();
+    let too_many = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [{}]\n",
+        many.join(", ")
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&too_many)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.hosts",
+    );
+
+    let disabled = format!("{SERVICE}\n[dns_pin]\nenabled = false\n");
+    validate_bundle(&bundle_with_service(&disabled)).expect("a disabled pin needs no hosts");
 }
 
 #[test]

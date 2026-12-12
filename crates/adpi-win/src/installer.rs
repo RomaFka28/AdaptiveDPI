@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use adpi_config::{validate_bundle, ConfigBundle, DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE};
+use adpi_config::{
+    validate_bundle, ConfigBundle, DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE, UPDATE_BACKUP_DIR,
+    UPDATE_LOCK_FILE, UPDATE_PAYLOAD_FILES, UPDATE_STAGING_DIR, UPDATE_STATE_FILE,
+};
 use adpi_ipc::PipeAcl;
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +37,7 @@ use crate::service_manager::{
 pub const PRODUCT_NAME: &str = SERVICE_NAME;
 
 /// Name of the service executable inside the install root.
-pub const SERVICE_BINARY_FILE: &str = "adpi-service.exe";
+pub use adpi_config::SERVICE_BINARY_FILE;
 
 /// Name of the install record inside the data root.
 pub const INSTALL_RECORD_FILE: &str = "install.json";
@@ -112,6 +115,14 @@ const LOG_DIRECTORY: &str = "logs";
 
 /// Service-state files that the config store may leave in the data root.
 const SERVICE_STATE_FILES: [&str; 2] = [adpi_config::ACTIVE_FILE_NAME, adpi_config::LOCK_FILE_NAME];
+
+/// Learned-selection state written by the running service. The names come
+/// from the writer itself so a rename cannot quietly break uninstall.
+const LEARNED_STATE_FILES: [&str; 3] = [
+    adpi_core::learned::LEARNED_STATE_FILE,
+    adpi_core::learned::LEARNED_LOCK_FILE,
+    adpi_core::learned::LEARNED_TAKEOVER_FILE,
+];
 
 /// Files the rolling audit log may leave in the log directory.
 fn log_file_names() -> [String; 3] {
@@ -392,7 +403,9 @@ fn wait_for_service_deleted(scm: &dyn Scm, timeout: Duration) -> Result<(), Serv
     loop {
         match scm.query() {
             Ok(ServiceState::NotInstalled) | Err(ServiceControlError::NotFound) => return Ok(()),
-            Ok(_) => {}
+            // A marked-for-deletion object is still registered until its last
+            // handle closes; files must not be removed while it is visible.
+            Ok(_) | Err(ServiceControlError::MarkedForDeletion) => {}
             Err(error) => return Err(error),
         }
         let elapsed = started.elapsed();
@@ -695,6 +708,10 @@ impl<'a> Installer<'a> {
     /// # Errors
     ///
     /// - [ServiceControlError::AdminRequired] before any mutation.
+    /// - [ServiceControlError::UninstallFromInstallRoot] before any mutation
+    ///   when this process itself runs from the install root: Windows cannot
+    ///   delete a running image, and a retry from outside must find the state
+    ///   untouched.
     /// - [ServiceControlError::InstallRecord] for a missing, malformed or
     ///   mismatched record while a root still exists, or for an expected file
     ///   that is not a regular file.
@@ -708,6 +725,12 @@ impl<'a> Installer<'a> {
         self.ensure_admin()?;
         let install_root = options.install_root();
         let data_root = options.data_root();
+        // Windows refuses to delete a running image. Stopping the service and
+        // removing the roots first would leave the machine half-uninstalled
+        // and every retry from this path failing, so refuse before any change
+        // while the operator can still run the copied CLI from elsewhere.
+        let running_image = std::env::current_exe().ok();
+        ensure_uninstall_not_from_install_root(&install_root, running_image.as_deref())?;
         self.host
             .reap_stale_staging(&data_root, &options.program_data_dir)?;
         if path_is_absent(&install_root)?
@@ -717,12 +740,56 @@ impl<'a> Installer<'a> {
             // A fully absent install is the successful end state. Repeating
             // the command must not demand a record this uninstall removed;
             // any root that still exists is handled by the strict path below.
+            //
+            // A service entry that survived an earlier delete is still this
+            // install's artifact. Leaving it makes every later install fail
+            // with `already_installed`, so it is removed here as well; the
+            // driver is left alone because its ownership record is gone.
+            match self.host.scm().query() {
+                Ok(ServiceState::NotInstalled) => {}
+                Ok(state) => {
+                    if state != ServiceState::Stopped {
+                        ServiceControl::new(self.host.scm()).stop(SERVICE_WAIT_TIMEOUT)?;
+                    }
+                    match self.host.scm().delete() {
+                        // Another uninstall may have won the race; the entry is
+                        // gone or already going away, which is the end state.
+                        Err(
+                            ServiceControlError::NotFound | ServiceControlError::MarkedForDeletion,
+                        ) => {}
+                        other => other?,
+                    }
+                    wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
+                }
+                // A missing entry is the desired end state.
+                Err(ServiceControlError::NotFound) => {}
+                // A marked-for-deletion entry is already gone for the SCM and
+                // disappears once its handles close; nothing can be deleted.
+                Err(ServiceControlError::MarkedForDeletion) => {}
+                // Any other query failure may hide a stuck entry. Deleting it
+                // is still worth one attempt, but a refused delete is reported:
+                // leaving it behind would make the next install fail.
+                Err(_query_error) => match self.host.scm().delete() {
+                    Ok(()) => {
+                        wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
+                    }
+                    Err(ServiceControlError::NotFound | ServiceControlError::MarkedForDeletion) => {
+                    }
+                    Err(delete_error) => return Err(delete_error),
+                },
+            }
             return Ok(UninstallReport {
                 install_root,
                 data_root,
                 preserved_files: Vec::new(),
             });
         }
+        // A live updater owns this root. Deleting its payload and lock under it
+        // would let two writers replace the installation at once, so a live
+        // lock refuses; a stale one is replaced by our own claim, which keeps
+        // a new updater out for the rest of the removal. An absent install
+        // returned above and never reaches this.
+        claim_install_root_for_uninstall(&install_root)?;
         let record = read_install_record(&data_root.join(INSTALL_RECORD_FILE))?;
         record.validate(options)?;
         verify_data_root_removable(&data_root, self.host.data_root_extra_entries())?;
@@ -736,13 +803,25 @@ impl<'a> Installer<'a> {
         let installed = match self.host.scm().query() {
             Ok(state) => Some(state),
             Err(ServiceControlError::NotFound) => None,
+            // A concurrent uninstall already marked the object for deletion:
+            // it disappears once its handles close, so wait that window out
+            // instead of failing this uninstall with a race.
+            Err(ServiceControlError::MarkedForDeletion) => {
+                wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
+                None
+            }
             Err(error) => return Err(error),
         };
         if let Some(state) = installed {
             if state != ServiceState::Stopped {
                 ServiceControl::new(self.host.scm()).stop(SERVICE_WAIT_TIMEOUT)?;
             }
-            self.host.scm().delete()?;
+            match self.host.scm().delete() {
+                // The strict path can race a concurrent uninstall that already
+                // deleted the entry; the object going away is success.
+                Err(ServiceControlError::NotFound | ServiceControlError::MarkedForDeletion) => {}
+                other => other?,
+            }
             wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
         }
 
@@ -765,13 +844,64 @@ impl<'a> Installer<'a> {
         let preserved_files = windivert.preserved.clone();
 
         remove_owned_file(&install_root.join(SERVICE_BINARY_FILE))?;
+        for name in UPDATE_PAYLOAD_FILES {
+            // A fresh install has only the service binary in the root; the
+            // rest appear after an update and must not survive removal.
+            if name != SERVICE_BINARY_FILE {
+                remove_owned_file(&install_root.join(name))?;
+            }
+        }
+        // The updater may leave its state, lock, rollback backup, staging
+        // directory and atomic temporaries in the install root. They are
+        // product artifacts, and an interrupted update must not turn them
+        // into a permanent uninstall blocker.
+        remove_owned_file(&install_root.join(UPDATE_STATE_FILE))?;
+        remove_owned_file(&install_root.join(UPDATE_LOCK_FILE))?;
+        let mut install_owned: Vec<String> = vec![SERVICE_BINARY_FILE.to_owned()];
+        install_owned.extend(
+            self.host
+                .install_root_extra_entries()
+                .iter()
+                .map(|name| (*name).to_owned()),
+        );
+        install_owned.extend(UPDATE_PAYLOAD_FILES.map(str::to_owned));
+        install_owned.extend(
+            [
+                UPDATE_STATE_FILE,
+                UPDATE_LOCK_FILE,
+                UPDATE_BACKUP_DIR,
+                UPDATE_STAGING_DIR,
+            ]
+            .map(str::to_owned),
+        );
+        remove_owned_temporaries(&install_root, &install_owned, &preserved_files)?;
+        remove_owned_tree(&install_root.join(UPDATE_BACKUP_DIR))?;
+        remove_owned_tree(&install_root.join(UPDATE_STAGING_DIR))?;
         for name in data_root_files_without_record() {
             remove_owned_file(&data_root.join(&name))?;
         }
+        // A crash between create_new and rename leaves an atomic-write
+        // temporary behind. It is product garbage, not foreign data, and
+        // leaving it would block every later uninstall at verification.
+        // The sweep mirrors the verification list exactly: base files, the log
+        // directory and the optional payload extras. A name accepted there but
+        // skipped here leaves the data root non-empty and fails the uninstall
+        // with DirectoryNotEmpty.
+        let mut owned: Vec<String> = data_root_files();
+        owned.push(LOG_DIRECTORY.to_owned());
+        owned.extend(
+            self.host
+                .data_root_extra_entries()
+                .iter()
+                .map(|name| (*name).to_owned()),
+        );
+        remove_owned_temporaries(&data_root, &owned, &[])?;
         let logs = data_root.join(LOG_DIRECTORY);
-        for name in log_file_names() {
+        let log_names = log_file_names();
+        for name in &log_names {
             remove_owned_file(&logs.join(name))?;
         }
+        remove_owned_temporaries(&logs, &log_names, &[])?;
         remove_owned_directory(&logs)?;
         // A preserved foreign payload file keeps the install root alive; the
         // report names it so the operator can inspect it. An empty preserved
@@ -784,8 +914,35 @@ impl<'a> Installer<'a> {
         // Preserved foreign files also keep the record: it is the ownership
         // evidence a later elevated retry needs.
         if windivert.preserved.is_empty() {
-            remove_owned_file(&data_root.join(INSTALL_RECORD_FILE))?;
-            remove_owned_directory(&data_root)?;
+            // Keep the bytes: if removing the parent directory fails after
+            // the record is gone, the uninstaller must stay retryable.
+            let record_path = data_root.join(INSTALL_RECORD_FILE);
+            let record_bytes = match fs::read(&record_path) {
+                Ok(bytes) => Some(bytes),
+                // A concurrent uninstall may have removed it already; the
+                // directory check below still decides the outcome.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(ServiceControlError::Io(format!(
+                        "{} cannot be read: {error}",
+                        record_path.display()
+                    )))
+                }
+            };
+            remove_owned_file(&record_path)?;
+            if let Err(error) = remove_owned_directory(&data_root) {
+                let restored = match record_bytes {
+                    Some(bytes) => restore_record(&record_path, &bytes),
+                    None => Ok(()),
+                };
+                if let Err(restore) = restored {
+                    return Err(ServiceControlError::Io(format!(
+                        "{} cannot be removed: {error}; the install record could not be restored: {restore}",
+                        data_root.display()
+                    )));
+                }
+                return Err(error);
+            }
         }
 
         Ok(UninstallReport {
@@ -904,9 +1061,6 @@ impl<'a> Installer<'a> {
     /// this attempt are touched, and cleanup errors never mask the original
     /// failure.
     fn rollback(&self, created: &mut CreatedArtifacts) {
-        if let Some(record) = created.record.take() {
-            remove_owned_record_files(&record);
-        }
         if created.service {
             created.service = false;
             let _ = self.host.scm().delete();
@@ -928,8 +1082,26 @@ impl<'a> Installer<'a> {
         while let Some(path) = created.install_files.pop() {
             let _ = remove_owned_file(&path);
         }
+        // The record lives inside the data root, so it has to go before the
+        // directory; keep its bytes and put them back if that removal fails,
+        // otherwise the retry loses its ownership evidence.
+        // A record this attempt never published belongs to someone else; do
+        // not read or restore it. Only our own published record is evidence a
+        // retry may need.
+        let record_bytes = created
+            .record
+            .as_ref()
+            .filter(|record| record.published)
+            .and_then(|record| fs::read(&record.path).ok());
+        if let Some(record) = created.record.take() {
+            remove_owned_record_files(&record);
+        }
         if let Some(root) = created.data_root.take() {
-            let _ = remove_owned_directory(&root);
+            if remove_owned_directory(&root).is_err() {
+                if let Some(bytes) = record_bytes {
+                    let _ = restore_record(&root.join(INSTALL_RECORD_FILE), &bytes);
+                }
+            }
         }
         if let Some(root) = created.install_root.take() {
             let _ = remove_owned_directory(&root);
@@ -1178,6 +1350,17 @@ fn cleanup_note(path: &Path, cleanup: io::Result<()>) -> String {
     }
 }
 
+/// Publishes the record bytes without replacing a file that appeared after
+/// the failed removal, so a racing install is never silently overwritten.
+fn restore_record(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()
+}
+
 /// Removes only the record paths this attempt created during rollback.
 fn remove_owned_record_files(record: &RecordOwnership) {
     if record.published {
@@ -1324,7 +1507,7 @@ fn verify_data_root_removable(
     allowed.push(LOG_DIRECTORY.to_owned());
     allowed.extend(data_extra.iter().map(ToString::to_string));
     let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    verify_root_entries(data_root, &allowed, Some(LOG_DIRECTORY), &[])?;
+    verify_root_entries(data_root, &allowed, &[LOG_DIRECTORY], &[])?;
 
     let logs = data_root.join(LOG_DIRECTORY);
     match fs::symlink_metadata(&logs) {
@@ -1344,8 +1527,142 @@ fn verify_data_root_removable(
         Ok(_) => {
             let names = log_file_names();
             let allowed: Vec<&str> = names.iter().map(String::as_str).collect();
-            verify_root_entries(&logs, &allowed, None, &[])?;
+            verify_root_entries(&logs, &allowed, &[], &[])?;
         }
+    }
+    Ok(())
+}
+
+/// Claims the install-root lock for the uninstall, refusing a live updater.
+///
+/// The updater keeps the lock for the whole maintenance/install/commit
+/// sequence by the file's existence and records its pid. A live pid refuses;
+/// a stale lock left by a crash is replaced by our own claim, so a new updater
+/// cannot start in the middle of the removal.
+#[cfg(windows)]
+fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceControlError> {
+    let path = install_root.join(UPDATE_LOCK_FILE);
+    // The updater owns the lock by the file's existence (create_new, then the
+    // handle is dropped), so an exclusive open proves nothing. The pid inside
+    // decides whether the lock is live. A stale lock is replaced by our own
+    // claim, created with create_new: an updater that starts after this point
+    // fails closed instead of racing the removal.
+    for attempt in 0..8 {
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let holder = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("pid="))
+                    .and_then(|value| value.trim().parse::<u32>().ok());
+                match holder {
+                    // Our own claim from an earlier failed uninstall in this
+                    // process is not a foreign holder.
+                    Some(pid) if pid == std::process::id() => {}
+                    Some(pid) if crate::installer_windows::process_is_alive(pid) => {
+                        return Err(ServiceControlError::Io(format!(
+                            "{} is held by updater pid {pid}; finish or stop the update first",
+                            path.display()
+                        )))
+                    }
+                    Some(_) => {}
+                    None => {
+                        // The updater creates the file before it writes the
+                        // pid. Wait for that write instead of deleting a lock
+                        // that may be live; a lock still empty after several
+                        // reads is a crash leftover and falls through.
+                        if attempt + 1 < 8 {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            continue;
+                        }
+                    }
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(ServiceControlError::Io(format!(
+                            "{} cannot be removed: {error}",
+                            path.display()
+                        )))
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ServiceControlError::Io(format!(
+                    "{} cannot be read: {error}",
+                    path.display()
+                )))
+            }
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let note = format!("pid={}\n", std::process::id());
+                let written = std::io::Write::write_all(&mut file, note.as_bytes())
+                    .and_then(|()| file.sync_all());
+                return match written {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        let _ = fs::remove_file(&path);
+                        Err(ServiceControlError::Io(format!(
+                            "{} cannot be written: {error}",
+                            path.display()
+                        )))
+                    }
+                };
+            }
+            // An updater won the race; loop and judge its pid.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            // No install root means nothing to protect; the absent-install
+            // path above owns that case and stale staging is reaped before.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(ServiceControlError::Io(format!(
+                    "{} cannot be created: {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Err(ServiceControlError::Io(format!(
+        "{} keeps changing; retry the uninstall",
+        path.display()
+    )))
+}
+
+/// No updater runs outside Windows, so nothing can hold the lock there.
+#[cfg(not(windows))]
+fn claim_install_root_for_uninstall(_install_root: &Path) -> Result<(), ServiceControlError> {
+    Ok(())
+}
+/// Rejects an uninstall whose own image lives in the root it deletes.
+fn ensure_uninstall_not_from_install_root(
+    install_root: &Path,
+    running_image: Option<&Path>,
+) -> Result<(), ServiceControlError> {
+    let Some(running_image) = running_image else {
+        return Ok(());
+    };
+    // Canonicalisation only normalises case and short names. If either side
+    // cannot be resolved (the image was renamed under the running process, or
+    // the prefix is inaccessible), the raw paths decide; that is deliberately
+    // permissive so a legitimate uninstall is never refused, at the cost of
+    // not catching the self-image case on such a fallback.
+    let running = fs::canonicalize(running_image).unwrap_or_else(|_| running_image.to_path_buf());
+    let root = fs::canonicalize(install_root).unwrap_or_else(|_| install_root.to_path_buf());
+    // The image is a file, the root a directory, so equality is unreachable in
+    // practice; the guard only means "not the root itself".
+    if running != root && running.starts_with(&root) {
+        return Err(ServiceControlError::UninstallFromInstallRoot(format!(
+            "uninstall is running from {} inside {}; run the copied adpi-cli.exe from outside it",
+            running.display(),
+            root.display()
+        )));
     }
     Ok(())
 }
@@ -1357,8 +1674,20 @@ fn verify_install_root_removable(
 ) -> Result<(), ServiceControlError> {
     let mut install_allowed: Vec<&str> = vec![SERVICE_BINARY_FILE];
     install_allowed.extend_from_slice(install_extra);
+    install_allowed.extend_from_slice(&UPDATE_PAYLOAD_FILES);
+    install_allowed.extend_from_slice(&[
+        UPDATE_STATE_FILE,
+        UPDATE_LOCK_FILE,
+        UPDATE_BACKUP_DIR,
+        UPDATE_STAGING_DIR,
+    ]);
     install_allowed.extend(preserved.iter().map(String::as_str));
-    verify_root_entries(install_root, &install_allowed, None, preserved)
+    verify_root_entries(
+        install_root,
+        &install_allowed,
+        &[UPDATE_BACKUP_DIR, UPDATE_STAGING_DIR],
+        preserved,
+    )
 }
 
 /// Rejects unknown entries unless the optional payload already reported them
@@ -1368,10 +1697,136 @@ fn verify_install_root_removable(
 /// anything is deleted. The install root passes the payload's preserved list:
 /// those foreign entries are known, skipped and reported, while an unknown
 /// entry that no payload claimed still aborts.
+/// Returns true when `name` is an owned entry or a temporary one of the
+/// product's own writes may strand.
+///
+/// The atomic writers publish through `.<name>.<pid>.<stamp>.<seq>.tmp`, the
+/// driver record through `<name>.tmp`, the owner SID through
+/// `<name>.tmp-<pid>`, and log rotation keeps a backup at
+/// `<name>.old.<nonce>` until the rename. Only these shapes are accepted: a
+/// near miss such as `<name>.bak` stays foreign.
+fn is_owned_entry(name: &str, allowed: &[&str]) -> bool {
+    allowed.iter().any(|owned| {
+        if name.eq_ignore_ascii_case(owned) {
+            return true;
+        }
+        [name, name.strip_prefix('.').unwrap_or(name)]
+            .into_iter()
+            .any(|candidate| {
+                strip_prefix_ignore_ascii_case(candidate, owned)
+                    .is_some_and(|rest| is_temporary_suffix(owned, rest))
+            })
+    })
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if !text.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let (head, tail) = text.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+/// Accepts only the exact shapes the product's writers leave behind.
+///
+/// `<name>.tmp` is the driver record publish, `<name>.tmp-<pid>` the owner
+/// SID, `.<name>.<pid>.<stamp>.<seq>.tmp` the store atomic publish (the
+/// updater uses the same shape without the stamp), and
+/// `<name>.old.<nonce>` the log rotation backup. The numeric and nonce parts
+/// are checked so that a lookalike such as `<name>.backup.2026.1.tmp` stays
+/// foreign.
+fn is_temporary_suffix(owned: &str, rest: &str) -> bool {
+    if rest == ".tmp" {
+        return true;
+    }
+    if let Some(pid) = rest.strip_prefix(".tmp-") {
+        return is_digits(pid);
+    }
+    if let Some(nonce) = rest.strip_prefix(".old.") {
+        // Only the audit log rotates with this backup name. Accepting it for
+        // every owned base would let the sweep delete a foreign file (for
+        // example `adpi-cli.exe.old.working`) that the uninstaller already
+        // reported as preserved.
+        return is_log_name(owned)
+            && !nonce.is_empty()
+            && nonce
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-');
+    }
+    // The self-update renames the running image aside as
+    // `.<name>.<pid>.<seq>.old`; a crash keeps that name in the root.
+    if let Some(body) = rest
+        .strip_prefix('.')
+        .and_then(|tail| tail.strip_suffix(".old"))
+    {
+        let parts: Vec<&str> = body.split('.').collect();
+        return parts.len() == 2 && parts.iter().all(|part| is_digits(part));
+    }
+    let Some(body) = rest
+        .strip_prefix('.')
+        .and_then(|tail| tail.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = body.split('.').collect();
+    // The config store and learned writer publish with pid, stamp and
+    // sequence; the updater publishes with pid and sequence only.
+    matches!(parts.len(), 2 | 3) && parts.iter().all(|part| is_digits(part))
+}
+
+fn is_log_name(name: &str) -> bool {
+    name == crate::audit::DEFAULT_LOG_FILE
+        || name
+            .strip_prefix(crate::audit::DEFAULT_LOG_FILE)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|character| character.is_ascii_digit())
+}
+
+/// Removes stranded temporaries that belong to `owned` names.
+fn remove_owned_temporaries(
+    root: &Path,
+    owned: &[String],
+    preserved: &[String],
+) -> Result<(), ServiceControlError> {
+    let entries = match fs::read_dir(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(ServiceControlError::Io(format!(
+                "{} cannot be listed: {error}",
+                root.display()
+            )))
+        }
+        Ok(entries) => entries,
+    };
+    let owned: Vec<&str> = owned.iter().map(String::as_str).collect();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            ServiceControlError::Io(format!("{} cannot be listed: {error}", root.display()))
+        })?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if owned.iter().any(|owned| name.eq_ignore_ascii_case(owned)) {
+            continue;
+        }
+        if preserved.iter().any(|kept| kept.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        if is_owned_entry(name, &owned) {
+            remove_owned_file(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn verify_root_entries(
     root: &Path,
     allowed: &[&str],
-    directory_entry: Option<&str>,
+    directories: &[&str],
     preserved: &[String],
 ) -> Result<(), ServiceControlError> {
     match fs::symlink_metadata(root) {
@@ -1404,12 +1859,10 @@ fn verify_root_entries(
                 root.display()
             )));
         };
-        if !allowed
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(name))
-        {
+        if !is_owned_entry(name, allowed) {
             return Err(record_error(format!(
-                "{} contains {name:?}, which this install did not create",
+                "{} contains {name:?}, which this install does not own; \
+a product runtime file with this name belongs in the owned-file list",
                 root.display()
             )));
         }
@@ -1427,7 +1880,10 @@ fn verify_root_entries(
                 entry.path().display()
             ))
         })?;
-        if directory_entry.is_some_and(|expected| expected.eq_ignore_ascii_case(name)) {
+        if directories
+            .iter()
+            .any(|expected| expected.eq_ignore_ascii_case(name))
+        {
             if !metadata.is_dir() || is_reparse(&metadata) {
                 return Err(record_error(format!(
                     "{} is not the directory this install recorded",
@@ -1452,6 +1908,7 @@ fn data_root_files_without_record() -> Vec<String> {
     let mut files: Vec<String> = CONFIG_FILES.iter().map(ToString::to_string).collect();
     files.push(OWNER_SID_FILE.to_owned());
     files.extend(SERVICE_STATE_FILES.iter().map(ToString::to_string));
+    files.extend(LEARNED_STATE_FILES.iter().map(ToString::to_string));
     files
 }
 
@@ -1488,6 +1945,24 @@ fn remove_owned_directory(path: &Path) -> Result<(), ServiceControlError> {
             "{} cannot be removed: {error}",
             path.display()
         ))),
+    }
+}
+
+/// Removes a product-owned directory tree, refusing reparse points.
+fn remove_owned_tree(path: &Path) -> Result<(), ServiceControlError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ServiceControlError::Io(format!(
+            "{} cannot be inspected: {error}",
+            path.display()
+        ))),
+        Ok(metadata) if !metadata.is_dir() || is_reparse(&metadata) => Err(record_error(format!(
+            "{} is not the directory this install recorded",
+            path.display()
+        ))),
+        Ok(_) => fs::remove_dir_all(path).map_err(|error| {
+            ServiceControlError::Io(format!("{} cannot be removed: {error}", path.display()))
+        }),
     }
 }
 
@@ -1963,6 +2438,90 @@ mod tests {
         assert_eq!(driver.calls(), vec!["image_path", "query", "stop", "query"]);
     }
 
+    #[test]
+    fn a_preserved_file_survives_the_temporary_sweep() {
+        let dir = std::env::temp_dir().join(format!("adpi-preserved-sweep-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("sweep root");
+        let foreign = dir.join("adpi-cli.exe.4242.7.tmp");
+        let temporary = dir.join(".adpi-cli.exe.4242.8.tmp");
+        fs::write(&foreign, b"keep").expect("foreign file");
+        fs::write(&temporary, b"drop").expect("temporary file");
+
+        remove_owned_temporaries(
+            &dir,
+            &["adpi-cli.exe".to_owned()],
+            &["adpi-cli.exe.4242.7.tmp".to_owned()],
+        )
+        .expect("sweep runs");
+
+        assert!(foreign.exists(), "a preserved file must survive");
+        assert!(!temporary.exists(), "an owned temporary is removed");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn uninstall_refuses_to_run_from_inside_the_install_root() {
+        let root = std::env::temp_dir().join(format!("adpi-uninstall-self-{}", std::process::id()));
+        fs::create_dir_all(&root).expect("self test root");
+        let inside = root.join("adpi-cli.exe");
+        fs::write(&inside, b"self").expect("running image");
+        let error = ensure_uninstall_not_from_install_root(&root, Some(&inside))
+            .expect_err("a running image inside the root is refused");
+        assert!(
+            matches!(error, ServiceControlError::UninstallFromInstallRoot(_)),
+            "{error:?}"
+        );
+        let outside = std::env::temp_dir().join("adpi-cli.exe");
+        ensure_uninstall_not_from_install_root(&root, Some(&outside))
+            .expect("an image outside the root is allowed");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_the_writer_temporary_shapes_are_owned() {
+        let owned = [
+            "active.toml",
+            "owner.sid",
+            "adaptivedpi.log.1",
+            ".config.lock",
+            "logs",
+        ];
+        for name in [
+            "active.toml",
+            "ACTIVE.TOML",
+            ".active.toml.4242.1700000000.7.tmp",
+            "active.toml.tmp-4242",
+            "owner.sid.tmp-4242",
+            "adaptivedpi.log.1.old.4242-18f2c3a1-0",
+            "..config.lock.4242.1700000001.8.tmp",
+            "logs.tmp",
+            "active.toml.1.2.tmp",
+            ".active.toml.4242.7.old",
+        ] {
+            assert!(is_owned_entry(name, &owned), "{name} is a writer temporary");
+        }
+        for name in [
+            "active.toml.bak",
+            "install.jsonx.tmp",
+            "owner.sidx.tmp-1",
+            "active.toml.backup.2026.1.tmp",
+            "active.toml.tmp-x",
+            "adaptivedpi.log.1.old.",
+            "..active.toml",
+            "active.toml.1.2.3.4.tmp",
+            ".config.lock.bak",
+            "active.toml.old.working",
+            "active.toml.old.",
+            "активный.toml.tmp-1",
+            ".active.toml.4242.old",
+            ".active.toml.4x42.7.old",
+            ".active.toml.old",
+            "active.toml.old",
+            ".active.toml.4242.7.old.bak",
+        ] {
+            assert!(!is_owned_entry(name, &owned), "{name} must stay foreign");
+        }
+    }
     #[test]
     fn a_driver_marked_absent_after_the_stop_is_success() {
         let mut driver = FakeDriver::new(

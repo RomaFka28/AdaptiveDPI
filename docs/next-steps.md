@@ -29,7 +29,7 @@ release-notes/checklist, runbooks, installer README, `docs/status.md`; удал�
 
 **Статус (2026-12-05):** выполнено. `ValidationCode::DuplicatePattern`,
 поле `domains[N].pattern`, маппинг `doctor` → `duplicate_pattern`, тест
-`duplicate_domain_patterns_are_rejected`; pin-тест 27 правил зелёный.
+`duplicate_domain_patterns_are_rejected`; pin-тест 30 правил зелёный.
 
 ## 3. Отложенные minor'ы M8 (C)
 

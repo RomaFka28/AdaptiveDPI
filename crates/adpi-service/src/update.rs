@@ -48,7 +48,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
     migrate_service_toml, ConfigBundle, DomainsFile, StrategiesFile, SCHEMA_VERSION, SERVICE_FILE,
@@ -68,11 +69,10 @@ pub const RELEASE_MANIFEST_ASSET: &str = "release.json";
 /// Asset name of the staging manifest written next to downloaded files.
 pub const STAGED_MANIFEST_FILE: &str = "staged.json";
 /// File that records the installed version inside the install root.
-pub const INSTALL_STATE_FILE: &str = "install.json";
+pub use adpi_config::UPDATE_STATE_FILE as INSTALL_STATE_FILE;
 /// Directory with the previous version kept for rollback.
-pub const UPDATE_BACKUP_DIR: &str = ".update-backup";
+pub use adpi_config::{UPDATE_BACKUP_DIR, UPDATE_LOCK_FILE};
 /// Lock file held by the single active updater of an install root.
-pub const UPDATE_LOCK_FILE: &str = ".update.lock";
 /// GitHub repository that publishes AdaptiveDPI releases.
 pub const RELEASE_REPOSITORY: &str = "RomaFka28/AdaptiveDPI";
 /// Path prefix every GitHub-hosted release asset of that repository must use.
@@ -84,6 +84,15 @@ const GITHUB_RELEASE_DOWNLOAD_PATH: &str = "/RomaFka28/AdaptiveDPI/releases/down
 
 /// Maximum number of staging attempts kept next to the install root.
 pub const MAX_STAGED_DIRECTORIES: usize = 4;
+/// Age after which an unlocked staging attempt counts as abandoned.
+pub const STAGING_ATTEMPT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Lock file held open while a staging attempt is in use.
+const STAGING_ATTEMPT_LOCK: &str = ".lock";
+/// Marker written when a rollback starts and removed when it restores cleanly.
+///
+/// A leftover backup alone says nothing: a failed `commit` after a successful
+/// update leaves one too, and refusing on it would block updates forever.
+const ROLLBACK_PENDING_MARKER: &str = ".rollback-pending";
 /// Maximum number of version directories kept under UPDATE_BACKUP_DIR.
 pub const MAX_BACKUP_VERSIONS: usize = 2;
 
@@ -92,7 +101,11 @@ const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Maximum accepted size of one downloaded asset.
 const MAX_ASSET_BYTES: usize = 32 * 1024 * 1024;
 /// Hosts allowed for release manifests and assets.
-const ALLOWED_ASSET_HOSTS: [&str; 2] = ["github.com", "objects.githubusercontent.com"];
+const ALLOWED_ASSET_HOSTS: [&str; 3] = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 /// Host of the pinned release index endpoint.
 const RELEASE_INDEX_HOST: &str = "api.github.com";
 /// Maximum accepted length of a URL handed to a release transport.
@@ -772,18 +785,46 @@ impl ReleaseMetadata {
     }
 }
 
+/// Media type the release transport must request.
+///
+/// The GitHub asset endpoint answers with JSON metadata unless the client asks
+/// for `application/octet-stream`, so the accept type is part of the request
+/// instead of a transport-wide constant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Accept {
+    /// GitHub JSON document: release index and signed manifest.
+    #[default]
+    Json,
+    /// Raw bytes of a release asset.
+    OctetStream,
+}
+
 /// One HTTP GET request issued by the release client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpRequest {
     /// Absolute URL.
     pub url: String,
+    /// Media type the server must return.
+    pub accept: Accept,
 }
 
 impl HttpRequest {
-    /// Creates a GET request for url.
+    /// Creates a GET request for a JSON document at url.
     #[must_use]
     pub fn get(url: impl Into<String>) -> Self {
-        Self { url: url.into() }
+        Self {
+            url: url.into(),
+            accept: Accept::Json,
+        }
+    }
+
+    /// Creates a GET request for raw release-asset bytes at url.
+    #[must_use]
+    pub fn asset(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            accept: Accept::OctetStream,
+        }
     }
 }
 
@@ -832,8 +873,23 @@ struct ReleaseIndex {
 struct ReleaseIndexAsset {
     name: String,
     browser_download_url: String,
+    /// API asset endpoint. It is the only route a private repository serves
+    /// to an authenticated client, so it wins when the index provides it.
+    #[serde(default)]
+    url: String,
     #[serde(default)]
     size: u64,
+}
+
+impl ReleaseIndexAsset {
+    /// Returns the preferred download route for this asset.
+    fn download_url(&self) -> &str {
+        if self.url.is_empty() {
+            &self.browser_download_url
+        } else {
+            &self.url
+        }
+    }
 }
 
 /// Downloaded and verified asset inside a staging directory.
@@ -860,6 +916,8 @@ pub struct StagedRelease {
     pub directory: PathBuf,
     /// Verified assets.
     pub assets: Vec<StagedAsset>,
+    /// Open handle that keeps staging prune away from this attempt.
+    lock: Arc<StagingAttemptLock>,
 }
 
 impl StagedRelease {
@@ -928,7 +986,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
     /// index so the manifest cannot redirect the updater.
     pub fn latest_stable(&mut self) -> Result<ReleaseMetadata, UpdateError> {
         let url = self.latest_url.clone();
-        let body = self.get_bytes(&url, MAX_MANIFEST_BYTES)?;
+        let body = self.get_bytes(&url, Accept::Json, MAX_MANIFEST_BYTES)?;
         let index: ReleaseIndex = serde_json::from_slice(&body).map_err(|error| {
             UpdateError::Parse(format!("release index is not valid JSON: {error}"))
         })?;
@@ -943,11 +1001,11 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             .iter()
             .find(|asset| asset.name == RELEASE_MANIFEST_ASSET)
             .ok_or_else(|| UpdateError::MissingAsset(RELEASE_MANIFEST_ASSET.to_owned()))?;
-        let manifest_url = manifest.browser_download_url.clone();
+        let manifest_url = manifest.download_url().to_owned();
         check_release_asset_url(RELEASE_MANIFEST_ASSET, &manifest_url)?;
 
-        let body = self.get_bytes(&manifest_url, MAX_MANIFEST_BYTES)?;
-        let metadata = ReleaseMetadata::from_json(&body)?;
+        let body = self.get_bytes(&manifest_url, Accept::OctetStream, MAX_MANIFEST_BYTES)?;
+        let mut metadata = ReleaseMetadata::from_json(&body)?;
         if metadata.version != tag_version {
             return Err(UpdateError::VersionMismatch {
                 manifest: metadata.version,
@@ -974,6 +1032,20 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
                 });
             }
         }
+        // The signed manifest keeps the browser URLs, which a private
+        // repository refuses to an authenticated client. Every download goes
+        // through the release index instead: the route is the same asset by
+        // name, and the signed digest still decides whether the bytes are the
+        // right ones.
+        for asset in &mut metadata.assets {
+            if let Some(indexed) = index
+                .assets
+                .iter()
+                .find(|candidate| candidate.name == asset.name)
+            {
+                asset.url = indexed.download_url().to_owned();
+            }
+        }
         metadata.validate()?;
         Ok(metadata)
     }
@@ -994,7 +1066,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         let mut downloads = Vec::with_capacity(metadata.assets.len());
         for asset in &metadata.assets {
             let kind = classify_asset(&asset.name)?;
-            let response = self.get_bytes(&asset.url, MAX_ASSET_BYTES)?;
+            let response = self.get_bytes(&asset.url, Accept::OctetStream, MAX_ASSET_BYTES)?;
             let actual = u64::try_from(response.len()).unwrap_or(u64::MAX);
             if asset.size != actual {
                 return Err(UpdateError::AssetSizeMismatch {
@@ -1040,12 +1112,21 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             fs::remove_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
         }
         fs::create_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
+        // Hold the attempt lock from creation to the end of the update: prune
+        // must not delete a directory another updater is still using.
+        let lock = StagingAttemptLock::acquire(&directory)?;
 
         let mut assets = Vec::with_capacity(downloads.len());
         let mut records = Vec::with_capacity(downloads.len());
         for download in downloads {
             let path = directory.join(&download.name);
-            write_atomic(&path, &download.body)?;
+            if let Err(error) = write_atomic(&path, &download.body) {
+                // A failed attempt must not leave a partial directory behind:
+                // prune keeps the newest attempts, so it would survive.
+                drop(lock);
+                let _ = fs::remove_dir_all(&directory);
+                return Err(error);
+            }
             records.push(StagedRecord {
                 name: download.name.clone(),
                 sha256: download.digest,
@@ -1062,9 +1143,19 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             channel: metadata.channel,
             assets: records,
         };
-        let encoded = serde_json::to_vec_pretty(&manifest)
-            .map_err(|error| UpdateError::Parse(error.to_string()))?;
-        write_atomic(&directory.join(STAGED_MANIFEST_FILE), &encoded)?;
+        let encoded = match serde_json::to_vec_pretty(&manifest) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                drop(lock);
+                let _ = fs::remove_dir_all(&directory);
+                return Err(UpdateError::Parse(error.to_string()));
+            }
+        };
+        if let Err(error) = write_atomic(&directory.join(STAGED_MANIFEST_FILE), &encoded) {
+            drop(lock);
+            let _ = fs::remove_dir_all(&directory);
+            return Err(error);
+        }
         // Bounded staging: a crashed updater must not leave an unbounded pile of
         // attempt directories next to the install root. The newest attempts,
         // including this one, stay available for resume and diagnostics.
@@ -1075,11 +1166,21 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             channel: metadata.channel,
             directory,
             assets,
+            lock: Arc::new(lock),
         })
     }
 
-    fn get_bytes(&mut self, url: &str, limit: usize) -> Result<Vec<u8>, UpdateError> {
-        let response = self.transport.get(&HttpRequest::get(url))?;
+    fn get_bytes(
+        &mut self,
+        url: &str,
+        accept: Accept,
+        limit: usize,
+    ) -> Result<Vec<u8>, UpdateError> {
+        let request = match accept {
+            Accept::Json => HttpRequest::get(url),
+            Accept::OctetStream => HttpRequest::asset(url),
+        };
+        let response = self.transport.get(&request)?;
         if response.status != 200 {
             return Err(UpdateError::HttpStatus {
                 url: url.to_owned(),
@@ -1162,13 +1263,12 @@ pub fn validate_release_transport_url(url: &str) -> Result<(), String> {
     }
 
     if authority.eq_ignore_ascii_case(RELEASE_INDEX_HOST) {
-        return if url == LATEST_STABLE_RELEASE_URL {
-            Ok(())
-        } else {
-            Err(format!(
-                "{RELEASE_INDEX_HOST} is only allowed for the pinned latest-release endpoint"
-            ))
-        };
+        if url == LATEST_STABLE_RELEASE_URL || is_release_asset_api_path(path_only) {
+            return Ok(());
+        }
+        return Err(format!(
+            "{RELEASE_INDEX_HOST} is only allowed for the pinned latest-release endpoint and its release assets"
+        ));
     }
     if !ALLOWED_ASSET_HOSTS
         .iter()
@@ -1182,6 +1282,14 @@ pub fn validate_release_transport_url(url: &str) -> Result<(), String> {
         return Err("path is not the pinned AdaptiveDPI release download path".to_owned());
     }
     Ok(())
+}
+
+/// Returns true for the asset route of the pinned repository:
+/// `/repos/RELEASE_REPOSITORY/releases/assets/<digits>`.
+fn is_release_asset_api_path(path: &str) -> bool {
+    let prefix = format!("/repos/{RELEASE_REPOSITORY}/releases/assets/");
+    path.strip_prefix(&prefix)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn check_release_asset_url(name: &str, url: &str) -> Result<(), UpdateError> {
@@ -1444,6 +1552,18 @@ pub trait UpdateHost {
     fn commit(&mut self) -> Result<(), UpdateError> {
         Ok(())
     }
+    /// Records that a rollback of this plan has started.
+    ///
+    /// The default is a no-op for hosts without file state. The real host
+    /// writes a marker inside the backup so a later update can tell a pending
+    /// rollback from a backup that only `commit` failed to delete.
+    fn mark_rollback_pending(&mut self, _plan: &UpdatePlan) -> Result<(), UpdateError> {
+        Ok(())
+    }
+    /// Clears that marker after a successful restore and start.
+    fn clear_rollback_pending(&mut self, _plan: &UpdatePlan) -> Result<(), UpdateError> {
+        Ok(())
+    }
 }
 
 /// Runs the update state machine.
@@ -1507,6 +1627,14 @@ fn rollback<Host: UpdateHost>(
     cause: UpdateError,
 ) -> UpdateReport {
     let reason = cause.to_string();
+    // A marker that cannot be written is not silently lost: it is named in
+    // every failure outcome, because the next run could otherwise pass on a
+    // mixed root.
+    let marker_note = host
+        .mark_rollback_pending(plan)
+        .err()
+        .map(|error| format!("; the rollback marker could not be written: {error}"))
+        .unwrap_or_default();
     if let Err(stop_error) = host.stop_service() {
         // The service may still be running, so a restored file is not a clean
         // rollback. Try the restore for recovery, but never label this state
@@ -1523,12 +1651,20 @@ fn rollback<Host: UpdateHost>(
             status: UpdateStatus::RollbackFailed,
             previous_version: plan.current,
             installed_version: plan.target,
-            rollback: RollbackOutcome::Failed { reason, error },
+            rollback: RollbackOutcome::Failed {
+                reason,
+                error: format!("{error}{marker_note}"),
+            },
         };
     }
     match host.restore_previous(plan) {
         Ok(()) => match host.start_service() {
             Ok(()) => {
+                let clear_note = host
+                    .clear_rollback_pending(plan)
+                    .err()
+                    .map(|error| format!("; the rollback marker could not be removed: {error}"))
+                    .unwrap_or_default();
                 let _ = host.leave_maintenance();
                 UpdateReport {
                     status: UpdateStatus::RolledBack,
@@ -1536,7 +1672,7 @@ fn rollback<Host: UpdateHost>(
                     installed_version: plan.current,
                     rollback: RollbackOutcome::Restored {
                         version: plan.current,
-                        reason,
+                        reason: format!("{reason}{marker_note}{clear_note}"),
                     },
                 }
             }
@@ -1546,7 +1682,9 @@ fn rollback<Host: UpdateHost>(
                 installed_version: plan.current,
                 rollback: RollbackOutcome::Failed {
                     reason,
-                    error: format!("previous version restored but failed to start: {error}"),
+                    error: format!(
+                        "previous version restored but failed to start: {error}{marker_note}"
+                    ),
                 },
             },
         },
@@ -1556,7 +1694,7 @@ fn rollback<Host: UpdateHost>(
             installed_version: plan.target,
             rollback: RollbackOutcome::Failed {
                 reason,
-                error: error.to_string(),
+                error: format!("{error}{marker_note}"),
             },
         },
     }
@@ -1737,6 +1875,61 @@ impl InstallRoot {
             Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(io_error(&path, source)),
         }
+    }
+
+    /// Refuses to update while a rollback marker is pending.
+    ///
+    /// A marker inside a backup means the last attempt neither committed nor
+    /// restored: the root may mix versions and answering "up to date" would
+    /// hide that forever. A leftover backup without a marker is harmless and
+    /// pruned by the next run.
+    pub fn ensure_no_pending_rollback(&self) -> Result<(), UpdateError> {
+        let root = self.root.join(UPDATE_BACKUP_DIR);
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(io_error(&root, error)),
+        };
+        // Scan every backup, not only the recorded version: an install that
+        // failed before install.json advanced leaves its marker under the
+        // target version while the state still names the old one.
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error(&root, error))?;
+            let backup = entry.path();
+            match fs::symlink_metadata(&backup) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(&backup, error)),
+            }
+            let marker = backup.join(ROLLBACK_PENDING_MARKER);
+            match fs::symlink_metadata(&marker) {
+                Ok(metadata) if metadata.is_file() => {}
+                // A marker that is not a regular file is still a marker: fail
+                // closed rather than delete a root through it.
+                Ok(_) => {
+                    return Err(UpdateError::Host(format!(
+                        "{} exists but is not a regular file; inspect it manually",
+                        marker.display()
+                    )))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(&marker, error)),
+            }
+            let name = entry.file_name();
+            let version = ReleaseVersion::parse(&name.to_string_lossy()).ok();
+            // Never fail open on a marked backup: without a version the
+            // restore command cannot be named, but the marker must still stop
+            // the update.
+            let Some(version) = version else {
+                return Err(UpdateError::Host(format!(
+                    "a rollback marker exists in {} but the directory is not a version; inspect it manually before updating",
+                    backup.display()
+                )));
+            };
+            return Err(UpdateError::PendingRollback { version, backup });
+        }
+        Ok(())
     }
 
     /// Replaces own artifacts with the staged release.
@@ -1926,7 +2119,9 @@ impl InstallRoot {
     /// recovery afterwards needs an operator-made LKG copy taken before the
     /// update, because the install root no longer holds the previous version.
     /// A leftover backup is safe, so a removal failure is returned but never
-    /// turns an installed update into a failed one.
+    /// turns an installed update into a failed one. It no longer blocks an
+    /// update (only a rollback marker does), though prune may keep the two
+    /// newest orphan directories.
     pub fn commit(&mut self) -> Result<(), UpdateError> {
         let Some(backup) = self.backup.take() else {
             return Ok(());
@@ -2105,9 +2300,12 @@ fn is_stale_image_name(name: &str) -> bool {
         return false;
     };
     // <asset>.<pid>.<sequence>
-    rest.rsplitn(3, '.')
-        .nth(2)
-        .is_some_and(|asset| classify_asset(asset).is_ok())
+    let mut parts = rest.rsplitn(3, '.');
+    let (Some(sequence), Some(pid), Some(asset)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    is_decimal(pid) && is_decimal(sequence) && classify_asset(asset).is_ok()
 }
 
 /// Unique path a running image is renamed to before it is replaced.
@@ -2138,10 +2336,71 @@ fn is_decimal(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Open handle of one staging attempt that keeps it from being pruned.
+///
+/// The pid in the attempt name is only a hint: it can be reused and it says
+/// nothing about a second updater of the same process. The held lock is the
+/// authority while the process is alive.
+#[derive(Debug)]
+struct StagingAttemptLock {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl StagingAttemptLock {
+    /// Creates and opens the lock file of a staging attempt.
+    fn acquire(directory: &Path) -> Result<Self, UpdateError> {
+        let path = directory.join(STAGING_ATTEMPT_LOCK);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Deny sharing: a pruner cannot open this file while the
+            // attempt is in use, even from another process.
+            options.share_mode(0);
+        }
+        let file = options
+            .open(&path)
+            .map_err(|source| io_error(&path, source))?;
+        Ok(Self { path, _file: file })
+    }
+
+    /// Returns true when another handle still holds this attempt's lock.
+    fn is_held(directory: &Path) -> bool {
+        let path = directory.join(STAGING_ATTEMPT_LOCK);
+        match fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => {
+                drop(file);
+                false
+            }
+            Err(source) if source.kind() == io::ErrorKind::NotFound => false,
+            // A sharing violation or any other refusal means the attempt
+            // may be in use; keep it instead of guessing.
+            Err(_) => true,
+        }
+    }
+}
+
+impl PartialEq for StagingAttemptLock {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for StagingAttemptLock {}
+
 /// Keeps at most `keep` staging attempts next to the install root.
 ///
 /// Entries that do not match is_staging_attempt_name are always preserved.
+/// A held attempt lock is never pruned. Without a lock file the attempt is
+/// kept until the TTL, because another updater may be between creating the
+/// directory and locking it; a released lock proves the attempt is done.
 fn prune_staging_directories(root: &Path, keep: usize) {
+    prune_staging_attempts(root, keep, STAGING_ATTEMPT_TTL, SystemTime::now());
+}
+
+fn prune_staging_attempts(root: &Path, keep: usize, ttl: Duration, now: SystemTime) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -2162,7 +2421,14 @@ fn prune_staging_directories(root: &Path, keep: usize) {
         attempts.push((modified, path));
     }
     attempts.sort_by_key(|attempt| std::cmp::Reverse(attempt.0));
-    for (_, path) in attempts.into_iter().skip(keep) {
+    for (modified, path) in attempts.into_iter().skip(keep) {
+        if StagingAttemptLock::is_held(&path) {
+            continue;
+        }
+        let age = now.duration_since(modified).unwrap_or_default();
+        if !path.join(STAGING_ATTEMPT_LOCK).exists() && age < ttl {
+            continue;
+        }
         let _ = fs::remove_dir_all(path);
     }
 }
@@ -2200,7 +2466,7 @@ fn reject_unrecorded_files(directory: &Path, plan: &UpdatePlan) -> Result<(), Up
     for entry in entries {
         let entry = entry.map_err(|source| io_error(directory, source))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == STAGED_MANIFEST_FILE {
+        if name == STAGED_MANIFEST_FILE || name == STAGING_ATTEMPT_LOCK {
             continue;
         }
         if !plan.verified.contains_key(&name) {
@@ -2319,6 +2585,30 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
 
     fn commit(&mut self) -> Result<(), UpdateError> {
         self.installer.commit()
+    }
+
+    fn mark_rollback_pending(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
+        let marker = self
+            .installer
+            .root
+            .join(UPDATE_BACKUP_DIR)
+            .join(plan.target.to_string())
+            .join(ROLLBACK_PENDING_MARKER);
+        fs::write(&marker, b"rollback pending\n").map_err(|error| io_error(&marker, error))
+    }
+
+    fn clear_rollback_pending(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
+        let marker = self
+            .installer
+            .root
+            .join(UPDATE_BACKUP_DIR)
+            .join(plan.target.to_string())
+            .join(ROLLBACK_PENDING_MARKER);
+        match fs::remove_file(&marker) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(&marker, error)),
+        }
     }
 }
 
@@ -2439,6 +2729,15 @@ pub enum UpdateError {
         /// Version recorded in the install root under the lock.
         recorded: ReleaseVersion,
     },
+    /// A rollback backup still carries a pending marker.
+    PendingRollback {
+        /// Version of the backup directory (the unfinished attempt's target).
+        version: ReleaseVersion,
+        /// Backup directory left by the unfinished attempt.
+        backup: PathBuf,
+    },
+    /// Neither the install root nor the installer record names a version.
+    InstalledVersionUnknown,
     /// Replacing the running executable was refused by the operating system.
     ///
     /// Nothing was replaced: the caller must restart and retry the update.
@@ -2562,6 +2861,14 @@ impl fmt::Display for UpdateError {
                 f,
                 "install record already says {recorded} but the plan was built from {planned}; re-check the release"
             ),
+            Self::PendingRollback { version, backup } => write!(
+                f,
+                "the rollback backup for {version} at {} is still pending; the install root may mix versions - run scripts/rollback-restore.ps1 -BackupVersion {version} instead of retrying the update",
+                backup.display()
+            ),
+            Self::InstalledVersionUnknown => f.write_str(
+                "cannot determine the installed version: the install root has no install.json and no installer record was found; refusing to assume 0.0.0",
+            ),
             Self::SelfUpdateRequiresRestart { path, message } => write!(
                 f,
                 "cannot move the running image {} aside ({message}); restart and retry, no file was replaced",
@@ -2626,6 +2933,62 @@ mod tests {
         sha256(bytes).to_string()
     }
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "adpi-service-update-{tag}-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn staging_attempt(root: &Path, sequence: u64) -> PathBuf {
+        let path = root.join(format!(
+            "0.2.0-{}-{sequence}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn every_installable_asset_is_known_to_uninstall() {
+        for name in adpi_config::UPDATE_PAYLOAD_FILES {
+            assert!(classify_asset(name).is_ok(), "{name} must be installable");
+        }
+        for name in [
+            "adpi-service.exe",
+            "adpi-cli.exe",
+            "service.toml",
+            "domains.toml",
+            "strategies.toml",
+            "verify-windivert-package.ps1",
+        ] {
+            assert!(classify_asset(name).is_ok(), "{name} is an asset");
+            assert!(
+                adpi_config::UPDATE_PAYLOAD_FILES
+                    .iter()
+                    .any(|payload| payload.eq_ignore_ascii_case(name)),
+                "{name} must be in the uninstall payload"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_image_name_needs_numeric_pid_and_sequence() {
+        assert!(is_stale_image_name(".adpi-cli.exe.4242.7.old"));
+        for name in [
+            ".adpi-cli.exe.x.7.old",
+            ".adpi-cli.exe.4242.y.old",
+            ".adpi-cli.exe.4242.old",
+            "adpi-cli.exe.4242.7.old",
+            ".foreign.exe.4242.7.old",
+        ] {
+            assert!(!is_stale_image_name(name), "{name} must stay foreign");
+        }
+    }
+
     #[test]
     fn sha256_matches_fips_known_answers() {
         assert_eq!(
@@ -2687,5 +3050,52 @@ mod tests {
         assert!(text.contains("version=0.2.0\n"));
         assert!(text.contains("channel=stable\n"));
         assert!(text.contains(&format!("sha256={digest}\n")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staging_prune_keeps_an_attempt_whose_lock_is_held() {
+        let root = temp_dir("prune-locked");
+        let locked = staging_attempt(&root, 1);
+        for sequence in 2..=5 {
+            staging_attempt(&root, sequence);
+        }
+        let lock = StagingAttemptLock::acquire(&locked).unwrap();
+
+        // Everything is old enough to be abandoned, but a held lock wins.
+        prune_staging_attempts(&root, 0, Duration::ZERO, SystemTime::now());
+        assert!(locked.is_dir(), "a locked attempt must never be pruned");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        drop(lock);
+        prune_staging_attempts(&root, 0, Duration::ZERO, SystemTime::now());
+        assert!(!locked.exists(), "an unlocked abandoned attempt is pruned");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn staging_prune_keeps_recent_attempts_until_the_ttl() {
+        let root = temp_dir("prune-ttl");
+        for sequence in 1..=5 {
+            staging_attempt(&root, sequence);
+        }
+
+        prune_staging_attempts(&root, 4, STAGING_ATTEMPT_TTL, SystemTime::now());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            5,
+            "recent attempts are kept even beyond the limit"
+        );
+
+        prune_staging_attempts(&root, 4, Duration::ZERO, SystemTime::now());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            4,
+            "attempts past the TTL are pruned"
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 }

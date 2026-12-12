@@ -49,6 +49,7 @@ function New-FakeInstall {
     # Files that existed before the 0.1.0 -> 0.2.0 update; only these are recorded.
     Set-File $backup 'adpi-cli.exe' 'old cli'
     Set-File $backup 'service.toml' 'old service'
+    Set-File $backup 'verify-windivert-package.ps1' 'old verifier'
     # State after the updater replaced the files and added a config.
     Set-File $root 'adpi-cli.exe' 'new cli'
     Set-File $root 'service.toml' 'new service'
@@ -122,11 +123,24 @@ try {
         Assert-Equal 0 $result.Exit "restore should succeed: $($result.Output)"
         Assert-Equal 'old cli' (Get-FileText $root 'adpi-cli.exe') 'adpi-cli.exe must be restored'
         Assert-Equal 'old service' (Get-FileText $root 'service.toml') 'service.toml must be restored'
+        Assert-Equal 'old verifier' (Get-FileText $root 'verify-windivert-package.ps1') 'the verifier must be restored'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'strategies.toml'))) 'newly installed strategies.toml must be deleted'
         Assert-Equal 'pre-existing but not backed up' (Get-FileText $root 'domains.toml') 'unrecorded own file must survive'
         Assert-Equal 'foreign driver copy' (Get-FileText $root 'windivert.dll') 'foreign file must survive'
         $state = Get-Content -LiteralPath (Join-Path $root 'install.json') -Raw | ConvertFrom-Json
         Assert-Equal '0.1.0' $state.version 'install.json must record the previous version'
+    }
+
+    Assert-Case 'ignores and clears the rollback-pending marker' {
+        $root = New-FakeInstall
+        $backup = Join-Path (Join-Path $root '.update-backup') '0.2.0'
+        Set-File $backup '.rollback-pending' 'pending'
+        $dry = Invoke-Restore -Root $root -PreviousVersion '0.1.0' -DryRun
+        Assert-Equal 0 $dry.Exit "dry run must accept the marker: $($dry.Output)"
+        Assert-True (Test-Path -LiteralPath (Join-Path $backup '.rollback-pending')) 'a dry run must not delete the marker'
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0'
+        Assert-Equal 0 $result.Exit "restore must succeed: $($result.Output)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $backup '.rollback-pending'))) 'the marker must be cleared after recovery'
     }
 
     Assert-Case 'keeps own files absent from the backup when not listed in -NewFiles' {

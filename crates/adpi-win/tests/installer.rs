@@ -94,6 +94,8 @@ struct FakeScm {
     pending_delete: Mutex<usize>,
     fail_create: bool,
     fail_stop: bool,
+    /// When set, every query and delete answers `MarkedForDeletion`.
+    marked_for_deletion: Mutex<bool>,
     calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -106,8 +108,13 @@ impl FakeScm {
             pending_delete: Mutex::new(0),
             fail_create: false,
             fail_stop: false,
+            marked_for_deletion: Mutex::new(false),
             calls,
         }
+    }
+
+    fn set_marked_for_deletion(&self, marked: bool) {
+        *self.marked_for_deletion.lock().expect("marked lock") = marked;
     }
 
     fn set_state(&self, state: ServiceState) {
@@ -130,6 +137,9 @@ impl Scm for FakeScm {
 
     fn query(&self) -> Result<ServiceState, ServiceControlError> {
         self.calls.lock().expect("call log").push("query".into());
+        if *self.marked_for_deletion.lock().expect("marked lock") {
+            return Err(ServiceControlError::MarkedForDeletion);
+        }
         let mut pending = self.pending_delete.lock().expect("pending lock");
         if *pending > 0 {
             *pending -= 1;
@@ -179,6 +189,9 @@ impl Scm for FakeScm {
 
     fn delete(&self) -> Result<(), ServiceControlError> {
         self.calls.lock().expect("call log").push("delete".into());
+        if *self.marked_for_deletion.lock().expect("marked lock") {
+            return Err(ServiceControlError::MarkedForDeletion);
+        }
         let mut state = self.state.lock().expect("state lock");
         if *state == ServiceState::NotInstalled {
             return Err(ServiceControlError::NotFound);
@@ -225,6 +238,7 @@ struct FakeHost {
     preflight_failure: Arc<Mutex<Option<ServiceControlError>>>,
     prepare_failure: Arc<Mutex<Option<ServiceControlError>>>,
     detach_saw_install_files: Arc<Mutex<Option<bool>>>,
+    data_extras: &'static [&'static str],
 }
 
 const TEST_USER_SID: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -245,7 +259,13 @@ impl FakeHost {
             preflight_failure: Arc::new(Mutex::new(None)),
             prepare_failure: Arc::new(Mutex::new(None)),
             detach_saw_install_files: Arc::new(Mutex::new(None)),
+            data_extras: &[],
         }
+    }
+
+    fn with_data_extras(mut self, extras: &'static [&'static str]) -> Self {
+        self.data_extras = extras;
+        self
     }
 
     /// Whether the service binary was still present when the driver detach
@@ -360,6 +380,10 @@ impl InstallerHost for FakeHost {
             return Err(ServiceControlError::Io("fake install root failure".into()));
         }
         std::fs::create_dir(path).map_err(|error| ServiceControlError::Io(error.to_string()))
+    }
+
+    fn data_root_extra_entries(&self) -> &'static [&'static str] {
+        self.data_extras
     }
 
     fn prepare_data_root(&self, path: &Path) -> Result<(), ServiceControlError> {
@@ -1268,11 +1292,64 @@ fn a_second_uninstall_on_an_absent_install_succeeds() {
         !calls
             .iter()
             .any(|call| call.starts_with("detach_windivert_driver:")
-                || call == "query"
                 || call == "stop"
                 || call == "delete"
                 || call.starts_with("unregister_event_log:")),
-        "an absent install triggers no cleanup: {calls:?}"
+        "an absent install triggers no file or driver cleanup: {calls:?}"
+    );
+    // The single allowed SCM read proves that no service entry survived: a
+    // leftover entry is the one artifact an absent install still removes.
+    assert_eq!(calls.iter().filter(|call| *call == "query").count(), 1);
+}
+
+#[test]
+fn an_absent_install_accepts_a_marked_for_deletion_entry() {
+    let fixture = Fixture::new("uninstall-marked");
+    let mut host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the first uninstall succeeds");
+    host.clear_calls();
+    host.scm_mut().set_marked_for_deletion(true);
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("an entry that is already being deleted is not a failure");
+
+    let calls = host.calls();
+    assert!(
+        !calls.iter().any(|call| call == "delete"),
+        "nothing can be deleted once the SCM marked the entry: {calls:?}"
+    );
+}
+
+#[test]
+fn uninstall_of_an_absent_install_removes_a_leftover_service_entry() {
+    let fixture = Fixture::new("uninstall-leftover-service");
+    let mut host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the first uninstall succeeds");
+    host.clear_calls();
+    // Simulate an uninstall that removed every file but left the SCM entry,
+    // which is what blocks a later install with `already_installed`.
+    host.scm_mut().set_state(ServiceState::Stopped);
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("a leftover service entry is removed by the next uninstall");
+
+    let calls = host.calls();
+    assert!(
+        calls.iter().any(|call| call == "delete"),
+        "the leftover entry must be deleted: {calls:?}"
+    );
+    assert_eq!(
+        host.scm().query().unwrap_or(ServiceState::NotInstalled),
+        ServiceState::NotInstalled,
+        "the service entry is gone after the uninstall"
     );
 }
 
@@ -1312,6 +1389,15 @@ fn uninstall_removes_service_state_and_logs() {
     std::fs::write(data_root.join("active.toml"), b"version = 1\n")
         .expect("active snapshot is written");
     std::fs::write(data_root.join(".config.lock"), b"").expect("lock file is written");
+    // The learned-rank writer runs while the service is up: its state and
+    // cooperative locks must not block or survive uninstall.
+    for name in [
+        "learned-state.json",
+        ".learned-state.lock",
+        ".learned-state.lock.takeover",
+    ] {
+        std::fs::write(data_root.join(name), b"{}").expect("learned state is written");
+    }
     let logs = data_root.join("logs");
     std::fs::create_dir(&logs).expect("log directory is created");
     for name in [
@@ -1328,6 +1414,87 @@ fn uninstall_removes_service_state_and_logs() {
 
     assert!(!fixture.install_root().exists());
     assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_removes_stranded_atomic_temporaries() {
+    let fixture = Fixture::new("uninstall-temporaries");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+
+    // A crash between create_new and rename leaves these behind; a crash
+    // during log rotation leaves the backup. They are product garbage and must
+    // not block uninstall.
+    let data_root = fixture.data_root();
+    for name in [
+        ".active.toml.4242.1700000000.7.tmp",
+        ".learned-state.json.4242.1700000001.8.tmp",
+        "install.json.tmp",
+        "owner.sid.tmp-4242",
+    ] {
+        std::fs::write(data_root.join(name), b"{}").expect("temporary is written");
+    }
+    let logs = data_root.join("logs");
+    std::fs::create_dir(&logs).expect("log directory is created");
+    std::fs::write(logs.join("adaptivedpi.log.1.old.abcdef"), b"entry\n")
+        .expect("rotation backup is written");
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("stranded temporaries do not block uninstall");
+
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_removes_the_driver_record_temporary() {
+    let fixture = Fixture::new("uninstall-driver-temp");
+    let host = FakeHost::new(true, ServiceState::NotInstalled)
+        .with_data_extras(adpi_win::installer::windivert_data_root_file_names());
+    install_ok(&fixture, &host);
+    std::fs::write(fixture.data_root().join("windivert.json.tmp"), b"{}")
+        .expect("payload temporary is written");
+    // Verification also accepts the log directory name, so a temporary of that
+    // name must be swept too or the data root stays non-empty.
+    std::fs::write(fixture.data_root().join("logs.tmp"), b"{}")
+        .expect("log-directory temporary is written");
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("a temporary of the payload record does not block uninstall");
+
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_rejects_temporary_lookalikes() {
+    let fixture = Fixture::new("uninstall-lookalike");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    let lookalike = fixture.data_root().join("learned-state.json.bak");
+    for name in [
+        "learned-state.json.bak",
+        "install.jsonx.tmp",
+        "owner.sidx.tmp-1",
+        "active.toml.backup.2026.1.tmp",
+    ] {
+        std::fs::write(fixture.data_root().join(name), b"not ours").expect("lookalike is written");
+    }
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a near miss is still a foreign entry");
+
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    assert!(
+        std::fs::read(&lookalike).expect("lookalike survives") == b"not ours",
+        "the foreign file is preserved"
+    );
 }
 
 #[test]
@@ -1715,6 +1882,10 @@ fn write_stage_documents(stage: &Path) {
     .expect("stage source offer");
 }
 
+// Debug-policy reaping only: in release the owner check additionally
+// requires a restricted DACL and trusted owner, which a user-owned
+// fixture cannot present (production policy is unit-tested directly).
+#[cfg(debug_assertions)]
 #[test]
 fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
     let fixture = Fixture::new("stale-stage-missing-record");
@@ -1736,6 +1907,10 @@ fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
     assert!(!stage.exists(), "the known stale stage is reaped");
 }
 
+// Debug-policy reaping only: in release the owner check additionally
+// requires a restricted DACL and trusted owner, which a user-owned
+// fixture cannot present (production policy is unit-tested directly).
+#[cfg(debug_assertions)]
 #[test]
 fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
     let fixture = Fixture::new("stale-stage-corrupt-record");
@@ -1760,6 +1935,10 @@ fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
     assert!(data_root.join(INSTALL_RECORD_FILE).is_file());
 }
 
+// Debug-policy reaping only: in release the owner check additionally
+// requires a restricted DACL and trusted owner, which a user-owned
+// fixture cannot present (production policy is unit-tested directly).
+#[cfg(debug_assertions)]
 #[test]
 fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
     let fixture = Fixture::new("nested-verify-temp");
@@ -1778,6 +1957,10 @@ fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
     );
 }
 
+// Debug-policy reaping only: in release the owner check additionally
+// requires a restricted DACL and trusted owner, which a user-owned
+// fixture cannot present (production policy is unit-tested directly).
+#[cfg(debug_assertions)]
 #[test]
 fn an_unknown_data_root_entry_survives_stale_stage_reaping() {
     let fixture = Fixture::new("stale-stage-foreign");
@@ -1822,6 +2005,10 @@ fn a_rejected_windivert_package_leaves_final_roots_and_service_untouched() {
     );
 }
 
+// Debug-policy reaping only: in release the owner check additionally
+// requires a restricted DACL and trusted owner, which a user-owned
+// fixture cannot present (production policy is unit-tested directly).
+#[cfg(debug_assertions)]
 #[test]
 fn install_reaps_a_stale_stage_in_the_staging_parent() {
     let fixture = Fixture::new("install-stale-stage");
@@ -1926,4 +2113,98 @@ fn a_file_that_disappears_after_preflight_is_not_reported_as_preserved() {
         report.preserved_files
     );
     assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_removes_updater_leftovers_in_the_install_root() {
+    let fixture = Fixture::new("uninstall-updater-leftovers");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    let root = fixture.install_root();
+    // A successful update writes the rest of the release payload into the
+    // install root too; leaving any of it behind would keep the root alive.
+    for name in adpi_config::UPDATE_PAYLOAD_FILES {
+        if name != "adpi-service.exe" {
+            std::fs::write(root.join(name), b"payload").expect("payload file is written");
+        }
+    }
+    std::fs::write(root.join("install.json"), b"{\"version\":\"1.0.0\"}")
+        .expect("updater state is written");
+    std::fs::write(root.join(".update.lock"), b"lock").expect("update lock is written");
+    std::fs::write(root.join("adpi-service.exe.4242.7.tmp"), b"tmp")
+        .expect("update temporary is written");
+    std::fs::write(root.join(".adpi-service.exe.4242.7.old"), b"old image")
+        .expect("renamed self image is written");
+    let backup = root.join(".update-backup").join("1.0.0");
+    std::fs::create_dir_all(&backup).expect("backup version directory");
+    std::fs::write(backup.join("adpi-service.exe"), b"old").expect("backup copy");
+    let staging = root.join(".update-staging").join("attempt-1");
+    std::fs::create_dir_all(&staging).expect("staging attempt directory");
+    std::fs::write(staging.join("staged.json"), b"{}").expect("staged manifest");
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("updater leftovers do not block uninstall");
+
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn uninstall_refuses_while_an_updater_holds_the_lock() {
+    let fixture = Fixture::new("uninstall-updater-locked");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    host.clear_calls();
+    let lock_path = fixture.install_root().join(".update.lock");
+    // The real updater owns the lock by the file's existence and records its
+    // pid; it keeps no open handle. The holder must be another live process,
+    // not this one.
+    let mut holder = std::process::Command::new("cmd")
+        .args(["/c", "ping -n 30 127.0.0.1 > NUL"])
+        .spawn()
+        .expect("a holder process starts");
+    std::fs::write(&lock_path, format!("pid={}\n", holder.id())).expect("lock file is written");
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a live updater lock refuses");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert!(fixture.install_root().exists(), "nothing is removed");
+    assert!(fixture.data_root().exists(), "the record survives");
+    let calls = host.calls();
+    assert!(
+        !calls.iter().any(|call| call == "stop" || call == "delete"),
+        "no service mutation before the refusal: {calls:?}"
+    );
+
+    let _ = holder.kill();
+    let _ = holder.wait();
+    // A lock left by a crash names no live process and must not block.
+    std::fs::write(&lock_path, b"pid=not-a-pid\n").expect("stale lock is written");
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("a stale lock does not block");
+    assert!(!fixture.install_root().exists());
+}
+
+#[test]
+fn uninstall_rejects_an_updater_lookalike() {
+    let fixture = Fixture::new("uninstall-updater-lookalike");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    let lookalike = fixture.install_root().join(".update-backup-evil");
+    std::fs::write(&lookalike, b"not ours").expect("lookalike is written");
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a near miss is still foreign");
+
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    assert!(lookalike.exists(), "the foreign file survives");
 }

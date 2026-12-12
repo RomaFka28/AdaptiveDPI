@@ -6,30 +6,34 @@
 # поддерживается). Исключения (action = "exclude") сильнее allow и
 # применяются к любому виду правил. Поле exclusions у allow-правила
 # принимает точные имена и wildcard; CIDR в exclusions не поддерживается.
-# Первый кандидат — начальная стратегия. У YouTube, X и Discord это
-# tls_multidisorder (сегменты в обратном порядке): упорядоченный сплит этот
-# фильтр собирает и рвёт. У github.com оставлен упорядоченный tls_split.
+# Первый кандидат — начальная стратегия. У YouTube это tls_multidisorder
+# (сегменты в обратном порядке): упорядоченный сплит этот фильтр собирает и
+# рвёт. У X, Discord, t.co и *.twimg.com первым идёт tls_fake_sni: живой
+# прогон 2026-12-07 на тестовом ISP показал, что сплит без подделки (на старте
+# SNI, внутри имени и с seqovl) этот фильтр собирает и рвёт, а поддельный
+# ClientHello проходит.
+# У github.com оставлен упорядоченный tls_split.
 version = 1
 
 [[rules]]
 pattern = "discord.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "gateway.discord.gg"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "cdn.discordapp.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "media.discordapp.net"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "youtube.com"
@@ -74,6 +78,14 @@ pattern = "*.googlevideo.com"
 action = "allow"
 strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 
+# Аватарки YouTube отдаются с yt3.googleusercontent.com; провайдер рвёт
+# соединение по SNI (DNS совпадает с DoH, пакетная стратегия — единственный
+# рычаг).
+[[rules]]
+pattern = "yt3.googleusercontent.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
 [[rules]]
 pattern = "*.ytimg.com"
 action = "allow"
@@ -87,29 +99,29 @@ strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 [[rules]]
 pattern = "x.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 # t.co — редиректор X; без правила TLS-хендшейк виснет и короткие ссылки
 # не открываются.
 [[rules]]
 pattern = "t.co"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "www.x.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "api.x.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "pbs.twimg.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "github.com"
@@ -126,39 +138,39 @@ strategy_candidates = ["tls_split", "http_host_split"]
 [[rules]]
 pattern = "*.x.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "*.twimg.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "*.discord.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "remote-auth-gateway.discord.gg"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "*.discord.gg"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "*.discordapp.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "*.discordapp.net"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 
 [[rules]]
 pattern = "*.discord.media"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]

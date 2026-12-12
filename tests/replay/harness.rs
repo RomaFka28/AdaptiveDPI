@@ -79,7 +79,7 @@ impl ReplayHandler for StandInPipeline {
 
         let at = find(&packet.bytes, host.as_bytes()).expect("the host token is in the packet");
         let mut mutated = packet.clone();
-        mutated.bytes[at] = b'x';
+        mutated.bytes_mut()[at] = b'x';
         assert_ne!(mutated.bytes, packet.bytes, "mutation must change bytes");
 
         context.metrics().increment("stand_in.injections", 1);
@@ -129,7 +129,7 @@ impl ReplayHandler for ForwardWithMutation {
         context: &mut ReplayContext<'_>,
     ) -> ReplayDisposition {
         let mut mutated = packet.clone();
-        mutated.bytes[0] ^= 0xff;
+        mutated.bytes_mut()[0] ^= 0xff;
         context
             .inject(&mutated)
             .expect("the clean sink accepts the write");
@@ -161,9 +161,9 @@ impl ReplayHandler for SplitEmission {
     ) -> ReplayDisposition {
         let mut first = packet.clone();
         let last = first.bytes.len() - 1;
-        first.bytes[last] ^= 0x01;
+        first.bytes_mut()[last] ^= 0x01;
         let mut second = packet.clone();
-        second.bytes[last] ^= 0x02;
+        second.bytes_mut()[last] ^= 0x02;
         context
             .inject(&first)
             .expect("the clean sink accepts the first output");
@@ -184,7 +184,7 @@ impl ReplayHandler for DroppedWithEgress {
         context: &mut ReplayContext<'_>,
     ) -> ReplayDisposition {
         let mut mutated = packet.clone();
-        mutated.bytes[0] ^= 0xff;
+        mutated.bytes_mut()[0] ^= 0xff;
         context
             .inject(&mutated)
             .expect("the clean sink accepts the write");
@@ -203,7 +203,7 @@ impl ReplayHandler for InjectOrForward {
         context: &mut ReplayContext<'_>,
     ) -> ReplayDisposition {
         let mut mutated = packet.clone();
-        mutated.bytes[0] ^= 0xff;
+        mutated.bytes_mut()[0] ^= 0xff;
         match context.inject(&mutated) {
             Ok(()) => ReplayDisposition::Injected,
             Err(_) => ReplayDisposition::Forwarded,
@@ -292,7 +292,7 @@ fn measure_real_pipeline(
     };
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy],
+            strategies: vec![strategy].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets.iter().cloned()),
@@ -681,6 +681,11 @@ fn real_pipeline_replay_measurement() {
 
     assert_eq!(measurements[1].reassembled_tail_transformed_flows, 1);
     assert_eq!(measurements[5].abandonment_count, 1);
+    // The trailing-record flow is reassembled with its tail, so its first
+    // record is transformed and it does not fail open any more.
+    assert_eq!(measurements[6].reassembled_flows, 1);
+    assert_eq!(measurements[6].reassembled_tail_transformed_flows, 1);
+    assert_eq!(measurements[6].fail_open_reassembled, 0);
     let total = measurements
         .iter()
         .fold(ScenarioMeasurement::default(), |mut total, item| {
@@ -690,17 +695,20 @@ fn real_pipeline_replay_measurement() {
     assert_eq!(total.input_packets, 35);
     assert_eq!(total.input_handshake_flows, 9);
     assert_eq!(total.input_handshake_packets, 33);
-    // Hold-and-rewrite releases contiguous, duplicate and tls_record_split
-    // scenarios; out-of-order, overlapping and trailing-record flows fail open.
-    assert_eq!(total.reassembled_flows, 3);
-    assert_eq!(total.transformed_flows, 4);
-    assert_eq!(total.reassembled_tail_transformed_flows, 3);
+    // Hold-and-rewrite releases contiguous, duplicate, trailing-record and
+    // tls_record_split scenarios; out-of-order and overlapping flows still fail
+    // open. A trailing record (early data in the completing segment) is kept as
+    // part of the reassembly: the first record is transformed and the tail is
+    // released unchanged, instead of failing the whole flow open.
+    assert_eq!(total.reassembled_flows, 4);
+    assert_eq!(total.transformed_flows, 5);
+    assert_eq!(total.reassembled_tail_transformed_flows, 4);
     assert_eq!(total.direct_unsupported_flows, 0);
     assert_eq!(total.abandonment_count, 1);
-    assert_eq!(total.injected, 4);
-    assert_eq!(total.fail_open_reassembled, 3);
-    assert_eq!(total.fail_open, 3);
-    assert_eq!(total.adapter_fail_open, 3);
+    assert_eq!(total.injected, 5);
+    assert_eq!(total.fail_open_reassembled, 2);
+    assert_eq!(total.fail_open, 2);
+    assert_eq!(total.adapter_fail_open, 2);
 
     println!(
         "total: input_packets={} input_handshake_flows={} input_handshake_packets={} reassembled_flows={} transformed_flows={} reassembled_tail_transformed_flows={} direct_unsupported_flows={} abandonment_count={} pipeline.injected={} pipeline.fail_open.reassembled={} pipeline.fail_open={} adapter.fail_open={}",

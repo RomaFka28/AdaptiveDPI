@@ -70,8 +70,12 @@ use crate::traits::{
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
 };
-use crate::domain_state::{DomainState, ProbeOwnership};
+use crate::domain_state::{DomainState, ProbeOwnership, RankPrior, WouldSwitch, WouldSwitchReason};
+use crate::learned::{
+    LearnedApplyReport, LearnedSeed, RankObservation, RankSnapshot, LEARNED_CLOCK_SKEW,
+};
 use crate::scoring::{AttemptOutcome, MIN_SCORE_SAMPLES};
+use crate::verdicts::{Verdict, DEFAULT_VERDICT_WINDOW};
 
 /// Порог устойчивого преимущества по умолчанию.
 ///
@@ -149,6 +153,10 @@ pub enum SwitchReason {
     /// Кандидат доказал устойчивое преимущество над текущей стратегией
     /// сверх hysteresis при истёкшем dwell time.
     SustainedAdvantage,
+    /// Breaker текущей стратегии открыт, а пассивный failover разрешён:
+    /// выбран следующий по конфигурации незаблокированный кандидат без
+    /// сравнения оценок.
+    BreakerFailover,
 }
 
 impl SwitchReason {
@@ -158,6 +166,7 @@ impl SwitchReason {
         match self {
             Self::BreakerRecovery => "breaker_recovery",
             Self::SustainedAdvantage => "sustained_advantage",
+            Self::BreakerFailover => "breaker_failover",
         }
     }
 }
@@ -191,10 +200,209 @@ pub struct DomainSelection {
     pub quarantined: Vec<(StrategyId, Duration)>,
     /// Вердикт последней доменной пробы.
     pub last_probe_outcome: ProbeOutcome,
+    /// Что сделала бы реальная смена из-за вердикта или breaker'а.
+    ///
+    /// Shadow-измерение: решение по пакетам остаётся прежним.
+    pub would_switch: Option<WouldSwitch>,
     /// Накопленные счётчики по кандидатам, отсортированные по strategy id.
     pub strategies: Vec<StrategySelection>,
     /// True, когда список strategies ограничен для status.
     pub strategies_truncated: bool,
+    /// Post-hello traffic summary projected from the traffic ledger.
+    ///
+    /// Presentation only: selection and verdict code never read it. Full
+    /// counters and per-cell loss reasons live in the paginated export.
+    pub traffic: DomainTraffic,
+    /// Loss reasons of the matching traffic cells, never mixed into bytes.
+    pub traffic_losses: BTreeMap<TrafficAttribution, u64>,
+}
+
+/// Per-domain traffic attributed by the packet path.
+///
+/// Directions are kept apart: a client upload and a server download carry
+/// different DPI evidence, so they are never summed. Only payload observed
+/// after the handshake text is counted (after the ClientHello for the client
+/// direction, after the ServerHello for the server direction); the hello
+/// itself is classified, not traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DomainTraffic {
+    /// Outbound data packets attributed after the ClientHello.
+    pub client_packets: u64,
+    /// Outbound payload bytes attributed after the ClientHello.
+    pub client_bytes_after_hello: u64,
+    /// Inbound data packets attributed after the ServerHello.
+    pub server_packets: u64,
+    /// Inbound payload bytes attributed after the ServerHello.
+    pub server_bytes_after_hello: u64,
+    /// Whether the counters are measured or why they are not.
+    pub attribution: Option<TrafficAttribution>,
+    /// True when a counter was clamped at u64::MAX.
+    pub saturated: bool,
+}
+
+impl DomainTraffic {
+    /// Records one outbound payload observed after the ServerHello.
+    pub fn attribute_client(&mut self, bytes: usize) {
+        self.client_packets = self.client_packets.saturating_add(1);
+        match self
+            .client_bytes_after_hello
+            .checked_add(u64::try_from(bytes).unwrap_or(u64::MAX))
+        {
+            Some(total) => self.client_bytes_after_hello = total,
+            None => {
+                // A clamp is never silent: the flag tells the export that the
+                // number is a lower bound.
+                self.client_bytes_after_hello = u64::MAX;
+                self.saturated = true;
+            }
+        }
+    }
+
+    /// Records one inbound payload observed after the ServerHello.
+    pub fn attribute_server(&mut self, bytes: usize) {
+        self.server_packets = self.server_packets.saturating_add(1);
+        match self
+            .server_bytes_after_hello
+            .checked_add(u64::try_from(bytes).unwrap_or(u64::MAX))
+        {
+            Some(total) => self.server_bytes_after_hello = total,
+            None => {
+                self.server_bytes_after_hello = u64::MAX;
+                self.saturated = true;
+            }
+        }
+    }
+
+    /// Merges another accumulator and flags any clamp explicitly.
+    ///
+    /// The saturation flag never comes back down: once a counter is a lower
+    /// bound, the merged value is one too.
+    pub fn merge(&mut self, other: Self) {
+        merge_counter(
+            &mut self.client_packets,
+            other.client_packets,
+            &mut self.saturated,
+        );
+        merge_counter(
+            &mut self.client_bytes_after_hello,
+            other.client_bytes_after_hello,
+            &mut self.saturated,
+        );
+        merge_counter(
+            &mut self.server_packets,
+            other.server_packets,
+            &mut self.saturated,
+        );
+        merge_counter(
+            &mut self.server_bytes_after_hello,
+            other.server_bytes_after_hello,
+            &mut self.saturated,
+        );
+        self.saturated |= other.saturated;
+        if other.is_attributed() {
+            self.mark_attributed();
+        }
+    }
+
+    /// Marks the counters as measured for an attributed flow.
+    pub fn mark_attributed(&mut self) {
+        self.attribution = Some(TrafficAttribution::Attributed);
+    }
+
+    /// Records why no bytes could be attributed.
+    ///
+    /// The counters stay zero and are never reported as a measured zero.
+    pub fn mark_unattributed(&mut self, reason: TrafficAttribution) {
+        debug_assert_ne!(reason, TrafficAttribution::Attributed);
+        self.attribution = Some(reason);
+    }
+
+    /// True only when the flow was classified and a ServerHello was observed.
+    ///
+    /// False means the counters are unknown, not zero: the export reports the
+    /// attribution reason instead of a number.
+    #[must_use]
+    pub const fn is_attributed(&self) -> bool {
+        matches!(self.attribution, Some(TrafficAttribution::Attributed))
+    }
+}
+
+/// Why a flow's post-hello bytes were or were not attributed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TrafficAttribution {
+    /// Classified to an exact host+IP and a ServerHello was observed.
+    Attributed,
+    /// No ServerHello was observed for the flow.
+    NoHello,
+    /// The flow never matched an allowlist host.
+    Unclassified,
+    /// The flow state was evicted before the traffic was read.
+    Evicted,
+    /// The flow outlived its 120 s hint; bytes may be missing.
+    IdleGap,
+    /// The flow is IPv6, which the traffic ledger does not key.
+    Ipv6,
+    /// The event arrived after its flow state was dropped.
+    LateEvent,
+}
+
+/// Adds one counter and records a clamp instead of hiding it.
+fn merge_counter(target: &mut u64, value: u64, saturated: &mut bool) {
+    match target.checked_add(value) {
+        Some(total) => *target = total,
+        None => {
+            *target = u64::MAX;
+            *saturated = true;
+        }
+    }
+}
+
+impl TrafficAttribution {
+    /// Stable machine label used by status and the export.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Attributed => "attributed",
+            Self::NoHello => "no_hello",
+            Self::Unclassified => "unclassified",
+            Self::Evicted => "evicted",
+            Self::IdleGap => "idle_gap",
+            Self::Ipv6 => "ipv6",
+            Self::LateEvent => "late_event",
+        }
+    }
+}
+/// Bounded traffic summary attached to a selection status.
+///
+/// Filled by the traffic ledger on the packet thread and projected into
+/// [`SelectionStatus`] by the control plane. Presentation only: the selector
+/// never reads it back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectionTraffic {
+    /// Per-rule measured summary.
+    pub domains: BTreeMap<RuleKey, DomainTraffic>,
+    /// Per-rule loss reasons, never mixed into the bytes.
+    pub losses: BTreeMap<RuleKey, BTreeMap<TrafficAttribution, u64>>,
+    /// Global loss reasons that belong to no rule.
+    pub global_losses: BTreeMap<TrafficAttribution, u64>,
+}
+
+impl SelectionTraffic {
+    /// Fills the presentation fields of a status snapshot.
+    ///
+    /// One-way projection: no decision field is touched and the selector
+    /// never reads the result back.
+    pub fn project(&self, status: &mut SelectionStatus) {
+        for selection in &mut status.domains {
+            let rule = match selection.ipv4 {
+                Some(ip) => RuleKey::ipv4(ip),
+                None => RuleKey::domain(selection.domain.clone()),
+            };
+            selection.traffic = self.domains.get(&rule).copied().unwrap_or_default();
+            selection.traffic_losses = self.losses.get(&rule).cloned().unwrap_or_default();
+        }
+        status.traffic_losses.clone_from(&self.global_losses);
+    }
 }
 
 /// Счётчики одной стратегии домена для status/doctor.
@@ -223,8 +431,15 @@ pub const SELECTION_STATUS_MAX_STRATEGIES: usize = 8;
 pub struct SelectionStatus {
     /// True, только когда администратор явно включил автоматические смены.
     pub auto_switch: bool,
+    /// Момент снимка в монотонных секундах процесса.
+    ///
+    /// Нужен сервису для возраста would-switch: абсолютное время расчёта из
+    /// packet thread нельзя сравнить с часами control plane.
+    pub now: Duration,
     /// Состояния доменов в детерминированном порядке.
     pub domains: Vec<DomainSelection>,
+    /// Global loss reasons that belong to no domain.
+    pub traffic_losses: BTreeMap<TrafficAttribution, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -247,6 +462,17 @@ struct StatusMarker {
     probe_budget_remaining: u32,
     last_probe_outcome: ProbeOutcome,
     quarantined: Vec<(StrategyId, u64)>,
+    // Время расчёта сюда не входит: иначе каждый новый поток при живом бане
+    // поднимал бы generation и пересобирал весь status на packet thread.
+    would_switch: Option<(StrategyId, WouldSwitchReason, &'static str, u32)>,
+}
+
+/// Последнее наблюдённое IP-состояние, глушащее смену.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IpVerdictState {
+    tcp_failing: bool,
+    intercepted: bool,
+    observed_at: Duration,
 }
 
 /// Потокобезопасный снимок выбора, разделяемый data path и control plane.
@@ -259,6 +485,13 @@ struct StatusMarker {
 pub struct SelectionRuntime {
     auto_switch: AtomicBool,
     published: Mutex<PublishedSelection>,
+    /// Последний снимок ранга для персистентности learned-state.
+    ///
+    /// Селектор не является Send и живёт в packet thread; снимок позволяет
+    /// writer'у сервиса забрать rank без доступа к самому селектору.
+    rank: Mutex<RankSnapshot>,
+    /// Last traffic summary published by the packet thread.
+    traffic: Mutex<SelectionTraffic>,
 }
 
 impl SelectionRuntime {
@@ -268,6 +501,8 @@ impl SelectionRuntime {
         Self {
             auto_switch: AtomicBool::new(false),
             published: Mutex::new(PublishedSelection::default()),
+            rank: Mutex::new(RankSnapshot::default()),
+            traffic: Mutex::new(SelectionTraffic::default()),
         }
     }
 
@@ -291,13 +526,57 @@ impl SelectionRuntime {
     }
 
     /// Возвращает последний опубликованный снимок выбора.
+    ///
+    /// The traffic summary is projected at read time: it changes on its own
+    /// cadence and must not look stale until an unrelated publish.
     #[must_use]
     pub fn status(&self) -> SelectionStatus {
-        self.published
+        let mut status = self
+            .published
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .status
+            .clone();
+        self.project_traffic(&mut status);
+        status
+    }
+
+    /// Publishes the traffic summary read from the packet thread.
+    ///
+    /// One-way presentation data: the selector never reads it back.
+    pub fn publish_traffic(&self, traffic: SelectionTraffic) {
+        *self
+            .traffic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = traffic;
+    }
+
+    /// Projects the last traffic summary into a status snapshot.
+    pub fn project_traffic(&self, status: &mut SelectionStatus) {
+        self.traffic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .project(status);
+    }
+
+    /// Возвращает последний опубликованный снимок ранга.
+    #[must_use]
+    pub fn rank_snapshot(&self) -> RankSnapshot {
+        self.rank
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Публикует снимок ранга для writer'а сервиса.
+    ///
+    /// Вызывается packet thread вместе со снимком выбора; writer только
+    /// читает. Пустой снимок валиден: он означает, что оценок ещё нет.
+    pub fn publish_rank(&self, snapshot: RankSnapshot) {
+        *self
+            .rank
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
     }
 
     fn needs_publish(&self, generation: u64) -> bool {
@@ -358,6 +637,19 @@ pub struct SelectionPolicy {
     /// Он же — горизонт свежести оценки неактивного кандидата: более старое
     /// свидетельство сбрасывается и перепроверяется пробой.
     pub domain_ttl: Duration,
+    /// Разрешает пассивный failover при выключенном auto_switch.
+    ///
+    /// Домен, чей breaker открылся серией handshake-отказов, переходит к
+    /// следующему кандидату в порядке конфигурации вместо Direct. Оценки,
+    /// min_samples, hysteresis и dwell не участвуют; switch budget и cooldown
+    /// breaker'а остаются ограничителями. По умолчанию выключено.
+    pub passive_failover: bool,
+    /// Включает shadow-измерение would-switch.
+    ///
+    /// В P2 нет ключа конфигурации: измерение всегда включено и не меняет ни
+    /// одного пакета. Поле существует, чтобы тесты и будущий P4 могли
+    /// выключить расчёт.
+    pub shadow: bool,
 }
 
 impl Default for SelectionPolicy {
@@ -378,6 +670,8 @@ impl Default for SelectionPolicy {
             pin_ttl: DEFAULT_PIN_TTL,
             domain_capacity: DEFAULT_DOMAIN_CAPACITY,
             domain_ttl: DEFAULT_DOMAIN_TTL,
+            passive_failover: false,
+            shadow: true,
         }
     }
 }
@@ -394,6 +688,23 @@ struct FlowPin {
     global_probe: Option<Duration>,
     last_seen: Duration,
 }
+
+/// Идентичность shadow-проекции, как она публикуется в status.
+fn projection(
+    would: &Option<WouldSwitch>,
+) -> Option<(StrategyId, WouldSwitchReason, &'static str, u32)> {
+    would.as_ref().map(|would| {
+        (
+            would.candidate.clone(),
+            would.reason,
+            would.evidence,
+            would.budget_remaining,
+        )
+    })
+}
+
+/// Максимум адресов с IP-вердиктами в состоянии селектора.
+const IP_VERDICT_TABLE_CAPACITY: usize = 4_096;
 
 /// Селектор стратегий для набора доменов.
 ///
@@ -412,6 +723,13 @@ struct FlowPin {
 #[derive(Debug)]
 pub struct Selector {
     policy: SelectionPolicy,
+    /// IP-вердикты, которые глушат смену на адресе.
+    ///
+    /// Живут не дольше окна вердиктов: TcpFailing и Intercepted — состояние
+    /// скользящего окна, а не защёлка.
+    ip_states: BTreeMap<Ipv4Addr, IpVerdictState>,
+    /// Когда IP-карта последний раз чистилась.
+    last_ip_prune: Option<Duration>,
     global: Breaker,
     domains: BTreeMap<RuleKey, DomainState>,
     pins: HashMap<FlowKey, FlowPin>,
@@ -462,6 +780,8 @@ impl Selector {
         let global = Breaker::new(policy.global_breaker);
         Self {
             policy,
+            ip_states: BTreeMap::new(),
+            last_ip_prune: None,
             global,
             domains: BTreeMap::new(),
             pins: HashMap::new(),
@@ -494,6 +814,99 @@ impl Selector {
         self.bump_status_generation();
     }
 
+    /// Запоминает IP-вердикты для гейта смены.
+    ///
+    /// Значение живёт окно вердиктов: TcpFailing и Intercepted не защёлкиваются,
+    /// поэтому устаревшее наблюдение не глушит смену навсегда.
+    pub fn note_ip_state(
+        &mut self,
+        ip: Ipv4Addr,
+        tcp_failing: bool,
+        intercepted: bool,
+        now: Duration,
+    ) {
+        // Сравнивается сохранённое состояние без окна: истёкшая запись уже
+        // даёт false по окну, и переход true->expired иначе не детектировался.
+        let blocked_before = self
+            .ip_states
+            .get(&ip)
+            .is_some_and(|state| state.tcp_failing || state.intercepted);
+        // Очистка не чаще раза в 10 секунд: retain по всей карте на каждом
+        // решении рос бы с историей трафика.
+        if self
+            .last_ip_prune
+            .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10))
+        {
+            self.ip_states
+                .retain(|_, state| now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW);
+            self.last_ip_prune = Some(now);
+        }
+        if !self.ip_states.contains_key(&ip) && self.ip_states.len() >= IP_VERDICT_TABLE_CAPACITY {
+            let victim = self
+                .ip_states
+                .iter()
+                .min_by_key(|(_, state)| state.observed_at)
+                .map(|(ip, _)| *ip);
+            if let Some(ip) = victim {
+                self.ip_states.remove(&ip);
+            }
+        }
+        self.ip_states.insert(
+            ip,
+            IpVerdictState {
+                tcp_failing,
+                intercepted,
+                observed_at: now,
+            },
+        );
+        // Переход состояния адреса меняет shadow-проекцию и без решения:
+        // pipeline может уйти в forward раньше, чем домен решится.
+        let blocked_after = self.ip_blocked(ip, now);
+        if blocked_after != blocked_before {
+            self.last_now = self.last_now.max(now);
+            let changed = self.refresh_domains_on(ip, blocked_after, now);
+            if changed {
+                self.bump_status_generation();
+            }
+        } else {
+            // Гейт не изменился, но observed_at сдвинулся: старое событие
+            // истечения больше не актуально.
+            self.next_status_event = self.compute_next_status_event();
+        }
+    }
+
+    /// Возвращает true, когда на адресе действует IP-вердикт.
+    #[must_use]
+    pub fn ip_blocked(&self, ip: Ipv4Addr, now: Duration) -> bool {
+        self.ip_state_blocked(ip, now)
+    }
+
+    /// Пересчитывает shadow-проекцию доменов, решавших на этом адресе.
+    ///
+    /// Возвращает true, если хотя бы одна проекция изменилась. Домены с
+    /// другим last_ip не трогаются: переход адреса не влияет на их гейт.
+    fn refresh_domains_on(&mut self, ip: Ipv4Addr, blocked: bool, now: Duration) -> bool {
+        let policy = self.policy;
+        let mut changed = false;
+        for state in self.domains.values_mut() {
+            if state.last_ip() != Some(ip) {
+                continue;
+            }
+            let before = projection(&state.would_switch);
+            state.refresh_would_switch(&policy, Some(ip), blocked, now);
+            changed |= before != projection(&state.would_switch);
+        }
+        changed
+    }
+
+    /// Единый гейт IP-вердикта: окно и любой из двух флагов.
+    fn ip_state_blocked(&self, ip: Ipv4Addr, now: Duration) -> bool {
+        self.ip_states.get(&ip).is_some_and(|state| {
+            now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW
+                && (state.tcp_failing || state.intercepted)
+        })
+    }
+
     /// Возвращает версию наблюдаемого снимка выбора.
     #[must_use]
     pub const fn status_generation(&self) -> u64 {
@@ -517,6 +930,14 @@ impl Selector {
                 .into_iter()
                 .map(|(strategy, remaining)| (strategy, remaining.as_secs()))
                 .collect(),
+            would_switch: state.would_switch.as_ref().map(|would| {
+                (
+                    would.candidate.clone(),
+                    would.reason,
+                    would.evidence,
+                    would.budget_remaining,
+                )
+            }),
         })
     }
 
@@ -539,11 +960,37 @@ impl Selector {
     }
 
     /// Пересчитывает ближайшее time-derived status событие по всем доменам.
+    /// Пересчитывает shadow-проекцию всех доменов по их последнему адресу.
+    fn refresh_would_switches(&mut self, now: Duration) {
+        let policy = self.policy;
+        // Раздельные поля: ip_states читается, домены меняются.
+        let states = &self.ip_states;
+        for state in self.domains.values_mut() {
+            let ip = state.last_ip();
+            let blocked = ip.is_some_and(|ip| {
+                states.get(&ip).is_some_and(|state| {
+                    now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW
+                        && (state.tcp_failing || state.intercepted)
+                })
+            });
+            state.refresh_would_switch(&policy, ip, blocked, now);
+        }
+    }
+
     fn compute_next_status_event(&self) -> Option<Duration> {
-        self.domains
+        let domains = self
+            .domains
             .values()
-            .filter_map(|state| state.next_status_event(self.last_now))
-            .min()
+            .filter_map(|state| state.next_status_event(self.last_now));
+        // Истечение IP-окна снимает гейт и меняет would-switch: это тоже
+        // time-derived событие, иначе status держал бы stale проект до
+        // следующего решения.
+        let ips = self
+            .ip_states
+            .values()
+            .filter(|state| state.tcp_failing || state.intercepted)
+            .map(|state| state.observed_at.saturating_add(DEFAULT_VERDICT_WINDOW));
+        domains.chain(ips).filter(|at| *at > self.last_now).min()
     }
 
     /// Возвращает снимок активных стратегий и причин смен.
@@ -560,6 +1007,7 @@ impl Selector {
         let now = self.last_now;
         SelectionStatus {
             auto_switch,
+            now,
             domains: self
                 .domains
                 .iter()
@@ -576,11 +1024,15 @@ impl Selector {
                         probe_budget_remaining: state.probe_budget_remaining(now),
                         quarantined: state.quarantined(now),
                         last_probe_outcome: state.last_probe_outcome(),
+                        would_switch: state.would_switch.clone(),
                         strategies,
                         strategies_truncated,
+                        traffic: DomainTraffic::default(),
+                        traffic_losses: BTreeMap::new(),
                     }
                 })
                 .collect(),
+            traffic_losses: BTreeMap::new(),
         }
     }
 
@@ -600,6 +1052,43 @@ impl Selector {
     #[must_use]
     pub fn rule_state(&self, key: &RuleKey) -> Option<&DomainState> {
         self.domains.get(key)
+    }
+
+    /// Обходит существующие домены и отдаёт наблюдения ранга.
+    ///
+    /// Read-only: домены не создаются и не меняются. Порядок детерминирован
+    /// BTreeMap доменов и стратегий внутри каждого домена.
+    #[must_use]
+    pub fn rank_observations(&self) -> Vec<RankObservation> {
+        let mut observations = Vec::new();
+        for (key, state) in &self.domains {
+            state.rank_observations(key, &mut observations);
+        }
+        observations
+    }
+
+    /// Заполняет ранг существующего домена.
+    ///
+    /// Не трогает breaker, бюджет, текущую стратегию и баны вердиктов:
+    /// сохранённый ранг — приоритет, а не вердикт. Возвращает true только
+    /// когда пустая оценка кандидата была заполнена.
+    pub fn seed_prior(
+        &mut self,
+        key: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        prior: RankPrior,
+        now: Duration,
+    ) -> bool {
+        let Some(state) = self.domains.get_mut(key) else {
+            return false;
+        };
+        let seeded = state.seed_prior(ip, strategy, prior, now);
+        if seeded {
+            self.last_now = self.last_now.max(now);
+            self.bump_status_generation();
+        }
+        seeded
     }
 
     /// Возвращает привязанную стратегию потока, пока handshake не завершён.
@@ -736,8 +1225,10 @@ impl Selector {
             };
             state.touch(now);
             let before = state.current().cloned();
+            let before_shadow = state.would_switch.clone();
             state.ensure_candidates(&strategies, now);
-            repaired_any |= before != state.current().cloned();
+            repaired_any |=
+                before != state.current().cloned() || before_shadow != state.would_switch;
         }
 
         if removed_any || repaired_any {
@@ -871,8 +1362,13 @@ impl Selector {
         // without candidates returns Direct before any state exists, so it must
         // not publish a snapshot on every handshake. Probe reservations and
         // quarantine transitions are status-visible too, not only switches.
-        let status_changed =
-            self.take_due_status_event() || self.status_changed(key, &before_status);
+        let due = self.take_due_status_event();
+        if due {
+            // Истёкший бан должен исчезнуть из status, не дожидаясь нового
+            // handshake. Обход доменов редкий: раз в секунду, не на пакет.
+            self.refresh_would_switches(now);
+        }
+        let status_changed = due || self.status_changed(key, &before_status);
         if self.switch_count(key) != before || status_changed {
             self.bump_status_generation();
         }
@@ -939,13 +1435,28 @@ impl Selector {
         }
 
         let policy = self.policy;
+        // IP-вердикт действует на адрес, а не на домен: если TCP до него не
+        // поднимается или сертификат перехватывают, failover не поможет.
+        let ip_blocked = match flow.dst_ip {
+            std::net::IpAddr::V4(ip) => self.ip_blocked(ip, now),
+            std::net::IpAddr::V6(_) => false,
+        };
         let (decision, domain_probe) = {
             let state = self.ensure_key(key.clone(), candidates, now);
+            let ip = match flow.dst_ip {
+                std::net::IpAddr::V4(ip) => Some(ip),
+                std::net::IpAddr::V6(_) => None,
+            };
+            state.set_last_ip(ip);
             let decision = if adaptive {
                 state.choose_decision(candidates, &policy, now)
             } else {
-                state.stable_decision(now)
+                state.stable_decision(candidates, &policy, ip, ip_blocked, now)
             };
+            // Shadow-измерение идёт после настоящего решения и не меняет его:
+            // would-switch описывает только failover из-за вердикта/breaker'а.
+            let would_switch = state.would_switch(candidates, &policy, ip, ip_blocked, now);
+            state.would_switch = would_switch;
             let ownership = match &decision {
                 Decision::Probe(strategy) => state.probe_ownership(strategy),
                 Decision::Apply(_) | Decision::Direct | Decision::Quarantine(_) => None,
@@ -1122,8 +1633,11 @@ impl Selector {
             }
             state.touch(now);
         }
-        if score_updated || self.take_due_status_event() || self.status_changed(key, &before_status)
-        {
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if score_updated || due || self.status_changed(key, &before_status) {
             self.bump_status_generation();
         }
 
@@ -1222,8 +1736,11 @@ impl Selector {
             }
             state.touch(now);
         }
-        if score_updated || self.take_due_status_event() || self.status_changed(key, &before_status)
-        {
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if score_updated || due || self.status_changed(key, &before_status) {
             self.bump_status_generation();
         }
 
@@ -1231,6 +1748,76 @@ impl Selector {
             self.global.record_success(now);
         } else if ownership.global_probe || ownership.domain_probe.is_none() {
             self.global.record_failure(now);
+        }
+    }
+
+    /// Учитывает handshake-исход только как сигнал breaker'а домена.
+    ///
+    /// Пассивный failover работает при выключенном auto_switch и не является
+    /// адаптацией: он не пополняет StrategyScore (attempts, EWMA, Wilson) и не
+    /// кормит глобальный breaker. Глобальная деградация остаётся сигналом
+    /// адаптивного пути и проб; иначе 12 отказов одного домена закрывали бы
+    /// все домены в direct ровно во время массовых handshake-сбоев. Обновляется
+    /// только breaker известного кандидата. Generation растёт лишь когда
+    /// состояние breaker'а реально изменилось: отказ ниже порога не
+    /// пересобирает снимок доменов.
+    pub(crate) fn record_breaker_outcome(
+        &mut self,
+        key: &RuleKey,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        now: Duration,
+    ) {
+        let before_status = self.status_marker(key, self.last_now);
+        self.last_now = self.last_now.max(now);
+        let attempt = if outcome.is_success() {
+            AttemptOutcome::Success
+        } else {
+            AttemptOutcome::Failure
+        };
+        let updated = self
+            .domains
+            .get_mut(key)
+            .is_some_and(|state| state.observe_breaker_only(strategy, attempt, now));
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if updated || due || self.status_changed(key, &before_status) {
+            self.bump_status_generation();
+        }
+    }
+
+    /// Запоминает негативный вердикт стратегии для shadow-выбора.
+    ///
+    /// Обновляется только существующий домен: вердикт для правила без
+    /// состояния не создаёт домен в обход capacity и TTL. Generation растёт
+    /// только когда наблюдаемый would-switch действительно изменился.
+    pub fn note_verdict_ban(
+        &mut self,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        kind: Verdict,
+        until: Duration,
+        now: Duration,
+    ) {
+        let before_status = self.status_marker(rule, self.last_now);
+        self.last_now = self.last_now.max(now);
+        let policy = self.policy;
+        let ip_blocked = self.ip_blocked(ip, now);
+        let Some(state) = self.domains.get_mut(rule) else {
+            return;
+        };
+        state.note_verdict_ban(ip, strategy, verdict_label(kind), until, now);
+        state.refresh_would_switch(&policy, Some(ip), ip_blocked, now);
+        state.touch(now);
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if due || self.status_changed(rule, &before_status) {
+            self.bump_status_generation();
         }
     }
 
@@ -1252,14 +1839,28 @@ impl Selector {
             }
             state.touch(now);
         }
-        if score_updated || self.take_due_status_event() || self.status_changed(key, &before_status)
-        {
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if score_updated || due || self.status_changed(key, &before_status) {
             self.bump_status_generation();
         }
 
         if count_global {
             self.global.record_failure(now);
         }
+    }
+}
+
+/// Машинная метка вердикта для status и evidence would-switch.
+const fn verdict_label(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Healthy => "healthy",
+        Verdict::TlsFailing => "tls_failing",
+        Verdict::InjectedReset => "injected_reset",
+        Verdict::Throttled => "throttled",
+        Verdict::Intercepted => "intercepted",
     }
 }
 
@@ -1292,8 +1893,16 @@ pub struct SelectorController {
     selector: Mutex<Selector>,
     candidates: Mutex<RuleCandidates>,
     last_now: Mutex<Option<Duration>>,
+    /// Когда последний раз публиковался снимок ранга.
+    rank_publish_at: Mutex<Option<Duration>>,
     runtime: Arc<SelectionRuntime>,
 }
+
+/// Как часто packet thread публикует снимок ранга для writer'а.
+///
+/// Иначе ранг обновлялся бы только при изменении status и writer сохранял бы
+/// давно устаревший снимок, теряя свидетельства при падении.
+const RANK_PUBLISH_INTERVAL: Duration = Duration::from_secs(30);
 
 impl SelectorController {
     /// Создаёт adapter с точным сопоставлением домен и кандидатов.
@@ -1403,6 +2012,7 @@ impl SelectorController {
             selector: Mutex::new(selector),
             candidates: Mutex::new(candidates),
             last_now: Mutex::new(None),
+            rank_publish_at: Mutex::new(None),
             runtime,
         }
     }
@@ -1463,6 +2073,52 @@ impl SelectorController {
         self.publish_selection_status(true);
     }
 
+    /// Применяет сохранённый ранг к текущему набору правил.
+    ///
+    /// Домены создаются только для совместимого состояния: устаревший
+    /// отпечаток или timestamp из будущего не наполняют селектор чужими
+    /// записями. Применение не меняет пакетных решений само по себе — это
+    /// приоритет ранга, а не вердикт, и dwell time домена остаётся в силе.
+    pub fn apply_learned(
+        &mut self,
+        seed: &LearnedSeed,
+        now: Duration,
+        wall_ms: u64,
+    ) -> LearnedApplyReport {
+        let skew_ms = u64::try_from(LEARNED_CLOCK_SKEW.as_millis()).unwrap_or(u64::MAX);
+        let candidates = self
+            .candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut selector = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seed.state.is_compatible(seed.fingerprint)
+            && seed.state.saved_at_wall_ms <= wall_ms.saturating_add(skew_ms)
+        {
+            for entry in &seed.state.entries {
+                if let Some(strategies) = candidates.candidates_for_rule_key(&entry.rule) {
+                    if !strategies.is_empty() {
+                        selector.ensure_key(entry.rule.clone(), strategies, now);
+                    }
+                }
+            }
+        }
+        let report = seed
+            .state
+            .apply(&mut selector, seed.fingerprint, now, wall_ms);
+        let changed = report.applied > 0;
+        drop(selector);
+        drop(candidates);
+        if changed {
+            // Пустой или устаревший файл не должен поднимать generation и
+            // пересобирать снимок статуса.
+            self.publish_selection_status(true);
+        }
+        report
+    }
+
     /// Включает или выключает автоматическую запись handshake-исходов.
     ///
     /// Это явный административный переключатель: без него record_outcome
@@ -1482,10 +2138,13 @@ impl SelectorController {
     /// Возвращает снимок активных стратегий и причин смен.
     #[must_use]
     pub fn selection_status(&self) -> SelectionStatus {
-        self.selector
+        let mut status = self
+            .selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .selection_status(self.runtime.auto_switch())
+            .selection_status(self.runtime.auto_switch());
+        self.runtime.project_traffic(&mut status);
+        status
     }
 
     /// Публикует снимок выбора, если generation изменилась или force=true.
@@ -1501,9 +2160,53 @@ impl SelectorController {
         if !force && !self.runtime.needs_publish(generation) {
             return;
         }
-        let status = selector.selection_status(self.runtime.auto_switch());
+        let mut status = selector.selection_status(self.runtime.auto_switch());
+        self.runtime.project_traffic(&mut status);
+        let rank = RankSnapshot {
+            captured_at: selector.last_now,
+            entries: selector.rank_observations(),
+        };
         drop(selector);
         self.runtime.publish(generation, status);
+        self.runtime.publish_rank(rank);
+    }
+
+    /// Публикует текущий снимок ранга независимо от generation.
+    ///
+    /// Нужен на остановке packet thread: счётчики стратегий меняются и без
+    /// изменения status-маркера, а финальный flush writer'а обязан видеть
+    /// последние данные. Ошибки блокировки не фатальны: снимок останется
+    /// прежним, как и при обычной публикации.
+    pub fn publish_rank(&self) {
+        let selector = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rank = RankSnapshot {
+            captured_at: selector.last_now,
+            entries: selector.rank_observations(),
+        };
+        drop(selector);
+        self.runtime.publish_rank(rank);
+    }
+
+    /// Публикует снимок ранга не чаще раза в 30 секунд.
+    ///
+    /// Packet thread меняет счётчики стратегий без изменения status-маркера,
+    /// поэтому без периодической публикации writer сохранял бы устаревший
+    /// снимок и терял бы свежие свидетельства при аварии.
+    fn maybe_publish_rank(&self, now: Duration) {
+        {
+            let mut last = self
+                .rank_publish_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.is_some_and(|at| now.saturating_sub(at) < RANK_PUBLISH_INTERVAL) {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.publish_rank();
     }
 
     /// Возвращает привязанную стратегию потока.
@@ -1624,6 +2327,18 @@ impl SelectorController {
         self.publish_selection_status(false);
         Some(IpFlowDecision::new(ip, decision))
     }
+
+    /// Возвращает true, когда включён пассивный failover без адаптации.
+    ///
+    /// Вызывается только после проверки auto_switch: адаптивный путь имеет
+    /// приоритет и остаётся неизменным.
+    fn passive_failover_enabled(&self) -> bool {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy()
+            .passive_failover
+    }
 }
 
 impl Controller for SelectorController {
@@ -1650,14 +2365,35 @@ impl Controller for SelectorController {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *last_now = Some(last_now.map_or(now, |previous| previous.max(now)));
         drop(last_now);
-        self.decide_with_now(flow, domain, now)
+        let decision = self.decide_with_now(flow, domain, now);
+        self.maybe_publish_rank(now);
+        decision
     }
 
     fn decide_ip(&mut self, flow: &FlowKey, ip: Ipv4Addr, now: Duration) -> Option<IpFlowDecision> {
-        SelectorController::decide_ip(self, flow, ip, now)
+        let decision = SelectorController::decide_ip(self, flow, ip, now);
+        self.maybe_publish_rank(now);
+        decision
+    }
+
+    fn passive_timeout_active(&self) -> bool {
+        if self.runtime.auto_switch() {
+            return false;
+        }
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy()
+            .passive_failover
     }
 
     fn observe(&self, _event: &AuditEvent) {}
+
+    fn publish_traffic(&self, traffic: &crate::traffic::TrafficLedger) {
+        // Presentation-only one-way projection: nothing here touches the
+        // selector state, candidates or budget.
+        self.runtime.publish_traffic(traffic.selection_traffic());
+    }
 
     fn complete_flow(&mut self, flow: &FlowKey) {
         self.selector
@@ -1701,10 +2437,13 @@ impl Controller for SelectorController {
     /// Retransmit — в record_failure. Retransmit уже ограничен бюджетом
     /// pipeline: обычная потеря TCP не доходит сюда.
     ///
-    /// Пока auto_switch выключен, метод ничего не делает. Это единственная
-    /// точка, через которую production pipeline влияет на оценки, поэтому
-    /// выключенный переключатель сохраняет прежнее поведение без скрытой
-    /// адаптации.
+    /// Пока auto_switch выключен и пассивный failover не разрешён, метод
+    /// ничего не делает. Это единственная точка, через которую production
+    /// pipeline влияет на оценки, поэтому выключенный переключатель сохраняет
+    /// прежнее поведение без скрытой адаптации. Пассивный failover — не
+    /// адаптация: ему нужен только сигнал отказа для доменного breaker'а, без
+    /// StrategyScore и глобального breaker'а, а решение по-прежнему принимает
+    /// stable_decision.
     fn record_outcome(
         &mut self,
         flow: &FlowKey,
@@ -1742,23 +2481,33 @@ impl Controller for SelectorController {
         now: Duration,
         ownership: FlowProbeOwnership,
     ) {
-        if !self.auto_switch() {
+        if self.auto_switch() {
+            self.selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_outcome_owned(
+                    &RuleKey::domain(domain.clone()),
+                    strategy,
+                    outcome,
+                    latency,
+                    now,
+                    ownership,
+                );
+            // Probe verdicts and quarantine transitions are status-visible. The
+            // publication is generation-gated, so ordinary outcomes that change
+            // nothing observable do not copy the domain list.
+            self.publish_selection_status(false);
             return;
         }
+        if !self.passive_failover_enabled() {
+            return;
+        }
+        // Passive failover only needs the breaker signal: scores and the
+        // global breaker stay untouched, exactly as with the gate off.
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_outcome_owned(
-                &RuleKey::domain(domain.clone()),
-                strategy,
-                outcome,
-                latency,
-                now,
-                ownership,
-            );
-        // Probe verdicts and quarantine transitions are status-visible. The
-        // publication is generation-gated, so ordinary outcomes that change
-        // nothing observable do not copy the domain list.
+            .record_breaker_outcome(&RuleKey::domain(domain.clone()), strategy, outcome, now);
         self.publish_selection_status(false);
     }
 
@@ -1777,20 +2526,76 @@ impl Controller for SelectorController {
         now: Duration,
         ownership: FlowProbeOwnership,
     ) {
-        if !self.auto_switch() {
+        if self.auto_switch() {
+            self.selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_outcome_owned(key, strategy, outcome, latency, now, ownership);
+            self.publish_selection_status(false);
+            return;
+        }
+        if !self.passive_failover_enabled() {
             return;
         }
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_outcome_owned(key, strategy, outcome, latency, now, ownership);
+            .record_breaker_outcome(key, strategy, outcome, now);
+        self.publish_selection_status(false);
+    }
+
+    /// Передаёт IP-вердикты адреса (TcpFailing, Intercepted) в селектор.
+    ///
+    /// Вердикты глушат пассивную смену на этом адресе. Время берётся из
+    /// последнего решения packet thread: у control-plane пути своего
+    /// монотонного часа нет.
+    fn note_ip_state(&mut self, ip: Ipv4Addr, tcp_failing: bool, intercepted: bool, now: Duration) {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_ip_state(ip, tcp_failing, intercepted, now);
+        // Переход гейта виден без решения: снимок обязан уйти в runtime.
+        self.publish_selection_status(false);
+    }
+
+    fn note_verdict_ban(
+        &mut self,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        kind: Verdict,
+        until: Duration,
+    ) {
+        let now = *self
+            .last_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(now) = now else {
+            return;
+        };
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_verdict_ban(rule, ip, strategy, kind, until, now);
         self.publish_selection_status(false);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::switch_delta;
+    use super::{
+        switch_delta, DomainTraffic, SelectionPolicy, SelectionRuntime, SelectionStatus,
+        SelectionTraffic, Selector, SelectorController, TrafficAttribution,
+    };
+    use crate::domain_state::WouldSwitchReason;
+    use crate::rules::RuleKey;
+    use crate::traits::Controller;
+    use crate::verdicts::Verdict;
+    use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
+    use std::collections::BTreeMap;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn switch_delta_publishes_the_recreated_state_count() {
@@ -1803,5 +2608,432 @@ mod tests {
         // whole new count is published instead of a saturating zero.
         assert_eq!(switch_delta(3, 1), 1);
         assert_eq!(switch_delta(3, 0), 0);
+    }
+
+    fn shadow_flow(src_port: u16) -> FlowKey {
+        FlowKey::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            src_port,
+            443,
+            Protocol::Tcp,
+        )
+    }
+
+    #[test]
+    fn a_verdict_ban_is_reported_in_status_without_changing_the_decision() {
+        let domain = DomainName::parse("shadow.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+
+        assert_eq!(
+            selector.decide(&shadow_flow(40_000), &domain, &candidates, Duration::ZERO),
+            Decision::Apply(a.clone())
+        );
+        selector.note_verdict_ban(
+            &key,
+            Ipv4Addr::new(198, 51, 100, 20),
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            selector.decide(&shadow_flow(40_001), &domain, &candidates, Duration::ZERO),
+            Decision::Apply(a.clone()),
+            "shadow must keep the applied strategy"
+        );
+
+        let status = selector.selection_status(false);
+        let would = status.domains[0]
+            .would_switch
+            .as_ref()
+            .expect("status carries the shadow projection");
+        assert_eq!(would.candidate, b);
+        assert_eq!(would.reason, WouldSwitchReason::Verdict);
+        assert_eq!(would.evidence, "tls_failing");
+    }
+
+    #[test]
+    fn a_verdict_ban_bumps_the_status_generation() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("gen.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        selector.decide(&shadow_flow(40_900), &domain, &candidates, Duration::ZERO);
+        let before = selector.status_generation();
+
+        selector.note_verdict_ban(
+            &key,
+            Ipv4Addr::new(198, 51, 100, 20),
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        assert!(
+            selector.status_generation() > before,
+            "a new would-switch must be publishable"
+        );
+        assert!(selector.selection_status(false).domains[0]
+            .would_switch
+            .is_some());
+    }
+    #[test]
+    fn repeated_decisions_with_a_live_ban_do_not_bump_the_generation() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("gen2.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        selector.decide(&shadow_flow(41_000), &domain, &candidates, Duration::ZERO);
+        selector.note_verdict_ban(
+            &key,
+            Ipv4Addr::new(198, 51, 100, 20),
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        selector.decide(
+            &shadow_flow(41_001),
+            &domain,
+            &candidates,
+            Duration::from_secs(2),
+        );
+        let stable = selector.status_generation();
+        // Тот же бан и тот же would-switch: новый поток не должен менять
+        // поколение и пересобирать весь status.
+        selector.decide(
+            &shadow_flow(41_002),
+            &domain,
+            &candidates,
+            Duration::from_secs(3),
+        );
+        assert_eq!(selector.status_generation(), stable);
+    }
+    #[test]
+    fn an_ip_state_transition_refreshes_the_status_without_a_decision() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("gate.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        // Адрес решения shadow_flow.
+        let ip = Ipv4Addr::new(198, 51, 100, 20);
+        // Решение на этом адресе и бан стратегии: would-switch виден.
+        selector.decide(&shadow_flow(42_500), &domain, &candidates, Duration::ZERO);
+        selector.note_verdict_ban(
+            &key,
+            ip,
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        assert!(selector.selection_status(false).domains[0]
+            .would_switch
+            .is_some());
+        let before = selector.status_generation();
+
+        // Адрес стал TCP-мёртвым: pipeline уходит в forward без решения, но
+        // статус обязан перестать обещать failover и поднять generation.
+        selector.note_ip_state(ip, true, false, Duration::from_secs(2));
+        assert!(selector.status_generation() > before);
+        assert!(selector.selection_status(false).domains[0]
+            .would_switch
+            .is_none());
+    }
+    #[test]
+    fn an_ip_gate_transition_reaches_the_published_runtime() {
+        let domain = DomainName::parse("runtime.example.com").expect("valid domain");
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let mut map = BTreeMap::new();
+        map.insert(domain.clone(), candidates.to_vec());
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let runtime = Arc::new(SelectionRuntime::new());
+        let mut controller = SelectorController::with_runtime(policy, map, Arc::clone(&runtime));
+        use crate::traits::Controller;
+        let flow = shadow_flow(43_500);
+        controller.decide_at(&flow, Some(&domain), Duration::from_secs(1));
+        let key = RuleKey::domain(domain.clone());
+        // Trait-путь бана берёт время последнего решения.
+        Controller::note_verdict_ban(
+            &mut controller,
+            &key,
+            Ipv4Addr::new(198, 51, 100, 20),
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+        );
+        controller.publish_selection_status(true);
+        let before = runtime.status();
+        assert!(before.domains[0].would_switch.is_some());
+
+        // Без решения: гейт адреса должен дойти до runtime сразу.
+        controller.note_ip_state(
+            Ipv4Addr::new(198, 51, 100, 20),
+            true,
+            false,
+            Duration::from_secs(2),
+        );
+        let after = runtime.status();
+        assert!(
+            after.domains[0].would_switch.is_none(),
+            "the published snapshot must drop an impossible failover"
+        );
+    }
+    #[test]
+    fn an_expired_ip_gate_is_cleared_by_a_fresh_observation() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("expire.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        let ip = Ipv4Addr::new(198, 51, 100, 20);
+        selector.decide(&shadow_flow(42_900), &domain, &candidates, Duration::ZERO);
+        selector.note_verdict_ban(
+            &key,
+            ip,
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        selector.note_ip_state(ip, true, false, Duration::from_secs(2));
+        assert!(selector.selection_status(false).domains[0]
+            .would_switch
+            .is_none());
+
+        // Окно IP-вердикта истекло; свежее наблюдение уже не блокирует, и
+        // переход обязан вернуть shadow-проекцию, хотя blocked(now) и до, и
+        // после равен false.
+        let after_window = crate::verdicts::DEFAULT_VERDICT_WINDOW + Duration::from_secs(3);
+        selector.note_ip_state(ip, false, false, after_window);
+        assert!(
+            selector.selection_status(false).domains[0]
+                .would_switch
+                .is_some(),
+            "the ban is visible again after the IP window expires"
+        );
+    }
+
+    #[test]
+    fn an_expiry_due_event_on_feedback_refreshes_the_projection() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("feedback.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        let ip = Ipv4Addr::new(198, 51, 100, 20);
+        selector.decide(&shadow_flow(43_000), &domain, &candidates, Duration::ZERO);
+        selector.note_verdict_ban(
+            &key,
+            ip,
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        selector.note_ip_state(ip, true, false, Duration::from_secs(2));
+        // Никаких решений: только исход приходит после истечения окна.
+        let after_window = crate::verdicts::DEFAULT_VERDICT_WINDOW + Duration::from_secs(5);
+        selector.record_success(&domain, &a, Duration::from_millis(5), after_window);
+        assert!(
+            selector.selection_status(false).domains[0]
+                .would_switch
+                .is_some(),
+            "a due expiry consumed by feedback must refresh the projection"
+        );
+    }
+    #[test]
+    fn the_passive_deadline_follows_the_runtime_adaptive_gate() {
+        let domain = DomainName::parse("deadline.example.com").expect("valid domain");
+        let mut map = BTreeMap::new();
+        map.insert(domain.clone(), vec![StrategyId::new("a")]);
+        let policy = SelectionPolicy {
+            passive_failover: true,
+            ..SelectionPolicy::default()
+        };
+        let mut controller = SelectorController::new(policy, map);
+        assert!(controller.passive_timeout_active());
+        controller.set_auto_switch(true);
+        assert!(
+            !controller.passive_timeout_active(),
+            "adaptive mode must keep the flow_ttl handshake deadline"
+        );
+    }
+    #[test]
+    fn the_passive_deadline_gate_works_in_both_directions() {
+        let mut controller = SelectorController::new(
+            SelectionPolicy {
+                passive_failover: true,
+                ..SelectionPolicy::default()
+            },
+            BTreeMap::new(),
+        );
+        controller.set_auto_switch(true);
+        assert!(!controller.passive_timeout_active());
+        controller.set_auto_switch(false);
+        assert!(
+            controller.passive_timeout_active(),
+            "turning adaptation off must restore the passive deadline"
+        );
+    }
+    #[test]
+    fn an_ip_verdict_only_blocks_its_own_address_and_expires() {
+        let mut selector = Selector::new(SelectionPolicy::default());
+        let a = Ipv4Addr::new(198, 51, 100, 30);
+        let b = Ipv4Addr::new(198, 51, 100, 31);
+        selector.note_ip_state(a, true, false, Duration::ZERO);
+        assert!(selector.ip_blocked(a, Duration::ZERO));
+        assert!(
+            !selector.ip_blocked(b, Duration::ZERO),
+            "a dead address must not block another"
+        );
+        // Окно истекло: наблюдение снимается само.
+        assert!(!selector.ip_blocked(
+            a,
+            crate::verdicts::DEFAULT_VERDICT_WINDOW + Duration::from_secs(1)
+        ));
+        // Свежее решение снимает блок, а не только продлевает наблюдение.
+        selector.note_ip_state(a, false, false, Duration::from_secs(2));
+        assert!(!selector.ip_blocked(a, Duration::from_secs(3)));
+    }
+    #[test]
+    fn a_verdict_ban_for_an_unknown_rule_creates_no_domain() {
+        let mut selector = Selector::new(SelectionPolicy::default());
+        let unknown = RuleKey::domain(DomainName::parse("unknown.example.com").expect("valid"));
+
+        selector.note_verdict_ban(
+            &unknown,
+            Ipv4Addr::new(198, 51, 100, 21),
+            &StrategyId::new("a"),
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+        assert!(selector.rule_state(&unknown).is_none());
+    }
+
+    #[test]
+    fn the_runtime_status_includes_the_published_traffic() {
+        let runtime = SelectionRuntime::new();
+        runtime.publish(0, SelectionStatus::default());
+        let mut summary = SelectionTraffic::default();
+        summary.global_losses.insert(TrafficAttribution::IdleGap, 2);
+        runtime.publish_traffic(summary);
+        let status = runtime.status();
+        assert_eq!(
+            status.traffic_losses.get(&TrafficAttribution::IdleGap),
+            Some(&2),
+            "the runtime status projects traffic at read time"
+        );
+    }
+
+    #[test]
+    fn traffic_keeps_client_and_server_bytes_separate() {
+        let mut traffic = DomainTraffic::default();
+        assert!(
+            !traffic.is_attributed(),
+            "no packets means nothing attributed"
+        );
+
+        traffic.attribute_client(120);
+        traffic.attribute_client(30);
+        traffic.attribute_server(900);
+
+        assert_eq!(traffic.client_packets, 2);
+        assert_eq!(traffic.client_bytes_after_hello, 150);
+        assert_eq!(traffic.server_packets, 1);
+        assert_eq!(traffic.server_bytes_after_hello, 900);
+        traffic.mark_attributed();
+        assert!(traffic.is_attributed());
+    }
+
+    #[test]
+    fn traffic_separates_a_measured_zero_from_an_unattributed_reason() {
+        let mut measured = DomainTraffic::default();
+        measured.mark_attributed();
+        assert!(measured.is_attributed());
+        assert_eq!(measured.attribution, Some(TrafficAttribution::Attributed));
+        assert_eq!(
+            measured.server_bytes_after_hello, 0,
+            "a hello with no post-hello bytes is a measured zero"
+        );
+
+        let mut lost = DomainTraffic::default();
+        lost.mark_unattributed(TrafficAttribution::IdleGap);
+        assert!(!lost.is_attributed());
+        assert_eq!(lost.attribution, Some(TrafficAttribution::IdleGap));
+    }
+
+    #[test]
+    fn a_merge_flags_saturation_instead_of_clamping_silently() {
+        let mut target = DomainTraffic {
+            server_bytes_after_hello: u64::MAX,
+            ..DomainTraffic::default()
+        };
+        let mut other = DomainTraffic::default();
+        other.attribute_server(10);
+        target.merge(other);
+        assert_eq!(target.server_bytes_after_hello, u64::MAX);
+        assert!(target.saturated, "a merged clamp is visible");
+    }
+
+    #[test]
+    fn traffic_saturation_is_flagged_not_silent() {
+        let mut traffic = DomainTraffic {
+            server_bytes_after_hello: u64::MAX,
+            ..DomainTraffic::default()
+        };
+        traffic.attribute_server(10);
+        assert_eq!(traffic.server_bytes_after_hello, u64::MAX);
+        assert!(traffic.saturated, "a clamp must be visible");
     }
 }

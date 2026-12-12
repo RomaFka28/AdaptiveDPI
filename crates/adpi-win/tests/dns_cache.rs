@@ -242,9 +242,8 @@ fn pipeline(
     let strategy = StrategyId::new("split");
     Pipeline::new(
         PipelineConfig {
-            strategies: vec![
-                Strategy::tcp_split(strategy.clone(), 5).expect("valid split profile")
-            ],
+            strategies:
+                vec![Strategy::tcp_split(strategy.clone(), 5).expect("valid split profile")].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets),
@@ -352,24 +351,22 @@ fn expired_dns_observation_stays_direct() {
     let observed_at = clock.wall_clock_ms();
     let resolver = observed_discord(1_000, observed_at);
     let strategy = StrategyId::new("split");
-    let mut pipeline =
-        Pipeline::new(
-            PipelineConfig {
-                strategies: vec![
-                    Strategy::tcp_split(strategy.clone(), 5).expect("valid split profile")
-                ],
-                ..PipelineConfig::default()
-            },
-            FakePacketSource::new([syn.clone(), data]),
-            FakePacketSink::new(),
-            clock.clone(),
-            FakeMetrics::new(),
-            resolver,
-        )
-        .with_controller(AllowController {
-            allowed: domain("discord.com"),
-            strategy,
-        });
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies:
+                vec![Strategy::tcp_split(strategy.clone(), 5).expect("valid split profile")].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn.clone(), data]),
+        FakePacketSink::new(),
+        clock.clone(),
+        FakeMetrics::new(),
+        resolver,
+    )
+    .with_controller(AllowController {
+        allowed: domain("discord.com"),
+        strategy,
+    });
 
     // Move only the wall clock: the monotonic handshake budget stays valid, so
     // the direct result is caused by the expired observation, not the budget.

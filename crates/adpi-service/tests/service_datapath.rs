@@ -63,6 +63,7 @@ struct FakeStatus {
     close_result: CloseOutcome,
     snapshot: Mutex<PolicySnapshot>,
     selection: Mutex<SelectionView>,
+    full_selection: Mutex<Option<adpi_core::selection::SelectionStatus>>,
 }
 
 impl FakeStatus {
@@ -80,6 +81,7 @@ impl FakeStatus {
                 rule_counts: RuleCounts::default(),
             }),
             selection: Mutex::new(SelectionView::new(false, Vec::new())),
+            full_selection: Mutex::new(None),
         }
     }
 
@@ -100,6 +102,13 @@ impl FakeStatus {
 
     fn outcome(&self) -> Option<CloseOutcome> {
         *self.outcome.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_full_selection(&self, status: adpi_core::selection::SelectionStatus) {
+        *self
+            .full_selection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(status);
     }
 }
 
@@ -183,6 +192,13 @@ impl DataPathStatus for FakeStatus {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
         )
+    }
+
+    fn full_selection_status(&self) -> Option<adpi_core::selection::SelectionStatus> {
+        self.full_selection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn set_auto_switch(&self, enabled: bool) -> Result<(), String> {
@@ -343,8 +359,11 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
                 remaining_seconds: 40,
             }],
             last_probe_outcome: "failure".to_owned(),
+            would_switch: None,
             strategies: Vec::new(),
             strategies_truncated: false,
+            traffic: None,
+            traffic_losses: Vec::new(),
         }],
     );
 
@@ -853,6 +872,254 @@ fn config_apply_through_an_owner_attachment_reports_the_new_snapshot() {
     app.service_stop().expect("service stops");
 }
 
+/// One observed selection row with live strategy counters.
+fn selection_row(index: u32) -> adpi_core::selection::DomainSelection {
+    use adpi_core::selection::{DomainSelection, DomainTraffic, ProbeOutcome, StrategySelection};
+    use adpi_model::{DomainName, StrategyId};
+    let mut traffic = DomainTraffic::default();
+    match index {
+        // Never measured: must stay JSON null.
+        0 => {}
+        // Measured zero: attributed with no bytes.
+        1 => traffic.mark_attributed(),
+        _ => {
+            traffic.attribute_server(500 + usize::try_from(index).expect("fits"));
+            traffic.mark_attributed();
+        }
+    }
+    DomainSelection {
+        domain: DomainName::parse(&format!("site{index}.example.com")).expect("domain"),
+        ipv4: None,
+        active_strategy: Some(StrategyId::new("split")),
+        last_switch_reason: None,
+        switches: 0,
+        probe_attempts: 0,
+        probe_budget_remaining: 12,
+        quarantined: Vec::new(),
+        last_probe_outcome: ProbeOutcome::None,
+        would_switch: None,
+        strategies: vec![StrategySelection {
+            strategy: StrategyId::new("split"),
+            attempts: 1,
+            successes: 1,
+            success_ppm: Some(1_000_000),
+            ttfb_micros: Some(100),
+        }],
+        strategies_truncated: false,
+        traffic,
+        traffic_losses: std::collections::BTreeMap::new(),
+    }
+}
+
+#[test]
+fn selection_export_returns_every_rule_domain_across_pages() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+    for index in 0..31 {
+        adpi_service::app::App::domains(
+            app.as_ref(),
+            &adpi_ipc::DomainCommand::Add(format!("site{index}.example.com")),
+        )
+        .expect("domain is added to the fake app");
+    }
+    control.set_full_selection(adpi_core::selection::SelectionStatus {
+        auto_switch: true,
+        now: Duration::ZERO,
+        domains: (0..31).map(selection_row).collect(),
+        traffic_losses: std::collections::BTreeMap::new(),
+    });
+
+    let mut offset = 0_u32;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pages = 0;
+    loop {
+        let response = dispatch(
+            app.as_ref(),
+            &request(
+                1,
+                Command::Domains(adpi_ipc::DomainCommand::ListSelection { offset, limit: 7 }),
+            ),
+        )
+        .result
+        .expect("selection export succeeds");
+        let frame = serde_json::to_string(&response).expect("frame");
+        assert!(
+            frame.len() <= adpi_ipc::MAX_FRAME_SIZE,
+            "one page fits the IPC frame"
+        );
+        let entries = response["entries"].as_array().expect("entries");
+        assert!(!entries.is_empty(), "a page always advances");
+        assert!(
+            entries.len() <= 7,
+            "the page never exceeds the requested limit"
+        );
+        for entry in entries {
+            let identity = (
+                entry["domain"].as_str().expect("domain").to_owned(),
+                entry["ipv4"].as_str().map(str::to_owned),
+            );
+            if identity.0 == "site0.example.com" {
+                assert!(
+                    entry["traffic"].is_null(),
+                    "no traffic is null, never a measured zero"
+                );
+            } else if identity.0 == "site1.example.com" {
+                assert_eq!(
+                    entry["traffic"]["attribution"],
+                    serde_json::json!("attributed")
+                );
+                assert_eq!(
+                    entry["traffic"]["server_bytes_after_hello"],
+                    serde_json::json!(0),
+                    "a measured zero stays a number"
+                );
+            }
+            assert!(seen.insert(identity), "identity is unique across pages");
+            assert_eq!(entry["configured"], serde_json::json!(true));
+            assert_eq!(entry["observed"], serde_json::json!(true));
+            assert!(
+                entry["strategies"][0]["attempts"]
+                    .as_u64()
+                    .expect("attempts")
+                    > 0
+            );
+        }
+        match response["next_offset"].as_u64() {
+            Some(next) => {
+                assert!(next > u64::from(offset), "offsets strictly grow");
+                offset = u32::try_from(next).expect("fits");
+            }
+            None => break,
+        }
+        pages += 1;
+        assert!(pages < 32, "paging terminates");
+    }
+    assert_eq!(seen.len(), 31, "the union has every rule domain");
+    assert_eq!(pages, 4, "31 rows at 7 per page need five pages");
+}
+
+#[test]
+fn selection_export_pages_are_deterministic_and_a_shift_is_detectable() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+    for index in 0..10 {
+        adpi_service::app::App::domains(
+            app.as_ref(),
+            &adpi_ipc::DomainCommand::Add(format!("site{index}.example.com")),
+        )
+        .expect("domain is added");
+    }
+    control.set_full_selection(adpi_core::selection::SelectionStatus {
+        auto_switch: true,
+        now: Duration::ZERO,
+        domains: (0..10).map(selection_row).collect(),
+        traffic_losses: std::collections::BTreeMap::new(),
+    });
+    let page = |offset: u32| {
+        dispatch(
+            app.as_ref(),
+            &request(
+                1,
+                Command::Domains(adpi_ipc::DomainCommand::ListSelection { offset, limit: 4 }),
+            ),
+        )
+        .result
+        .expect("page succeeds")
+    };
+    let first = page(0);
+    assert_eq!(first, page(0), "the same request returns the same page");
+    let entries = first["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 4);
+    let domains: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry["domain"].as_str())
+        .collect();
+    let mut sorted = domains.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        domains, sorted,
+        "the export order is deterministic and sorted"
+    );
+    let total = first["total"].as_u64().expect("total");
+    assert_eq!(total, 10);
+
+    // A new rule sorts before the second page window: offset paging shifts.
+    adpi_service::app::App::domains(
+        app.as_ref(),
+        &adpi_ipc::DomainCommand::Add("aaa.example.com".to_owned()),
+    )
+    .expect("domain is added");
+    let next = u32::try_from(first["next_offset"].as_u64().expect("next")).expect("fits");
+    let second = page(next);
+    assert_eq!(
+        second["total"].as_u64().expect("total"),
+        total + 1,
+        "a shift is detectable through total, so the consumer can repeat the pass"
+    );
+}
+
+#[test]
+fn selection_export_keeps_wildcard_and_observed_ip_identities_apart() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+    adpi_service::app::App::domains(
+        app.as_ref(),
+        &adpi_ipc::DomainCommand::Add("*.example.com".to_owned()),
+    )
+    .expect("wildcard pattern is stored");
+    let mut host = selection_row(0);
+    host.domain = adpi_model::DomainName::parse("sub.example.com").expect("host");
+    let ip = std::net::Ipv4Addr::new(203, 0, 113, 7);
+    let mut cidr = selection_row(1);
+    cidr.domain = adpi_model::DomainName::parse(&format!("ip-{ip}")).expect("label");
+    cidr.ipv4 = Some(ip);
+    control.set_full_selection(adpi_core::selection::SelectionStatus {
+        auto_switch: true,
+        now: Duration::ZERO,
+        domains: vec![host, cidr],
+        traffic_losses: std::collections::BTreeMap::new(),
+    });
+
+    let response = dispatch(
+        app.as_ref(),
+        &request(
+            1,
+            Command::Domains(adpi_ipc::DomainCommand::ListSelection {
+                offset: 0,
+                limit: 64,
+            }),
+        ),
+    )
+    .result
+    .expect("export succeeds");
+    let entries = response["entries"].as_array().expect("entries");
+    let domains: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry["domain"].as_str())
+        .collect();
+    assert!(domains.contains(&"*.example.com"));
+    assert!(domains.contains(&"sub.example.com"));
+    assert!(domains.contains(&"ip-203.0.113.7"));
+    assert!(
+        !domains.contains(&"example.com"),
+        "a wildcard rule never invents its apex as a host"
+    );
+    let pattern = entries
+        .iter()
+        .find(|entry| entry["domain"] == serde_json::json!("*.example.com"))
+        .expect("pattern row");
+    assert!(pattern["ipv4"].is_null());
+    assert_eq!(pattern["configured"], serde_json::json!(true));
+    assert_eq!(pattern["observed"], serde_json::json!(false));
+    let observed = entries
+        .iter()
+        .find(|entry| entry["domain"] == serde_json::json!("ip-203.0.113.7"))
+        .expect("observed IP row");
+    assert_eq!(observed["ipv4"], serde_json::json!("203.0.113.7"));
+    assert_eq!(observed["configured"], serde_json::json!(false));
+    assert_eq!(observed["observed"], serde_json::json!(true));
+}
+
 #[test]
 fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
     let log = Log::default();
@@ -871,6 +1138,7 @@ fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
                 probe_budget_remaining: 12,
                 quarantined: Vec::new(),
                 last_probe_outcome: "none".to_owned(),
+                would_switch: None,
                 strategies: (0..8)
                     .map(|strategy_index| StrategySelectionView {
                         strategy: format!("strategy-{strategy_index}"),
@@ -881,6 +1149,8 @@ fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
                     })
                     .collect(),
                 strategies_truncated: true,
+                traffic: None,
+                traffic_losses: Vec::new(),
             })
             .collect::<Vec<_>>();
         *control

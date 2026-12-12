@@ -47,6 +47,8 @@ pub mod doh;
 #[allow(unsafe_code)]
 pub mod eventlog;
 pub mod filter;
+#[allow(unsafe_code)]
+pub mod hosts_pin;
 pub mod installer;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -58,6 +60,9 @@ pub mod metrics;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod owner_file;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod pid;
 pub mod policy_types;
 #[cfg(windows)]
 #[allow(unsafe_code)]

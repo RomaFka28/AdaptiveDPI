@@ -9,11 +9,18 @@
 //! литералов. Публичные алиасы ниже сохраняют прежние имена для вызывающих.
 //! Незнакомые счётчики сохраняются в карте снимка, но не попадают в
 //! типизированные поля; незнакомые наблюдения задержки игнорируются.
+//!
+//! Счётчики горячего пути хранятся в фиксированном массиве атомиков: инкремент
+//! не берёт мьютекс и не размещает имя. Мьютекс защищает только карту
+//! незнакомых и диагностических имён и окно задержки, поэтому пакетный путь
+//! его не касается.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use adpi_core::metric_names::CounterId;
 use adpi_core::Metrics;
 use serde::{Deserialize, Serialize};
 
@@ -125,64 +132,101 @@ pub struct MetricsSnapshot {
     pub counters: BTreeMap<String, u64>,
 }
 
+/// Состояние за мьютексом: незнакомые счётчики и окно задержки.
 #[derive(Debug, Default)]
 struct MetricsState {
-    counters: BTreeMap<String, u64>,
+    /// Имена, для которых нет [`CounterId`]: диагностика и чужие счётчики.
+    extras: BTreeMap<String, u64>,
     samples: u64,
     window: VecDeque<Duration>,
 }
 
 /// Локальный sink метрик, реализующий порт [`Metrics`].
 ///
-/// Все методы потокобезопасны; состояние защищено мьютексом, а снимок строится
-/// без блокировки сети и без обращения к файлам.
+/// Счётчики горячего пути — это массив атомиков фиксированного размера:
+/// `increment_id` делает один `fetch_add` без мьютекса и без размещения имени.
+/// Мьютекс остаётся только у карты незнакомых имён и окна задержки, поэтому
+/// пакетный путь в него не заходит.
 ///
 /// Клоны разделяют одно состояние: сервис может сохранить handle и позже
-/// отдать его pipeline, а `status` увидит те же счётчики. Пока production
-/// композиция Pipeline/Selector/WinDivert не собрана, сервис показывает
-/// честные нули, а не данные драйвера.
-#[derive(Clone, Debug, Default)]
+/// отдать его pipeline, а `status` увидит те же счётчики.
+#[derive(Clone, Debug)]
 pub struct LocalMetrics {
+    counters: Arc<[AtomicU64; CounterId::COUNT]>,
+    /// Был ли счётчик хоть раз инкрементирован, в том числе с delta = 0.
+    ///
+    /// Снимок сохраняет прежнюю семантику карты: имя появляется в counters
+    /// только после первого инкремента, а не как заготовка на все варианты.
+    touched: Arc<[AtomicBool; CounterId::COUNT]>,
     state: Arc<Mutex<MetricsState>>,
+}
+
+impl Default for LocalMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LocalMetrics {
     /// Создаёт пустой sink.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            counters: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            touched: Arc::new(std::array::from_fn(|_| AtomicBool::new(false))),
+            state: Arc::new(Mutex::new(MetricsState::default())),
+        }
     }
 
     /// Возвращает согласованный снимок счётчиков и задержек.
+    ///
+    /// Счётчики читаются из атомиков, карта незнакомых имён и окно — под
+    /// коротким lock, который отпускается до сортировки.
     #[must_use]
     pub fn snapshot(&self) -> MetricsSnapshot {
-        let state = self.lock();
-        let mut sorted: Vec<Duration> = state.window.iter().copied().collect();
+        let (mut counters, samples, mut sorted) = {
+            let state = self.lock();
+            (
+                state.extras.clone(),
+                state.samples,
+                state.window.iter().copied().collect::<Vec<_>>(),
+            )
+        };
+        for id in CounterId::ALL {
+            // `add` publishes the value with a release store of the touched
+            // flag and `was_incremented` reads it with acquire, so observing the
+            // flag guarantees the first delta is visible. Reading the flag
+            // first is what keeps a concurrent increment from being published
+            // as a named zero.
+            if self.was_incremented(id) {
+                counters.insert(id.name().to_owned(), self.value(id));
+            }
+        }
         sorted.sort_unstable();
         let max = sorted.last().copied().unwrap_or_default();
 
         MetricsSnapshot {
-            success: counter(&state.counters, SUCCESS_METRIC),
-            failure: counter(&state.counters, FAILURE_METRIC),
-            fail_open: counter(&state.counters, FAIL_OPEN_METRIC),
-            queue_drops: counter(&state.counters, QUEUE_DROP_METRIC),
-            strategy_switches: counter(&state.counters, STRATEGY_SWITCH_METRIC),
+            success: counter(&counters, SUCCESS_METRIC),
+            failure: counter(&counters, FAILURE_METRIC),
+            fail_open: counter(&counters, FAIL_OPEN_METRIC),
+            queue_drops: counter(&counters, QUEUE_DROP_METRIC),
+            strategy_switches: counter(&counters, STRATEGY_SWITCH_METRIC),
             latency: LatencySnapshot {
-                samples: state.samples,
+                samples,
                 window: u64::try_from(sorted.len()).unwrap_or(u64::MAX),
                 p50_micros: micros(percentile(&sorted, 50)),
                 p95_micros: micros(percentile(&sorted, 95)),
                 max_micros: micros(max),
             },
-            counters: state.counters.clone(),
+            counters,
         }
     }
 
     /// Возвращает плоскую evidence-проекцию текущего снимка.
     ///
-    /// Один снимок читается под одним lock, поэтому p50/p95 и счётчики
-    /// относятся к одному и тому же моменту. Поля p50_us/p95_us — те же
-    /// значения, что p50_micros/p95_micros в status.
+    /// Проекция строится из одного вызова [`Self::snapshot`], поэтому p50/p95
+    /// и счётчики относятся к одному и тому же моменту. Поля p50_us/p95_us —
+    /// те же значения, что p50_micros/p95_micros в status.
     #[must_use]
     pub fn evidence(&self) -> MetricsEvidence {
         let snapshot = self.snapshot();
@@ -196,8 +240,53 @@ impl LocalMetrics {
     }
 
     /// Сбрасывает счётчики и окно задержки.
+    ///
+    /// A manual reset is not atomic with concurrent increments: the value and
+    /// its touched flag are two words, so an increment landing between them
+    /// can be lost or read back as zero. Nothing may treat the snapshot right
+    /// after a reset as a barrier.
     pub fn reset(&self) {
+        for slot in self.counters.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+        for slot in self.touched.iter() {
+            slot.store(false, Ordering::Relaxed);
+        }
         *self.lock() = MetricsState::default();
+    }
+
+    /// Прибавляет delta к счётчику горячего пути.
+    fn add(&self, id: CounterId, delta: u64) {
+        // `fetch_add` wraps instead of saturating: the hot path must stay one
+        // instruction and 2^64 increments of one counter is unreachable.
+        // Unknown names keep the saturating map below.
+        if let Some(slot) = self.counters.get(id as usize) {
+            slot.fetch_add(delta, Ordering::Relaxed);
+            if let Some(touched) = self.touched.get(id as usize) {
+                // Release pairs with the acquire load in `was_incremented`, so
+                // the flag makes the increment above visible to a snapshot on
+                // every target, not only on x86 TSO.
+                touched.store(true, Ordering::Release);
+            }
+            return;
+        }
+        // A variant that is missing from `CounterId::ALL` must neither panic
+        // nor disappear: index by name in the extras map instead.
+        let mut state = self.lock();
+        let entry = state.extras.entry(id.name().to_owned()).or_default();
+        *entry = entry.saturating_add(delta);
+    }
+
+    fn value(&self, id: CounterId) -> u64 {
+        self.counters
+            .get(id as usize)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed))
+    }
+
+    fn was_incremented(&self, id: CounterId) -> bool {
+        self.touched
+            .get(id as usize)
+            .is_some_and(|slot| slot.load(Ordering::Acquire))
     }
 
     fn lock(&self) -> MutexGuard<'_, MetricsState> {
@@ -207,9 +296,19 @@ impl LocalMetrics {
 
 impl Metrics for LocalMetrics {
     fn increment(&self, metric: &str, delta: u64) {
+        // Горячее имя приходит строкой только от редких вызывающих; пакетный
+        // путь использует increment_id и этот поиск не оплачивает.
+        if let Some(id) = CounterId::from_name(metric) {
+            self.add(id, delta);
+            return;
+        }
         let mut state = self.lock();
-        let entry = state.counters.entry(metric.to_owned()).or_default();
+        let entry = state.extras.entry(metric.to_owned()).or_default();
         *entry = entry.saturating_add(delta);
+    }
+
+    fn increment_id(&self, id: CounterId, delta: u64) {
+        self.add(id, delta);
     }
 
     fn observe(&self, metric: &str, value: Duration) {
@@ -379,5 +478,134 @@ mod tests {
     #[test]
     fn telemetry_is_disabled() {
         const _: () = assert!(!TELEMETRY_ENABLED);
+    }
+
+    /// Scripted sequence used by the before/after snapshot comparison.
+    const SCRIPT: [(&str, u64); 8] = [
+        ("pipeline.packets", 3),
+        ("pipeline.direct", 2),
+        ("pipeline.sink_errors", 0),
+        ("pipeline.delivery.dropped", 4),
+        ("adapter.queue_drops", 5),
+        ("handshake.success", 2),
+        ("pipeline.diagnostic.custom", 5),
+        ("pipeline.diagnostic.custom", 0),
+    ];
+
+    #[test]
+    fn id_and_name_paths_produce_the_same_snapshot() {
+        // by_name is the previous implementation: every caller had only a
+        // string. by_id is the new hot path. Names and values must match.
+        let by_id = LocalMetrics::new();
+        let by_name = LocalMetrics::new();
+        for (name, delta) in SCRIPT {
+            match CounterId::from_name(name) {
+                Some(id) => by_id.increment_id(id, delta),
+                None => by_id.increment(name, delta),
+            }
+            by_name.increment(name, delta);
+        }
+
+        assert_eq!(by_id.snapshot().counters, by_name.snapshot().counters);
+    }
+
+    #[test]
+    fn zero_delta_creates_an_entry_and_untouched_counters_stay_out() {
+        let metrics = LocalMetrics::new();
+        for (name, delta) in SCRIPT {
+            match CounterId::from_name(name) {
+                Some(id) => metrics.increment_id(id, delta),
+                None => metrics.increment(name, delta),
+            }
+        }
+
+        let snapshot = metrics.snapshot();
+
+        assert_eq!(
+            snapshot.counters.get(CounterId::SinkErrors.name()),
+            Some(&0),
+            "a zero-delta increment must still create the entry"
+        );
+        assert_eq!(snapshot.counters.get("pipeline.packets"), Some(&3));
+        assert_eq!(snapshot.counters.get("adapter.queue_drops"), Some(&5));
+        assert!(
+            !snapshot.counters.contains_key(CounterId::Failure.name()),
+            "a counter that was never incremented stays out of the snapshot"
+        );
+    }
+
+    #[test]
+    fn a_concurrent_increment_never_publishes_a_named_zero() {
+        let metrics = LocalMetrics::new();
+        let writer = metrics.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                writer.increment_id(CounterId::Packets, 1);
+            }
+        });
+        // Wait for the first increment so the assertion below is not skipped
+        // just because the writer was scheduled late.
+        while metrics.value(CounterId::Packets) == 0 {
+            std::hint::spin_loop();
+        }
+        let mut observed = 0_u32;
+        for _ in 0..2_000 {
+            let snapshot = metrics.snapshot();
+            if let Some(value) = snapshot.counters.get(CounterId::Packets.name()) {
+                assert!(*value > 0, "a published counter must never be zero");
+                observed += 1;
+            }
+        }
+        assert!(observed > 0, "the snapshot must have observed the counter");
+        handle.join().expect("writer thread");
+    }
+
+    #[test]
+    fn unknown_names_stay_in_the_snapshot_alongside_atomic_counters() {
+        let metrics = LocalMetrics::new();
+        metrics.increment_id(CounterId::Packets, 2);
+        metrics.increment("custom.diagnostic", 5);
+        metrics.increment(LOST_PACKET_METRIC, 3);
+
+        let snapshot = metrics.snapshot();
+
+        assert_eq!(snapshot.counters.get("custom.diagnostic"), Some(&5));
+        assert_eq!(snapshot.counters.get(LOST_PACKET_METRIC), Some(&3));
+        assert_eq!(snapshot.counters.get(CounterId::Packets.name()), Some(&2));
+    }
+
+    #[test]
+    fn four_threads_increment_each_hot_counter_exactly_ten_thousand_times() {
+        const THREADS: u64 = 4;
+        const PER_THREAD: u64 = 10_000;
+        let ids = [
+            CounterId::Packets,
+            CounterId::Direct,
+            CounterId::SinkErrors,
+            CounterId::UdpCaptured,
+        ];
+        let metrics = LocalMetrics::new();
+
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..PER_THREAD {
+                        for id in ids {
+                            metrics.increment_id(id, 1);
+                        }
+                    }
+                });
+            }
+        });
+
+        let snapshot = metrics.snapshot();
+        for id in ids {
+            assert_eq!(
+                snapshot.counters.get(id.name()),
+                Some(&(THREADS * PER_THREAD)),
+                "{} lost an increment",
+                id.name()
+            );
+        }
     }
 }

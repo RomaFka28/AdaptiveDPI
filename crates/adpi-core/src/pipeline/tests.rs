@@ -1,0 +1,1903 @@
+use super::*;
+use crate::resolver::InMemoryResolver;
+use crate::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+use adpi_model::{Decision, FlowKey, Protocol};
+use std::cell::RefCell;
+use std::net::{IpAddr, Ipv4Addr};
+
+#[derive(Default)]
+struct RecordingController {
+    events: RefCell<Vec<AuditEvent>>,
+    completes: usize,
+}
+
+impl Controller for RecordingController {
+    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+        Decision::Direct
+    }
+
+    fn observe(&self, event: &AuditEvent) {
+        self.events.borrow_mut().push(event.clone());
+    }
+
+    fn complete_flow(&mut self, _flow: &FlowKey) {
+        self.completes += 1;
+    }
+}
+
+#[path = "../../../../tests/fixtures/generate.rs"]
+#[allow(dead_code)]
+mod generate;
+
+fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
+    packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
+    fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
+    packet
+}
+
+fn handshake(packet: PacketRecord) -> (PacketRecord, PacketRecord) {
+    let source_port = u16::from_be_bytes([packet.bytes[20], packet.bytes[21]]);
+    let destination_port = u16::from_be_bytes([packet.bytes[22], packet.bytes[23]]);
+    let seq = u32::from_be_bytes([
+        packet.bytes[24],
+        packet.bytes[25],
+        packet.bytes[26],
+        packet.bytes[27],
+    ]);
+    let mut syn = generate::tcp_packet(destination_port, seq.wrapping_sub(1), 0x02, b"");
+    syn.bytes_mut()[20..22].copy_from_slice(&source_port.to_be_bytes());
+    fix_ipv4_checksum(syn.bytes_mut()).expect("IPv4 checksum");
+    fix_tcp_checksum(syn.bytes_mut()).expect("TCP checksum");
+    (syn, packet)
+}
+
+fn tcp_payload_len(packet: &PacketRecord) -> usize {
+    PacketView::parse(&packet.bytes, &packet.addr)
+        .expect("output parses")
+        .tcp_payload()
+        .expect("output has a payload")
+        .len()
+}
+
+fn inbound_packet(client_port: u16, server_port: u16, seq: u32, flags: u8) -> PacketRecord {
+    let packet = generate::tcp_packet(server_port, seq, flags, b"");
+    let mut bytes = packet.bytes().to_vec();
+    bytes[20..22].copy_from_slice(&server_port.to_be_bytes());
+    bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
+    let source = bytes[12..16].to_vec();
+    let destination = bytes[16..20].to_vec();
+    bytes[12..16].copy_from_slice(&destination);
+    bytes[16..20].copy_from_slice(&source);
+    fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+    fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+    PacketRecord::new(bytes, PacketAddr::inbound())
+}
+
+fn key_with_client_port(port: u16) -> FlowKey {
+    FlowKey::new(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+        port,
+        TLS_PORT,
+        Protocol::Tcp,
+    )
+}
+
+fn partial_tls_payload(record_len: u16, captured: usize) -> Vec<u8> {
+    let mut payload = vec![0x16, 0x03, 0x01];
+    payload.extend_from_slice(&record_len.to_be_bytes());
+    payload.push(0x01);
+    let handshake_len = record_len - 4;
+    payload.extend_from_slice(&[0, (handshake_len >> 8) as u8, handshake_len as u8]);
+    payload.resize(captured, 0);
+    payload
+}
+
+type TestPipeline = Pipeline<
+    FakePacketSource,
+    FakePacketSink,
+    FakeClock,
+    FakeMetrics,
+    InMemoryResolver,
+    DirectController,
+>;
+
+fn empty_pipeline() -> TestPipeline {
+    Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+}
+
+fn seed_hold(
+    pipeline: &mut TestPipeline,
+    flow: FlowKey,
+    packet: &PacketRecord,
+    payload: &[u8],
+    started: Duration,
+) {
+    let mut state = SegmentedClientHello::new(2, Duration::ZERO, started);
+    state.start_hold(packet, payload, 0x18, started);
+    pipeline.segmented_client_hellos.insert(flow, state);
+    pipeline.track_hold(flow, started);
+}
+
+/// Собирает удержание из готовых кусков payload и возвращает их пакеты.
+///
+/// Первый кусок приходит без пакета, как в `begin_hold`; остальные — с
+/// непрерывным seq. Флаги задаются по сегментам: на реальном захвате PSH
+/// стоит только на последнем. Последний кусок обязан завершить первую
+/// TLS-запись.
+fn seed_reassembly(
+    pipeline: &mut TestPipeline,
+    flow: FlowKey,
+    origin: u32,
+    parts: &[&[u8]],
+    flags: &[u8],
+) -> Vec<PacketRecord> {
+    assert_eq!(parts.len(), flags.len(), "one flag set per captured part");
+    let mut state = SegmentedClientHello::new(origin, Duration::ZERO, Duration::ZERO);
+    let mut packets = Vec::new();
+    let mut seq = origin;
+    for (index, part) in parts.iter().enumerate() {
+        let packet = generate::tcp_packet(TLS_PORT, seq, flags[index], part);
+        if index == 0 {
+            let _ = state.observe(None, seq, part, flags[index], Duration::ZERO);
+            state.start_hold(&packet, part, flags[index], Duration::ZERO);
+        } else {
+            let observed = state.observe(Some(&packet), seq, part, flags[index], Duration::ZERO);
+            if index + 1 == parts.len() {
+                assert_eq!(
+                    observed,
+                    SegmentedObserve::Complete,
+                    "the last part must complete the first record"
+                );
+            } else {
+                assert_eq!(
+                    observed,
+                    SegmentedObserve::Held,
+                    "an intermediate part only extends the record"
+                );
+            }
+        }
+        seq = seq.wrapping_add(u32::try_from(part.len()).expect("part fits in u32"));
+        packets.push(packet);
+    }
+    pipeline.segmented_client_hellos.insert(flow, state);
+    packets
+}
+
+/// Возвращает (seq, payload, flags, header_len) каждого выпущенного сегмента.
+fn release_segments(plan: &TransformPlan) -> Vec<(u32, Vec<u8>, u8, usize)> {
+    plan.outputs
+        .iter()
+        .map(|output| {
+            let view = PacketView::parse(&output.bytes, &output.address).expect("release parses");
+            let tcp = view.tcp().expect("release is a TCP segment");
+            (
+                tcp.header.seq,
+                tcp.payload.to_vec(),
+                tcp.header.flags,
+                usize::from(tcp.header.header_len),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn fake_profile_reassembled_client_hello_emits_fakes_and_split() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let cut = hello.len() / 2;
+    let flow = key_with_client_port(40_001);
+    let mut pipeline = empty_pipeline();
+    let packets = seed_reassembly(
+        &mut pipeline,
+        flow,
+        2,
+        &[&hello[..cut], &hello[cut..]],
+        &[0x10, 0x18],
+    );
+
+    for split_at in [0_usize, 40] {
+        let repeats = 3_u8;
+        let strategy = Strategy::fake_tls_full(
+            StrategyId::new("fake"),
+            adpi_model::DomainName::parse("decoy.example").expect("valid fake domain"),
+            3,
+            repeats,
+            0,
+            split_at,
+        )
+        .expect("valid fake TLS profile");
+        let (plan, tail_bytes) = pipeline
+            .held_release_plan(&flow, &strategy, DEFAULT_MSS)
+            .expect("fake plan is available for a reassembled ClientHello");
+        assert_eq!(tail_bytes, 0, "this reassembly has no tail");
+        assert_eq!(
+            plan.original.bytes(),
+            packets[0].bytes(),
+            "plan.original stays the first held segment"
+        );
+        assert_eq!(plan.fake_packets.len(), usize::from(repeats));
+        for fake in &plan.fake_packets {
+            assert!(fake.impostor, "fakes keep the impostor mark");
+            assert_eq!(fake.kind, OutPacketKind::Fake);
+            let view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+            let tcp = view.tcp().expect("fake is a TCP segment");
+            adpi_packet::client_hello_info(tcp.payload).expect("fake is a ClientHello");
+            let behind = u32::try_from(tcp.payload.len()).expect("fake length") + 1;
+            assert_eq!(
+                tcp.header.seq,
+                2_u32.wrapping_sub(behind),
+                "the fake stays the same distance below origin as on one segment"
+            );
+        }
+
+        let segments = release_segments(&plan);
+        let wire: Vec<u8> = segments
+            .iter()
+            .flat_map(|(_, payload, _, _)| payload.clone())
+            .collect();
+        assert_eq!(wire, hello, "the real ClientHello is unchanged");
+        assert_eq!(segments[0].0, 2, "released outputs start at origin");
+        if split_at == 0 {
+            assert_eq!(segments.len(), 1, "no split was requested");
+            assert_eq!(
+                segments[0].2 & TCP_FLAG_PSH,
+                TCP_FLAG_PSH,
+                "PSH comes from the last captured segment"
+            );
+        } else {
+            assert_eq!(segments.len(), 2);
+            assert_eq!(segments[0].1.len(), 5 + split_at);
+            assert_eq!(
+                segments[1].0,
+                2 + u32::try_from(5 + split_at).expect("split offset fits")
+            );
+            assert_eq!(
+                segments[0].2, 0x10,
+                "flags come from the captured segment, not the synthetic packet"
+            );
+            assert_eq!(
+                segments[0].2 & TCP_FLAG_PSH,
+                0,
+                "PSH is cleared on non-final pieces"
+            );
+            assert_eq!(segments[1].2, 0x18, "the final piece carries the PSH");
+        }
+    }
+}
+
+#[test]
+fn reassembled_tail_is_released_unchanged_after_the_record() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let record_len = hello.len();
+    let tail = [0x17_u8, 0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef];
+    let cut = record_len - 12;
+    let mut second = hello[cut..].to_vec();
+    second.extend_from_slice(&tail);
+    let flow = key_with_client_port(40_002);
+    let mut pipeline = empty_pipeline();
+    let packets = seed_reassembly(
+        &mut pipeline,
+        flow,
+        7,
+        &[&hello[..cut], &second],
+        &[0x10, 0x18],
+    );
+
+    let strategy = Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile");
+    let (plan, tail_bytes) = pipeline
+        .held_release_plan(&flow, &strategy, DEFAULT_MSS)
+        .expect("split plan with a tail");
+    assert_eq!(tail_bytes, tail.len(), "the plan carries the tail length");
+    let parts = release_segments(&plan);
+    assert_eq!(parts.len(), 3, "two pieces of the record plus the tail");
+    assert_eq!(
+        [parts[0].1.as_slice(), parts[1].1.as_slice()].concat(),
+        hello,
+        "split pieces equal the captured first record"
+    );
+    assert_eq!(
+        parts[2].1,
+        tail.to_vec(),
+        "the tail is byte-identical and is not split by the profile"
+    );
+    assert_eq!(
+        parts[2].0,
+        7 + u32::try_from(record_len).expect("record length fits"),
+        "the tail starts right after the first record"
+    );
+    assert_eq!(
+        parts[1].2, 0x10,
+        "the last record piece loses PSH when a tail follows"
+    );
+    assert_eq!(parts[1].2 & TCP_FLAG_PSH, 0);
+    assert_eq!(
+        parts[2].2, 0x18,
+        "PSH stays only on the tail, the last emitted piece"
+    );
+    let tail_view =
+        PacketView::parse(&plan.outputs[2].bytes, &plan.outputs[2].address).expect("tail parses");
+    let tail_tcp = tail_view.tcp().expect("tail is TCP");
+    let last = PacketView::parse(&packets[1].bytes, &packets[1].addr).expect("captured part");
+    assert_eq!(
+        tail_tcp.header.flags,
+        last.tcp().expect("captured segment").header.flags,
+        "the tail copies the last captured segment flags"
+    );
+    assert_eq!(
+        usize::from(tail_tcp.header.header_len),
+        TCP_MIN_HEADER_LEN,
+        "options stay on the first split output only"
+    );
+}
+
+#[test]
+fn split_only_release_rebuilds_each_piece_from_its_captured_segment() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    assert!(hello.len() > 60);
+    let cuts = [20_usize, 50];
+    let parts = [
+        hello[..cuts[0]].to_vec(),
+        hello[cuts[0]..cuts[1]].to_vec(),
+        hello[cuts[1]..].to_vec(),
+    ];
+    let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    let flags = [0x10_u8, 0x10, 0x18];
+    let flow = key_with_client_port(40_003);
+    let mut pipeline = empty_pipeline();
+    seed_reassembly(&mut pipeline, flow, 11, &slices, &flags);
+
+    let strategies = [
+        Strategy::tcp_split(StrategyId::new("tcp"), 30).expect("tcp split"),
+        Strategy::tls_record_split(StrategyId::new("tls"), 24).expect("tls split"),
+        Strategy::tls_record_split_positions(
+            StrategyId::new("positions"),
+            vec![adpi_strategies::TlsSplitPosition::MID_SLD],
+        )
+        .expect("semantic split"),
+    ];
+    for strategy in strategies {
+        let (plan, tail_bytes) = pipeline
+            .held_release_plan(&flow, &strategy, DEFAULT_MSS)
+            .expect("split plan");
+        assert_eq!(tail_bytes, 0, "this reassembly has no tail");
+        let segments = release_segments(&plan);
+        let wire: Vec<u8> = segments
+            .iter()
+            .flat_map(|(_, payload, _, _)| payload.clone())
+            .collect();
+        assert_eq!(wire, hello, "the record is released byte for byte");
+        let mut position = 0_usize;
+        for (index, (seq, payload, piece_flags, header_len)) in segments.iter().enumerate() {
+            assert_eq!(
+                usize::try_from(seq.wrapping_sub(11)).expect("offset"),
+                position,
+                "sequence follows the captured stream"
+            );
+            assert_eq!(
+                payload.as_slice(),
+                &hello[position..position + payload.len()]
+            );
+            let source = cuts.iter().filter(|cut| position >= **cut).count();
+            let mut expected = flags[source] & !TCP_FLAG_PSH;
+            if index + 1 == segments.len() && flags[2] & TCP_FLAG_PSH != 0 {
+                expected |= TCP_FLAG_PSH;
+            }
+            assert_eq!(
+                *piece_flags, expected,
+                "piece {index} takes flags from the captured segment holding its first byte"
+            );
+            assert_eq!(*header_len, 20, "the fixture carries no TCP options");
+            position += payload.len();
+        }
+        assert_eq!(position, hello.len());
+        assert_eq!(
+            segments.last().expect("non-empty plan").2 & TCP_FLAG_PSH,
+            TCP_FLAG_PSH,
+            "only the final piece carries PSH"
+        );
+    }
+}
+
+#[test]
+fn tail_longer_than_mss_is_segmented_with_contiguous_bytes_and_sequence() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let record_len = hello.len();
+    let mut long_tail: Vec<u8> = (0..=255_u8).map(|byte| byte ^ 0x5a).collect();
+    long_tail.extend_from_slice(&[0x11, 0x22, 0x33]);
+    let cut = record_len - 10;
+    let mut second = hello[cut..].to_vec();
+    second.extend_from_slice(&long_tail);
+    let flow = key_with_client_port(40_005);
+    let mut pipeline = empty_pipeline();
+    seed_reassembly(
+        &mut pipeline,
+        flow,
+        3,
+        &[&hello[..cut], &second],
+        &[0x10, 0x18],
+    );
+
+    let strategy = Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile");
+    let (plan, tail_bytes) = pipeline
+        .held_release_plan(&flow, &strategy, DEFAULT_MSS)
+        .expect("split plan with a long tail");
+    assert_eq!(tail_bytes, long_tail.len());
+    // Тот же шаг MSS, что и в pipeline: длинный хвост режется штатно.
+    let limited = limit_plan(plan, 64).expect("the tail fits the MSS plan cap");
+    let segments = release_segments(&limited);
+    let wire: Vec<u8> = segments
+        .iter()
+        .flat_map(|(_, payload, _, _)| payload.clone())
+        .collect();
+    let expected = [hello.clone(), long_tail.clone()].concat();
+    assert_eq!(wire, expected, "MSS segmentation keeps every byte in order");
+    for (_, payload, _, _) in &segments {
+        assert!(payload.len() <= 64, "every released piece fits the MSS");
+    }
+    for window in segments.windows(2) {
+        assert_eq!(
+            window[1].0,
+            window[0]
+                .0
+                .wrapping_add(u32::try_from(window[0].1.len()).expect("length fits")),
+            "sequence numbers stay contiguous"
+        );
+    }
+    let tail_start = 3 + u32::try_from(record_len).expect("record length fits");
+    let record_wire: Vec<u8> = segments
+        .iter()
+        .filter(|(seq, ..)| *seq < tail_start)
+        .flat_map(|(_, payload, _, _)| payload.clone())
+        .collect();
+    assert_eq!(record_wire, hello);
+    let tail_wire: Vec<u8> = segments
+        .iter()
+        .filter(|(seq, ..)| *seq >= tail_start)
+        .flat_map(|(_, payload, _, _)| payload.clone())
+        .collect();
+    assert_eq!(tail_wire, long_tail);
+    assert!(
+        segments
+            .windows(2)
+            .all(|window| window[0].2 & TCP_FLAG_PSH == 0),
+        "PSH stays only on the last emitted piece"
+    );
+    assert_eq!(
+        segments.last().expect("non-empty plan").2 & TCP_FLAG_PSH,
+        TCP_FLAG_PSH
+    );
+}
+
+#[test]
+fn composite_fake_and_split_reassembled_client_hello_has_both_steps() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let cut = hello.len() / 2;
+    let flow = key_with_client_port(40_004);
+    let mut pipeline = empty_pipeline();
+    seed_reassembly(
+        &mut pipeline,
+        flow,
+        21,
+        &[&hello[..cut], &hello[cut..]],
+        &[0x10, 0x18],
+    );
+
+    let fake = adpi_strategies::FakeTlsProfile::with_split(
+        adpi_model::DomainName::parse("decoy.example").expect("valid fake domain"),
+        3,
+        2,
+        0,
+        0,
+    )
+    .expect("fake step");
+    let split = adpi_strategies::TlsRecordSplitProfile::new(24).expect("valid split profile");
+    let composite =
+        adpi_strategies::CompositeProfile::new(Some(fake), Some(split)).expect("composite profile");
+    let strategy = Strategy::new(
+        StrategyId::new("composite"),
+        StrategyProfile::Composite(composite),
+    );
+
+    let (plan, tail_bytes) = pipeline
+        .held_release_plan(&flow, &strategy, DEFAULT_MSS)
+        .expect("composite plan");
+    assert_eq!(tail_bytes, 0, "this reassembly has no tail");
+    assert_eq!(plan.fake_packets.len(), 2);
+    assert!(plan.fake_packets.iter().all(|fake| fake.impostor));
+    let parts = release_segments(&plan);
+    assert_eq!(parts.len(), 2, "the split step still fragments the record");
+    let wire: Vec<u8> = parts
+        .iter()
+        .flat_map(|(_, payload, _, _)| payload.clone())
+        .collect();
+    assert_eq!(wire, hello);
+    assert_eq!(
+        parts[0].2, 0x10,
+        "piece flags come from the captured segments"
+    );
+    assert_eq!(parts[1].2, 0x18, "PSH stays on the final piece");
+}
+
+#[test]
+fn oldest_held_tie_breaks_by_flow_key() {
+    let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
+    let low_key = key_with_client_port(100);
+    let high_key = key_with_client_port(200);
+    let mut pipeline = empty_pipeline();
+    seed_hold(&mut pipeline, high_key, &packet, b"x", Duration::ZERO);
+    seed_hold(&mut pipeline, low_key, &packet, b"x", Duration::ZERO);
+
+    assert_eq!(pipeline.oldest_held(), Some(low_key));
+}
+
+#[test]
+fn oldest_held_prefers_time_over_key() {
+    let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
+    let small_key = key_with_client_port(100);
+    let large_key = key_with_client_port(200);
+    let mut pipeline = empty_pipeline();
+    seed_hold(
+        &mut pipeline,
+        small_key,
+        &packet,
+        b"x",
+        Duration::from_millis(10),
+    );
+    seed_hold(&mut pipeline, large_key, &packet, b"x", Duration::ZERO);
+
+    assert_eq!(
+        pipeline.oldest_held(),
+        Some(large_key),
+        "first_held_at wins even when its key is larger"
+    );
+}
+
+#[test]
+fn flush_expired_held_releases_holds_in_deadline_order() {
+    let mut pipeline = empty_pipeline();
+    let first = generate::tcp_packet(TLS_PORT, 1, 0x18, b"first");
+    let middle = generate::tcp_packet(TLS_PORT, 1, 0x18, b"middle");
+    let later = generate::tcp_packet(TLS_PORT, 1, 0x18, b"later");
+    seed_hold(
+        &mut pipeline,
+        key_with_client_port(30_003),
+        &later,
+        b"later",
+        Duration::from_millis(40),
+    );
+    seed_hold(
+        &mut pipeline,
+        key_with_client_port(30_001),
+        &first,
+        b"first",
+        Duration::ZERO,
+    );
+    seed_hold(
+        &mut pipeline,
+        key_with_client_port(30_002),
+        &middle,
+        b"middle",
+        Duration::from_millis(20),
+    );
+    assert!(pipeline.has_held_flows());
+    assert_eq!(pipeline.held_count, 3);
+
+    // Only the 60 ms deadline is due; the other two stay held.
+    pipeline.flush_expired_held(Duration::from_millis(60));
+    assert!(pipeline.has_held_flows());
+    assert_eq!(pipeline.held_count, 2);
+    assert_eq!(pipeline.pending_delivery.len(), 1);
+
+    pipeline.flush_expired_held(Duration::from_millis(100));
+    assert!(!pipeline.has_held_flows());
+    assert_eq!(pipeline.held_count, 0);
+
+    let queued: Vec<Vec<u8>> = pipeline
+        .pending_delivery
+        .iter()
+        .map(|item| match item {
+            PendingDelivery::Original { packet, .. } => packet.bytes.to_vec(),
+            other => panic!("an expired hold must queue an original, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        queued,
+        vec![
+            first.bytes.to_vec(),
+            middle.bytes.to_vec(),
+            later.bytes.to_vec()
+        ]
+    );
+}
+
+#[test]
+fn stale_hold_deadlines_are_ignored() {
+    let mut pipeline = empty_pipeline();
+    let stale = generate::tcp_packet(TLS_PORT, 1, 0x18, b"stale");
+    let live = generate::tcp_packet(TLS_PORT, 1, 0x18, b"live");
+    let stale_key = key_with_client_port(40_001);
+    let live_key = key_with_client_port(40_002);
+    seed_hold(&mut pipeline, stale_key, &stale, b"stale", Duration::ZERO);
+    seed_hold(
+        &mut pipeline,
+        live_key,
+        &live,
+        b"live",
+        Duration::from_millis(20),
+    );
+
+    // The released hold leaves a deadline entry behind.
+    assert!(pipeline.flush_held_flow(&stale_key));
+    assert!(pipeline.has_held_flows());
+    assert_eq!(pipeline.held_count, 1);
+    pipeline.pending_delivery.clear();
+
+    // An extended deadline supersedes the original entry for the live hold.
+    pipeline
+        .segmented_client_hellos
+        .get_mut(&live_key)
+        .expect("live hold")
+        .held
+        .as_mut()
+        .expect("held flight")
+        .started = Duration::from_millis(100);
+    pipeline.note_hold_deadline(live_key, Duration::from_millis(160));
+
+    // Both old entries are due at 80 ms, but neither belongs to a live hold.
+    pipeline.flush_expired_held(Duration::from_millis(80));
+    assert!(pipeline.has_held_flows());
+    assert_eq!(pipeline.held_count, 1);
+    assert!(pipeline.pending_delivery.is_empty());
+    assert!(pipeline.segmented_client_hellos.contains_key(&live_key));
+
+    pipeline.flush_expired_held(Duration::from_millis(160));
+    assert!(!pipeline.has_held_flows());
+    assert_eq!(pipeline.held_count, 0);
+    assert_eq!(pipeline.pending_delivery.len(), 1);
+    match pipeline.pending_delivery.front() {
+        Some(PendingDelivery::Original { packet, .. }) => {
+            assert_eq!(packet.bytes, live.bytes)
+        }
+        other => panic!("the live hold must be released once, got {other:?}"),
+    }
+}
+
+#[test]
+fn append_respects_the_global_held_bytes_cap() {
+    let first_payload = partial_tls_payload(5_000, 2_000);
+    let second_payload = partial_tls_payload(5_000, 1_000);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+
+    // First flight for every flow: 100 * 2000 = 200000 bytes, under the cap.
+    for index in 0..100u16 {
+        let port = 45_000 + index;
+        let base = 1_000 + u32::from(index) * 10_000;
+        let syn = with_source_port(generate::tcp_packet(TLS_PORT, base, 0x02, b""), port);
+        let first = with_source_port(
+            generate::tcp_packet(TLS_PORT, base + 1, 0x18, &first_payload),
+            port,
+        );
+        pipeline.process(syn).expect("SYN");
+        assert_eq!(pipeline.process(first).expect("first"), PipelineStep::Held);
+    }
+    assert!(pipeline.held_bytes <= MAX_HELD_BYTES);
+
+    // Second segments are appends: without eviction on append this reaches
+    // 300000 bytes and the cap assertion below fails.
+    for index in 0..100u16 {
+        let port = 45_000 + index;
+        let base = 1_000 + u32::from(index) * 10_000;
+        let second = with_source_port(
+            generate::tcp_packet(TLS_PORT, base + 1 + 2_000, 0x18, &second_payload),
+            port,
+        );
+        assert_eq!(
+            pipeline.process(second).expect("second"),
+            PipelineStep::Held
+        );
+    }
+
+    assert!(
+        pipeline.held_bytes <= MAX_HELD_BYTES,
+        "append must evict until the global cap holds, got {}",
+        pipeline.held_bytes
+    );
+    assert!(
+        !pipeline.pending_delivery.is_empty(),
+        "an evicted flow is queued for fail-open delivery"
+    );
+    assert!(
+        pipeline.segmented_client_hellos.len() < 100,
+        "at least one flow was evicted"
+    );
+}
+
+#[test]
+fn syn_with_fast_open_payload_is_not_held() {
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+    let payload = partial_tls_payload(5_000, 100);
+    let syn = generate::tcp_packet(TLS_PORT, 1_000, 0x02, &payload);
+
+    let step = pipeline.process(syn).expect("SYN with payload");
+
+    assert!(
+        matches!(step, PipelineStep::Forwarded(_)),
+        "a TFO SYN must not be held, got {step:?}"
+    );
+    assert!(
+        pipeline.pending_delivery.is_empty(),
+        "a TFO SYN must not enqueue held bytes"
+    );
+    assert_eq!(pipeline.held_bytes, 0);
+    assert!(
+        !pipeline.has_held_flows(),
+        "a TFO SYN must not keep a held flight"
+    );
+    assert!(
+        pipeline.segmented_client_hellos.is_empty(),
+        "a TFO SYN must not create a tracked reassembly entry"
+    );
+}
+
+#[test]
+fn mark_direct_flushes_a_held_flow_before_forgetting_it() {
+    let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"held");
+    let key = key_with_client_port(40_001);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+    let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+    state.start_hold(&packet, b"held", 0x18, Duration::ZERO);
+    pipeline.held_bytes = 4;
+    pipeline.segmented_client_hellos.insert(key, state);
+    pipeline.track_hold(key, Duration::ZERO);
+
+    pipeline.mark_direct(key, Some(2), Duration::ZERO);
+
+    assert_eq!(pipeline.held_bytes, 0);
+    assert!(!pipeline.segmented_client_hellos.contains_key(&key));
+    match pipeline.pending_delivery.front() {
+        Some(PendingDelivery::Original {
+            packet: queued,
+            flushed: false,
+            fail_open: None,
+        }) => assert_eq!(queued.bytes, packet.bytes),
+        other => panic!("held packet must be queued, got {other:?}"),
+    }
+}
+
+#[test]
+fn fail_open_flush_counts_only_after_fifo_delivery() {
+    let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"held");
+    let key = key_with_client_port(40_002);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+    state.start_hold(&packet, b"held", 0x18, Duration::ZERO);
+    pipeline.held_bytes = 4;
+    pipeline.segmented_client_hellos.insert(key, state);
+    pipeline.track_hold(key, Duration::ZERO);
+
+    assert!(pipeline.flush_held_flow_fail_open(&key, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED));
+    pipeline.count_fail_open_attempt(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED);
+
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 0);
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 0);
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(packet)
+    );
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 1);
+    assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 0);
+}
+
+#[test]
+fn a_failing_sink_leaves_the_pending_output_at_the_head() {
+    let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"queued");
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::failing_always(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    pipeline
+        .pending_delivery
+        .push_back(PendingDelivery::Original {
+            packet: packet.clone(),
+            flushed: false,
+            fail_open: None,
+        });
+
+    let error = pipeline
+        .run_next()
+        .expect_err("the sink always fails on the pending output");
+
+    assert!(matches!(error, PipelineError::Sink { .. }));
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+    assert_eq!(
+        pipeline.pending_delivery.len(),
+        1,
+        "the failed output must stay queued for the next call"
+    );
+    match pipeline.pending_delivery.front() {
+        Some(PendingDelivery::Original { packet: queued, .. }) => {
+            assert_eq!(queued.bytes, packet.bytes)
+        }
+        other => panic!("the failed output must return to the head, got {other:?}"),
+    }
+}
+
+#[test]
+fn abandon_pending_delivery_drops_the_queue_and_counts_it() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    for byte in [1u8, 2] {
+        pipeline
+            .pending_delivery
+            .push_back(PendingDelivery::Original {
+                packet: PacketRecord::new(vec![byte], PacketAddr::outbound()),
+                flushed: false,
+                fail_open: None,
+            });
+    }
+
+    assert_eq!(pipeline.abandon_pending_delivery(), 2);
+
+    assert!(pipeline.pending_delivery.is_empty());
+    assert_eq!(metrics.counter(METRIC_DELIVERY_DROPPED), 2);
+    assert_eq!(
+        pipeline.abandon_pending_delivery(),
+        0,
+        "an empty queue drops nothing"
+    );
+    assert_eq!(metrics.counter(METRIC_DELIVERY_DROPPED), 2);
+}
+
+#[test]
+fn global_cap_tie_breaks_by_flow_key() {
+    let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+    for port in [200u16, 100u16] {
+        let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        state.start_hold(&packet, b"x", 0x18, Duration::ZERO);
+        pipeline
+            .segmented_client_hellos
+            .insert(key_with_client_port(port), state);
+        pipeline.track_hold(key_with_client_port(port), Duration::ZERO);
+    }
+    pipeline.held_bytes = MAX_HELD_BYTES + 1;
+
+    let current = key_with_client_port(300);
+    assert!(pipeline.evict_held_over_cap(&current, Duration::ZERO));
+
+    assert!(
+        !pipeline
+            .segmented_client_hellos
+            .contains_key(&key_with_client_port(100)),
+        "the smaller flow key wins the deterministic tie-break"
+    );
+    assert!(pipeline
+        .segmented_client_hellos
+        .contains_key(&key_with_client_port(200)));
+    assert_eq!(pipeline.pending_delivery.len(), 1);
+    assert_eq!(pipeline.held_bytes, MAX_HELD_BYTES);
+}
+
+#[test]
+fn a_same_id_swap_keeps_the_pinned_profile_and_new_flows_use_the_new_one() {
+    use std::collections::BTreeMap;
+
+    use crate::selection::{SelectionPolicy, SelectorController};
+
+    fn config(split_at: usize, id: &StrategyId) -> PipelineConfig {
+        PipelineConfig {
+            strategies: vec![Strategy::tcp_split(id.clone(), split_at).expect("split profile")]
+                .into(),
+            ..PipelineConfig::default()
+        }
+    }
+
+    let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+    let id = StrategyId::new("split");
+    let mut candidates = BTreeMap::new();
+    candidates.insert(domain.clone(), vec![id.clone()]);
+
+    let first = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (first_syn, first_input) = handshake(first);
+    let first_flow = PacketView::parse(&first_input.bytes, &first_input.addr)
+        .expect("parse")
+        .flow_key();
+
+    // The same 5-tuple is reused after the swap to reach the pinned flow,
+    // and a different source port represents a genuinely new flow.
+    let pinned_retry = with_source_port(generate::http_get(generate::ALLOWED_HOST, 2), 51_515);
+    let (pinned_syn, pinned_input) = handshake(pinned_retry);
+    let new_flow = with_source_port(generate::http_get(generate::ALLOWED_HOST, 10), 51_516);
+    let (new_syn, new_input) = handshake(new_flow);
+
+    let mut pipeline = Pipeline::new(
+        config(1, &id),
+        FakePacketSource::new([
+            first_syn,
+            first_input,
+            pinned_syn,
+            pinned_input,
+            new_syn,
+            new_input,
+        ]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates,
+    ));
+
+    assert!(matches!(
+        pipeline.run_next().expect("first SYN"),
+        PipelineStep::Forwarded(_)
+    ));
+    let step = pipeline.run_next().expect("first ClientHello");
+    assert!(
+        matches!(step, PipelineStep::Injected(_)),
+        "unexpected step: {step:?}"
+    );
+    let sent = pipeline.sink().sent();
+    assert_eq!(
+        tcp_payload_len(&sent[sent.len() - 2]),
+        1,
+        "the old profile split at offset 1"
+    );
+
+    // Reach the pinned decision again without releasing the selector pin.
+    // A same-id reconfiguration must not rewrite the captured strategy.
+    pipeline.pending_handshakes.clear();
+    pipeline.flows.remove(&first_flow);
+    pipeline.replace_config(config(10, &id));
+
+    assert!(matches!(
+        pipeline.run_next().expect("pinned SYN"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().expect("pinned ClientHello"),
+        PipelineStep::Injected(_)
+    ));
+    let sent = pipeline.sink().sent();
+    assert_eq!(
+        tcp_payload_len(&sent[sent.len() - 2]),
+        1,
+        "the pinned flow must keep the old split offset"
+    );
+    assert!(
+        pipeline.pinned_strategies.contains_key(&first_flow),
+        "the exact old strategy is retained while the pin is active"
+    );
+
+    assert!(matches!(
+        pipeline.run_next().expect("new SYN"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().expect("new ClientHello"),
+        PipelineStep::Injected(_)
+    ));
+    let sent = pipeline.sink().sent();
+    assert_eq!(
+        tcp_payload_len(&sent[sent.len() - 2]),
+        10,
+        "a new flow must use the new split offset"
+    );
+
+    pipeline.complete_handshake(&first_flow);
+    assert!(
+        !pipeline.pinned_strategies.contains_key(&first_flow),
+        "handshake completion releases the pinned strategy snapshot"
+    );
+}
+
+#[test]
+fn a_pinned_flow_keeps_its_old_strategy_arc_across_a_same_id_swap() {
+    use std::collections::BTreeMap;
+
+    use crate::selection::{SelectionPolicy, SelectorController};
+
+    fn config(split_at: usize, id: &StrategyId) -> PipelineConfig {
+        PipelineConfig {
+            strategies: vec![Strategy::tcp_split(id.clone(), split_at).expect("split profile")]
+                .into(),
+            ..PipelineConfig::default()
+        }
+    }
+
+    let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+    let id = StrategyId::new("split");
+    let mut candidates = BTreeMap::new();
+    candidates.insert(domain, vec![id.clone()]);
+
+    let first = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (first_syn, first_input) = handshake(first);
+    let first_flow = PacketView::parse(&first_input.bytes, &first_input.addr)
+        .expect("parse")
+        .flow_key();
+
+    let mut pipeline = Pipeline::new(
+        config(1, &id),
+        FakePacketSource::new([first_syn, first_input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates,
+    ));
+
+    assert!(matches!(
+        pipeline.run_next().expect("SYN"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().expect("ClientHello"),
+        PipelineStep::Injected(_)
+    ));
+
+    let old = Arc::clone(
+        pipeline
+            .config
+            .strategy(&id)
+            .expect("the startup strategy is registered"),
+    );
+    let pinned = pipeline
+        .pinned_strategies
+        .get(&first_flow)
+        .expect("the applied flow captured a pin");
+    assert!(
+        Arc::ptr_eq(pinned, &old),
+        "the pin shares the registry profile instead of copying it"
+    );
+
+    pipeline.pending_handshakes.clear();
+    pipeline.flows.remove(&first_flow);
+    pipeline.replace_config(config(10, &id));
+
+    let new = pipeline
+        .config
+        .strategy(&id)
+        .expect("the swap installs the same id");
+    assert!(
+        !Arc::ptr_eq(&old, new),
+        "the same-id swap installs a new profile object"
+    );
+    let pinned = pipeline
+        .pinned_strategies
+        .get(&first_flow)
+        .expect("the pin survives the config swap");
+    assert!(
+        Arc::ptr_eq(pinned, &old),
+        "the pinned flow still sees the old profile object"
+    );
+    assert_eq!(pinned.profile, old.profile);
+
+    pipeline.complete_handshake(&first_flow);
+    assert!(!pipeline.pinned_strategies.contains_key(&first_flow));
+}
+
+#[test]
+fn a_removed_strategy_is_retained_only_while_a_pin_references_it() {
+    use std::collections::BTreeMap;
+
+    use crate::selection::{SelectionPolicy, SelectorController};
+
+    let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+    let split = StrategyId::new("split");
+    let other = StrategyId::new("other");
+    let mut candidates = BTreeMap::new();
+    candidates.insert(domain.clone(), vec![split.clone()]);
+
+    let first = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (first_syn, first_input) = handshake(first);
+    let first_flow = PacketView::parse(&first_input.bytes, &first_input.addr)
+        .expect("parse")
+        .flow_key();
+    let pinned_retry = generate::http_get(generate::ALLOWED_HOST, 2);
+    let (pinned_syn, pinned_input) = handshake(pinned_retry);
+    let new_flow = with_source_port(generate::http_get(generate::ALLOWED_HOST, 10), 51_516);
+    let (new_syn, new_input) = handshake(new_flow);
+    let late_flow = with_source_port(generate::http_get(generate::ALLOWED_HOST, 20), 51_517);
+    let (late_syn, late_input) = handshake(late_flow);
+
+    let initial = PipelineConfig {
+        strategies: vec![Strategy::tcp_split(split.clone(), 1).expect("split profile")].into(),
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Pipeline::new(
+        initial,
+        FakePacketSource::new([
+            first_syn,
+            first_input,
+            pinned_syn,
+            pinned_input,
+            new_syn,
+            new_input,
+            late_syn,
+            late_input,
+        ]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates,
+    ));
+
+    assert!(matches!(
+        pipeline.run_next().expect("first SYN"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().expect("first ClientHello"),
+        PipelineStep::Injected(_)
+    ));
+
+    pipeline.pending_handshakes.clear();
+    pipeline.flows.remove(&first_flow);
+    let replacement = PipelineConfig {
+        strategies: vec![Strategy::tcp_split(other, 5).expect("other split profile")].into(),
+        ..PipelineConfig::default()
+    };
+    pipeline.replace_config(replacement.clone());
+    assert!(
+        pipeline.config.strategy(&split).is_some(),
+        "the removed strategy is retained while a pin references it"
+    );
+    pipeline.controller_mut().replace_policy(
+        SelectionPolicy::default(),
+        BTreeMap::new(),
+        Duration::ZERO,
+    );
+
+    assert!(matches!(
+        pipeline.run_next().expect("pinned SYN"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(
+        matches!(
+            pipeline.run_next().expect("former pinned ClientHello"),
+            PipelineStep::Forwarded(_)
+        ),
+        "removing every candidate evicts the domain and releases its pin"
+    );
+
+    assert!(matches!(
+        pipeline.run_next().expect("new SYN"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(
+        matches!(
+            pipeline.run_next().expect("new ClientHello"),
+            PipelineStep::Forwarded(_)
+        ),
+        "a new flow with no candidates goes direct"
+    );
+
+    pipeline.complete_handshake(&first_flow);
+    assert!(
+        !pipeline.retained_strategies.contains(&split),
+        "the retained-id bookkeeping is released with the last pin"
+    );
+    assert!(
+        pipeline.config.strategy(&split).is_none(),
+        "the registry entry is removed when the last pin completes"
+    );
+
+    // A selector that still returns the removed id now fails open direct:
+    // the registry no longer contains a profile for it.
+    let mut late_candidates = BTreeMap::new();
+    late_candidates.insert(domain, vec![split]);
+    pipeline.controller_mut().replace_policy(
+        SelectionPolicy::default(),
+        late_candidates,
+        Duration::ZERO,
+    );
+    assert!(matches!(
+        pipeline.run_next().expect("late SYN"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(
+        matches!(
+            pipeline.run_next().expect("late ClientHello"),
+            PipelineStep::Forwarded(_)
+        ),
+        "a new flow cannot use a removed strategy that has no pin"
+    );
+
+    pipeline.replace_config(replacement);
+    assert!(
+        pipeline
+            .config
+            .strategy(&StrategyId::new("split"))
+            .is_none(),
+        "without a pin the removed strategy is no longer retained after a swap"
+    );
+}
+
+#[test]
+fn replace_config_preserves_startup_flow_capacity_and_ttl() {
+    let initial = PipelineConfig {
+        flow_capacity: 8,
+        flow_ttl: Duration::from_secs(30),
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Pipeline::new(
+        initial,
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.replace_config(PipelineConfig {
+        flow_capacity: 999,
+        flow_ttl: Duration::from_secs(999),
+        handshake_budget: Duration::from_millis(11),
+        ..PipelineConfig::default()
+    });
+
+    assert_eq!(pipeline.config.flow_capacity, 8);
+    assert_eq!(pipeline.config.flow_ttl, Duration::from_secs(30));
+    assert_eq!(
+        pipeline.config.handshake_budget,
+        Duration::from_millis(11),
+        "other runtime settings still update"
+    );
+}
+
+#[test]
+fn zero_flow_capacity_does_not_grow_the_direct_map() {
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            flow_capacity: 0,
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+    for port in 1000..1100 {
+        pipeline.mark_direct(key_with_client_port(port), None, Duration::from_secs(1));
+    }
+    assert!(
+        pipeline.direct_flows.is_empty(),
+        "zero capacity means no flow tracking: {} entries",
+        pipeline.direct_flows.len()
+    );
+}
+
+#[test]
+fn a_panicking_passive_gate_keeps_the_flow_ttl() {
+    #[derive(Default)]
+    struct PanicGate {
+        inner: RecordingController,
+    }
+
+    impl Controller for PanicGate {
+        fn decide(&self, flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
+            self.inner.decide(flow, domain)
+        }
+
+        fn observe(&self, event: &AuditEvent) {
+            self.inner.observe(event);
+        }
+
+        fn passive_timeout_active(&self) -> bool {
+            panic!("the passive gate must not unwind the packet thread")
+        }
+    }
+
+    let config = PipelineConfig {
+        flow_ttl: Duration::from_secs(120),
+        handshake_outcome_timeout: Some(Duration::from_secs(10)),
+        ..PipelineConfig::default()
+    };
+    let pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(PanicGate::default());
+
+    assert_eq!(
+        pipeline.observed_handshake_ttl(),
+        Duration::from_secs(120),
+        "a failed gate keeps the long deadline instead of failing traffic"
+    );
+}
+
+#[test]
+fn transform_panic_handler_counts_and_audits() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(RecordingController::default());
+    let flow = FlowKey::new(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+        51_515,
+        443,
+        Protocol::Tcp,
+    );
+    let domain = DomainName::parse("example.com").expect("valid domain");
+    let strategy = StrategyId::new("split");
+    let packet = PacketRecord::new(vec![0xde, 0xad, 0xbe, 0xef], PacketAddr::outbound());
+    let expected = packet.clone();
+
+    let result = pipeline.fail_open_direct(
+        &flow,
+        &domain,
+        Some(&strategy),
+        REASON_TRANSFORM_PANIC,
+        packet,
+    );
+
+    assert_eq!(
+        result.expect("fail-open forwards"),
+        PipelineStep::Forwarded(expected)
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_TRANSFORM_PANIC), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 0);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 1);
+    assert_eq!(pipeline.controller().completes, 1);
+    let events = pipeline.controller().events.borrow();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].reason.as_deref(), Some(REASON_TRANSFORM_PANIC));
+    assert_eq!(events[0].strategy.as_ref(), Some(&strategy));
+}
+
+/// Clock, который паникует при первом обращении.
+struct PanicClock;
+
+impl Clock for PanicClock {
+    fn now(&self) -> Duration {
+        panic!("clock must not be read before the outcome metrics")
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        panic!("wall clock must not be read before the outcome metrics")
+    }
+}
+
+/// Controller, который паникует на исходах handshake.
+struct PanicController;
+
+impl Controller for PanicController {
+    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+        Decision::Direct
+    }
+
+    fn observe(&self, _event: &AuditEvent) {}
+
+    fn record_success(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: &DomainName,
+        _strategy: &StrategyId,
+        _latency: Duration,
+        _now: Duration,
+    ) {
+        panic!("controller success handler must not unwind the pipeline")
+    }
+
+    fn record_failure(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: &DomainName,
+        _strategy: &StrategyId,
+        _latency: Duration,
+        _now: Duration,
+    ) {
+        panic!("controller failure handler must not unwind the pipeline")
+    }
+}
+
+fn handshake_flow() -> FlowKey {
+    FlowKey::new(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+        51_515,
+        443,
+        Protocol::Tcp,
+    )
+}
+
+#[test]
+fn handshake_outcomes_are_counted_once_before_a_panicking_clock() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        PanicClock,
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    let flow = handshake_flow();
+    let domain = DomainName::parse("example.com").expect("valid domain");
+    let strategy = StrategyId::new("split");
+
+    pipeline.record_success(&flow, &domain, &strategy, Duration::from_micros(1_200));
+    pipeline.record_failure(&flow, &domain, &strategy, Duration::from_micros(3_400));
+
+    assert_eq!(metrics.counter(HANDSHAKE_SUCCESS_METRIC), 1);
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+    assert_eq!(
+        metrics.observations(),
+        vec![
+            (
+                HANDSHAKE_LATENCY_METRIC.to_owned(),
+                Duration::from_micros(1_200)
+            ),
+            (
+                HANDSHAKE_LATENCY_METRIC.to_owned(),
+                Duration::from_micros(3_400)
+            ),
+        ],
+        "each outcome observes its latency exactly once, before the clock"
+    );
+    assert_eq!(
+        metrics.counter(METRIC_CLOCK_ERRORS),
+        2,
+        "a panicking clock is still counted separately for each outcome"
+    );
+}
+
+#[test]
+fn handshake_outcomes_are_counted_once_before_a_panicking_controller() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(PanicController);
+    let flow = handshake_flow();
+    let domain = DomainName::parse("example.com").expect("valid domain");
+    let strategy = StrategyId::new("split");
+
+    pipeline.record_success(&flow, &domain, &strategy, Duration::from_micros(800));
+    pipeline.record_failure(&flow, &domain, &strategy, Duration::from_micros(2_100));
+
+    assert_eq!(metrics.counter(HANDSHAKE_SUCCESS_METRIC), 1);
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+    assert_eq!(metrics.observations().len(), 2);
+    assert_eq!(
+        metrics.counter(METRIC_CLOCK_ERRORS),
+        0,
+        "the clock is healthy; only the controller panics"
+    );
+}
+
+#[test]
+fn delivered_fail_open_counts_the_typed_adapter_metric() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    let flow = handshake_flow();
+    let domain = DomainName::parse("example.com").expect("valid domain");
+    let strategy = StrategyId::new("split");
+    let packet = PacketRecord::new(vec![0xde, 0xad], PacketAddr::outbound());
+
+    let result =
+        pipeline.fail_open_direct(&flow, &domain, Some(&strategy), REASON_POLICY_PANIC, packet);
+
+    assert!(matches!(result, Ok(PipelineStep::Forwarded(_))));
+    assert_eq!(
+        metrics.counter(ADAPTER_FAIL_OPEN_METRIC),
+        1,
+        "the original was delivered, so adapter.fail_open counts it"
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_POLICY_PANIC), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 0);
+}
+
+#[test]
+fn failed_fail_open_keeps_the_attempt_counters_without_the_delivered_metric() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::failing_after(0),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    let flow = handshake_flow();
+    let domain = DomainName::parse("example.com").expect("valid domain");
+    let strategy = StrategyId::new("split");
+    let packet = PacketRecord::new(vec![0xde, 0xad], PacketAddr::outbound());
+
+    let result =
+        pipeline.fail_open_direct(&flow, &domain, Some(&strategy), REASON_POLICY_PANIC, packet);
+
+    assert!(result.is_err(), "the fallback original was not delivered");
+    assert_eq!(
+        metrics.counter(ADAPTER_FAIL_OPEN_METRIC),
+        0,
+        "adapter.fail_open counts delivered fail-open only"
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_POLICY_PANIC), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 1);
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+}
+
+#[test]
+fn tls_alert_detection_requires_a_complete_alert_record() {
+    assert!(is_tls_alert(&[21, 3, 3, 0, 2, 2, 40]));
+    assert!(is_tls_alert(&[21, 3, 4, 0, 2, 2, 40]));
+    assert!(!is_tls_alert(&[21, 3]));
+    assert!(!is_tls_alert(&[21, 3, 3, 0, 2, 2]));
+    assert!(!is_tls_alert(&[22, 3, 3, 0, 2, 2, 40]));
+    assert!(!is_tls_alert(&[21, 3, 3, 0, 4, 2, 40, 0]));
+    assert!(!is_tls_alert(&[21, 3, 9, 0, 2, 2, 40]));
+}
+
+#[test]
+fn outbound_fin_while_pending_records_a_client_abort() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    let flow = key_with_client_port(41_000);
+    pipeline.pending_handshakes.insert(
+        flow,
+        PendingHandshake::new(
+            Duration::ZERO,
+            crate::RuleKey::domain(adpi_model::DomainName::parse("x.com").expect("valid domain")),
+            StrategyId::new("tls_split"),
+            true,
+            None,
+            crate::traits::FlowProbeOwnership::default(),
+        ),
+    );
+    let fin = with_source_port(
+        generate::tcp_packet(TLS_PORT, 5, TCP_FLAG_FIN | TCP_FLAG_ACK, b""),
+        41_000,
+    );
+    pipeline.process(fin).expect("FIN forwards");
+    assert_eq!(metrics.counter("detect.client_abort"), 1);
+}
+#[test]
+fn an_http_fin_is_not_a_client_abort() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    let flow = key_with_client_port(41_100);
+    pipeline.pending_handshakes.insert(
+        flow,
+        PendingHandshake::new(
+            Duration::ZERO,
+            crate::RuleKey::domain(
+                adpi_model::DomainName::parse("example.com").expect("valid domain"),
+            ),
+            StrategyId::new("tls_split"),
+            false,
+            None,
+            crate::traits::FlowProbeOwnership::default(),
+        ),
+    );
+    let fin = with_source_port(
+        generate::tcp_packet(TLS_PORT, 5, TCP_FLAG_FIN | TCP_FLAG_ACK, b""),
+        41_100,
+    );
+    pipeline.process(fin).expect("FIN forwards");
+    assert_eq!(
+        metrics.counter("detect.client_abort"),
+        0,
+        "an HTTP pin is not a TLS handshake"
+    );
+}
+
+#[test]
+fn an_http_request_is_not_recorded_as_a_client_hello() {
+    struct ApplySplit;
+    impl Controller for ApplySplit {
+        fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+            Decision::Apply(StrategyId::new("http_host_split"))
+        }
+
+        fn observe(&self, _event: &AuditEvent) {}
+    }
+    let metrics = FakeMetrics::new();
+    let config = PipelineConfig {
+        strategies: vec![
+            Strategy::tcp_split(StrategyId::new("http_host_split"), 10).expect("profile")
+        ]
+        .into(),
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(ApplySplit);
+    let client = 43_000_u16;
+    let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let syn = with_source_port(generate::tcp_packet(HTTP_PORT, 10, 0x02, b""), client);
+    let request_packet =
+        with_source_port(generate::tcp_packet(HTTP_PORT, 11, 0x18, request), client);
+    pipeline.process(syn).expect("SYN");
+    pipeline.process(request_packet).expect("HTTP request");
+
+    assert_eq!(
+        metrics.counter("detect.hello"),
+        0,
+        "only a TLS ClientHello is a classification"
+    );
+}
+
+#[test]
+fn client_abort_reaches_the_endpoint_after_classification() {
+    struct ApplySplit;
+    impl Controller for ApplySplit {
+        fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+            Decision::Apply(StrategyId::new("split"))
+        }
+
+        fn observe(&self, _event: &AuditEvent) {}
+    }
+    let metrics = FakeMetrics::new();
+    let config = PipelineConfig {
+        strategies:
+            vec![Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile")].into(),
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(ApplySplit);
+    let client = 43_100_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let syn = with_source_port(generate::tcp_packet(TLS_PORT, 10, 0x02, b""), client);
+    let hello_packet = with_source_port(generate::tcp_packet(TLS_PORT, 11, 0x18, &hello), client);
+    pipeline.process(syn).expect("SYN");
+    pipeline.process(hello_packet).expect("ClientHello");
+    let fin = with_source_port(
+        generate::tcp_packet(TLS_PORT, 12, TCP_FLAG_FIN | TCP_FLAG_ACK, b""),
+        client,
+    );
+    pipeline.process(fin).expect("FIN");
+
+    assert_eq!(metrics.counter("detect.client_abort"), 1);
+    let rule = RuleKey::domain(DomainName::parse(generate::ALLOWED_HOST).expect("domain"));
+    let endpoint = pipeline
+        .health()
+        .endpoint(&rule, Ipv4Addr::new(198, 51, 100, 20))
+        .expect("endpoint");
+    assert_eq!(endpoint.client_abort, 1);
+}
+#[test]
+fn flushed_held_payload_makes_a_later_reset_established() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    let client = 45_000_u16;
+    let flow = key_with_client_port(client);
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let syn = with_source_port(generate::tcp_packet(TLS_PORT, 10, 0x02, b""), client);
+    pipeline.process(syn.clone()).expect("SYN");
+    let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+    state.start_hold(&syn, &hello[..32], 0x18, Duration::ZERO);
+    pipeline.segmented_client_hellos.insert(flow, state);
+    pipeline.track_hold(flow, Duration::ZERO);
+    // FIN выталкивает удержанный payload в FIFO, не начиная новое
+    // соединение: RST после такого флаша — уже не connect refusal.
+    let fin = with_source_port(
+        generate::tcp_packet(TLS_PORT, 20, TCP_FLAG_FIN | TCP_FLAG_ACK, b""),
+        client,
+    );
+    pipeline.process(fin).expect("FIN interrupts the hold");
+    assert!(pipeline
+        .flows
+        .lookup(&flow, Duration::ZERO)
+        .is_some_and(|entry| entry.has_payload()));
+
+    let reset = inbound_packet(client, generate::HTTPS_PORT, 21, 0x04);
+    pipeline.process(reset).expect("RST");
+    assert_eq!(metrics.counter("detect.connect_reset"), 0);
+    assert_eq!(metrics.counter("detect.rst_unclassified"), 1);
+}
+#[test]
+fn a_syn_on_a_held_flow_still_resets_the_ledger_binding() {
+    struct ApplySplit;
+    impl Controller for ApplySplit {
+        fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+            Decision::Apply(StrategyId::new("split"))
+        }
+
+        fn observe(&self, _event: &AuditEvent) {}
+    }
+    let metrics = FakeMetrics::new();
+    let config = PipelineConfig {
+        strategies:
+            vec![Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile")].into(),
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(ApplySplit);
+    let client = 41_101_u16;
+    let flow = key_with_client_port(client);
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let syn = with_source_port(generate::tcp_packet(TLS_PORT, 10, 0x02, b""), client);
+    let hello_packet = with_source_port(generate::tcp_packet(TLS_PORT, 11, 0x18, &hello), client);
+    pipeline.process(syn).expect("SYN");
+    pipeline.process(hello_packet).expect("ClientHello");
+    assert!(
+        pipeline.health().has_hello(flow, Duration::ZERO),
+        "the classified flow must be bound"
+    );
+
+    // A held ClientHello on the same flow makes the next SYN take the
+    // interrupt_hold path before ordinary classification.
+    let held = with_source_port(
+        generate::tcp_packet(TLS_PORT, 20, 0x18, &hello[..32]),
+        client,
+    );
+    let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+    state.start_hold(&held, &hello[..32], 0x18, Duration::ZERO);
+    pipeline.segmented_client_hellos.insert(flow, state);
+    pipeline.track_hold(flow, Duration::ZERO);
+    assert!(pipeline.flow_is_holding(&flow), "the hold must be active");
+    let next_syn = with_source_port(generate::tcp_packet(TLS_PORT, 30, 0x02, b""), client);
+    pipeline.process(next_syn).expect("SYN while holding");
+
+    assert!(
+        !pipeline.flow_is_holding(&flow),
+        "the SYN must interrupt the seeded hold"
+    );
+    assert!(
+        !pipeline.health().has_hello(flow, Duration::ZERO),
+        "a new SYN must clear the previous connection binding"
+    );
+}
+#[test]
+fn an_expired_pending_handshake_records_a_timeout() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    let flow = key_with_client_port(41_001);
+    pipeline.pending_handshakes.insert(
+        flow,
+        PendingHandshake::new(
+            Duration::ZERO,
+            crate::RuleKey::domain(adpi_model::DomainName::parse("x.com").expect("valid domain")),
+            StrategyId::new("tls_split"),
+            true,
+            None,
+            crate::traits::FlowProbeOwnership::default(),
+        ),
+    );
+    pipeline.prune_at(Duration::from_secs(1_000_000), true);
+    assert_eq!(metrics.counter("detect.timeout"), 1);
+}

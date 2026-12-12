@@ -7,8 +7,11 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use adpi_model::{AuditEvent, ConfigVersion, Decision, DomainName, FlowKey, PacketRecord};
+use adpi_model::{
+    AuditEvent, ConfigVersion, Decision, DomainName, FlowKey, PacketAddr, PacketRecord,
+};
 
+use crate::metric_names::CounterId;
 use crate::rules::RuleKey;
 
 /// Источник захваченных пакетов.
@@ -30,6 +33,17 @@ pub trait PacketSink {
 
     /// Отправляет один пакет.
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error>;
+
+    /// Отправляет один пакет по заимствованным байтам и адресу.
+    ///
+    /// Default implementation builds a [`PacketRecord`] and calls [`Self::send`],
+    /// so every existing sink keeps its behaviour. An adapter may override it to
+    /// avoid the copy only for synthetic packets it injects immediately: the
+    /// override is not required to release a pending capture, so a real captured
+    /// or rewritten packet must go through [`Self::send`].
+    fn send_parts(&mut self, bytes: &[u8], addr: &PacketAddr) -> Result<(), Self::Error> {
+        self.send(&PacketRecord::new(bytes, *addr))
+    }
 }
 
 /// Источник времени с раздельными monotonic и wall-clock представлениями.
@@ -50,6 +64,16 @@ pub trait Clock {
 pub trait Metrics {
     /// Добавляет delta к именованному счётчику.
     fn increment(&self, metric: &str, delta: u64);
+
+    /// Добавляет delta к счётчику горячего пути по его идентификатору.
+    ///
+    /// Реализация по умолчанию переходит на [`Metrics::increment`] с
+    /// каноническим именем, поэтому fake'и и простые sink'и менять не нужно.
+    /// Синк, который хранит горячие счётчики без имени, переопределяет метод и
+    /// не платит за поиск по строке.
+    fn increment_id(&self, id: CounterId, delta: u64) {
+        self.increment(id.name(), delta);
+    }
 
     /// Записывает одно наблюдение длительности для именованной метрики.
     fn observe(&self, metric: &str, value: Duration);
@@ -220,8 +244,38 @@ pub trait Controller {
     /// Принимает audit event, возникший при обработке потока.
     fn observe(&self, event: &AuditEvent);
 
+    /// Публикует traffic-сводку для control plane.
+    ///
+    /// Presentation-only односторонний хук: pipeline вызывает его на
+    /// maintenance-проходе после prune. Контроллер, принимающий решения, не
+    /// должен читать сводку обратно; default ничего не делает.
+    fn publish_traffic(&self, _traffic: &crate::traffic::TrafficLedger) {}
+
     /// Завершает pin потока после handshake.
     fn complete_flow(&mut self, _flow: &FlowKey) {}
+
+    /// Запоминает IP-вердикты (TcpFailing, Intercepted) для гейта смены.
+    ///
+    /// Pipeline вызывает метод перед решением для IPv4-адреса. Default
+    /// implementation ничего не делает: старые controller'ы не знают IP-фаз.
+    fn note_ip_state(
+        &mut self,
+        _ip: std::net::Ipv4Addr,
+        _tcp_failing: bool,
+        _intercepted: bool,
+        _now: Duration,
+    ) {
+    }
+
+    /// Возвращает true, если сейчас действует пассивный режим и его
+    /// сокращённый таймаут наблюдения handshake.
+    ///
+    /// Default true сохраняет поведение старых controller'ов и тестов,
+    /// которые задают таймаут напрямую; SelectorController выключает его при
+    /// включённом администратором auto_switch.
+    fn passive_timeout_active(&self) -> bool {
+        true
+    }
 
     /// Учитывает успешный handshake.
     fn record_success(
@@ -314,5 +368,62 @@ pub trait Controller {
                 flow, domain, strategy, outcome, latency, now, ownership,
             );
         }
+    }
+
+    /// Уведомляет о защёлкнутом негативном вердикте стратегии.
+    ///
+    /// P2 использует это только для shadow-измерения: реализация может
+    /// запомнить бан для would-switch, но не меняет решение по пакетам.
+    /// Default — no-op, чтобы существующие controller'ы компилировались без
+    /// изменений.
+    fn note_verdict_ban(
+        &mut self,
+        _rule: &RuleKey,
+        _ip: Ipv4Addr,
+        _strategy: &adpi_model::StrategyId,
+        _kind: crate::verdicts::Verdict,
+        _until: Duration,
+    ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        sent: Vec<PacketRecord>,
+    }
+
+    impl PacketSink for RecordingSink {
+        type Error = std::convert::Infallible;
+
+        fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+            self.sent.push(packet.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn default_send_parts_builds_the_packet_a_caller_would_send() {
+        let bytes = b"borrowed datagram bytes";
+        let addr = PacketAddr::outbound()
+            .with_impostor(true)
+            .with_preserve_tcp_checksum(true)
+            .with_timestamp(42);
+        let expected = PacketRecord::new(bytes, addr);
+
+        let mut sent_directly = RecordingSink::default();
+        sent_directly.send(&expected).expect("send");
+
+        let mut sent_in_parts = RecordingSink::default();
+        sent_in_parts
+            .send_parts(expected.bytes(), &expected.addr)
+            .expect("send_parts");
+
+        assert_eq!(sent_in_parts.sent, sent_directly.sent);
+        assert_eq!(sent_in_parts.sent[0].bytes(), bytes);
+        assert_eq!(sent_in_parts.sent[0].addr, addr);
     }
 }

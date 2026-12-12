@@ -6,17 +6,20 @@
 //! through `dispatch_payload`, so the command routing is testable without a
 //! service, a driver or administrator rights.
 
+use std::collections::BTreeMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
     canonical_domain_pattern, quic_capture_enabled, voice_capture_enabled, ConfigBundle,
-    ConfigError, ConfigStore, ConfigWarning, FileConfigStore, RuleAction, ServiceConfig,
+    ConfigError, ConfigStore, ConfigWarning, DnsPinConfig, FileConfigStore, RuleAction,
+    ServiceConfig,
 };
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
@@ -191,6 +194,14 @@ pub trait DataPathStatus: Send + Sync {
         None
     }
 
+    /// Returns the full selection snapshot for the paginated export.
+    ///
+    /// The interactive status stays bounded; the export pages over this
+    /// complete value. A control-only data path returns None.
+    fn full_selection_status(&self) -> Option<adpi_core::selection::SelectionStatus> {
+        None
+    }
+
     /// Enables or disables adaptive outcome recording.
     ///
     /// The default refuses, so a double cannot silently claim to have enabled
@@ -260,51 +271,99 @@ impl DataPathStatus for DataPathControl {
 
     fn selection_status(&self) -> Option<SelectionView> {
         let selection = DataPathControl::selection_status(self);
-        Some(SelectionView::new(
+        let now = selection.now;
+        let mut view = SelectionView::new(
             selection.auto_switch,
             selection
                 .domains
                 .into_iter()
-                .map(|domain| DomainSelectionView {
-                    domain: domain.domain.as_str().to_owned(),
-                    ipv4: domain.ipv4.map(|ip| ip.to_string()),
-                    active_strategy: domain
-                        .active_strategy
-                        .map(|strategy| strategy.as_str().to_owned()),
-                    last_switch_reason: domain
-                        .last_switch_reason
-                        .map(|reason| reason.label().to_owned()),
-                    switches: domain.switches,
-                    probe_attempts: domain.probe_attempts,
-                    probe_budget_remaining: domain.probe_budget_remaining,
-                    quarantined: domain
-                        .quarantined
-                        .into_iter()
-                        .map(|(strategy, remaining)| QuarantinedStrategyView {
-                            strategy: strategy.as_str().to_owned(),
-                            remaining_seconds: remaining.as_secs(),
-                        })
-                        .collect(),
-                    last_probe_outcome: domain.last_probe_outcome.label().to_owned(),
-                    strategies: domain
-                        .strategies
-                        .into_iter()
-                        .map(|entry| StrategySelectionView {
-                            strategy: entry.strategy.as_str().to_owned(),
-                            attempts: entry.attempts,
-                            successes: entry.successes,
-                            success_ppm: entry.success_ppm,
-                            ttfb_micros: entry.ttfb_micros,
-                        })
-                        .collect(),
-                    strategies_truncated: domain.strategies_truncated,
-                })
+                .map(|domain| domain_selection_view(domain, now))
                 .collect(),
-        ))
+        );
+        view.traffic_losses = selection
+            .traffic_losses
+            .into_iter()
+            .map(|(reason, count)| TrafficLossView {
+                reason: reason.label().to_owned(),
+                count,
+            })
+            .collect();
+        Some(view)
+    }
+
+    fn full_selection_status(&self) -> Option<adpi_core::selection::SelectionStatus> {
+        Some(DataPathControl::selection_status(self))
     }
 
     fn set_auto_switch(&self, enabled: bool) -> Result<(), String> {
         DataPathControl::set_auto_switch(self, enabled).map_err(|error| error.to_string())
+    }
+}
+
+/// Maps one core selection row into the IPC view.
+fn domain_selection_view(
+    domain: adpi_core::selection::DomainSelection,
+    now: Duration,
+) -> DomainSelectionView {
+    DomainSelectionView {
+        domain: domain.domain.as_str().to_owned(),
+        ipv4: domain.ipv4.map(|ip| ip.to_string()),
+        active_strategy: domain
+            .active_strategy
+            .map(|strategy| strategy.as_str().to_owned()),
+        last_switch_reason: domain
+            .last_switch_reason
+            .map(|reason| reason.label().to_owned()),
+        switches: domain.switches,
+        probe_attempts: domain.probe_attempts,
+        probe_budget_remaining: domain.probe_budget_remaining,
+        quarantined: domain
+            .quarantined
+            .into_iter()
+            .map(|(strategy, remaining)| QuarantinedStrategyView {
+                strategy: strategy.as_str().to_owned(),
+                remaining_seconds: remaining.as_secs(),
+            })
+            .collect(),
+        last_probe_outcome: domain.last_probe_outcome.label().to_owned(),
+        would_switch: domain.would_switch.map(|would| WouldSwitchView {
+            candidate: would.candidate.as_str().to_owned(),
+            reason: would.reason.label().to_owned(),
+            evidence: would.evidence.to_owned(),
+            budget_remaining: would.budget_remaining,
+            age_seconds: now.saturating_sub(would.at).as_secs(),
+        }),
+        strategies: domain
+            .strategies
+            .into_iter()
+            .map(|entry| StrategySelectionView {
+                strategy: entry.strategy.as_str().to_owned(),
+                attempts: entry.attempts,
+                successes: entry.successes,
+                success_ppm: entry.success_ppm,
+                ttfb_micros: entry.ttfb_micros,
+            })
+            .collect(),
+        strategies_truncated: domain.strategies_truncated,
+        traffic: domain
+            .traffic
+            .attribution
+            .map(|attribution| DomainTrafficView {
+                attribution: attribution.label().to_owned(),
+                client_packets: domain.traffic.client_packets,
+                client_bytes_after_hello: domain.traffic.client_bytes_after_hello,
+                server_packets: domain.traffic.server_packets,
+                server_bytes_after_hello: domain.traffic.server_bytes_after_hello,
+                saturated: domain.traffic.saturated,
+            }),
+        traffic_losses: domain
+            .traffic_losses
+            .into_iter()
+            .map(|(reason, count)| TrafficLossView {
+                reason: reason.label().to_owned(),
+                count,
+            })
+            .collect(),
     }
 }
 
@@ -363,6 +422,57 @@ fn error(code: &str, message: impl Into<String>) -> ErrorPayload {
     ErrorPayload {
         code: code.to_owned(),
         message: message.into(),
+    }
+}
+
+/// Maximum validation issues quoted in one IPC error message.
+const CONFIG_ERROR_MAX_ISSUES: usize = 16;
+
+/// Maps a candidate-apply failure to the IPC error contract.
+///
+/// A lock or a concurrently replaced snapshot is an environment condition,
+/// not an invalid candidate, so each keeps its own code. A validation failure
+/// stays invalid_config, but its issues survive the boundary instead of a
+/// generic message.
+fn config_apply_error(failure: &ConfigError) -> ErrorPayload {
+    match failure {
+        ConfigError::Io { .. } => error(
+            "config_unreadable",
+            "configuration storage could not be accessed",
+        ),
+        ConfigError::Locked { .. } => error(
+            "config_locked",
+            "configuration is locked by another process; retry after it finishes or remove the stale lock",
+        ),
+        ConfigError::StaleState {
+            expected_version,
+            message,
+            ..
+        } => error(
+            "config_stale",
+            format!(
+                "configuration snapshot changed outside this service (expected version {expected_version}): {message}"
+            ),
+        ),
+        ConfigError::Validation(problems) => {
+            let issues = problems.issues();
+            let mut message =
+                format!("configuration validation failed: {} problem(s)", issues.len());
+            for issue in issues.iter().take(CONFIG_ERROR_MAX_ISSUES) {
+                message.push_str(&format!("; {}: {}", issue.field(), issue.message()));
+            }
+            if issues.len() > CONFIG_ERROR_MAX_ISSUES {
+                message.push_str(&format!(
+                    "; ... {} more",
+                    issues.len() - CONFIG_ERROR_MAX_ISSUES
+                ));
+            }
+            error("invalid_config", message)
+        }
+        _ => error(
+            "invalid_config",
+            "configuration candidate could not be applied",
+        ),
     }
 }
 
@@ -635,7 +745,9 @@ impl App for FakeApp {
 
     fn domains(&self, command: &DomainCommand) -> AppResult {
         match command {
-            DomainCommand::List => self.record("domains_list"),
+            DomainCommand::ListSelection { .. } | DomainCommand::List => {
+                self.record("domains_list")
+            }
             DomainCommand::Add(domain) => {
                 self.record(format!("domains_add:{domain}"));
                 lock(&self.domains).insert(domain.clone());
@@ -787,6 +899,8 @@ pub struct SelectionView {
     pub total_domains: usize,
     /// True when domain rows were omitted to fit the IPC frame.
     pub truncated: bool,
+    /// Global loss reasons that belong to no domain.
+    pub traffic_losses: Vec<TrafficLossView>,
 }
 
 /// One domain's active strategy, switch reason and probe state.
@@ -812,10 +926,96 @@ pub struct DomainSelectionView {
     pub quarantined: Vec<QuarantinedStrategyView>,
     /// Machine label of the last domain probe verdict.
     pub last_probe_outcome: String,
+    /// What a real verdict/breaker-driven switch would do, shadow only.
+    pub would_switch: Option<WouldSwitchView>,
     /// Per-strategy handshake counters, bounded by the core snapshot.
     pub strategies: Vec<StrategySelectionView>,
     /// True when the per-domain strategy list was truncated.
     pub strategies_truncated: bool,
+    /// Post-hello traffic summary, when the packet thread observed any.
+    pub traffic: Option<DomainTrafficView>,
+    /// Loss reasons of the matching traffic cells, never mixed into bytes.
+    pub traffic_losses: Vec<TrafficLossView>,
+}
+
+/// One loss reason with its tally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrafficLossView {
+    /// Stable machine label of the reason.
+    pub reason: String,
+    /// Number of events with that reason.
+    pub count: u64,
+}
+
+/// One identity row of the paginated selection export.
+#[derive(Default)]
+struct ExportRow {
+    configured: bool,
+    observed: bool,
+    view: Option<DomainSelectionView>,
+}
+
+impl ExportRow {
+    fn to_json(&self, domain: &str, ipv4: &Option<String>) -> Value {
+        let mut value = match &self.view {
+            Some(view) => view.to_json(),
+            None => json!({
+                "domain": domain,
+                "ipv4": ipv4,
+                "active_strategy": null,
+                "last_switch_reason": null,
+                "switches": 0,
+                "probe_attempts": 0,
+                "probe_budget_remaining": 0,
+                "quarantined": [],
+                "last_probe_outcome": "none",
+                "would_switch": null,
+                "strategies": [],
+                "strategies_truncated": false,
+                "traffic": null,
+                "traffic_losses": [],
+            }),
+        };
+        value["configured"] = json!(self.configured);
+        value["observed"] = json!(self.observed);
+        value
+    }
+}
+
+/// One domain's measured post-hello traffic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainTrafficView {
+    /// "attributed" or the reason why the counters are unknown.
+    pub attribution: String,
+    /// Outbound data packets after the ServerHello.
+    pub client_packets: u64,
+    /// Outbound payload bytes after the ServerHello.
+    pub client_bytes_after_hello: u64,
+    /// Inbound data packets after the ServerHello.
+    pub server_packets: u64,
+    /// Inbound payload bytes after the ServerHello.
+    pub server_bytes_after_hello: u64,
+    /// True when a counter was clamped at u64::MAX.
+    pub saturated: bool,
+}
+
+/// Shadow projection of a switch that would have been applied.
+///
+/// Nothing here changes packet behaviour: the fields describe the candidate,
+/// why the current strategy is blocked, and how much switch budget was left
+/// when the projection was computed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WouldSwitchView {
+    /// Candidate the failover would pick, in configuration order.
+    pub candidate: String,
+    /// Machine label of the blocker: "verdict" or "breaker".
+    pub reason: String,
+    /// Evidence label, such as "tls_failing", "throttled" or "breaker".
+    pub evidence: String,
+    /// Switch budget left in the window at projection time.
+    pub budget_remaining: u32,
+    /// Seconds between the projection and the status snapshot.
+    pub age_seconds: u64,
 }
 
 /// Handshake counters for one strategy of one domain.
@@ -831,6 +1031,62 @@ pub struct StrategySelectionView {
     pub success_ppm: Option<u32>,
     /// EWMA handshake latency in microseconds; None before the first attempt.
     pub ttfb_micros: Option<u64>,
+}
+
+impl DomainSelectionView {
+    /// Renders this row as the stable status/export JSON shape.
+    fn to_json(&self) -> Value {
+        json!({
+            "domain": self.domain,
+            "ipv4": self.ipv4,
+            "active_strategy": self.active_strategy,
+            "last_switch_reason": self.last_switch_reason,
+            "switches": self.switches,
+            "probe_attempts": self.probe_attempts,
+            "probe_budget_remaining": self.probe_budget_remaining,
+            "quarantined": self
+                .quarantined
+                .iter()
+                .map(|entry| json!({
+                    "strategy": entry.strategy,
+                    "remaining_seconds": entry.remaining_seconds,
+                }))
+                .collect::<Vec<_>>(),
+            "last_probe_outcome": self.last_probe_outcome,
+            "would_switch": self.would_switch.as_ref().map(|would| json!({
+                "candidate": would.candidate,
+                "reason": would.reason,
+                "evidence": would.evidence,
+                "budget_remaining": would.budget_remaining,
+                "age_seconds": would.age_seconds,
+            })),
+            "strategies": self
+                .strategies
+                .iter()
+                .map(|entry| json!({
+                    "strategy": entry.strategy,
+                    "attempts": entry.attempts,
+                    "successes": entry.successes,
+                    "success_ppm": entry.success_ppm,
+                    "ttfb_micros": entry.ttfb_micros,
+                }))
+                .collect::<Vec<_>>(),
+            "strategies_truncated": self.strategies_truncated,
+            "traffic": self.traffic.as_ref().map(|traffic| json!({
+                "attribution": traffic.attribution,
+                "client_packets": traffic.client_packets,
+                "client_bytes_after_hello": traffic.client_bytes_after_hello,
+                "server_packets": traffic.server_packets,
+                "server_bytes_after_hello": traffic.server_bytes_after_hello,
+                "saturated": traffic.saturated,
+            })),
+            "traffic_losses": self
+                .traffic_losses
+                .iter()
+                .map(|loss| json!({ "reason": loss.reason, "count": loss.count }))
+                .collect::<Vec<_>>(),
+        })
+    }
 }
 
 /// One quarantined strategy and the remaining cooldown in whole seconds.
@@ -851,6 +1107,7 @@ impl SelectionView {
             domains,
             total_domains,
             truncated: false,
+            traffic_losses: Vec::new(),
         }
     }
 
@@ -876,11 +1133,19 @@ impl SelectionView {
                     .iter()
                     .map(|entry| entry.strategy.len() + 48)
                     .sum::<usize>()
+                + domain.would_switch.as_ref().map_or(0, |would| {
+                    // Ключи и кавычки самого объекта плюс два числовых поля:
+                    // 64 байта недооценивали вклад строки в 16 КиБ бюджет.
+                    would.candidate.len() + would.reason.len() + would.evidence.len() + 192
+                })
                 + domain
                     .strategies
                     .iter()
                     .map(|entry| entry.strategy.len() + 64)
                     .sum::<usize>()
+                // Traffic is deliberately not part of the cost: adding it
+                // must never reduce the visible domains. Its fixed shape
+                // stays well inside the hard IPC frame bound.
                 + 96;
             if kept.len() >= SELECTION_STATUS_MAX_DOMAINS
                 || used.saturating_add(cost) > SELECTION_STATUS_MAX_BYTES
@@ -902,39 +1167,15 @@ impl SelectionView {
             "domains": self
                 .domains
                 .iter()
-                .map(|domain| json!({
-                    "domain": domain.domain,
-                    "ipv4": domain.ipv4,
-                    "active_strategy": domain.active_strategy,
-                    "last_switch_reason": domain.last_switch_reason,
-                    "switches": domain.switches,
-                    "probe_attempts": domain.probe_attempts,
-                    "probe_budget_remaining": domain.probe_budget_remaining,
-                    "quarantined": domain
-                        .quarantined
-                        .iter()
-                        .map(|entry| json!({
-                            "strategy": entry.strategy,
-                            "remaining_seconds": entry.remaining_seconds,
-                        }))
-                        .collect::<Vec<_>>(),
-                    "last_probe_outcome": domain.last_probe_outcome,
-                    "strategies": domain
-                        .strategies
-                        .iter()
-                        .map(|entry| json!({
-                            "strategy": entry.strategy,
-                            "attempts": entry.attempts,
-                            "successes": entry.successes,
-                            "success_ppm": entry.success_ppm,
-                            "ttfb_micros": entry.ttfb_micros,
-                        }))
-                        .collect::<Vec<_>>(),
-                    "strategies_truncated": domain.strategies_truncated,
-                }))
+                .map(DomainSelectionView::to_json)
                 .collect::<Vec<_>>(),
             "total_domains": self.total_domains,
             "truncated": self.truncated,
+            "traffic_losses": self
+                .traffic_losses
+                .iter()
+                .map(|loss| json!({ "reason": loss.reason, "count": loss.count }))
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -952,6 +1193,74 @@ impl SelectionView {
             "truncated": false,
             "details_omitted": self.total_domains > 0,
         })
+    }
+}
+
+/// Maximum skipped-rule entries rendered into one IPC response.
+///
+/// The rule set stays complete in the runtime; only the diagnostics are
+/// capped so a large rule set cannot push status or domains list past
+/// MAX_FRAME_SIZE into a permanent response_too_large.
+pub const SKIPPED_RULES_MAX_ENTRIES: usize = 32;
+/// Soft byte budget for rendered skipped-rule entries.
+pub const SKIPPED_RULES_MAX_BYTES: usize = 8 * 1024;
+/// Maximum domain entries rendered into one domains list response.
+pub const DOMAINS_LIST_MAX_ENTRIES: usize = 512;
+/// Soft byte budget for the rendered domains list.
+pub const DOMAINS_LIST_MAX_BYTES: usize = 16 * 1024;
+/// Soft byte budget for one page of the selection export.
+pub const SELECTION_EXPORT_MAX_BYTES: usize = 16 * 1024;
+
+/// Bounded rendering of one diagnostic string list.
+///
+/// The total and the truncation flag are always reported next to the kept
+/// entries, so a caller can tell a short list from a capped one and never
+/// mistakes truncation for an empty rule set.
+struct BoundedList {
+    items: Vec<String>,
+    total: usize,
+    truncated: bool,
+}
+
+impl BoundedList {
+    fn new(items: impl IntoIterator<Item = String>, max_entries: usize, max_bytes: usize) -> Self {
+        let mut kept = Vec::new();
+        let mut total = 0_usize;
+        let mut used = 0_usize;
+        let mut full = false;
+        for item in items {
+            total += 1;
+            // Quotes, comma and the array overhead keep the estimate honest.
+            let cost = item.len() + 4;
+            if !full && kept.len() < max_entries && used.saturating_add(cost) <= max_bytes {
+                used += cost;
+                kept.push(item);
+            } else {
+                full = true;
+            }
+        }
+        Self {
+            truncated: kept.len() < total,
+            items: kept,
+            total,
+        }
+    }
+
+    fn skipped_rules(items: impl IntoIterator<Item = String>) -> Self {
+        Self::new(items, SKIPPED_RULES_MAX_ENTRIES, SKIPPED_RULES_MAX_BYTES)
+    }
+
+    fn domains(items: impl IntoIterator<Item = String>) -> Self {
+        Self::new(items, DOMAINS_LIST_MAX_ENTRIES, DOMAINS_LIST_MAX_BYTES)
+    }
+
+    /// Suffix for prose fields such as the domains reason.
+    fn marker(&self) -> String {
+        if self.truncated {
+            format!(" ... ({} of {} shown)", self.items.len(), self.total)
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -998,6 +1307,8 @@ pub struct ServiceApp {
     config_store: Option<Arc<FileConfigStore>>,
     /// Capture settings the open adapter was started with, when one is attached.
     opened_capture: Mutex<Option<CaptureFilterSignature>>,
+    started_dns_pin: Mutex<Option<DnsPinSignature>>,
+    dns_pin_status: Mutex<Option<DnsPinStatus>>,
     log: Mutex<VecDeque<String>>,
     log_dir: Option<PathBuf>,
     shutdown: ShutdownSignal,
@@ -1017,11 +1328,14 @@ struct CaptureFilterSignature {
     ipv4: bool,
     ipv6: bool,
     tcp: bool,
+    /// Inbound narrowing changes the WinDivert filter text, so a live apply
+    /// cannot switch it without a restart.
+    narrow_inbound: bool,
     /// Canonical form: the filter builder sorts and deduplicates ports.
     ports: Vec<u16>,
     /// Full QUIC opt-in; the raw udp/quic flags alone widen nothing.
     quic: bool,
-    /// Full voice opt-in; enabling it widens UDP capture to the voice ranges.
+    /// Full voice capture; enabling it widens UDP capture to the voice ranges.
     voice: bool,
     /// Configured queue capacity (at least 1); the adapter clamps it to the
     /// driver range when it opens.
@@ -1037,6 +1351,7 @@ impl CaptureFilterSignature {
             ipv4: service.filter.ipv4,
             ipv6: service.filter.ipv6,
             tcp: service.filter.tcp,
+            narrow_inbound: service.filter.narrow_inbound,
             ports,
             quic: quic_capture_enabled(service),
             voice: voice_capture_enabled(service),
@@ -1047,6 +1362,108 @@ impl CaptureFilterSignature {
 
 /// Warning code for a config apply that changed capture-only settings.
 pub const CAPTURE_FILTER_RESTART_REQUIRED: &str = "capture.restart_required";
+
+/// Warning code for a config apply that changed the hosts-pin section.
+///
+/// The pin thread runs from the startup snapshot, so a live apply cannot
+/// repoint it: without a restart it keeps checking and rewriting the old
+/// mapping.
+pub const DNS_PIN_RESTART_REQUIRED: &str = "dns_pin.restart_required";
+
+/// Last completed hosts-pin pass, published in status.
+///
+/// The pin thread runs off the control path and has no other observable
+/// state: without this view an operator cannot tell a failed lookup from an
+/// untouched hosts file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DnsPinStatus {
+    enabled: bool,
+    hosts: Vec<String>,
+    refresh_seconds: u32,
+    auto: bool,
+    verify: bool,
+    static_hosts: std::collections::BTreeMap<String, String>,
+    checked: usize,
+    pinned: usize,
+    failed: usize,
+    changed: bool,
+    at_unix: u64,
+}
+
+impl DnsPinStatus {
+    fn to_json(&self) -> Value {
+        let mode = if !self.enabled {
+            "disabled"
+        } else if self.refresh_seconds > 0 {
+            "periodic"
+        } else {
+            "one_shot"
+        };
+        json!({
+            "enabled": self.enabled,
+            "mode": mode,
+            "hosts": self.hosts,
+            "refresh_seconds": self.refresh_seconds,
+            "auto": self.auto,
+            "verify": self.verify,
+            "static_hosts": self.static_hosts,
+            "last": {
+                "checked": self.checked,
+                "pinned": self.pinned,
+                "failed": self.failed,
+                "changed": self.changed,
+                "at_unix": self.at_unix,
+            },
+        })
+    }
+}
+
+/// Hosts-pin settings baked into the running pin thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DnsPinSignature {
+    enabled: bool,
+    /// Canonical form: the order in the document does not change behaviour.
+    hosts: Vec<String>,
+    refresh_seconds: u32,
+    auto: bool,
+    verify: bool,
+    /// Explicit mappings as text, ordered by name: the service guard forbids
+    /// network types in this file, so the address travels as a string.
+    static_hosts: std::collections::BTreeMap<String, String>,
+    /// Names auto expands to, sorted. Domains-only changes move this list
+    /// even when the section itself is untouched.
+    auto_hosts: Vec<String>,
+}
+
+impl DnsPinSignature {
+    fn of(bundle: &ConfigBundle) -> Self {
+        let service = &bundle.service;
+        let mut hosts = service.dns_pin.hosts.clone();
+        hosts.sort_unstable();
+        let auto_hosts = if service.dns_pin.enabled && service.dns_pin.auto {
+            let mut names =
+                crate::dns_pin::effective_config(&service.dns_pin, &bundle.domains).hosts;
+            names.sort_unstable();
+            names
+        } else {
+            Vec::new()
+        };
+        Self {
+            enabled: service.dns_pin.enabled,
+            hosts,
+            refresh_seconds: service.dns_pin.refresh_seconds,
+            auto: service.dns_pin.auto,
+            verify: service.dns_pin.verify,
+            static_hosts: service
+                .dns_pin
+                .static_hosts
+                .iter()
+                .map(|(name, address)| (name.clone(), address.to_string()))
+                .collect(),
+            auto_hosts,
+        }
+    }
+}
 
 impl ServiceApp {
     /// Создаёт остановленный сервис с необязательным именем pipe для Doctor.
@@ -1061,6 +1478,8 @@ impl ServiceApp {
             domains: Mutex::new(BTreeSet::new()),
             config_store: None,
             opened_capture: Mutex::new(None),
+            started_dns_pin: Mutex::new(None),
+            dns_pin_status: Mutex::new(None),
             log: Mutex::new(VecDeque::new()),
             log_dir: None,
             shutdown: ShutdownSignal::new(),
@@ -1140,6 +1559,7 @@ impl ServiceApp {
         // Only a successful attach replaces the capture identity; a rejected
         // attach must not change what the live adapter was opened with.
         *lock(&self.opened_capture) = None;
+        *lock(&self.started_dns_pin) = None;
         if let Some(old) = old {
             old.status.close();
         }
@@ -1212,10 +1632,40 @@ impl ServiceApp {
             .config_store
             .as_ref()
             .map(|store| CaptureFilterSignature::of(&store.current().service));
+        *lock(&self.started_dns_pin) = self
+            .config_store
+            .as_ref()
+            .map(|store| DnsPinSignature::of(&store.current()));
         if let Some(old) = old {
             old.status.close();
         }
         Ok(())
+    }
+
+    /// Records the outcome of one hosts-pin pass for status.
+    pub fn record_dns_pin_pass(&self, config: &DnsPinConfig, outcome: crate::dns_pin::PinOutcome) {
+        // A cancelled pass is not a result; keep the last honest one even if a
+        // future caller forgets the check at the call site.
+        if outcome.cancelled {
+            return;
+        }
+        *lock(&self.dns_pin_status) = Some(DnsPinStatus {
+            enabled: config.enabled,
+            hosts: config.hosts.clone(),
+            refresh_seconds: config.refresh_seconds,
+            auto: config.auto,
+            verify: config.verify,
+            static_hosts: config
+                .static_hosts
+                .iter()
+                .map(|(name, address)| (name.clone(), address.to_string()))
+                .collect(),
+            checked: outcome.checked,
+            pinned: outcome.pinned,
+            failed: outcome.failed,
+            changed: outcome.changed,
+            at_unix: now_unix(),
+        });
     }
 
     /// Version bookkeeping for an already active snapshot; not a policy swap.
@@ -1709,6 +2159,28 @@ impl ServiceApp {
         }
     }
 
+    fn learning_status_json(&self) -> Value {
+        match &self.config_store {
+            Some(store) => {
+                let provenance = store.current().service.effective_learning_provenance();
+                json!({
+                    "passive_failover": provenance.effective_passive_failover(),
+                    "source": provenance.source_section,
+                    "learning_value": provenance.learning_value,
+                    "limits_value": provenance.limits_value,
+                    "fingerprint": crate::learned::fingerprint_for_directory(store.directory()),
+                })
+            }
+            None => json!({
+                "passive_failover": true,
+                "source": "default",
+                "learning_value": true,
+                "limits_value": null,
+                "fingerprint": null,
+            }),
+        }
+    }
+
     fn status_json(&self) -> Value {
         let paused;
         let state = {
@@ -1718,6 +2190,7 @@ impl ServiceApp {
         };
         let store_version = self.current_store_version();
         let report = self.pipeline_report_with_version(store_version);
+        let skipped_rules = BoundedList::skipped_rules(report.skipped_rules);
         let (scope, driver_composition) = metrics_scope(report.pipeline);
         // metrics — счётчики именно этого процесса. scope описывает реальное
         // состояние data path, а не факт былой привязки: после остановки или
@@ -1736,9 +2209,12 @@ impl ServiceApp {
             "applied": report.applied && !paused,
             "fatal": report.fatal,
             "pipeline_version": report.snapshot_version,
-            "skipped_rules": report.skipped_rules,
+            "skipped_rules": skipped_rules.items,
+            "skipped_rules_total": skipped_rules.total,
+            "skipped_rules_truncated": skipped_rules.truncated,
             "rule_counts": rule_counts_json(report.rule_counts),
             "selection": report.selection.as_ref().map(SelectionView::to_json),
+            "learning": self.learning_status_json(),
             "metrics": {
                 "scope": scope,
                 "driver_composition": driver_composition,
@@ -1751,18 +2227,25 @@ impl ServiceApp {
                 "version": store_version,
             });
         }
+        // Clone into its own statement: a guard created in an if-let
+        // scrutinee lives until the end of the body and would make the pin
+        // thread wait for this serialisation.
+        let pin = lock(&self.dns_pin_status).clone();
+        if let Some(pin) = pin {
+            status["dns_pin"] = pin.to_json();
+        }
         status
     }
 
     fn domains_json(&self) -> Value {
-        let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
+        let domains = BoundedList::domains(lock(&self.domains).iter().cloned());
         // The attached pipeline uses one installed policy snapshot. A config
         // apply publishes a new snapshot, but status only reports it applied
         // once the packet thread has installed it.
         let report = self.pipeline_report();
         let paused = self.maintenance_active();
         let applied = self.config_store.is_some() && report.applied && !paused;
-        let skipped_rules = report.skipped_rules;
+        let skipped_rules = BoundedList::skipped_rules(report.skipped_rules);
         let rule_counts = report.rule_counts;
         let (storage, reason) = if self.config_store.is_some() {
             if paused {
@@ -1770,7 +2253,7 @@ impl ServiceApp {
                     "config_store",
                     "the service is in maintenance direct mode; domain rules are not applied to traffic until maintenance ends",
                 )
-            } else if !skipped_rules.is_empty() {
+            } else if skipped_rules.total > 0 {
                 (
                     "config_store",
                     "some domain rules stay direct because the active policy snapshot cannot represent them",
@@ -1797,22 +2280,115 @@ impl ServiceApp {
                 "domain rules are stored in memory; they are not part of the active packet pipeline policy snapshot and are not applied to traffic",
             )
         };
-        let reason = if skipped_rules.is_empty() {
+        let reason = if skipped_rules.total == 0 {
             reason.to_owned()
         } else {
-            format!("{reason}. Skipped rules: {}", skipped_rules.join("; "))
+            format!(
+                "{reason}. Skipped rules: {}{}",
+                skipped_rules.items.join("; "),
+                skipped_rules.marker()
+            )
         };
         json!({
-            "domains": domains,
-            "count": domains.len(),
+            "domains": domains.items,
+            "count": domains.total,
+            "domains_truncated": domains.truncated,
             "storage": storage,
             "applied": applied,
-            "skipped_rules": skipped_rules,
+            "skipped_rules": skipped_rules.items,
+            "skipped_rules_total": skipped_rules.total,
+            "skipped_rules_truncated": skipped_rules.truncated,
             "rule_counts": rule_counts_json(rule_counts),
             "reason": reason
         })
     }
 
+    /// Paginated full selection export with traffic.
+    ///
+    /// The interactive status stays bounded; this view lists every configured
+    /// rule and every observed RuleKey, one `(domain, ipv4)` identity per row,
+    /// and pages by the same soft byte budget as the status view.
+    fn selection_export(&self, offset: u32, limit: u32) -> AppResult {
+        let report = self.pipeline_report();
+        let status = self
+            .attached_status()
+            .and_then(|status| status.full_selection_status());
+        let configured = lock(&self.domains).clone();
+        let configured_count = configured.len();
+        let mut rows: BTreeMap<(String, Option<String>), ExportRow> = BTreeMap::new();
+        for domain in configured {
+            rows.entry((domain, None)).or_default().configured = true;
+        }
+        let now = status.as_ref().map_or(Duration::ZERO, |status| status.now);
+        if let Some(status) = &status {
+            for domain in &status.domains {
+                let identity = (
+                    domain.domain.as_str().to_owned(),
+                    domain.ipv4.map(|ip| ip.to_string()),
+                );
+                let row = rows.entry(identity).or_default();
+                row.observed = true;
+                row.view = Some(domain_selection_view(domain.clone(), now));
+            }
+        }
+        let total = rows.len();
+        let offset_index = usize::try_from(offset).unwrap_or(usize::MAX);
+        let limit_index = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut entries = Vec::new();
+        let mut used = 0_usize;
+        for ((domain, ipv4), row) in rows.iter().skip(offset_index).take(limit_index) {
+            let value = row.to_json(domain, ipv4);
+            let cost = serde_json::to_string(&value).map_or(0, |text| text.len());
+            // At least one row per page so paging always advances.
+            if !entries.is_empty() && used.saturating_add(cost) > SELECTION_EXPORT_MAX_BYTES {
+                break;
+            }
+            used = used.saturating_add(cost);
+            entries.push(value);
+        }
+        let returned = entries.len();
+        let next = offset_index.saturating_add(returned);
+        let next_offset = (next < total).then(|| u32::try_from(next).unwrap_or(u32::MAX));
+        let auto_switch = status.as_ref().is_some_and(|status| status.auto_switch);
+        let traffic_losses = status.as_ref().map_or_else(Vec::new, |status| {
+            status
+                .traffic_losses
+                .iter()
+                .map(|(reason, count)| TrafficLossView {
+                    reason: reason.label().to_owned(),
+                    count: *count,
+                })
+                .collect()
+        });
+        let mut rules = rule_counts_json(report.rule_counts);
+        rules["configured"] = json!(configured_count);
+        rules["applied"] = json!(report.applied);
+        rules["skipped"] = json!(report.skipped_rules.len());
+        Ok(json!({
+            "selection": { "attached": status.is_some(), "auto_switch": auto_switch },
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "returned": returned,
+            "next_offset": next_offset,
+            "auto_switch": auto_switch,
+            "pipeline": report.pipeline,
+            "config_version": report.snapshot_version,
+            "rules": rules,
+            "traffic_losses": traffic_losses
+                .iter()
+                .map(|loss| json!({ "reason": loss.reason, "count": loss.count }))
+                .collect::<Vec<_>>(),
+            "entries": entries,
+            "unavailable": [
+                "switch_history",
+                "verdict_history",
+                "last_probe_time",
+                "cpu",
+                "rst_origin",
+            ],
+        }))
+    }
     fn lifecycle_error(failure: ServiceError) -> ErrorPayload {
         error("service_state", failure.to_string())
     }
@@ -1951,13 +2527,18 @@ impl App for ServiceApp {
                     )
                 })?;
                 let directory = canonical_config_directory(path)?;
-                let candidate =
+                let mut candidate =
                     ConfigBundle::load(&directory).map_err(|failure| match failure {
                         ConfigError::Io { .. } => {
                             error("config_unreadable", "configuration files could not be read")
                         }
                         _ => error("invalid_config", "configuration candidate is invalid"),
                     })?;
+                // [learning] is input-only. Normalizing encodes an explicit
+                // off into the legacy key, so a rollback to a build without
+                // the section parses and keeps the feature disabled; the
+                // enabled default needs no key at all.
+                candidate.service.resolve_learning();
                 // Build the runtime policy before touching the store: a
                 // candidate with an unimplemented enabled strategy must leave
                 // the old policy, version and status untouched.
@@ -1971,16 +2552,13 @@ impl App for ServiceApp {
                 let restart_required = lock(&self.opened_capture)
                     .as_ref()
                     .is_some_and(|opened| *opened != candidate_capture);
-                let report = store.apply(candidate).map_err(|failure| match failure {
-                    ConfigError::Io { .. } => error(
-                        "config_unreadable",
-                        "configuration storage could not be accessed",
-                    ),
-                    _ => error(
-                        "invalid_config",
-                        "configuration candidate could not be applied",
-                    ),
-                })?;
+                let candidate_dns_pin = DnsPinSignature::of(&candidate);
+                let dns_pin_restart_required = lock(&self.started_dns_pin)
+                    .as_ref()
+                    .is_some_and(|started| *started != candidate_dns_pin);
+                let report = store
+                    .apply(candidate)
+                    .map_err(|failure| config_apply_error(&failure))?;
                 let new_version = report.new_version.get();
                 let mut swap_failure: Option<ErrorPayload> = None;
                 #[cfg(windows)]
@@ -2078,6 +2656,12 @@ impl App for ServiceApp {
                         "capture settings changed; restart the service so the WinDivert filter and queue are rebuilt",
                     ));
                 }
+                if dns_pin_restart_required {
+                    warnings.push(ConfigWarning::new(
+                        DNS_PIN_RESTART_REQUIRED,
+                        "hosts-pin settings changed; restart the service so the pin thread uses the new section",
+                    ));
+                }
                 let mut response = json!({
                     "scope": "control_plane",
                     "pipeline_attached": pipeline_attached,
@@ -2091,7 +2675,10 @@ impl App for ServiceApp {
                     response["snapshot_version"] = json!(version);
                 }
                 if !snapshot.skipped_rules.is_empty() {
-                    response["skipped_rules"] = json!(snapshot.skipped_rules);
+                    let skipped = BoundedList::skipped_rules(snapshot.skipped_rules);
+                    response["skipped_rules"] = json!(skipped.items);
+                    response["skipped_rules_total"] = json!(skipped.total);
+                    response["skipped_rules_truncated"] = json!(skipped.truncated);
                 }
                 Ok(response)
             }
@@ -2100,6 +2687,9 @@ impl App for ServiceApp {
 
     fn domains(&self, command: &DomainCommand) -> AppResult {
         match command {
+            DomainCommand::ListSelection { offset, limit } => {
+                return self.selection_export(*offset, *limit);
+            }
             DomainCommand::List => {}
             DomainCommand::Add(_) | DomainCommand::Remove(_) if self.config_store.is_some() => {
                 return Err(error(
@@ -2256,8 +2846,8 @@ impl App for ServiceApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{DomainSelectionView, SelectionView};
-    use serde_json::json;
+    use super::*;
+    use adpi_config::{SystemClock, ACTIVE_FILE_NAME, LOCK_FILE_NAME};
 
     #[test]
     fn summary_json_reports_omitted_details_instead_of_truncation() {
@@ -2278,8 +2868,11 @@ mod tests {
                 probe_budget_remaining: 12,
                 quarantined: Vec::new(),
                 last_probe_outcome: "none".to_owned(),
+                would_switch: None,
                 strategies: Vec::new(),
                 strategies_truncated: false,
+                traffic: None,
+                traffic_losses: Vec::new(),
             }],
         )
         .summary_json();
@@ -2307,6 +2900,13 @@ mod tests {
                 probe_budget_remaining: 12,
                 quarantined: Vec::new(),
                 last_probe_outcome: "none".to_owned(),
+                would_switch: Some(super::WouldSwitchView {
+                    candidate: "tls_record_split".to_owned(),
+                    reason: "verdict".to_owned(),
+                    evidence: "tls_failing".to_owned(),
+                    budget_remaining: 5,
+                    age_seconds: 7,
+                }),
                 strategies: vec![super::StrategySelectionView {
                     strategy: "tls_split".to_owned(),
                     attempts: 4,
@@ -2315,10 +2915,45 @@ mod tests {
                     ttfb_micros: Some(12_500),
                 }],
                 strategies_truncated: true,
+                traffic: None,
+                traffic_losses: Vec::new(),
             }],
         );
         let value = view.to_json();
         assert_eq!(value["domains"][0]["strategies_truncated"], json!(true));
+        assert!(
+            value["domains"][0]["traffic"].is_null(),
+            "no traffic is null, not a zero"
+        );
+        let mut measured = view.clone();
+        measured.domains[0].traffic = Some(super::DomainTrafficView {
+            attribution: "attributed".to_owned(),
+            client_packets: 0,
+            client_bytes_after_hello: 0,
+            server_packets: 0,
+            server_bytes_after_hello: 0,
+            saturated: false,
+        });
+        let value = measured.to_json();
+        assert_eq!(
+            value["domains"][0]["traffic"]["attribution"],
+            json!("attributed")
+        );
+        assert_eq!(
+            value["domains"][0]["traffic"]["server_bytes_after_hello"],
+            json!(0),
+            "a measured zero stays a number"
+        );
+        assert_eq!(
+            value["domains"][0]["would_switch"],
+            json!({
+                "candidate": "tls_record_split",
+                "reason": "verdict",
+                "evidence": "tls_failing",
+                "budget_remaining": 5,
+                "age_seconds": 7,
+            })
+        );
         assert_eq!(
             value["domains"][0]["strategies"][0],
             json!({
@@ -2328,6 +2963,279 @@ mod tests {
                 "success_ppm": 750_000,
                 "ttfb_micros": 12_500,
             })
+        );
+    }
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(1);
+
+    const TEST_SERVICE: &str = "version = 1\n";
+
+    const TEST_STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+"#;
+
+    const TEST_DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+
+    struct TestConfigDir(PathBuf);
+
+    impl TestConfigDir {
+        fn new(name: &str) -> Self {
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("adpi-app-{name}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test directory");
+            Self(path)
+        }
+
+        fn sources(&self, name: &str, domains: &str) -> PathBuf {
+            let directory = self.0.join(name);
+            fs::create_dir_all(&directory).expect("create configuration directory");
+            fs::write(directory.join("service.toml"), TEST_SERVICE).expect("write service config");
+            fs::write(directory.join("domains.toml"), domains).expect("write domains config");
+            fs::write(directory.join("strategies.toml"), TEST_STRATEGIES)
+                .expect("write strategies config");
+            directory
+        }
+    }
+
+    impl Drop for TestConfigDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_store(directory: &Path) -> Arc<FileConfigStore> {
+        Arc::new(
+            FileConfigStore::open(directory, Arc::new(SystemClock::new()))
+                .expect("open valid configuration store"),
+        )
+    }
+
+    #[test]
+    fn status_json_reports_learning_provenance_and_fingerprint() {
+        let temp = TestConfigDir::new("learning-status");
+        let sources = temp.sources("store", TEST_DOMAINS);
+        fs::write(
+            sources.join("service.toml"),
+            "version = 1\n\n[limits]\nstart_mode = \"demand\"\nauto_switch = false\npassive_failover = true\nmax_switches_per_domain_per_hour = 6\nmin_dwell_seconds = 60\nhandshake_budget_micros = 5000\n\n[limits.updates]\nmode = \"automatic\"\nsource = \"github_releases\"\n\n[learning]\npassive_failover = false\n",
+        )
+        .expect("write learning service config");
+        let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+
+        let status = app.status_json();
+
+        assert_eq!(status["learning"]["passive_failover"], false);
+        assert_eq!(status["learning"]["source"], "learning");
+        assert_eq!(status["learning"]["learning_value"], false);
+        assert_eq!(status["learning"]["limits_value"], true);
+        assert_eq!(
+            status["learning"]["fingerprint"].as_u64(),
+            Some(crate::learned::fingerprint_for_directory(&sources))
+        );
+    }
+
+    #[test]
+    fn config_apply_locked_keeps_its_own_error_code() {
+        let temp = TestConfigDir::new("locked");
+        let sources = temp.sources("store", TEST_DOMAINS);
+        let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+        fs::write(sources.join(LOCK_FILE_NAME), b"pid 1\n").expect("create lock file");
+
+        let failure = app
+            .config(&ConfigCommand::Apply(
+                sources.to_string_lossy().into_owned(),
+            ))
+            .expect_err("a locked store rejects apply");
+
+        assert_eq!(failure.code, "config_locked");
+        assert!(
+            failure.message.contains("locked"),
+            "the lock detail must survive: {}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn config_apply_stale_snapshot_keeps_its_own_error_code() {
+        let temp = TestConfigDir::new("stale");
+        let sources = temp.sources("store", TEST_DOMAINS);
+        let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+        fs::write(sources.join(ACTIVE_FILE_NAME), b"version = 1\n")
+            .expect("replace the active snapshot");
+
+        let failure = app
+            .config(&ConfigCommand::Apply(
+                sources.to_string_lossy().into_owned(),
+            ))
+            .expect_err("an externally replaced snapshot rejects apply");
+
+        assert_eq!(failure.code, "config_stale");
+        assert!(
+            failure.message.contains("expected version"),
+            "the expected version must survive: {}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn config_apply_validation_keeps_the_issue_details() {
+        let temp = TestConfigDir::new("validation");
+        let sources = temp.sources("store", TEST_DOMAINS);
+        let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+        let candidate = temp.sources("candidate", "version = 1\n");
+
+        let failure = app
+            .config(&ConfigCommand::Apply(
+                candidate.to_string_lossy().into_owned(),
+            ))
+            .expect_err("an empty allowlist is rejected");
+
+        assert_eq!(failure.code, "invalid_config");
+        assert!(
+            failure.message.contains("at least one allow rule"),
+            "the validation issue must survive: {}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn bounded_list_keeps_a_near_limit_list_and_marks_an_over_limit_one() {
+        // Nine 10-byte entries cost 14 bytes each with array overhead.
+        let near = BoundedList::new(vec!["a".repeat(10); 9], 16, 14 * 9);
+        assert!(!near.truncated);
+        assert_eq!(near.total, 9);
+        assert_eq!(near.items.len(), 9);
+        assert_eq!(near.marker(), "");
+
+        let over_bytes = BoundedList::new(vec!["a".repeat(10); 10], 16, 14 * 9);
+        assert!(over_bytes.truncated);
+        assert_eq!(over_bytes.total, 10);
+        assert_eq!(over_bytes.items.len(), 9);
+        assert!(over_bytes.marker().contains("9 of 10"));
+
+        let over_entries = BoundedList::new(vec!["x".to_owned(); 3], 2, usize::MAX);
+        assert!(over_entries.truncated);
+        assert_eq!(over_entries.total, 3);
+        assert_eq!(over_entries.items.len(), 2);
+    }
+
+    struct ManySkippedRules {
+        rules: Vec<String>,
+    }
+
+    impl DataPathStatus for ManySkippedRules {
+        fn is_failed(&self) -> bool {
+            false
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+
+        fn is_paused(&self) -> bool {
+            false
+        }
+
+        fn close_outcome(&self) -> Option<CloseOutcome> {
+            None
+        }
+
+        fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> CloseOutcome {
+            CloseOutcome::Closed
+        }
+
+        fn skipped_rules(&self) -> Vec<String> {
+            self.rules.clone()
+        }
+    }
+
+    #[test]
+    fn status_with_many_skipped_rules_stays_within_the_frame_limit() {
+        let total = 10_000_usize;
+        let rules = (0..total)
+            .map(|index| {
+                format!(
+                    "rule-{index}.example.com: the allowed domain is removed by the rule exclusions; it stays direct"
+                )
+            })
+            .collect();
+        let app = ServiceApp::new(None);
+        app.attach_control_only(Arc::new(ManySkippedRules { rules }))
+            .expect("control-only data path attaches");
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            command: Command::Status,
+        };
+
+        let response = dispatch(&app, &request);
+        let value = response.result.as_ref().expect("status succeeds");
+        assert_eq!(value["skipped_rules_total"], json!(total));
+        assert_eq!(value["skipped_rules_truncated"], json!(true));
+
+        let encoded = response.to_json().expect("response encodes");
+        assert!(
+            encoded.len() <= MAX_FRAME_SIZE,
+            "status frame is {} bytes",
+            encoded.len()
+        );
+    }
+
+    #[test]
+    fn domains_list_with_many_rules_stays_within_the_frame_limit() {
+        let total = 10_000_usize;
+        let app = ServiceApp::new(None);
+        {
+            let mut domains = lock(&app.domains);
+            for index in 0..total {
+                domains.insert(format!("d{index:05}.example.com"));
+            }
+        }
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            request_id: 2,
+            command: Command::Domains(DomainCommand::List),
+        };
+
+        let response = dispatch(&app, &request);
+        let value = response.result.as_ref().expect("domains list succeeds");
+        assert_eq!(value["count"], json!(total));
+        assert_eq!(value["domains_truncated"], json!(true));
+        assert!(
+            value["domains"]
+                .as_array()
+                .is_some_and(|items| items.len() < total),
+            "the domain array must be capped"
+        );
+
+        let encoded = response.to_json().expect("response encodes");
+        assert!(
+            encoded.len() <= MAX_FRAME_SIZE,
+            "domains frame is {} bytes",
+            encoded.len()
         );
     }
 }

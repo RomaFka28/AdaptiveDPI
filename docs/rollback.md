@@ -15,12 +15,18 @@
 - UPDATE_BACKUP_DIR: <install root>/.update-backup/<target-version>/. Там лежат
   копии только тех собственных файлов, которые существовали до замены.
   Обратного списка «что установка создала заново» на диске нет.
-- Staging: <install root>/.update-staging/ (или ADPI_STAGING_DIR внутри root),
-  содержит staged.json — недоверенные resume-метаданные.
+- Staging: <install root>/.update-staging/ (ADPI_STAGING_DIR, если задан,
+  должен указывать ровно на этот каталог; произвольное имя внутри root CLI
+  отвергает, потому что uninstall знает только `.update-staging`), содержит
+  staged.json — недоверенные resume-метаданные.
 - Lock: <install root>/.update.lock — один updater на install root.
 
 Собственные файлы, которые может заменить updater: adpi-cli.exe, adpi-service.exe,
-service.toml, domains.toml, strategies.toml (плоско, без config/).
+service.toml, domains.toml, strategies.toml (плоско, без config/) и
+verify-windivert-package.ps1. Если uninstall запущен из `adpi-cli.exe` внутри
+install root, он отказывает до любых изменений: Windows не удаляет запущенный
+образ, и половинчатое удаление было бы невосстановимым. Запускать нужно копию
+CLI вне install root (как это делает пакетный установщик).
 
 ## До публикации
 

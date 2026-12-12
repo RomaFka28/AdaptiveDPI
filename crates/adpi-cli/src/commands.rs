@@ -206,6 +206,13 @@ pub enum CliCommand {
     ConfigApply(String),
     /// Показать домены.
     DomainsList,
+    /// Показать полное состояние выбора с трафиком постранично.
+    DomainsListSelection {
+        /// Смещение первой строки.
+        offset: u32,
+        /// Число строк на страницу.
+        limit: u32,
+    },
     /// Добавить домен.
     DomainsAdd(String),
     /// Удалить домен.
@@ -287,7 +294,7 @@ where
         return Err(CliError::Usage("missing command".to_owned()));
     };
     let command = match name.as_str() {
-        "--help" | "-h" | "help" => CliCommand::Help,
+        "--help" | "-h" | "help" if rest.is_empty() => CliCommand::Help,
         "status" if rest.is_empty() => CliCommand::Status,
         "doctor" if rest.is_empty() => CliCommand::Doctor,
         "config" if rest.first().map(String::as_str) == Some("validate") && rest.len() == 2 => {
@@ -304,8 +311,53 @@ where
             }
             CliCommand::DnsCheck(validate_exact_domain(&rest[1])?)
         }
-        "domains" if rest.first().map(String::as_str) == Some("list") && rest.len() == 1 => {
-            CliCommand::DomainsList
+        "domains" if rest.first().map(String::as_str) == Some("list") => {
+            let flags = &rest[1..];
+            if flags.is_empty() {
+                CliCommand::DomainsList
+            } else {
+                let mut selection = false;
+                let mut offset = 0_u32;
+                let mut limit = adpi_ipc::proto::MAX_SELECTION_PAGE;
+                let mut index = 0;
+                while index < flags.len() {
+                    match flags[index].as_str() {
+                        "--selection" => {
+                            selection = true;
+                            index += 1;
+                        }
+                        "--offset" if index + 1 < flags.len() => {
+                            offset = flags[index + 1].parse::<u32>().map_err(|_| {
+                                CliError::Usage("invalid selection offset".to_owned())
+                            })?;
+                            index += 2;
+                        }
+                        "--limit" if index + 1 < flags.len() => {
+                            limit = flags[index + 1].parse::<u32>().map_err(|_| {
+                                CliError::Usage("invalid selection limit".to_owned())
+                            })?;
+                            index += 2;
+                        }
+                        other => {
+                            return Err(CliError::Usage(format!(
+                                "unexpected domains list argument: {other}"
+                            )));
+                        }
+                    }
+                }
+                if !selection {
+                    return Err(CliError::Usage(
+                        "--offset/--limit require --selection".to_owned(),
+                    ));
+                }
+                if limit == 0 || limit > adpi_ipc::proto::MAX_SELECTION_PAGE {
+                    return Err(CliError::Usage(format!(
+                        "selection limit must be 1..={}",
+                        adpi_ipc::proto::MAX_SELECTION_PAGE
+                    )));
+                }
+                CliCommand::DomainsListSelection { offset, limit }
+            }
         }
         "domains" if rest.first().map(String::as_str) == Some("add") && rest.len() == 2 => {
             CliCommand::DomainsAdd(validate_domain(&rest[1])?)
@@ -613,6 +665,8 @@ pub fn render_help() -> String {
                              not necessarily a block
 
   domains list
+  domains list --selection [--offset N] [--limit N]
+                             full selection state with traffic, paginated (limit 1..=64)
   domains add <domain>       exact domain or canonical *.suffix pattern;
                              installed service rejects mutations (use config apply)
   domains remove <domain>    installed service rejects mutations (use config apply)
@@ -675,6 +729,12 @@ impl Cli {
                 ))
             }
             CliCommand::DomainsList => Command::Domains(DomainCommand::List),
+            CliCommand::DomainsListSelection { offset, limit } => {
+                Command::Domains(DomainCommand::ListSelection {
+                    offset: *offset,
+                    limit: *limit,
+                })
+            }
             CliCommand::DomainsAdd(domain) => Command::Domains(DomainCommand::Add(domain.clone())),
             CliCommand::DomainsRemove(domain) => {
                 Command::Domains(DomainCommand::Remove(domain.clone()))
@@ -1065,6 +1125,70 @@ fn render_status(value: &Value, text: &mut String) {
     }
     render_config(value, text);
     render_selection(value, text);
+    render_dns_pin(value, text);
+}
+
+/// Renders the last hosts-pin pass without raw JSON.
+fn render_dns_pin(value: &Value, text: &mut String) {
+    let Some(pin) = value.get("dns_pin").filter(|pin| pin.is_object()) else {
+        return;
+    };
+    let enabled = pin.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let mode = pin.get("mode").and_then(Value::as_str).unwrap_or("unknown");
+    let refresh = pin
+        .get("refresh_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let verify = pin
+        .get("verify")
+        .and_then(Value::as_bool)
+        .map_or("unknown".to_owned(), |verify| verify.to_string());
+    let auto = pin.get("auto").and_then(Value::as_bool).unwrap_or(false);
+    let static_count = pin
+        .get("static_hosts")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let hosts = pin
+        .get("hosts")
+        .and_then(Value::as_array)
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    text.push_str(&format!(
+        "dns_pin: mode={mode} enabled={enabled} auto={auto} verify={verify} static={static_count} refresh_seconds={refresh} hosts=[{hosts}]\n"
+    ));
+    if let Some(map) = pin.get("static_hosts").and_then(Value::as_object) {
+        if !map.is_empty() {
+            let entries: Vec<String> = map
+                .iter()
+                .filter_map(|(name, address)| {
+                    address.as_str().map(|address| format!("{name}={address}"))
+                })
+                .collect();
+            text.push_str(&format!("dns_pin_static: {}\n", entries.join(",")));
+        }
+    }
+    let Some(last) = pin.get("last").filter(|last| last.is_object()) else {
+        text.push_str("dns_pin_last: none\n");
+        return;
+    };
+    let count = |key: &str| last.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let changed = last
+        .get("changed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    text.push_str(&format!(
+        "dns_pin_last: checked={} pinned={} failed={} changed={changed} at_unix={}\n",
+        count("checked"),
+        count("pinned"),
+        count("failed"),
+        count("at_unix"),
+    ));
 }
 
 /// Рендерит config store/version одной строкой, не печатая сырой JSON.
@@ -1105,10 +1229,12 @@ fn render_selection(value: &Value, text: &mut String) {
             .get("domain")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
+        // None means "no strategy latched yet", not "direct": do not invent
+        // a decision the selector never made.
         let active = domain
             .get("active_strategy")
             .and_then(Value::as_str)
-            .unwrap_or("direct");
+            .unwrap_or("-");
         let reason = domain
             .get("last_switch_reason")
             .and_then(Value::as_str)
@@ -1132,6 +1258,66 @@ fn render_domains(value: &Value, text: &mut String) {
     for domain in domains {
         if let Some(domain) = domain.as_str() {
             text.push_str(&format!("  - {domain}\n"));
+        }
+    }
+}
+
+fn render_selection_export(value: &Value, text: &mut String) {
+    let total = value.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let returned = value.get("returned").and_then(Value::as_u64).unwrap_or(0);
+    let offset = value.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    match value.get("next_offset").and_then(Value::as_u64) {
+        Some(next) => text.push_str(&format!(
+            "selection entries {offset}..{} of {total} (next offset {next}):\n",
+            offset.saturating_add(returned)
+        )),
+        None => text.push_str(&format!(
+            "selection entries {offset}..{} of {total}:\n",
+            offset.saturating_add(returned)
+        )),
+    }
+    if let Some(entries) = value.get("entries").and_then(Value::as_array) {
+        for entry in entries {
+            let domain = entry.get("domain").and_then(Value::as_str).unwrap_or("?");
+            // None means "no strategy latched yet", not "direct": do not
+            // invent a decision the selector never made.
+            let active = entry
+                .get("active_strategy")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            text.push_str(&format!("  {domain}: {active}"));
+            // A JSON null is "never measured", not a measured zero: never
+            // render it as 0B, or the operator cannot tell them apart.
+            if let Some(traffic) = entry.get("traffic").filter(|traffic| !traffic.is_null()) {
+                let server = traffic
+                    .get("server_bytes_after_hello")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let client = traffic
+                    .get("client_bytes_after_hello")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let attribution = traffic
+                    .get("attribution")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                text.push_str(&format!(
+                    " [{attribution} server={server}B client={client}B]"
+                ));
+            } else {
+                text.push_str(" [traffic n/a]");
+            }
+            text.push('\n');
+        }
+    }
+    if let Some(unavailable) = value.get("unavailable").and_then(Value::as_array) {
+        if !unavailable.is_empty() {
+            let names = unavailable
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!("unavailable: {names}\n"));
         }
     }
 }
@@ -1167,6 +1353,7 @@ fn render_text(command: &CliCommand, value: &Value) -> String {
         CliCommand::DomainsList | CliCommand::DomainsAdd(_) | CliCommand::DomainsRemove(_) => {
             render_domains(value, &mut text);
         }
+        CliCommand::DomainsListSelection { .. } => render_selection_export(value, &mut text),
         CliCommand::LogTail(_) => render_log_tail(value, &mut text),
         CliCommand::Probe(_) => {
             for key in ["domain", "strategy", "reason"] {
@@ -1365,5 +1552,165 @@ mod dns_tests {
             &Err(doh::DohError::InvalidJson),
         );
         assert_eq!(failed, "inconclusive");
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::{render_selection, render_selection_export, render_status};
+    use serde_json::json;
+
+    #[test]
+    fn selection_export_text_keeps_unknown_traffic_apart_from_a_measured_zero() {
+        let value = json!({
+            "total": 2,
+            "offset": 0,
+            "returned": 2,
+            "next_offset": null,
+            "entries": [
+                {"domain": "a.example", "active_strategy": "split", "traffic": null},
+                {"domain": "b.example", "active_strategy": "split",
+                 "traffic": {"attribution": "attributed", "client_bytes_after_hello": 0,
+                             "server_bytes_after_hello": 0}},
+            ],
+            "unavailable": [],
+        });
+        let mut text = String::new();
+        render_selection_export(&value, &mut text);
+        let unknown = text
+            .lines()
+            .find(|line| line.contains("a.example"))
+            .expect("row");
+        assert!(unknown.contains("traffic n/a"), "{unknown}");
+        assert!(
+            !unknown.contains("0B"),
+            "unknown traffic must not look measured: {unknown}"
+        );
+        let zero = text
+            .lines()
+            .find(|line| line.contains("b.example"))
+            .expect("row");
+        assert!(zero.contains("server=0B"), "{zero}");
+    }
+
+    #[test]
+    fn selection_status_text_does_not_invent_a_latched_strategy() {
+        let value = json!({
+            "selection": {
+                "auto_switch": false,
+                "domains": [{"domain": "a.example", "active_strategy": null}],
+            },
+        });
+        let mut text = String::new();
+        render_selection(&value, &mut text);
+        assert!(text.contains("strategy=-"), "{text}");
+        assert!(!text.contains("strategy=direct"), "{text}");
+    }
+
+    #[test]
+    fn selection_export_text_does_not_invent_a_latched_strategy() {
+        let value = json!({
+            "total": 1,
+            "offset": 0,
+            "returned": 1,
+            "next_offset": null,
+            "entries": [{"domain": "a.example", "active_strategy": null, "traffic": null}],
+            "unavailable": [],
+        });
+        let mut text = String::new();
+        render_selection_export(&value, &mut text);
+        let row = text
+            .lines()
+            .find(|line| line.contains("a.example"))
+            .expect("row");
+        assert!(!row.contains("direct"), "{row}");
+        assert!(row.contains("a.example: -"), "{row}");
+    }
+
+    #[test]
+    fn status_text_includes_the_hosts_pin_pass() {
+        let value = json!({
+            "service": "AdaptiveDPI",
+            "state": "running",
+            "dns_pin": {
+                "enabled": true,
+                "mode": "periodic",
+                "hosts": ["yt3.ggpht.com"],
+                "refresh_seconds": 600,
+                "auto": false,
+                "verify": true,
+                "last": {
+                    "checked": 1,
+                    "pinned": 1,
+                    "failed": 0,
+                    "changed": true,
+                    "at_unix": 1765000000_u64
+                }
+            }
+        });
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(
+            text.contains(
+                "dns_pin: mode=periodic enabled=true auto=false verify=true static=0 refresh_seconds=600 hosts=[yt3.ggpht.com]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "dns_pin_last: checked=1 pinned=1 failed=0 changed=true at_unix=1765000000"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn status_text_says_unknown_when_the_service_does_not_report_verification() {
+        let value = json!({"dns_pin": {"enabled": true, "mode": "one_shot", "hosts": []}});
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(text.contains("verify=unknown"), "{text}");
+    }
+
+    #[test]
+    fn status_text_lists_static_mappings() {
+        let value = json!({
+            "dns_pin": {
+                "enabled": true,
+                "mode": "one_shot",
+                "hosts": [],
+                "static_hosts": {"chatgpt.com": "144.31.159.147"}
+            }
+        });
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(text.contains("static=1"), "{text}");
+        assert!(
+            text.contains("dns_pin_static: chatgpt.com=144.31.159.147"),
+            "{text}"
+        );
+    }
+    #[test]
+    fn status_text_is_silent_for_a_null_pin_section() {
+        let value = json!({"service": "AdaptiveDPI", "dns_pin": null});
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(!text.contains("dns_pin"), "{text}");
+    }
+
+    #[test]
+    fn status_text_omits_the_static_line_for_an_empty_map() {
+        let value = json!({"dns_pin": {"enabled": true, "mode": "one_shot", "static_hosts": {}}});
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(!text.contains("dns_pin_static"), "{text}");
+    }
+
+    #[test]
+    fn status_text_is_silent_without_the_pin_section() {
+        let value = json!({"service": "AdaptiveDPI", "state": "running"});
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(!text.contains("dns_pin"), "{text}");
     }
 }

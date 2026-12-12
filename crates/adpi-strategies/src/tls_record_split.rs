@@ -206,12 +206,14 @@ pub(crate) struct ClientHelloRecord {
     pub(crate) record_len: usize,
 }
 
-/// Возвращает первую TLS-запись, если пакет содержит ровно один полный
+/// Возвращает первую TLS-запись, если пакет начинается с полного
 /// ClientHello.
 ///
-/// Требование «ровно одна запись и весь ClientHello внутри неё» делает
-/// преобразование идемпотентным: фрагменты уже разделённого пакета не
-/// распознаются как новый ClientHello.
+/// За первой записью могут идти другие (early data, следующее сообщение);
+/// они не входят в ClientHello и остаются хвостом. Идемпотентность держится
+/// на полноте записи: первый фрагмент уже разделённого пакета объявляет
+/// большую длину, чем у него есть, и распознаётся как усечённый, а остальные
+/// фрагменты начинаются не с заголовка записи.
 pub(crate) fn client_hello_record(packet: &PacketView<'_>) -> Option<ClientHelloRecord> {
     if !packet.is_tcp() {
         return None;
@@ -220,6 +222,11 @@ pub(crate) fn client_hello_record(packet: &PacketView<'_>) -> Option<ClientHello
 }
 
 /// Разбирает TLS-запись ClientHello из transport payload.
+///
+/// Первая запись должна быть полной, но за ней могут идти другие записи —
+/// early data (0x17) или следующее handshake-сообщение. Они не входят в
+/// ClientHello: `record_len` всегда указывает на первую запись, а байты после
+/// неё остаются неизменным хвостом. Усечённая запись по-прежнему отвергается.
 pub(crate) fn parse_client_hello(payload: &[u8]) -> Option<ClientHelloRecord> {
     let header = payload.get(..TLS_RECORD_HEADER_LEN)?;
     if header[0] != CONTENT_TYPE_HANDSHAKE {
@@ -237,7 +244,7 @@ pub(crate) fn parse_client_hello(payload: &[u8]) -> Option<ClientHelloRecord> {
     }
 
     let record_end = TLS_RECORD_HEADER_LEN.checked_add(record_len)?;
-    if record_end != payload.len() {
+    if record_end > payload.len() {
         return None;
     }
     if payload[TLS_RECORD_HEADER_LEN] != HANDSHAKE_CLIENT_HELLO {
@@ -334,4 +341,55 @@ fn apply_positions(
         profile.seqovl(),
     )
     .unwrap_or_else(|| TransformPlan::direct_view(packet))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Собирает минимальную TLS-запись ClientHello с телом из нулей.
+    fn client_hello_record(body_len: usize) -> Vec<u8> {
+        let record_len = 4 + body_len;
+        let mut payload = vec![0x16, 0x03, 0x01];
+        payload.extend_from_slice(
+            &u16::try_from(record_len)
+                .expect("record fits")
+                .to_be_bytes(),
+        );
+        payload.push(HANDSHAKE_CLIENT_HELLO);
+        let handshake_len = u32::try_from(body_len).expect("handshake fits");
+        payload.extend_from_slice(&handshake_len.to_be_bytes()[1..]);
+        payload.resize(TLS_RECORD_HEADER_LEN + record_len, 0);
+        payload
+    }
+
+    #[test]
+    fn trailing_record_is_not_part_of_the_client_hello() {
+        let hello = client_hello_record(16);
+        let record_len = hello.len() - TLS_RECORD_HEADER_LEN;
+        assert_eq!(
+            parse_client_hello(&hello).expect("exact record"),
+            ClientHelloRecord { record_len }
+        );
+
+        // 0x17 (application data) record сразу после ClientHello: early data.
+        let mut payload = hello;
+        payload.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef]);
+        let record = parse_client_hello(&payload).expect("trailing record is accepted");
+        assert_eq!(
+            record.record_len, record_len,
+            "record_len points at the first record only"
+        );
+        assert!(
+            TLS_RECORD_HEADER_LEN + record.record_len < payload.len(),
+            "the trailing record stays outside the ClientHello"
+        );
+    }
+
+    #[test]
+    fn truncated_record_is_still_rejected() {
+        let hello = client_hello_record(16);
+        assert!(parse_client_hello(&hello[..hello.len() - 1]).is_none());
+        assert!(parse_client_hello(&hello[..TLS_RECORD_HEADER_LEN + 4]).is_none());
+    }
 }

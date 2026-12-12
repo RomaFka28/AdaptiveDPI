@@ -13,12 +13,14 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use adpi_core::traits::{Controller, FlowProbeOwnership, HandshakeOutcome};
+use adpi_core::{IpFlowDecision, RuleKey};
 use adpi_model::{AuditCategory, AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 use serde::Serialize;
 
@@ -688,6 +690,9 @@ pub struct AuditController<C, L: LogSink, E: EventLogSink> {
     inner: C,
     logger: Mutex<AuditLogger<L, E>>,
     failures: AtomicU64,
+    /// Called after every failed write with the running failure count, so the
+    /// production composition can publish [`AUDIT_FAILURE_METRIC`].
+    on_failure: Option<Box<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
@@ -707,6 +712,7 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
             inner,
             logger: Mutex::new(AuditLogger::new(log, events, policy)),
             failures: AtomicU64::new(0),
+            on_failure: None,
         }
     }
 
@@ -724,6 +730,19 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
         read(self.lock().events())
     }
 
+    /// Возвращает вложенный controller для чтения состояния селектора.
+    pub fn inner(&self) -> &C {
+        &self.inner
+    }
+
+    /// Возвращает вложенный controller для замены правил.
+    ///
+    /// Меняются только данные селектора; журнал и его политика остаются
+    /// прежними, поэтому hot-reload не открывает второй writer.
+    pub fn inner_mut(&mut self) -> &mut C {
+        &mut self.inner
+    }
+
     /// Возвращает число событий, которые не удалось записать в аудит.
     ///
     /// Значение соответствует метрике [`AUDIT_FAILURE_METRIC`] и не сбрасывается
@@ -731,6 +750,17 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
     #[must_use]
     pub fn audit_failures(&self) -> u64 {
         self.failures.load(Ordering::Relaxed)
+    }
+
+    /// Publishes every failed write to `hook` with the running count.
+    ///
+    /// The composition root uses it to increment [`AUDIT_FAILURE_METRIC`]; a
+    /// failing log directory or Event Log must be visible in `status`, not
+    /// only inside a thread that owns the controller.
+    #[must_use]
+    pub fn with_failure_hook(mut self, hook: Box<dyn Fn(u64) + Send + Sync>) -> Self {
+        self.on_failure = Some(hook);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, AuditLogger<L, E>> {
@@ -752,11 +782,31 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
         self.inner.decide_at(flow, domain, now)
     }
 
+    fn decide_ip(&mut self, flow: &FlowKey, ip: Ipv4Addr, now: Duration) -> Option<IpFlowDecision> {
+        self.inner.decide_ip(flow, ip, now)
+    }
+
+    fn passive_timeout_active(&self) -> bool {
+        // Прокси обязан пробрасывать runtime-гейт: production оборачивает
+        // SelectorController в AuditController, и дефолт true включил бы
+        // сокращённый дедлайн в адаптивном режиме.
+        self.inner.passive_timeout_active()
+    }
+
+    fn publish_traffic(&self, traffic: &adpi_core::traffic::TrafficLedger) {
+        // Production wraps the selector in this audit proxy: not forwarding
+        // would leave the control-plane traffic summary permanently empty.
+        self.inner.publish_traffic(traffic);
+    }
+
     fn observe(&self, event: &AuditEvent) {
         // Fail-open: сбой аудита не останавливает обработку трафика, но
         // учитывается счётчиком, а не проглатывается молча.
         if self.record(event).is_err() {
-            self.failures.fetch_add(1, Ordering::Relaxed);
+            let total = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(hook) = self.on_failure.as_ref() {
+                hook(total);
+            }
         }
         self.inner.observe(event);
     }
@@ -820,6 +870,22 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
         self.inner
             .record_outcome_with_probe(flow, domain, strategy, outcome, latency, now, ownership);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_for_key_with_probe(
+        &mut self,
+        flow: &FlowKey,
+        key: &RuleKey,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        ownership: FlowProbeOwnership,
+    ) {
+        self.inner.record_outcome_for_key_with_probe(
+            flow, key, strategy, outcome, latency, now, ownership,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -855,6 +921,60 @@ mod tests {
             self.lines.push(line.to_owned());
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_audit_wrapper_forwards_the_passive_deadline_gate() {
+        struct Gate(bool);
+        impl Controller for Gate {
+            fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+                Decision::Direct
+            }
+            fn observe(&self, _event: &AuditEvent) {}
+            fn passive_timeout_active(&self) -> bool {
+                self.0
+            }
+        }
+        let controller =
+            AuditController::new(Gate(false), MemoryLog::default(), MemoryEventLog::default());
+        assert!(
+            !controller.passive_timeout_active(),
+            "the production wrapper must not mask the adaptive gate"
+        );
+    }
+
+    #[test]
+    fn the_audit_wrapper_forwards_traffic_publication() {
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Recorder {
+            published: Cell<usize>,
+        }
+
+        impl Controller for Recorder {
+            fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+                Decision::Direct
+            }
+
+            fn observe(&self, _event: &AuditEvent) {}
+
+            fn publish_traffic(&self, _traffic: &adpi_core::traffic::TrafficLedger) {
+                self.published.set(self.published.get() + 1);
+            }
+        }
+
+        let controller = AuditController::new(
+            Recorder::default(),
+            MemoryLog::default(),
+            MemoryEventLog::default(),
+        );
+        controller.publish_traffic(&adpi_core::traffic::TrafficLedger::new(1));
+        assert_eq!(
+            controller.inner().published.get(),
+            1,
+            "the production wrapper must forward the traffic snapshot"
+        );
     }
 
     #[test]

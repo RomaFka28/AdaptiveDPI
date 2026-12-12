@@ -310,7 +310,7 @@ fn all_strategies() -> Vec<Strategy> {
         Strategy::new(
             StrategyId::new("fake_tls"),
             StrategyProfile::FakeTls(
-                FakeTlsProfile::with_split(domain, 8, 6, 1000, 1).expect("shipped profile"),
+                FakeTlsProfile::with_split(domain, 8, 2, 1000, 1).expect("shipped profile"),
             ),
         ),
     ]
@@ -324,7 +324,7 @@ fn direct_leaves_bytes_unchanged() {
 
     let plan = direct().apply(&view);
 
-    assert_eq!(plan.original.bytes, bytes);
+    assert_eq!(plan.original.bytes(), bytes.as_slice());
     assert_eq!(plan.outputs.len(), 1);
     assert_eq!(plan.outputs[0].bytes, bytes);
     assert_eq!(plan.outputs[0].kind, OutPacketKind::Original);
@@ -345,7 +345,7 @@ fn tls_record_split_returns_two_contiguous_outputs() {
     assert_eq!(plan.outputs.len(), 2);
     assert!(plan.fake_packets.is_empty());
     assert_eq!(plan.seq_delta, 0);
-    assert_eq!(plan.original.bytes, bytes);
+    assert_eq!(plan.original.bytes(), bytes.as_slice());
 
     let first = &plan.outputs[0];
     let second = &plan.outputs[1];
@@ -841,7 +841,8 @@ fn every_strategy_returns_a_valid_plan() {
             strategy.id
         );
         assert_eq!(
-            plan.original.bytes, bytes,
+            plan.original.bytes(),
+            bytes.as_slice(),
             "{} must retain the original",
             strategy.id
         );
@@ -1079,7 +1080,7 @@ fn malformed_bytes_fail_open_without_drop() {
         assert!(plan.is_fail_open(), "{} must fail open", strategy.id);
         assert_eq!(plan.outputs.len(), 1);
         assert_eq!(plan.outputs[0].bytes, malformed);
-        assert_eq!(plan.original.bytes, malformed);
+        assert_eq!(plan.original.bytes(), &malformed[..]);
     }
 
     let ipv6 = [0x60_u8; 40];
@@ -2120,6 +2121,30 @@ fn composite_fake_profile(sni: &str) -> FakeTlsProfile {
 }
 
 #[test]
+fn fake_repeats_two_emits_two_fake_packets() {
+    // Параметры повторяют шипнутый профиль: две копии, ttl 8, сдвиг 1000,
+    // разрез сразу после record header.
+    let mut options = fake_options("www.google.com");
+    options.ttl = 8;
+    options.repeats = 2;
+    options.seq_offset = 1000;
+    options.split_at = 1;
+    let bytes = tcp_packet(&client_hello("discord.com"));
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    let plan = fake_tls_with_options(options).apply(&view);
+    assert_eq!(
+        plan.fake_packets.len(),
+        2,
+        "the shipped profile sends exactly two copies"
+    );
+    assert_eq!(
+        plan.outputs.len(),
+        2,
+        "the real ClientHello is split after the record header"
+    );
+}
+
+#[test]
 fn composite_fake_and_split_is_byte_identical_to_tls_fake_sni() {
     let flat = fake_tls_with_options(FakeTlsOptions {
         sni: DomainName::parse("www.google.com").expect("domain"),
@@ -2244,7 +2269,7 @@ fn composite_fails_open_without_dropping_the_original() {
         let plan = composite.apply_bytes(bytes, &addr);
         assert!(plan.is_fail_open(), "malformed input must fail open");
         assert_eq!(plan.outputs[0].bytes, bytes);
-        assert_eq!(plan.original.bytes, bytes);
+        assert_eq!(plan.original.bytes(), bytes);
     }
 
     let http = tcp_packet(b"GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n");
@@ -2486,6 +2511,33 @@ fn badsum_corrupts_only_the_fake_tcp_checksum() {
         &bytes[..],
         "the real segment is untouched"
     );
+    assert!(
+        plan.fake_packets[0].address.preserve_tcp_checksum,
+        "the corruption only survives the wire when the send directive is set"
+    );
+    assert!(
+        !plan.outputs[0].address.preserve_tcp_checksum,
+        "the real segment must let WinDivert recalculate its checksum"
+    );
+}
+
+#[test]
+fn only_a_badsum_fake_carries_the_checksum_directive() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+
+    let plain =
+        fake_tls_with_options(fake_options("decoy.example")).apply_bytes(&bytes, &outbound_addr());
+    assert!(
+        !plain.fake_packets[0].address.preserve_tcp_checksum,
+        "a valid fake checksum must not be preserved"
+    );
+
+    let mut options = fake_options("decoy.example");
+    options.badsum = true;
+    let bad = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+    assert!(bad.fake_packets[0].address.preserve_tcp_checksum);
+    assert!(!bad.outputs[0].address.preserve_tcp_checksum);
 }
 
 #[test]

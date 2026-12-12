@@ -12,6 +12,10 @@ fn request_round_trips_every_command() {
         Command::Config(adpi_ipc::proto::ConfigCommand::Validate),
         Command::Config(adpi_ipc::proto::ConfigCommand::Apply("config".to_owned())),
         Command::Domains(adpi_ipc::proto::DomainCommand::List),
+        Command::Domains(adpi_ipc::proto::DomainCommand::ListSelection {
+            offset: 0,
+            limit: 64,
+        }),
         Command::Domains(adpi_ipc::proto::DomainCommand::Add(
             "example.com".to_owned(),
         )),
@@ -37,6 +41,35 @@ fn request_round_trips_every_command() {
         let decoded = Request::from_json(&json).expect("request decodes");
         assert_eq!(decoded, request);
     }
+}
+
+#[test]
+fn selection_page_limit_is_validated_on_decode() {
+    let json = r#"{"version":2,"request_id":1,"command":{"domains":{"list_selection":{"offset":0,"limit":0}}}}"#;
+    assert!(matches!(
+        Request::from_json(json),
+        Err(ProtocolError::InvalidCommandShape(_))
+    ));
+    let json = r#"{"version":2,"request_id":1,"command":{"domains":{"list_selection":{"offset":0,"limit":65}}}}"#;
+    assert!(matches!(
+        Request::from_json(json),
+        Err(ProtocolError::InvalidCommandShape(_))
+    ));
+    let json = r#"{"version":2,"request_id":1,"command":{"domains":{"list_selection":{"offset":0,"limit":64}}}}"#;
+    assert!(Request::from_json(json).is_ok());
+}
+
+#[test]
+fn selection_page_defaults_when_fields_are_omitted() {
+    let json = r#"{"version":2,"request_id":1,"command":{"domains":{"list_selection":{}}}}"#;
+    let request = Request::from_json(json).unwrap();
+    assert_eq!(
+        request.command,
+        Command::Domains(adpi_ipc::proto::DomainCommand::ListSelection {
+            offset: 0,
+            limit: 64,
+        })
+    );
 }
 
 #[test]

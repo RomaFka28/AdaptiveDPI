@@ -376,7 +376,7 @@ mod tests {
             context: &mut ReplayContext<'_>,
         ) -> ReplayDisposition {
             let mut changed = packet.clone();
-            changed.bytes[0] ^= 0xff;
+            changed.bytes_mut()[0] ^= 0xff;
             let _ = context.inject(&changed);
             ReplayDisposition::Injected
         }

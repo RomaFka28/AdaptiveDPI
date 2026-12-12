@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use adpi_config::ServiceConfig;
 use adpi_core::{Metrics, PacketSink, PacketSource};
-use adpi_model::{PacketDirection, PacketRecord};
+use adpi_model::{PacketAddr, PacketDirection, PacketRecord};
 use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
 use adpi_win::binding::{self, Address, AddressBody, Bool, DataNetwork, Handle, Layer, Param};
 use adpi_win::divert::{
@@ -540,7 +540,7 @@ fn open_configures_handle_then_recv_send_and_idempotent_close() {
     let captured = PacketSource::recv(&mut source)
         .expect("recv")
         .expect("one packet");
-    assert_eq!(captured.bytes, packet);
+    assert_eq!(captured.bytes(), packet.as_slice());
     assert_eq!(captured.addr.direction, PacketDirection::Outbound);
     assert_eq!(captured.addr.if_idx, 7);
     assert_eq!(captured.addr.timestamp, 11);
@@ -670,7 +670,7 @@ fn impostor_and_loopback_packets_are_reinjected_direct() {
     let config = ServiceConfig::default();
     let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
     let packet = source.recv().expect("recv").expect("real packet");
-    assert_eq!(packet.bytes, real);
+    assert_eq!(packet.bytes(), real.as_slice());
 
     let stats = source.stats();
     assert_eq!(stats.captured, 3);
@@ -723,7 +723,7 @@ fn inbound_packets_reach_the_pipeline_without_adapter_direct_send() {
     let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
     let captured = source.recv().expect("recv").expect("inbound packet");
 
-    assert_eq!(captured.bytes, packet);
+    assert_eq!(captured.bytes(), packet.as_slice());
     assert_eq!(captured.addr.direction, PacketDirection::Inbound);
     let stats = source.stats();
     assert_eq!(stats.captured, 1);
@@ -761,7 +761,7 @@ fn close_reinjects_an_in_flight_inbound_packet_instead_of_dropping_it() {
     let config = ServiceConfig::default();
     let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
     let captured = source.recv().expect("recv").expect("inbound packet");
-    assert_eq!(captured.bytes, packet);
+    assert_eq!(captured.bytes(), packet.as_slice());
     assert_eq!(captured.addr.direction, PacketDirection::Inbound);
 
     // The packet is still in flight: the pipeline has not sent it yet. Close
@@ -806,7 +806,7 @@ fn queue_limit_reinjects_the_overflow_packet_direct() {
     let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
 
     let held = source.recv().expect("recv").expect("first packet");
-    assert_eq!(held.bytes, first);
+    assert_eq!(held.bytes(), first.as_slice());
 
     // Второй пакет не помещается в очередь in-flight и уходит direct, после
     // чего mock сообщает, что пакетов больше нет.
@@ -885,7 +885,7 @@ fn overflow_direct_is_not_a_queue_drop_with_opt_in_metrics() {
             .expect("open");
 
     let held = source.recv().expect("recv").expect("first packet");
-    assert_eq!(held.bytes, first);
+    assert_eq!(held.bytes(), first.as_slice());
     assert_eq!(
         source.recv(),
         Err(DivertError::Recv {
@@ -930,7 +930,7 @@ fn a_failed_overflow_direct_send_counts_one_queue_drop() {
             .expect("open");
 
     let held = source.recv().expect("recv").expect("first packet");
-    assert_eq!(held.bytes, first);
+    assert_eq!(held.bytes(), first.as_slice());
     assert_eq!(
         source.recv(),
         Err(DivertError::Recv {
@@ -1012,7 +1012,7 @@ fn send_failure_falls_back_to_the_original_packet() {
     let captured = source.recv().expect("recv").expect("packet");
 
     let mut modified = captured.clone();
-    modified.bytes[40] ^= 0xff;
+    modified.bytes_mut()[40] ^= 0xff;
 
     let mut sink = source.sink();
     sink.send_with_fallback(&captured, &modified)
@@ -1021,8 +1021,8 @@ fn send_failure_falls_back_to_the_original_packet() {
     let state = mock();
     let attempts = sends(&state.events);
     assert_eq!(attempts.len(), 2, "failed attempt plus original");
-    assert_eq!(attempts[0].bytes, modified.bytes);
-    assert_eq!(attempts[1].bytes, original);
+    assert_eq!(attempts[0].bytes.as_slice(), modified.bytes());
+    assert_eq!(attempts[1].bytes.as_slice(), original.as_slice());
     assert_eq!(source.stats().sent, 1);
     assert!(source.is_open(), "one failure must not trip the watchdog");
 }
@@ -1056,6 +1056,76 @@ fn checksum_flags_describe_the_sent_bytes() {
     assert!(
         !attempts[0].tcp_checksum,
         "a corrupted TCP checksum must not be reported as valid"
+    );
+}
+
+#[test]
+fn a_badsum_fake_is_sent_with_the_checksum_directive_and_unchanged_bytes() {
+    let _serial = reset();
+    let mut broken = tcp_packet(443, b"payload");
+    // Byte 40 is the first payload byte of a 20-byte IPv4 + 20-byte TCP packet:
+    // flipping it leaves both header checksums untouched but makes the stored
+    // TCP checksum wrong.
+    broken[40] ^= 0xff;
+    let fake = PacketRecord::new(
+        broken.clone(),
+        PacketAddr::outbound()
+            .with_impostor(true)
+            .with_preserve_tcp_checksum(true),
+    );
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let mut sink = source.sink();
+    sink.send(&fake).expect("send");
+
+    let state = mock();
+    let attempts = sends(&state.events);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0].bytes, broken,
+        "the adapter must not rewrite the corrupted decoy bytes"
+    );
+    assert!(attempts[0].outbound);
+    assert!(attempts[0].impostor);
+    assert!(attempts[0].ip_checksum);
+    assert!(
+        attempts[0].tcp_checksum,
+        "the directive must keep the corrupted checksum from being recalculated"
+    );
+}
+
+#[test]
+fn send_parts_keeps_the_checksum_directive_for_a_badsum_fake() {
+    let _serial = reset();
+    let mut broken = tcp_packet(443, b"payload");
+    // Byte 40 is the first payload byte of a 20-byte IPv4 + 20-byte TCP packet:
+    // flipping it leaves both header checksums untouched but makes the stored
+    // TCP checksum wrong.
+    broken[40] ^= 0xff;
+    let fake = PacketRecord::new(
+        broken.clone(),
+        PacketAddr::outbound()
+            .with_impostor(true)
+            .with_preserve_tcp_checksum(true),
+    );
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let mut sink = source.sink();
+    sink.send_parts(fake.bytes(), &fake.addr)
+        .expect("send_parts");
+
+    let state = mock();
+    let attempts = sends(&state.events);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].bytes, broken);
+    assert!(attempts[0].outbound);
+    assert!(attempts[0].impostor);
+    assert!(attempts[0].ip_checksum);
+    assert!(
+        attempts[0].tcp_checksum,
+        "the borrowed path must keep the same checksum directive as send"
     );
 }
 
@@ -1583,6 +1653,42 @@ fn impostor_fake_does_not_forget_the_pending_original() {
             .count(),
         1
     );
+}
+
+/// A borrowed fake send must leave the capture in the pending queue so close
+/// re-injects it once. This does not pin the `forget_pending` skip itself: the
+/// impostor flag already prevents the fake from matching the capture.
+#[test]
+fn a_borrowed_fake_send_keeps_the_pending_original() {
+    let _serial = reset();
+    let original = tcp_packet(443, b"real-client-hello");
+    let fake = tcp_packet(443, b"fake-client-hello");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((original.clone(), capture_address(31, 0)));
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let captured = source.recv().expect("recv").expect("packet");
+    let mut sink = source.sink();
+    sink.send_parts(&fake, &captured.addr.with_impostor(true))
+        .expect("borrowed fake send");
+
+    source.close();
+    assert_eq!(
+        source.stats().reinjected_on_close,
+        1,
+        "the borrowed fake path must not forget the original capture"
+    );
+    let state = mock();
+    let sent = sends(&state.events);
+    assert_eq!(sent.len(), 2, "fake then one reinjection");
+    assert_eq!(sent[0].bytes, fake);
+    assert_eq!(sent[1].bytes, original);
 }
 
 #[test]

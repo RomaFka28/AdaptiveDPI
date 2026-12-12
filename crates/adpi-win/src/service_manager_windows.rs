@@ -13,13 +13,15 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use windows_service::service::{Service, ServiceAccess};
 use windows_service::service_manager::ServiceManager;
 use windows_service::Error as ScmError;
-use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+use windows_sys::Win32::Foundation::{
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
+};
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid, SECURITY_MAX_SID_SIZE,
 };
@@ -177,6 +179,41 @@ fn open_service(access: ServiceAccess) -> Result<Service, ServiceControlError> {
         .map_err(map_scm_error)
 }
 
+/// Configured image path of the AdaptiveDPI service, read from the SCM.
+///
+/// This is the authoritative path of the server binary: environment variables
+/// and the pipe name itself prove nothing about which process serves the pipe.
+///
+/// # Errors
+///
+/// [ServiceControlError::NotFound] when the service is not installed, or the
+/// usual SCM error for a rejected query.
+pub fn service_image_path() -> Result<PathBuf, ServiceControlError> {
+    open_service(ServiceAccess::QUERY_CONFIG)?
+        .query_config()
+        .map(|config| executable_path_without_quotes(&config.executable_path))
+        .map_err(map_scm_error)
+}
+
+/// Strips SCM quoting from a binary path.
+///
+/// `windows-service` returns `lpBinaryPathName` verbatim, and the SCM stores
+/// it quoted when the path contains spaces (`"C:\\Program Files\\..."`,
+/// optionally followed by launch arguments). Comparing that verbatim string
+/// against the pipe server image from `QueryFullProcessImageNameW` can never
+/// match, which broke every elevated CLI call (status/apply) while
+/// non-elevated calls masked it behind the access-denied early return.
+fn executable_path_without_quotes(raw: &Path) -> PathBuf {
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        return match rest.find('"') {
+            Some(end) => PathBuf::from(&rest[..end]),
+            None => PathBuf::from(rest),
+        };
+    }
+    PathBuf::from(trimmed)
+}
 /// Отсутствие службы — наблюдаемое `NotFound`; прочие ошибки WinAPI остаются
 /// `Scm`, причём числовой код и текст источника сохраняются в сообщении:
 /// `windows-service` печатает для `Winapi` только общее «IO error in winapi
@@ -186,6 +223,9 @@ pub(crate) fn map_scm_error(error: ScmError) -> ServiceControlError {
         ScmError::Winapi(source) => match source.raw_os_error() {
             Some(code) if code == ERROR_SERVICE_DOES_NOT_EXIST as i32 => {
                 ServiceControlError::NotFound
+            }
+            Some(code) if code == ERROR_SERVICE_MARKED_FOR_DELETE as i32 => {
+                ServiceControlError::MarkedForDeletion
             }
             Some(code) => ServiceControlError::Scm(format!("win32 error {code}: {source}")),
             None => ServiceControlError::Scm(format!("winapi error: {source}")),
@@ -243,13 +283,22 @@ mod tests {
     use windows_service::Error as ScmError;
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+        ERROR_SERVICE_MARKED_FOR_DELETE,
     };
 
-    use super::map_scm_error;
+    use super::{executable_path_without_quotes, map_scm_error};
     use crate::service_manager::ServiceControlError;
 
     fn winapi_error(code: u32) -> ScmError {
         ScmError::Winapi(io::Error::from_raw_os_error(code as i32))
+    }
+
+    #[test]
+    fn a_marked_for_deletion_service_maps_to_its_own_variant() {
+        assert_eq!(
+            map_scm_error(winapi_error(ERROR_SERVICE_MARKED_FOR_DELETE)),
+            ServiceControlError::MarkedForDeletion
+        );
     }
 
     #[test]
@@ -290,6 +339,29 @@ mod tests {
             ),
             other => panic!("expected Scm, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn quoted_scm_image_path_loses_its_quotes_and_arguments() {
+        // The SCM stores the binary path quoted when it contains spaces;
+        // windows-service returns it verbatim. An elevated client could
+        // therefore never match the pipe server image against it.
+        assert_eq!(
+            executable_path_without_quotes(std::path::Path::new(
+                "\"C:\\Program Files\\AdaptiveDPI\\adpi-service.exe\""
+            )),
+            std::path::PathBuf::from("C:\\Program Files\\AdaptiveDPI\\adpi-service.exe")
+        );
+        assert_eq!(
+            executable_path_without_quotes(std::path::Path::new(
+                "\"C:\\Program Files\\AdaptiveDPI\\adpi-service.exe\" --flag"
+            )),
+            std::path::PathBuf::from("C:\\Program Files\\AdaptiveDPI\\adpi-service.exe")
+        );
+        assert_eq!(
+            executable_path_without_quotes(std::path::Path::new("C:\\svc\\adpi-service.exe")),
+            std::path::PathBuf::from("C:\\svc\\adpi-service.exe")
+        );
     }
 
     #[test]

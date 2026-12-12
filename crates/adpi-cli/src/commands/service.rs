@@ -191,10 +191,12 @@ fn error_code(error: &ServiceControlError) -> &'static str {
         ServiceControlError::InvalidState { .. } => "invalid_state",
         ServiceControlError::StartTimeout(_) => "start_timeout",
         ServiceControlError::StopTimeout(_) => "stop_timeout",
+        ServiceControlError::MarkedForDeletion => "marked_for_deletion",
         ServiceControlError::DeleteTimeout => "delete_timeout",
         ServiceControlError::Io(_) => "io",
         ServiceControlError::Scm(_) => "scm",
         ServiceControlError::InstallRecord(_) => "install_record",
+        ServiceControlError::UninstallFromInstallRoot(_) => "uninstall_from_install_root",
     }
 }
 
@@ -234,7 +236,30 @@ where
     let value = env(name)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ServiceControlError::Io(format!("{name} is not set")))?;
-    Ok(PathBuf::from(value))
+    let path = PathBuf::from(value);
+    // The value decides where the service binary, the configuration and the
+    // install record land, so a relative or UNC path must be refused: a
+    // relative path depends on the elevation process CWD and a network share
+    // is not the protected local root the installer secures.
+    let local_drive = matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    ) && !path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir));
+    if !path.is_absolute() || !local_drive {
+        return Err(ServiceControlError::Io(format!(
+            "{name} must be an absolute local drive path, got {}",
+            path.display()
+        )));
+    }
+    // A drive letter says nothing about the medium: a mapped network drive is
+    // still `Z:`. The Windows helper checks the real drive type (and refuses a
+    // reparse-backed root), so the root the installer secures is local.
+    #[cfg(windows)]
+    adpi_win::installer_windows::validate_local_filesystem_path(&path, name)?;
+    Ok(path)
 }
 
 /// Production runner over the Windows installer host and local SCM.
@@ -267,7 +292,19 @@ impl ServiceCommandRunner for WindowsServiceRunner {
         // Uninstall does not need the package or verifier: the record drives
         // which files are removed.
         let host = adpi_win::WindowsInstallerHost::new()?;
-        adpi_win::Installer::new(&host).uninstall(&options)
+        let report = adpi_win::Installer::new(&host).uninstall(&options)?;
+        // The service removes the block on a clean stop; an installation taken
+        // out without one must not leave a stale mapping behind.
+        if let Err(error) = adpi_win::hosts_pin::clear() {
+            // A closed stderr must not turn a successful uninstall into a
+            // panic and exit 101.
+            let mut stderr = std::io::stderr();
+            let _ = std::io::Write::write_fmt(
+                &mut stderr,
+                format_args!("dns pin: hosts block removal failed: {error}\n"),
+            );
+        }
+        Ok(report)
     }
 }
 
@@ -510,5 +547,20 @@ mod tests {
             assert!(matches!(empty, ServiceControlError::Io(_)));
             assert!(empty.to_string().contains(name), "{empty}");
         }
+    }
+
+    #[test]
+    fn required_program_directories_reject_relative_and_unc_values() {
+        for value in ["relative\\AdaptiveDPI", "\\\\server\\share\\AdaptiveDPI"] {
+            let error = required_env_dir("ProgramFiles", |_| Some(OsString::from(value)))
+                .expect_err("a non-local program directory must fail");
+            assert!(matches!(error, ServiceControlError::Io(_)), "{error}");
+            assert!(error.to_string().contains("ProgramFiles"), "{error}");
+        }
+        #[cfg(windows)]
+        required_env_dir("ProgramFiles", |_| {
+            Some(OsString::from(r"C:\Program Files"))
+        })
+        .expect("a local absolute path is accepted");
     }
 }

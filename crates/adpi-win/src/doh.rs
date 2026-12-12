@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::net::Ipv4Addr;
 use std::ptr::{null, null_mut};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use windows_sys::Win32::Foundation::GetLastError;
@@ -18,10 +18,11 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 /// Pinned DoH endpoint host.
@@ -43,6 +44,8 @@ pub enum DohError {
     InvalidName,
     /// The timeout is zero.
     InvalidTimeout,
+    /// The request exceeded its total deadline.
+    Timeout,
     /// A WinHTTP call failed.
     WinHttp {
         /// Operation that failed.
@@ -63,6 +66,7 @@ impl std::fmt::Display for DohError {
         match self {
             Self::InvalidName => f.write_str("name is not a plain ASCII DNS name"),
             Self::InvalidTimeout => f.write_str("timeout must be greater than zero"),
+            Self::Timeout => f.write_str("the DoH request exceeded its deadline"),
             Self::WinHttp { operation, code } => {
                 write!(f, "WinHTTP {operation} failed with code {code}")
             }
@@ -98,7 +102,7 @@ pub fn query_a(name: &str, timeout: Duration) -> Result<DohAnswer, DohError> {
         return Err(DohError::InvalidTimeout);
     }
     let path = format!("{DOH_PATH}?name={name}&type=A");
-    let body = https_get(&path, timeout)?;
+    let body = https_get(DOH_HOST, &path, timeout)?;
     parse_json(&body)
 }
 
@@ -165,23 +169,66 @@ fn normalize_name(name: &str) -> Result<String, DohError> {
     Ok(normalized)
 }
 
-/// One bounded HTTPS GET against the pinned host.
-fn https_get(path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
+/// Returns true when `host` completes a TLS handshake with a valid
+/// certificate for its name through the system resolver.
+///
+/// WinHttp validates the certificate against the requested host, so any HTTP
+/// status (including 403) still proves the address really serves this name;
+/// only a transport, certificate or DNS failure returns false. The caller
+/// uses this to keep a pin only after the block points at the address.
+#[must_use]
+pub fn probe_tls(host: &str, timeout: Duration) -> bool {
+    // No proxy: the probe must reach the address the hosts block names, and a
+    // proxy would resolve the name itself and prove nothing about the pin.
+    let Ok((_session, _connect, request)) =
+        open_request(host, "/", timeout, WINHTTP_ACCESS_TYPE_NO_PROXY)
+    else {
+        return false;
+    };
+    // Headers only: a large page must not turn a good certificate into a
+    // failure, so the body is never read here.
+    probe_result(send_request(&request))
+}
+
+/// Any completed exchange proves the certificate; only a transport failure
+/// is a failed probe.
+fn probe_result(result: Result<u16, DohError>) -> bool {
+    result.is_ok()
+}
+
+/// One bounded HTTPS GET against `host`.
+fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
+    // WinHTTP applies its timeout to each phase. The absolute budget is
+    // re-checked between phases and bounds the body loop; a single stalled
+    // phase can still overrun it by at most one phase timeout, but the
+    // formerly unbounded drip is closed.
+    let deadline = Instant::now() + timeout;
+    let (_session, _connect, request) =
+        open_request(host, path, timeout, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)?;
+    if Instant::now() >= deadline {
+        return Err(DohError::Timeout);
+    }
+    let status = send_request(&request)?;
+    if status != 200 {
+        return Err(DohError::Status(status));
+    }
+    read_body(&request, deadline)
+}
+
+/// Opens one secured GET request; the returned handles keep it alive.
+fn open_request(
+    host: &str,
+    path: &str,
+    timeout: Duration,
+    access_type: u32,
+) -> Result<(Session, Connect, Request), DohError> {
     let timeout_ms = i32::try_from(timeout.as_millis())
         .unwrap_or(i32::MAX)
         .max(1);
     let agent = wide(USER_AGENT);
     // SAFETY: the agent string is NUL-terminated and no proxy arguments are
     // passed; the returned session handle is checked and owned below.
-    let session = Session(unsafe {
-        WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        )
-    });
+    let session = Session(unsafe { WinHttpOpen(agent.as_ptr(), access_type, null(), null(), 0) });
     if session.0.is_null() {
         return Err(last_winhttp("WinHttpOpen"));
     }
@@ -192,7 +239,7 @@ fn https_get(path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
         return Err(last_winhttp("WinHttpSetTimeouts"));
     }
 
-    let host = wide(DOH_HOST);
+    let host = wide(host);
     // SAFETY: the session is live, the host is NUL-terminated and the port is
     // the documented HTTPS default.
     let connect = Connect(unsafe {
@@ -263,7 +310,11 @@ fn https_get(path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
     if added == 0 {
         return Err(last_winhttp("WinHttpAddRequestHeaders"));
     }
+    Ok((session, connect, request))
+}
 
+/// Sends the request and returns the HTTP status after the TLS handshake.
+fn send_request(request: &Request) -> Result<u16, DohError> {
     // SAFETY: the request handle is live; this is a body-less GET.
     let sent = unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) };
     if sent == 0 {
@@ -274,18 +325,16 @@ fn https_get(path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
     if received == 0 {
         return Err(last_winhttp("WinHttpReceiveResponse"));
     }
-
-    let status = query_status(&request)?;
-    if status != 200 {
-        return Err(DohError::Status(status));
-    }
-    read_body(&request)
+    query_status(request)
 }
 
 /// Reads the response body with a hard cap.
-fn read_body(request: &Request) -> Result<Vec<u8>, DohError> {
+fn read_body(request: &Request, deadline: Instant) -> Result<Vec<u8>, DohError> {
     let mut body = Vec::new();
     loop {
+        if Instant::now() >= deadline {
+            return Err(DohError::Timeout);
+        }
         let mut available: u32 = 0;
         // SAFETY: the request handle is live and the output size is written
         // only on success.
@@ -386,6 +435,20 @@ impl Drop for Request {
 mod tests {
     use super::*;
 
+    #[test]
+    fn any_completed_exchange_is_a_successful_probe() {
+        assert!(probe_result(Ok(200)));
+        assert!(probe_result(Ok(301)));
+        assert!(
+            probe_result(Ok(403)),
+            "a denial page still proves the certificate"
+        );
+        assert!(!probe_result(Err(DohError::WinHttp {
+            operation: "WinHttpReceiveResponse",
+            code: 12175,
+        })));
+        assert!(!probe_result(Err(DohError::InvalidTimeout)));
+    }
     #[test]
     fn parses_a_answers_and_ttl() {
         let body = br#"{"Status":0,"Answer":[{"name":"example.com","type":1,"TTL":60,"data":"192.0.2.1"},{"name":"example.com","type":1,"TTL":30,"data":"192.0.2.2"},{"name":"example.com","type":28,"TTL":5,"data":"::1"}]}"#;

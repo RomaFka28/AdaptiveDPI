@@ -21,12 +21,14 @@ pub mod validate;
 pub use migrate::migrate_service_toml;
 pub use schema::{
     canonical_domain_pattern, canonical_rule_pattern, quic_capture_enabled, voice_capture_enabled,
-    BreakerConfig, ConfigBundle, DomainRule, DomainsFile, FilterConfig, LimitsConfig, QueueConfig,
-    QuicConfig, QuicFakeConfig, RiskLevel, RuleAction, ServiceConfig, StartMode, StrategiesFile,
-    StrategyConfig, StrategyParameters, StrategyStep, UpdateMode, UpdatePolicy, UpdateSource,
-    VoiceConfig, VoiceFakeConfig, DOMAINS_FILE, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS,
-    QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES, SCHEMA_VERSION,
-    SERVICE_FILE, STRATEGIES_FILE, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
+    BreakerConfig, ConfigBundle, DnsPinConfig, DomainRule, DomainsFile, FilterConfig,
+    LearningProvenance, LimitsConfig, QueueConfig, QuicConfig, QuicFakeConfig, RiskLevel,
+    RuleAction, ServiceConfig, StartMode, StrategiesFile, StrategyConfig, StrategyParameters,
+    StrategyStep, UpdateMode, UpdatePolicy, UpdateSource, VoiceConfig, VoiceFakeConfig,
+    DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS, DOMAINS_FILE,
+    MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES,
+    QUIC_FRAGMENT_MIN_BYTES, SCHEMA_VERSION, SERVICE_FILE, STRATEGIES_FILE, VOICE_FAKE_MAX_REPEATS,
+    VOICE_FAKE_MAX_TTL,
 };
 pub use store::{
     ConfigStore, FileConfigStore, ReloadReport, SystemClock, ACTIVE_FILE_NAME, LOCK_FILE_NAME,
@@ -35,6 +37,47 @@ pub use validate::{
     strategy_step_parameter_names, validate_bundle, ValidationCode, ValidationError,
     ValidationIssue,
 };
+
+/// Files the updater may leave in the install root.
+///
+/// Shared by the updater (the writer) and the installer (the uninstall
+/// allow-list), so a rename cannot silently make an interrupted update block
+/// removal. The updater keeps its `install.json` in the install root; the
+/// installer record of the same name lives in the data root.
+pub const UPDATE_LOCK_FILE: &str = ".update.lock";
+
+/// Directory of previous versions kept for rollback by the updater.
+pub const UPDATE_BACKUP_DIR: &str = ".update-backup";
+
+/// Staging directory inside the install root for a downloaded release.
+pub const UPDATE_STAGING_DIR: &str = ".update-staging";
+
+/// Install-state document written by the updater into the install root.
+pub const UPDATE_STATE_FILE: &str = "install.json";
+
+/// Installing service binary, also written into the install root by an update.
+pub const SERVICE_BINARY_FILE: &str = "adpi-service.exe";
+
+/// Command-line binary the updater installs beside the service.
+pub const CLI_BINARY_FILE: &str = "adpi-cli.exe";
+
+/// WinDivert package verifier script shipped next to the CLI.
+pub const VERIFIER_SCRIPT_FILE: &str = "verify-windivert-package.ps1";
+
+/// Every payload file a successful update can leave in the install root.
+///
+/// The updater owns the install root, so it installs the service binary and
+/// the CLI binary, the three flat configuration documents and the verifier
+/// script. Uninstall must recognise exactly these names; a payload file it
+/// did not know would either abort verification or survive the removal.
+pub const UPDATE_PAYLOAD_FILES: [&str; 6] = [
+    SERVICE_BINARY_FILE,
+    SERVICE_FILE,
+    DOMAINS_FILE,
+    STRATEGIES_FILE,
+    CLI_BINARY_FILE,
+    VERIFIER_SCRIPT_FILE,
+];
 
 /// Result type used by configuration loading, validation and persistence.
 pub type ConfigResult<T> = Result<T, ConfigError>;

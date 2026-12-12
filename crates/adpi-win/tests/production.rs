@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -32,8 +32,8 @@ use adpi_win::metrics::{
     LocalMetrics, CLOSE_TIMEOUT_METRIC, LOST_PACKET_METRIC, SHUTDOWN_FAILURE_METRIC,
 };
 use adpi_win::production::{
-    build_runtime_policy, start_with_factory, DataPathConfig, DataPathControl, DataPathError,
-    DataPathFactory, DataPathLoader, OpenedAdapter, RuntimePolicy,
+    build_runtime_policy, capture_filter, start_with_factory, DataPathConfig, DataPathControl,
+    DataPathError, DataPathFactory, DataPathLoader, OpenedAdapter, RuntimePolicy,
 };
 use adpi_win::windivert_loader::LoaderError;
 use adpi_win::RuleCounts;
@@ -226,6 +226,17 @@ impl PacketSource for FakeSource {
     }
 }
 
+/// Simulates the adapter watchdog closing the handle after a failed send.
+///
+/// The close succeeds: the handle reports closed, the source is woken and the
+/// sticky failure stays false. Only a pipeline that also checks is_open can see
+/// that the next send could never succeed.
+struct WatchdogClose {
+    handle_closed: Arc<AtomicBool>,
+    shared_closed: Arc<AtomicBool>,
+    source: Arc<SourceState>,
+}
+
 /// Fake sink: records sends and signals the end of the packet thread when dropped.
 struct FakeSink {
     log: Log,
@@ -233,18 +244,37 @@ struct FakeSink {
     fail_next: Arc<AtomicBool>,
     sticky_failed: Arc<AtomicBool>,
     sticky_on_failure: bool,
+    watchdog_close: Option<WatchdogClose>,
 }
 
 impl PacketSink for FakeSink {
     type Error = DivertError;
 
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+        // The real adapter refuses every send once the watchdog closed the
+        // handle. Mirror that: a fake that recovers after one failure would
+        // let a retrying loop look healthy and hide the spin.
+        if self
+            .watchdog_close
+            .as_ref()
+            .is_some_and(|watchdog| watchdog.handle_closed.load(Ordering::SeqCst))
+        {
+            return Err(DivertError::Closed);
+        }
         if self.fail_next.swap(false, Ordering::SeqCst) {
             // Simulate the sink watchdog: it fails the send and, when
             // configured, an internal close attempt has already failed without
             // surfacing its outcome.
             if self.sticky_on_failure {
                 self.sticky_failed.store(true, Ordering::SeqCst);
+            }
+            if let Some(watchdog) = &self.watchdog_close {
+                // The watchdog close succeeded before the error reached the
+                // pipeline: the handle is closed, the recv is woken, and
+                // close_failed_sticky stays false.
+                watchdog.handle_closed.store(true, Ordering::SeqCst);
+                watchdog.shared_closed.store(true, Ordering::SeqCst);
+                watchdog.source.close();
             }
             self.log.push("sink.error");
             return Err(DivertError::Send { code: 5 });
@@ -263,7 +293,7 @@ impl PacketSink for FakeSink {
 struct FakeHandle {
     log: Log,
     source: Arc<SourceState>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     shared_closed: Arc<AtomicBool>,
     outcome: CloseOutcome,
     stats: AdapterStats,
@@ -437,6 +467,7 @@ struct FakeFactory {
     panic_in_job: bool,
     transform_panic: bool,
     sink_failure_sets_sticky: bool,
+    sink_failure_closes_handle: bool,
     close_outcome: CloseOutcome,
     close_gate: Option<Arc<CloseGate>>,
     stats: AdapterStats,
@@ -461,6 +492,7 @@ impl FakeFactory {
             panic_in_job: false,
             transform_panic: false,
             sink_failure_sets_sticky: true,
+            sink_failure_closes_handle: false,
             close_outcome: CloseOutcome::Closed,
             close_gate: None,
             stats: AdapterStats::default(),
@@ -479,6 +511,10 @@ impl DataPathFactory for FakeFactory {
     type Loader = FakeLoader;
     type Source = FakeSource;
     type Sink = FakeSink;
+
+    fn audit_event_log(&self) -> bool {
+        false
+    }
 
     fn transform_panic_for_test(&self) -> bool {
         self.transform_panic
@@ -536,6 +572,12 @@ impl DataPathFactory for FakeFactory {
             return Err(DataPathError::Adapter(DivertError::Open { code: 5 }));
         }
         self.opened.store(true, Ordering::SeqCst);
+        let handle_closed = Arc::new(AtomicBool::new(false));
+        let watchdog_close = self.sink_failure_closes_handle.then(|| WatchdogClose {
+            handle_closed: Arc::clone(&handle_closed),
+            shared_closed: Arc::clone(&self.closed),
+            source: Arc::clone(&self.source),
+        });
         Ok(OpenedAdapter {
             source: FakeSource {
                 state: Arc::clone(&self.source),
@@ -547,11 +589,12 @@ impl DataPathFactory for FakeFactory {
                 fail_next: Arc::clone(&self.sink_fail_next),
                 sticky_failed: Arc::clone(&self.sticky_failed),
                 sticky_on_failure: self.sink_failure_sets_sticky,
+                watchdog_close,
             },
             handle: Arc::new(FakeHandle {
                 log: self.log.clone(),
                 source: Arc::clone(&self.source),
-                closed: AtomicBool::new(false),
+                closed: handle_closed,
                 shared_closed: Arc::clone(&self.closed),
                 outcome: self.close_outcome,
                 stats: self.stats,
@@ -621,10 +664,21 @@ action = "allow"
 strategy_candidates = ["http_host_split"]
 "#;
 
+fn test_log_dir() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    std::env::temp_dir().join(format!(
+        "adpi-production-audit-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn ip_only_config() -> DataPathConfig {
     DataPathConfig {
         config: bundle(HTTP_STRATEGIES, HTTP_DOMAINS),
         install_root: PathBuf::from(r"C:\fake\windivert"),
+        log_dir: test_log_dir(),
+        learned: None,
     }
 }
 
@@ -632,7 +686,33 @@ fn config() -> DataPathConfig {
     DataPathConfig {
         config: bundle(STRATEGIES, DOMAINS),
         install_root: PathBuf::from(r"C:\fake\windivert"),
+        log_dir: test_log_dir(),
+        learned: None,
     }
+}
+
+#[test]
+fn the_narrow_inbound_opt_in_reaches_the_production_filter() {
+    let inbound = "(inbound and (tcp.PayloadLength > 0 or tcp.Syn or tcp.Rst or tcp.Fin)";
+    let mut data_path_config = config();
+
+    let wide = capture_filter(&data_path_config);
+    assert!(
+        !wide.contains(inbound),
+        "the default composition must keep every inbound ACK: {wide}"
+    );
+
+    data_path_config.config.service.filter.narrow_inbound = true;
+    let narrow = capture_filter(&data_path_config);
+    assert_eq!(
+        narrow.matches(inbound).count(),
+        1,
+        "the bundle flag must reach the filter builder exactly once: {narrow}"
+    );
+    assert!(
+        narrow.contains("tcp.SrcPort == 80"),
+        "the inbound ports must stay bounded: {narrow}"
+    );
 }
 
 #[test]
@@ -815,6 +895,8 @@ fn a_transform_fail_open_delivers_the_original_exactly_once() {
         DataPathConfig {
             config: bundle(INERT_TLS_STRATEGIES, DOMAINS),
             install_root: config().install_root,
+            log_dir: test_log_dir(),
+            learned: None,
         },
         metrics.clone(),
     )
@@ -856,6 +938,99 @@ fn a_transform_fail_open_delivers_the_original_exactly_once() {
     assert_eq!(counter(&metrics, "pipeline.injected"), 0);
     assert_eq!(counter(&metrics, "pipeline.fail_open.failed"), 0);
     drop(data_path);
+}
+
+#[test]
+fn a_flow_decision_is_written_to_the_rolling_audit_log() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let log_dir = test_log_dir();
+    let data_path = start_with_factory(
+        &factory,
+        DataPathConfig {
+            config: bundle(INERT_TLS_STRATEGIES, DOMAINS),
+            install_root: config().install_root,
+            log_dir: log_dir.clone(),
+            learned: None,
+        },
+        metrics.clone(),
+    )
+    .expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("discord.com", 51_515, 1);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+    wait_for_sent(&factory, &hello);
+
+    let path = log_dir.join(adpi_win::audit::DEFAULT_LOG_FILE);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut recorded = String::new();
+    while Instant::now() < deadline {
+        recorded = std::fs::read_to_string(&path).unwrap_or_default();
+        if recorded.contains("\"category\":\"decision\"") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        recorded.contains("\"category\":\"decision\""),
+        "the decision must reach {path:?}: {recorded:?}"
+    );
+    assert!(
+        !recorded.contains("discord.com"),
+        "the production policy is redacted: {recorded}"
+    );
+
+    drop(data_path);
+    let _ = std::fs::remove_dir_all(&log_dir);
+}
+
+#[test]
+fn an_unwritable_audit_log_directory_does_not_drop_the_packet() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let log_dir = test_log_dir();
+    let _ = std::fs::remove_dir_all(&log_dir);
+    std::fs::write(&log_dir, b"a regular file blocks create_dir_all").expect("blocker file");
+    let data_path = start_with_factory(
+        &factory,
+        DataPathConfig {
+            config: bundle(INERT_TLS_STRATEGIES, DOMAINS),
+            install_root: config().install_root,
+            log_dir: log_dir.clone(),
+            learned: None,
+        },
+        metrics.clone(),
+    )
+    .expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("discord.com", 51_515, 2);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+    wait_for_sent(&factory, &hello);
+
+    assert_eq!(
+        factory
+            .sent()
+            .iter()
+            .filter(|packet| packet.bytes == hello.bytes)
+            .count(),
+        1,
+        "a failed audit write must keep the fail-open delivery exactly once"
+    );
+    assert_eq!(counter(&metrics, "pipeline.fail_open"), 1);
+    // The hook publishes the failure, so an operator sees a broken audit path
+    // in status instead of silently losing records.
+    wait_for_counter(&metrics, adpi_win::audit::AUDIT_FAILURE_METRIC, 1);
+    assert!(
+        data_path.control().is_open(),
+        "a failed audit write must not close the data path"
+    );
+
+    drop(data_path);
+    let _ = std::fs::remove_file(&log_dir);
 }
 
 #[cfg(debug_assertions)]
@@ -1586,9 +1761,17 @@ fn shipped_config_builds_the_fake_tls_profile() {
         policy.skipped_rules
     );
     assert!(policy.rule_counts().exact > 0);
+    let quic_policy = policy
+        .quic
+        .as_ref()
+        .expect("the shipped configuration enables the UDP branch for voice");
     assert!(
-        policy.quic.is_none(),
+        quic_policy.fake.is_none(),
         "the shipped configuration must not enable QUIC"
+    );
+    assert!(
+        quic_policy.voice.is_some(),
+        "the shipped configuration enables Discord voice"
     );
 
     let id = adpi_model::StrategyId::new("tls_fake_sni");
@@ -1599,7 +1782,9 @@ fn shipped_config_builds_the_fake_tls_profile() {
     match &strategy.profile {
         adpi_strategies::StrategyProfile::FakeTls(profile) => {
             assert_eq!(profile.ttl(), 8);
-            assert_eq!(profile.repeats(), 6);
+            // A/B 2026-12-08: две копии дают тот же результат без лишних
+            // дублей (docs/p3-experiments-2026-12-08.md).
+            assert_eq!(profile.repeats(), 2);
             assert_eq!(profile.seq_offset(), 1000);
             assert_eq!(profile.split_at(), 1);
         }
@@ -1607,6 +1792,75 @@ fn shipped_config_builds_the_fake_tls_profile() {
     }
 }
 
+#[test]
+fn learning_enables_passive_failover_and_the_observing_timeout() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let service =
+        std::fs::read_to_string(root.join("config/service.toml")).expect("service.toml reads");
+    let domains =
+        std::fs::read_to_string(root.join("config/domains.toml")).expect("domains.toml reads");
+    let strategies = std::fs::read_to_string(root.join("config/strategies.toml"))
+        .expect("strategies.toml reads");
+    let mut bundle = ConfigBundle::from_toml_strs(&service, &domains, &strategies)
+        .expect("shipped configuration parses");
+
+    let policy = build_runtime_policy(&bundle).expect("shipped configuration builds");
+    assert!(
+        policy.selection.passive_failover,
+        "P4 enables passive failover for allowlist rules by default"
+    );
+    assert_eq!(
+        policy.pipeline.handshake_outcome_timeout,
+        Some(std::time::Duration::from_secs(10)),
+        "the passive path observes a silent handshake after its bound"
+    );
+
+    // An explicit legacy off switch still wins, and the timeout follows it.
+    bundle.service.limits.passive_failover = Some(false);
+    let policy = build_runtime_policy(&bundle).expect("legacy off builds");
+    assert!(!policy.selection.passive_failover);
+    assert_eq!(policy.pipeline.handshake_outcome_timeout, None);
+}
+
+#[test]
+fn a_learning_kill_switch_disables_the_policy_without_a_legacy_key() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let service =
+        std::fs::read_to_string(root.join("config/service.toml")).expect("service.toml reads");
+    let domains =
+        std::fs::read_to_string(root.join("config/domains.toml")).expect("domains.toml reads");
+    let strategies = std::fs::read_to_string(root.join("config/strategies.toml"))
+        .expect("strategies.toml reads");
+    let mut bundle = ConfigBundle::from_toml_strs(&service, &domains, &strategies)
+        .expect("configuration parses");
+    bundle.service.learning.passive_failover = false;
+    bundle.service.limits.passive_failover = None;
+
+    let policy = build_runtime_policy(&bundle).expect("kill-switch configuration builds");
+    assert!(!policy.selection.passive_failover);
+    assert_eq!(policy.pipeline.handshake_outcome_timeout, None);
+}
+
+#[test]
+fn adaptive_mode_keeps_the_observed_handshake_deadline() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let service =
+        std::fs::read_to_string(root.join("config/service.toml")).expect("service.toml reads");
+    let domains =
+        std::fs::read_to_string(root.join("config/domains.toml")).expect("domains.toml reads");
+    let strategies = std::fs::read_to_string(root.join("config/strategies.toml"))
+        .expect("strategies.toml reads");
+    let mut bundle = ConfigBundle::from_toml_strs(&service, &domains, &strategies)
+        .expect("configuration parses");
+    bundle.service.limits.auto_switch = true;
+
+    let policy = build_runtime_policy(&bundle).expect("adaptive configuration builds");
+    assert_eq!(
+        policy.pipeline.handshake_outcome_timeout,
+        Some(std::time::Duration::from_secs(10)),
+        "the bound is stored and the controller gates it at read time"
+    );
+}
 #[test]
 fn fake_tls_optional_parameters_default_to_one_fake_without_split() {
     const STRATEGY: &str = "version = 1
@@ -1637,6 +1891,8 @@ fn runtime_policy_maps_limits_into_the_selector_and_budget() {
 [limits]
 start_mode = "demand"
 auto_switch = false
+passive_failover = true
+passive_failover_timeout_secs = 3
 updates = { mode = "disabled", source = "github_releases" }
 max_switches_per_domain_per_hour = 2
 min_dwell_seconds = 7
@@ -1647,12 +1903,30 @@ handshake_budget_micros = 900
     let policy = build_runtime_policy(&bundle).expect("policy builds");
 
     assert_eq!(policy.selection.max_switches_per_domain_per_hour, 2);
+    assert!(
+        policy.selection.passive_failover,
+        "the opt-in must be threaded from service.limits into the selector policy"
+    );
+    assert_eq!(
+        policy.pipeline.handshake_outcome_timeout,
+        Some(Duration::from_secs(3)),
+        "the passive outcome bound must be threaded into the pipeline"
+    );
     assert_eq!(
         policy.selection.min_dwell,
         Duration::from_secs(60),
         "selection_policy clamps the unsafe 7 s dwell to the 60 s safety floor"
     );
     assert_eq!(policy.pipeline.handshake_budget, Duration::from_micros(900));
+
+    let service_off = service.replace("passive_failover = true", "passive_failover = false");
+    let bundle_off =
+        ConfigBundle::from_toml_strs(&service_off, DOMAINS, STRATEGIES).expect("bundle parses");
+    let policy_off = build_runtime_policy(&bundle_off).expect("policy builds");
+    assert_eq!(
+        policy_off.pipeline.handshake_outcome_timeout, None,
+        "with the flag off the pipeline keeps flow_ttl and the previous Timeout timing"
+    );
 }
 
 #[test]
@@ -2060,6 +2334,57 @@ fn a_sink_error_without_a_sticky_failure_keeps_capture_alive() {
     assert!(!data_path.control().is_stopping());
     assert!(data_path.close_outcome().is_none());
     drop(data_path);
+}
+
+#[test]
+fn a_successful_watchdog_close_stops_the_loop_instead_of_spinning() {
+    let mut factory = FakeFactory::new();
+    factory.sink_failure_sets_sticky = false;
+    factory.sink_failure_closes_handle = true;
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    // Open the flow and let the SYN go direct, so the only later send is the
+    // split output queued by the reassembled ClientHello.
+    let syn = generate::tcp_packet(443, 1, 0x02, b"");
+    factory.source.push(syn.clone());
+    wait_for_sent(&factory, &syn);
+
+    let payload = generate::tls_client_hello_payload("discord.com");
+    let split = 8usize;
+    let first = generate::tcp_packet(443, 2, 0x18, &payload[..split]);
+    let second = generate::tcp_packet(
+        443,
+        2 + u32::try_from(split).expect("split fits in u32"),
+        0x18,
+        &payload[split..],
+    );
+    factory.sink_fail_next.store(true, Ordering::SeqCst);
+    factory.source.push(first);
+    factory.source.push(second);
+
+    // The first send after the held ClientHello is a pending split output. The
+    // fake watchdog closes the handle successfully, so only is_open turns
+    // false; close_failed_sticky stays false. Without the is_open check the
+    // loop resends the same output forever and never reaches thread.exit.
+    factory.log.wait_for("sink.error");
+    factory.log.wait_for("thread.exit");
+
+    assert!(
+        data_path.is_failed(),
+        "a watchdog close that strands a pending output must be reported as a failed close"
+    );
+    assert_eq!(
+        data_path.close_outcome(),
+        Some(CloseOutcome::AlreadyClosed),
+        "the already closed handle is recorded, not overwritten as a clean stop"
+    );
+    assert_eq!(
+        counter(&metrics, "pipeline.delivery.dropped"),
+        2,
+        "both split outputs stay undelivered and are counted once"
+    );
 }
 
 #[test]
@@ -2493,9 +2818,9 @@ fn failed_close_while_a_swap_waits_reports_close_failed() {
 
 /// Rewrites the TCP source port and repairs both checksums.
 fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
-    packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
-    adpi_packet::fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
-    adpi_packet::fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
+    adpi_packet::fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    adpi_packet::fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
     packet
 }
 
@@ -2943,21 +3268,23 @@ seqovl = 4
 }
 
 #[test]
-fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
-    const YOUTUBE: [&str; 9] = [
+fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
+    const YOUTUBE: [&str; 10] = [
         "youtube.com",
         "www.youtube.com",
         "m.youtube.com",
         "i.ytimg.com",
         "*.googlevideo.com",
         "yt3.ggpht.com",
+        "yt3.googleusercontent.com",
         "*.youtube.com",
         "*.ytimg.com",
         "*.ggpht.com",
     ];
-    // X and Discord are reassembled and reset under the ordered split on this
-    // ISP, so they ship the disordered profile too.
-    const DISORDER_X_DISCORD: [&str; 9] = [
+    // X and Discord are reset by this ISP even with a disordered split: a
+    // reassembling filter still finds the real SNI in one of the segments.
+    // The fake ClientHello is the only live-tested evader on those hosts.
+    const FAKE_X_DISCORD: [&str; 9] = [
         "x.com",
         "www.x.com",
         "api.x.com",
@@ -2970,8 +3297,8 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
     ];
 
     // Subdomain rules added after the live run; the one exact host is listed
-    // with the wildcards because it must keep the same disordered profile.
-    const DISORDER_SUBDOMAINS: [&str; 8] = [
+    // with the wildcards because it must keep the same fake-first profile.
+    const FAKE_SUBDOMAINS: [&str; 8] = [
         "*.x.com",
         "*.twimg.com",
         "*.discord.com",
@@ -3032,7 +3359,7 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
         );
     }
 
-    for pattern in DISORDER_X_DISCORD {
+    for pattern in FAKE_X_DISCORD {
         let rule = bundle
             .domains
             .iter()
@@ -3045,12 +3372,12 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
             .collect();
         assert_eq!(
             candidates.as_slice(),
-            ["tls_multidisorder", "tls_fake_sni"],
-            "config/domains.toml: {pattern} must start with tls_multidisorder, got {candidates:?}"
+            ["tls_fake_sni", "tls_multidisorder"],
+            "config/domains.toml: {pattern} must start with tls_fake_sni, got {candidates:?}"
         );
     }
 
-    for pattern in DISORDER_SUBDOMAINS {
+    for pattern in FAKE_SUBDOMAINS {
         let rule = bundle
             .domains
             .iter()
@@ -3063,13 +3390,13 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
             .collect();
         assert_eq!(
             candidates.as_slice(),
-            ["tls_multidisorder", "tls_fake_sni"],
-            "config/domains.toml: {pattern} must keep tls_multidisorder first, got {candidates:?}"
+            ["tls_fake_sni", "tls_multidisorder"],
+            "config/domains.toml: {pattern} must keep tls_fake_sni first, got {candidates:?}"
         );
     }
 
     // GitHub is not filtered; keep it on the ordered split so the shipped
-    // allowlist stays explicit about what does not need the disordered profile.
+    // allowlist stays explicit about what does not need a faked profile.
     for pattern in ["github.com", "objects.githubusercontent.com"] {
         let rule = bundle
             .domains
@@ -3107,11 +3434,12 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
         "config/domains.toml: {pattern} must try the ordered split first"
     );
 
-    // The disordered profile must not leak onto an unrelated rule.
+    // The disordered profile must not leak onto an unrelated rule; it stays a
+    // fallback for the fake-first sites, so they count as allowed carriers.
     let disorder_patterns: Vec<&str> = YOUTUBE
         .iter()
-        .chain(DISORDER_X_DISCORD.iter())
-        .chain(DISORDER_SUBDOMAINS.iter())
+        .chain(FAKE_X_DISCORD.iter())
+        .chain(FAKE_SUBDOMAINS.iter())
         .chain(["*.c.youtube.com"].iter())
         .copied()
         .collect();
@@ -3150,7 +3478,7 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
     // added here together with its expected profile.
     assert_eq!(
         bundle.domains.len(),
-        29,
+        30,
         "config/domains.toml must keep exactly the pinned set of rules, got {}",
         bundle.domains.len()
     );

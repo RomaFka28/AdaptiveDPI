@@ -61,6 +61,20 @@ strategy_candidates = ["tls_split"]
 
 const INVALID_DOMAINS: &str = "version = 1\n";
 
+/// Service document whose only difference from the default is inbound
+/// narrowing, which still changes the WinDivert filter text.
+const NARROW_SERVICE: &str = r#"version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = false
+quic = false
+narrow_inbound = true
+ports = [80, 443]
+"#;
+
 /// Service document that turns UDP/QUIC capture on, which changes the
 /// WinDivert filter the adapter builds when it opens.
 const QUIC_SERVICE: &str = r#"version = 1
@@ -755,6 +769,91 @@ fn a_reordered_port_list_does_not_ask_for_a_restart() {
 
 #[cfg(windows)]
 #[test]
+fn changing_the_hosts_pin_section_asks_for_a_restart() {
+    let directory = TestDir::new("dns-pin-restart");
+    let store = directory.store("active", INITIAL_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The pin thread consumes the startup snapshot, so a live apply cannot
+    // repoint it and the operator must be told to restart.
+    let pinned = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\n"
+    );
+    let candidate = directory.sources_with_service("pinned", &pinned, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the pin section applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "the pin thread keeps the startup section until a restart: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn changing_only_the_pin_verification_asks_for_a_restart() {
+    let directory = TestDir::new("dns-pin-verify");
+    let service = format!(
+    "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\nverify = true\n"
+);
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The thread reads verify from the startup snapshot too, so turning the
+    // certificate probe off (or on) must warn even when nothing else changes.
+    let candidate_service = service.replace("verify = true", "verify = false");
+    let candidate =
+        directory.sources_with_service("candidate", &candidate_service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the verification switch applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "a verify-only change needs a restart: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unchanged_hosts_pin_section_asks_for_nothing() {
+    let directory = TestDir::new("dns-pin-noop");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate = directory.sources_with_service("same-pin", &service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("an unchanged pin section applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "nothing changed, so no restart is needed: {warnings:?}"
+    );
+}
+#[cfg(windows)]
+#[test]
 fn changing_only_the_quic_fake_profile_does_not_ask_for_a_restart() {
     let directory = TestDir::new("capture-fake-profile");
     let store = directory.store("active", INITIAL_DOMAINS);
@@ -847,6 +946,27 @@ fn a_capture_filter_change_warns_that_a_restart_is_required() {
             .as_str()
             .is_some_and(|message| message.contains("restart"))),
         "the warning must tell the operator what to do: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn narrowing_inbound_warns_that_a_restart_is_required() {
+    let directory = TestDir::new("capture-narrow");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate = directory.sources_with_service("narrow", NARROW_SERVICE, INITIAL_DOMAINS);
+    let response = apply(&app, &candidate).expect("narrow candidate applies");
+
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("capture.restart_required")),
+        "inbound narrowing rebuilds the filter: {warnings:?}"
     );
 }
 
@@ -1934,5 +2054,187 @@ fn enabling_voice_asks_for_a_restart_because_it_widens_capture() {
             .iter()
             .any(|warning| { warning["code"] == json!("capture.restart_required") }),
         "enabling voice changes the WinDivert filter: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn changing_auto_discovery_asks_for_a_restart() {
+    let directory = TestDir::new("dns-pin-auto");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\nauto = false\nverify = true\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate_service = service.replace("auto = false", "auto = true");
+    let candidate =
+        directory.sources_with_service("candidate", &candidate_service, INITIAL_DOMAINS);
+    let response = apply(&app, &candidate).expect("the auto switch applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "the pin thread expands auto from the startup snapshot: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn changing_allowlist_domains_with_auto_asks_for_a_restart() {
+    let directory = TestDir::new("dns-pin-auto-domains");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nauto = true\nrefresh_seconds = 600\nverify = true\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The pipeline applies new domains live, but the pin thread expanded its
+    // list from the startup snapshot: the operator must be told to restart.
+    let candidate = directory.sources_with_service("candidate", &service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("new domains apply");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "auto expansion changes with the domains: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_domain_change_that_keeps_the_expansion_does_not_warn() {
+    let directory = TestDir::new("dns-pin-auto-stable");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\nauto = true\nverify = true\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // A wildcard rule cannot enter a pin, so the expansion is unchanged even
+    // though the pipeline gets a new rule.
+    let wildcard_added = format!(
+        "{INITIAL_DOMAINS}\n[[rules]]\npattern = \"*.new.example\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n"
+    );
+    let candidate = directory.sources_with_service("candidate", &service, &wildcard_added);
+    let response = apply(&app, &candidate).expect("the wildcard rule applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "the pin expansion did not change: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn an_excluded_exact_domain_losing_its_pin_warns() {
+    let directory = TestDir::new("dns-pin-auto-exclude");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\nauto = true\nverify = true\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The candidate drops the exact Discord allow rule entirely, so the
+    // expanded list loses a name and the operator must restart.
+    let excluding = "version = 1\n\n[[rules]]\npattern = \"*.new.example\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
+    let candidate = directory.sources_with_service("candidate", &service, excluding);
+    let response = apply(&app, &candidate).expect("the exclude rule applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "the expansion lost a name: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_disabled_pin_section_ignores_domain_changes() {
+    let directory = TestDir::new("dns-pin-auto-disabled");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = false\nauto = true\nrefresh_seconds = 600\nverify = true\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate = directory.sources_with_service("candidate", &service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("new domains apply");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "a disabled pin section applies nothing: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn changing_only_static_mappings_asks_for_a_restart() {
+    let directory = TestDir::new("dns-pin-static");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nstatic_hosts = {{ \"proxy.example\" = \"192.0.2.50\" }}\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate_service = service.replace("192.0.2.50", "192.0.2.51");
+    let candidate =
+        directory.sources_with_service("candidate", &candidate_service, INITIAL_DOMAINS);
+    let response = apply(&app, &candidate).expect("the static mapping change applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "a static mapping change needs a restart: {warnings:?}"
     );
 }

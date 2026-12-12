@@ -33,7 +33,7 @@
 доказательством преобразования не считается.
 
 Рабочая формула: `tls_fake_sni`, decoy `www.google.com`, `ttl = 8`,
-`repeats = 6`, `seq_offset = 1000`, `split_offset = 1`.
+`repeats = 6 (на тот момент; с 2026-12-08 — 2)`, `seq_offset = 1000`, `split_offset = 1`.
 
 ## Что эти проверки не покрывают
 

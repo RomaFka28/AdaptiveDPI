@@ -10,6 +10,8 @@
 //! выполняют production-парсеры `adpi_packet` (Task 5); генератор отвечает
 //! только за корректность байтов и воспроизводимость.
 
+use std::sync::Arc;
+
 use adpi_model::{PacketAddr, PacketRecord};
 
 /// Клиентский адрес из TEST-NET-1.
@@ -237,7 +239,7 @@ pub fn tcp_segments(payload: &[u8], port: u16, seq0: u32, chunk: usize) -> Vec<P
 /// отказаться (ParseError::Truncated).
 pub fn truncated_tcp() -> PacketRecord {
     let mut record = http_get(ALLOWED_HOST, 1);
-    record.bytes.truncate(24);
+    Arc::make_mut(&mut record.bytes).truncate(24);
     record
 }
 

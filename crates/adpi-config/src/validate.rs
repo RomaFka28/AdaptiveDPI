@@ -11,9 +11,10 @@ use adpi_model::DomainName;
 
 use crate::schema::{
     valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig,
-    StrategyParameters, StrategyStep, UpdateMode, UpdateSource, MVP_TCP_PORTS,
-    QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES,
-    QUIC_FRAGMENT_UNIT_BYTES, SCHEMA_VERSION, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
+    StrategyParameters, StrategyStep, UpdateMode, UpdateSource, DNS_PIN_MAX_HOSTS,
+    DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS,
+    QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES, QUIC_FRAGMENT_UNIT_BYTES,
+    SCHEMA_VERSION, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
 };
 use crate::{ConfigWarning, RuleAction, StartMode};
 
@@ -30,8 +31,10 @@ pub enum ValidationCode {
     UnsafeTransport,
     /// The opt-in QUIC section is incomplete or names an invalid value.
     InvalidQuicConfig,
-    /// The opt-in voice section is incomplete or names an invalid value.
+    /// The voice section is incomplete or names an invalid value.
     InvalidVoiceConfig,
+    /// The opt-in hosts pin section is incomplete or names an invalid host.
+    InvalidDnsPin,
     /// The service was configured to start automatically.
     UnsafeStartMode,
     /// Automatic strategy switching was requested in configuration.
@@ -171,8 +174,20 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             "IPv6 is excluded from the MVP",
         );
     }
+    // The narrow inbound predicate is part of the TCP clause, so enabling it
+    // while TCP capture is off would silently do nothing. The MVP switches are
+    // already rejected above; this issue names the inert field itself.
+    if filter.narrow_inbound && (!filter.ipv4 || !filter.tcp) {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.filter.narrow_inbound",
+            "narrow inbound capture requires IPv4 TCP capture",
+        );
+    }
     validate_quic(service, issues);
     validate_voice(service, issues);
+    validate_dns_pin(service, issues);
     if filter.ports.is_empty() {
         push(
             issues,
@@ -241,6 +256,15 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             ValidationCode::UnsafeAutoSwitch,
             "service.limits.auto_switch",
             "automatic strategy switching is enabled only by an explicit admin 'auto-switch enable' command, never by configuration",
+        );
+    }
+    if !(1..=120).contains(&limits.passive_failover_timeout_secs) {
+        push_threshold(
+            issues,
+            "service.limits.passive_failover_timeout_secs",
+            limits.passive_failover_timeout_secs,
+            1,
+            120,
         );
     }
     if limits.updates.mode != UpdateMode::Automatic
@@ -323,10 +347,10 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
     }
 }
 
-/// Validates the opt-in UDP/QUIC capture switches together.
+/// Validates the UDP/QUIC capture switches together.
 ///
-/// Capture is accepted only when both filter switches agree, the quic section
-/// is enabled, and the fake profile is complete. Every inconsistency is
+/// QUIC capture is accepted only when both filter switches agree, the quic
+/// section is enabled, and the fake profile is complete. Every inconsistency is
 /// rejected instead of silently leaving one side enabled, so a typo cannot
 /// turn capture on without the operator asking for it.
 fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<ValidationIssue>) {
@@ -426,6 +450,142 @@ fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valida
             ),
         );
     }
+}
+
+/// The hosts pin section mutates the system hosts file, so an enabled section
+/// must list a small set of plain lower-case DNS names without duplicates.
+fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<ValidationIssue>) {
+    let pin = &service.dns_pin;
+    // The interval bound is checked even for a disabled section: an
+    // out-of-range value is a configuration error, not an inactive one, and
+    // the startup snapshot carries it into the pin thread on the next start.
+    if pin.refresh_seconds != 0 && pin.refresh_seconds < DNS_PIN_MIN_REFRESH_SECONDS {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.refresh_seconds",
+            format!(
+                "refresh interval must be 0 or between {DNS_PIN_MIN_REFRESH_SECONDS} and {DNS_PIN_MAX_REFRESH_SECONDS} seconds, found {}",
+                pin.refresh_seconds
+            ),
+        );
+    }
+    if pin.refresh_seconds > DNS_PIN_MAX_REFRESH_SECONDS {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.refresh_seconds",
+            format!(
+                "refresh interval must be at most {DNS_PIN_MAX_REFRESH_SECONDS} seconds, found {}",
+                pin.refresh_seconds
+            ),
+        );
+    }
+    if pin.auto && !pin.verify {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.verify",
+            "auto discovery requires certificate verification",
+        );
+    }
+    if !pin.enabled {
+        return;
+    }
+    if pin.hosts.is_empty() && pin.static_hosts.is_empty() && !pin.auto {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.hosts",
+            "service.dns_pin.enabled requires at least one host name",
+        );
+        return;
+    }
+    if pin.hosts.len() > DNS_PIN_MAX_HOSTS {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.hosts",
+            format!(
+                "at most {DNS_PIN_MAX_HOSTS} host names are accepted, found {}",
+                pin.hosts.len()
+            ),
+        );
+    }
+    for name in pin.static_hosts.keys() {
+        if !valid_pin_host(name) {
+            push(
+                issues,
+                ValidationCode::InvalidDnsPin,
+                "service.dns_pin.static_hosts",
+                format!("{name:?} is not a plain lower-case DNS name"),
+            );
+        }
+    }
+    for host in &pin.hosts {
+        if pin
+            .static_hosts
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case(host))
+        {
+            push(
+                issues,
+                ValidationCode::InvalidDnsPin,
+                "service.dns_pin.static_hosts",
+                format!("{host:?} is listed in both hosts and static_hosts"),
+            );
+        }
+    }
+    let mut names: BTreeSet<&str> = pin.hosts.iter().map(String::as_str).collect();
+    names.extend(pin.static_hosts.keys().map(String::as_str));
+    if names.len() > DNS_PIN_MAX_HOSTS {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.static_hosts",
+            format!(
+                "at most {DNS_PIN_MAX_HOSTS} host names are accepted across hosts and static_hosts (auto expands into the same limit), found {}",
+                names.len()
+            ),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    for (index, host) in pin.hosts.iter().enumerate() {
+        if !valid_pin_host(host) {
+            push(
+                issues,
+                ValidationCode::InvalidDnsPin,
+                format!("service.dns_pin.hosts[{index}]"),
+                format!("{host:?} is not a plain lower-case DNS name"),
+            );
+        } else if !seen.insert(host.as_str()) {
+            push(
+                issues,
+                ValidationCode::InvalidDnsPin,
+                format!("service.dns_pin.hosts[{index}]"),
+                format!("{host:?} is listed twice"),
+            );
+        }
+    }
+}
+
+/// Accepted shape of one pinned host: lower-case labels of ASCII letters,
+/// digits, hyphen or underscore.
+fn valid_pin_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'-'
+                        || byte == b'_'
+                })
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
 }
 
 /// Voice capture follows the same fail-closed rules as QUIC: every switch and

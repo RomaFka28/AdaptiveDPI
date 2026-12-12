@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod dns_pin;
+pub mod learned;
 pub mod owner;
 mod service;
 mod shutdown;

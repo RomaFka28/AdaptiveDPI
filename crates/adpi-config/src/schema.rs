@@ -32,7 +32,7 @@ pub const STRATEGIES_FILE: &str = "strategies.toml";
 pub const MVP_TCP_PORTS: [u16; 2] = [80, 443];
 
 /// Service-wide configuration loaded from service.toml.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     /// Schema version of this document.
@@ -47,21 +47,61 @@ pub struct ServiceConfig {
     /// keeps rollback to a pre-QUIC binary possible.
     #[serde(default, skip_serializing_if = "quic_is_default")]
     pub quic: QuicConfig,
-    /// Opt-in Discord voice UDP fake settings.
+    /// Discord voice UDP fake settings.
     ///
     /// A default section is omitted from persisted snapshots, so a build
     /// without voice support can still read one written here.
     #[serde(default, skip_serializing_if = "voice_is_default")]
     pub voice: VoiceConfig,
+    /// Opt-in hosts pin for names the provider's resolver hijacks.
+    ///
+    /// A default section is omitted from persisted snapshots, so a build
+    /// without hosts pinning can still read one written here.
+    #[serde(default, skip_serializing_if = "dns_pin_is_default")]
+    pub dns_pin: DnsPinConfig,
     /// Capture queue sizing.
     #[serde(default)]
     pub queue: QueueConfig,
     /// Operational limits and service policy.
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// Passive self-tuning for allowlist rules.
+    ///
+    /// The section is input-only and never written to a snapshot. An explicit
+    /// off is encoded in the legacy [limits] switch, so a rollback to a build
+    /// without this section keeps parsing and keeps the feature disabled.
+    #[serde(default, skip_serializing)]
+    pub learning: LearningConfig,
+    /// Provenance of the resolved passive-failover switch, captured by
+    /// `resolve_learning` before the [learning] section is normalised away.
+    ///
+    /// It is never persisted: snapshots stay byte-compatible and an older
+    /// snapshot without the field still loads (the field then re-derives
+    /// from the legacy [limits] key). A snapshot-loaded bundle therefore
+    /// reports a [learning] kill switch as the [limits] source.
+    #[serde(default, skip)]
+    pub learning_provenance: Option<LearningProvenance>,
     /// Circuit breaker thresholds.
     #[serde(default)]
     pub breaker: BreakerConfig,
+}
+
+impl PartialEq for ServiceConfig {
+    fn eq(&self, other: &Self) -> bool {
+        // `learning_provenance` is deliberately excluded: it is never
+        // persisted, and the snapshot-derived provenance (limits/default)
+        // must compare equal to the source-derived one (learning) so that
+        // re-applying an unchanged configuration stays a no-op.
+        self.version == other.version
+            && self.filter == other.filter
+            && self.quic == other.quic
+            && self.voice == other.voice
+            && self.dns_pin == other.dns_pin
+            && self.queue == other.queue
+            && self.limits == other.limits
+            && self.learning == other.learning
+            && self.breaker == other.breaker
+    }
 }
 
 impl Default for ServiceConfig {
@@ -71,8 +111,11 @@ impl Default for ServiceConfig {
             filter: FilterConfig::default(),
             quic: QuicConfig::default(),
             voice: VoiceConfig::default(),
+            dns_pin: DnsPinConfig::default(),
             queue: QueueConfig::default(),
             limits: LimitsConfig::default(),
+            learning: LearningConfig::default(),
+            learning_provenance: None,
             breaker: BreakerConfig::default(),
         }
     }
@@ -88,9 +131,28 @@ fn voice_is_default(voice: &VoiceConfig) -> bool {
     !voice.enabled && voice.fake.is_none()
 }
 
+/// Returns true when the hosts pin section holds no operator settings.
+fn dns_pin_is_default(pin: &DnsPinConfig) -> bool {
+    !pin.enabled
+        && pin.hosts.is_empty()
+        && pin.refresh_seconds == 0
+        && !pin.auto
+        && pin.static_hosts.is_empty()
+        && pin.verify
+}
+
+/// Returns true for an optional boolean that is still off.
+///
+/// A default switch is omitted from persisted snapshots so a build that does
+/// not know the field can still read them, which keeps rollback possible.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Packet capture filter.
 ///
-/// The MVP captures outbound IPv4 TCP only; the remaining switches exist so
+/// The MVP captures outbound IPv4 TCP and, for the voice contour, outbound
+/// IPv4 UDP on the Discord voice ports; the remaining switches exist so
 /// validation can reject an attempt to widen the filter. The Windows adapter
 /// narrows the generated WinDivert filter to outbound, non-loopback and
 /// non-impostor packets.
@@ -107,6 +169,15 @@ pub struct FilterConfig {
     pub udp: bool,
     /// Whether QUIC traffic is captured.
     pub quic: bool,
+    /// Whether inbound capture also requires payload or a control flag.
+    ///
+    /// Off by default: the inbound branch then keeps every server ACK, which
+    /// is the pre-opt-in behaviour. When on, the inbound clause additionally
+    /// requires `tcp.PayloadLength > 0 or tcp.Syn or tcp.Rst or tcp.Fin`, so a
+    /// pure ACK stays in the driver. The setting is only meaningful for IPv4
+    /// TCP capture and changes nothing else in the filter.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub narrow_inbound: bool,
     /// TCP destination ports included in the filter.
     pub ports: Vec<u16>,
 }
@@ -119,6 +190,7 @@ impl Default for FilterConfig {
             tcp: true,
             udp: false,
             quic: false,
+            narrow_inbound: false,
             ports: MVP_TCP_PORTS.to_vec(),
         }
     }
@@ -126,9 +198,9 @@ impl Default for FilterConfig {
 
 /// Opt-in UDP/QUIC capture and fake Initial settings.
 ///
-/// The section is absent from the shipped document, so UDP stays direct. Both
-/// filter switches and this section must agree before capture is enabled; no
-/// combination turns QUIC on by itself.
+/// The section is absent from the shipped document, so QUIC capture stays off.
+/// Both filter switches and this section must agree before capture is enabled;
+/// no combination turns QUIC on by itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuicConfig {
@@ -210,11 +282,11 @@ pub fn quic_capture_enabled(service: &ServiceConfig) -> bool {
         && (1..=QUIC_FAKE_MAX_REPEATS).contains(&fake.repeats)
 }
 
-/// Opt-in Discord voice UDP fake settings.
+/// Discord voice UDP fake settings.
 ///
-/// The section is absent from the shipped document, so voice stays direct.
-/// Enabling it requires `filter.udp = true` and a complete fake section; the
-/// port ranges are protocol constants, not policy.
+/// The shipped document enables the section alongside `filter.udp = true`;
+/// disabling voice requires removing both. The port ranges are protocol
+/// constants, not policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceConfig {
@@ -226,7 +298,7 @@ pub struct VoiceConfig {
     pub fake: Option<VoiceFakeConfig>,
 }
 
-/// Fake burst parameters from the opt-in voice section.
+/// Fake burst parameters from the voice section.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceFakeConfig {
@@ -253,6 +325,92 @@ pub const VOICE_FAKE_MAX_TTL: u32 = 255;
 
 /// Maximum accepted number of fake voice datagrams.
 pub const VOICE_FAKE_MAX_REPEATS: u32 = 8;
+
+/// Opt-in hosts pin for names answered by the provider instead of the site.
+///
+/// Pinning rewrites one marked block in the system hosts file, so the shipped
+/// document enables it only for the one name that a provider currently
+/// hijacks. The service resolves every listed name through the pinned DoH
+/// endpoint and pins only the names whose system answer differs from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsPinConfig {
+    /// Whether the service maintains the hosts block while it runs.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Host names to check against DoH and pin when they differ.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// How often the service re-checks the listed names, in seconds.
+    ///
+    /// Zero keeps the one-shot startup behaviour with the 10 s and 45 s
+    /// retries. A positive value keeps the block following CDN rotation and
+    /// recovers from a transient DoH failure without a service restart; the
+    /// accepted range is 30 seconds to one day, so a typo cannot turn the
+    /// resolver into a busy loop.
+    #[serde(default)]
+    pub refresh_seconds: u32,
+    /// Whether exact allowlist domains are added to the checked names.
+    ///
+    /// Off by default: automatic discovery is only safe together with the
+    /// certificate probe, because a DoH answer that differs from the system one
+    /// is not proof by itself that the address serves the name.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto: bool,
+    /// Explicit name-to-address mappings, for a Smart DNS or pinned CDN edge.
+    ///
+    /// These names bypass the DoH comparison: the operator states the address
+    /// on purpose. The certificate probe still applies, so a mapping that does
+    /// not serve the name is removed in the same pass. The map counts towards
+    /// the same eight-name limit as [hosts] and [auto].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub static_hosts: BTreeMap<String, std::net::Ipv4Addr>,
+    /// Whether a written pin is proven by an HTTPS request to the name.
+    ///
+    /// The request goes through the freshly written block, so the certificate
+    /// is validated by the operating system against the real name; a pin whose
+    /// address cannot complete that handshake is removed again in the same
+    /// pass. On by default: it is the only check that keeps a dead or wrong
+    /// CDN edge out of the block.
+    #[serde(default = "verify_is_on", skip_serializing_if = "verify_is_default")]
+    pub verify: bool,
+}
+
+fn verify_is_on() -> bool {
+    true
+}
+
+fn verify_is_default(value: &bool) -> bool {
+    *value
+}
+
+impl Default for DnsPinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: BTreeMap::new(),
+            verify: true,
+        }
+    }
+}
+
+/// Maximum accepted number of pinned host names.
+pub const DNS_PIN_MAX_HOSTS: usize = 8;
+
+/// Minimum accepted non-zero re-check interval.
+///
+/// A shorter interval would query DoH continuously for a mapping that rarely
+/// changes.
+pub const DNS_PIN_MIN_REFRESH_SECONDS: u32 = 30;
+
+/// Maximum accepted re-check interval: one day.
+///
+/// Longer intervals are indistinguishable from the one-shot behaviour, and a
+/// bound keeps a typo from parking the thread for years.
+pub const DNS_PIN_MAX_REFRESH_SECONDS: u32 = 86_400;
 
 /// Returns true only when voice capture and the fake profile are fully enabled.
 ///
@@ -302,6 +460,16 @@ fn default_max_probes_per_domain_per_hour() -> u32 {
     12
 }
 
+/// Default bound for a passive-failover handshake outcome.
+fn default_passive_failover_timeout_secs() -> u32 {
+    10
+}
+
+/// True for the default timeout, so an untouched config keeps rollback-safe.
+fn is_default_passive_failover_timeout(value: &u32) -> bool {
+    *value == default_passive_failover_timeout_secs()
+}
+
 /// Operational limits and service policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -310,6 +478,27 @@ pub struct LimitsConfig {
     pub start_mode: StartMode,
     /// Whether the service may switch strategies without an operator command.
     pub auto_switch: bool,
+    /// Legacy passive-failover switch.
+    ///
+    /// P4 moved the operator-facing switch to [learning]. An explicit false
+    /// here is a kill switch that beats [learning] and is mirrored into
+    /// snapshots; an explicit true is only a legacy opt-in when [learning]
+    /// also leaves the feature on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_failover: Option<bool>,
+    /// Upper bound, in seconds, for a passive-failover handshake outcome.
+    ///
+    /// Only meaningful with `passive_failover`: an observed TLS handshake that
+    /// stays silent longer than this records Timeout instead of waiting for
+    /// `flow_ttl` (120 s by default), so a black-holed handshake can trip the
+    /// breaker on a practical timescale. The value is ignored when the flag is
+    /// off. A genuinely slow server above the timeout is counted as a failure,
+    /// which is why the knob is opt-in and bounded to 1..=120 s. Default 10.
+    #[serde(
+        default = "default_passive_failover_timeout_secs",
+        skip_serializing_if = "is_default_passive_failover_timeout"
+    )]
+    pub passive_failover_timeout_secs: u32,
     /// Update source and mode.
     pub updates: UpdatePolicy,
     /// Maximum strategy switches per domain per hour.
@@ -338,6 +527,8 @@ impl Default for LimitsConfig {
         Self {
             start_mode: StartMode::Demand,
             auto_switch: false,
+            passive_failover: None,
+            passive_failover_timeout_secs: default_passive_failover_timeout_secs(),
             updates: UpdatePolicy::default(),
             max_switches_per_domain_per_hour: 6,
             max_probes_per_domain_per_hour: default_max_probes_per_domain_per_hour(),
@@ -346,6 +537,145 @@ impl Default for LimitsConfig {
             max_data_packets: 0,
         }
     }
+}
+
+/// Passive self-tuning of allowlist rules (P4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LearningConfig {
+    /// Whether a rule may fail over to its next candidate when the active
+    /// strategy's handshake breaker opens, while `auto_switch` stays off.
+    ///
+    /// This is not score-based adaptation: no probes, samples or hysteresis
+    /// are consulted. One failure episode allows at most one switch, and the
+    /// switch is still bounded by the switch budget and the breaker cooldown.
+    /// Defaults to true for allowlist rules; set false to return to Direct.
+    // The section is input-only: persisted snapshots carry the effective
+    // value in [limits].passive_failover, which older builds already know, so
+    // rollback keeps working with either value.
+    #[serde(default = "default_learning_passive_failover", skip_serializing)]
+    pub passive_failover: bool,
+}
+
+impl Default for LearningConfig {
+    fn default() -> Self {
+        Self {
+            passive_failover: default_learning_passive_failover(),
+        }
+    }
+}
+
+/// Provenance of the effective passive-failover switch.
+///
+/// Captured from the raw [learning] and [limits] values before
+/// `ServiceConfig::resolve_learning` normalises them, because the
+/// normalised state (learning off, limits set to false) no longer says
+/// which section turned the feature off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LearningProvenance {
+    /// Raw [learning] passive_failover value before normalisation.
+    pub learning_value: bool,
+    /// Raw [limits] passive_failover value before normalisation, if present.
+    pub limits_value: Option<bool>,
+    /// Effective switch after the documented priority is applied.
+    pub effective: bool,
+    /// Section that decided the outcome: "limits", "learning" or "default".
+    pub source_section: &'static str,
+}
+
+impl Default for LearningProvenance {
+    fn default() -> Self {
+        Self::from_raw(default_learning_passive_failover(), None)
+    }
+}
+
+impl LearningProvenance {
+    /// Computes provenance from the raw section values.
+    ///
+    /// An explicit [limits] false is a kill switch and always wins;
+    /// otherwise [learning] decides, and the feature is on by default.
+    /// An explicit [learning] true is indistinguishable from the absent
+    /// section (the raw field is a plain bool), so it reports "default".
+    #[must_use]
+    pub fn from_raw(learning_value: bool, limits_value: Option<bool>) -> Self {
+        let (effective, source_section) = if limits_value == Some(false) {
+            (false, "limits")
+        } else if !learning_value {
+            (false, "learning")
+        } else {
+            (true, "default")
+        };
+        Self {
+            learning_value,
+            limits_value,
+            effective,
+            source_section,
+        }
+    }
+
+    /// Returns the effective passive-failover switch.
+    #[must_use]
+    pub const fn effective_passive_failover(&self) -> bool {
+        self.effective
+    }
+}
+
+impl ServiceConfig {
+    /// Returns the captured passive-failover provenance.
+    ///
+    /// Falls back to computing it from the current raw values when
+    /// `resolve_learning` was never called (a manually assembled config).
+    #[must_use]
+    pub fn effective_learning_provenance(&self) -> LearningProvenance {
+        self.learning_provenance.unwrap_or_else(|| {
+            LearningProvenance::from_raw(
+                self.learning.passive_failover,
+                self.limits.passive_failover,
+            )
+        })
+    }
+
+    /// Resolves the input-only [learning] section against the legacy switch.
+    ///
+    /// An explicit legacy false is a kill switch that always wins; otherwise
+    /// [learning] decides. Normalizing at load keeps a snapshot and its source
+    /// documents equal, so re-applying the same configuration is a no-op.
+    ///
+    /// Provenance is captured before normalisation. Load, config apply
+    /// and the store resolve in sequence against the already normalised
+    /// values, so re-resolving that state keeps the capture instead of
+    /// losing the deciding section; a value mutated after resolving is
+    /// recaptured on the next call.
+    pub fn resolve_learning(&mut self) {
+        let already_captured = self.learning_provenance.is_some_and(|provenance| {
+            // The captured raw values normalise to learning=false plus
+            // limits=false when off, and stay unchanged when on. Only a
+            // current state matching that outcome is a re-resolve of the
+            // same capture; anything else was mutated after resolving.
+            let normalized = if provenance.effective {
+                (provenance.learning_value, provenance.limits_value)
+            } else {
+                (false, Some(false))
+            };
+            normalized == (self.learning.passive_failover, self.limits.passive_failover)
+        });
+        if !already_captured {
+            self.learning_provenance = Some(LearningProvenance::from_raw(
+                self.learning.passive_failover,
+                self.limits.passive_failover,
+            ));
+        }
+        if self.limits.passive_failover == Some(false) || !self.learning.passive_failover {
+            self.learning.passive_failover = false;
+            // The [learning] section is input-only, so a kill switch must be
+            // encoded in the legacy key before a snapshot drops the section.
+            self.limits.passive_failover = Some(false);
+        }
+    }
+}
+
+const fn default_learning_passive_failover() -> bool {
+    true
 }
 
 /// Windows service start mode.
@@ -621,16 +951,20 @@ impl ConfigBundle {
         domains_toml: &str,
         strategies_toml: &str,
     ) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
-        let (service, warnings) = migrate_service_toml(service_toml)?;
+        let (mut service, warnings) = migrate_service_toml(service_toml)?;
         check_file_version(SERVICE_FILE, service.version)?;
+        service.resolve_learning();
+
+        // Check the declared version before the typed parse: a v2 document
+        // may carry fields the v1 structs do not know, and an unknown-field
+        // error would hide the real problem (unsupported schema version).
+        check_document_version(DOMAINS_FILE, domains_toml)?;
+        check_document_version(STRATEGIES_FILE, strategies_toml)?;
 
         let domains: DomainsFile = toml::from_str(domains_toml)
             .map_err(|error| ConfigError::parse(DOMAINS_FILE, error, domains_toml))?;
         let strategies: StrategiesFile = toml::from_str(strategies_toml)
             .map_err(|error| ConfigError::parse(STRATEGIES_FILE, error, strategies_toml))?;
-
-        check_file_version(DOMAINS_FILE, domains.version)?;
-        check_file_version(STRATEGIES_FILE, strategies.version)?;
 
         Ok((
             Self {
@@ -677,6 +1011,27 @@ fn canonical_error(message: String) -> ConfigError {
 fn read_document(directory: &Path, name: &'static str) -> ConfigResult<String> {
     let path = directory.join(name);
     std::fs::read_to_string(&path).map_err(|source| ConfigError::Io { path, source })
+}
+
+/// Rejects an unsupported document version before the typed parse.
+///
+/// A newer document may use fields this build's structs do not know; parsing
+/// it first would report an unknown field instead of the actual version
+/// mismatch. A missing or non-u32 version is left to the typed parser, which
+/// keeps the TOML span in its diagnostic.
+fn check_document_version(file: &'static str, raw: &str) -> ConfigResult<()> {
+    let document: toml::Table =
+        toml::from_str(raw).map_err(|error| ConfigError::parse(file, error, raw))?;
+    match document.get("version") {
+        Some(toml::Value::Integer(version)) => match u32::try_from(*version) {
+            Ok(version) => check_file_version(file, version),
+            // A negative or oversized integer is a type error: the typed
+            // parser reports it with its span.
+            Err(_) => Ok(()),
+        },
+        // Missing or non-integer: the typed parser owns the diagnostic.
+        _ => Ok(()),
+    }
 }
 
 /// Returns true for a canonical exact domain or wildcard suffix that is
@@ -769,5 +1124,50 @@ fn canonical_pattern_matches(pattern: &str, domain: &DomainName) -> bool {
             None => domain.as_str() == canonical,
         },
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SERVICE: &str = "version = 1\n";
+
+    #[test]
+    fn a_v2_document_with_a_v2_only_field_reports_the_version() {
+        let domains = r#"version = 2
+mode = "strict"
+"#;
+        match ConfigBundle::from_toml_strs(SERVICE, domains, "version = 1\n").unwrap_err() {
+            ConfigError::UnsupportedVersion { file, found } => {
+                assert_eq!(file, DOMAINS_FILE);
+                assert_eq!(found, 2);
+            }
+            other => panic!("expected an unsupported domains version, got {other}"),
+        }
+
+        let strategies = r#"version = 2
+catalog = "strict"
+"#;
+        match ConfigBundle::from_toml_strs(SERVICE, "version = 1\n", strategies).unwrap_err() {
+            ConfigError::UnsupportedVersion { file, found } => {
+                assert_eq!(file, STRATEGIES_FILE);
+                assert_eq!(found, 2);
+            }
+            other => panic!("expected an unsupported strategies version, got {other}"),
+        }
+    }
+
+    #[test]
+    fn a_non_integer_version_keeps_the_toml_span() {
+        let domains = r#"version = "two"
+"#;
+        match ConfigBundle::from_toml_strs(SERVICE, domains, "version = 1\n").unwrap_err() {
+            ConfigError::Parse { file, line, .. } => {
+                assert_eq!(file, DOMAINS_FILE);
+                assert_eq!(line, Some(1));
+            }
+            other => panic!("expected a domains parse error, got {other}"),
+        }
     }
 }

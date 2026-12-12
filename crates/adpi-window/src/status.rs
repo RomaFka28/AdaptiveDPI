@@ -59,6 +59,10 @@ pub struct StatusSnapshot {
     /// pipeline with `applied=false` is still a degraded service and must
     /// never satisfy the live gate.
     pub applied: bool,
+    /// Sticky fatal state from the service. A latched failure can still
+    /// answer `running`/`attached`, so readiness must reject it explicitly.
+    #[serde(default)]
+    pub fatal: bool,
     /// Configuration version the running service reports.
     pub config_version: u64,
     /// Optional filter id reported by the status document. The shipped
@@ -104,7 +108,7 @@ impl StatusSnapshot {
     /// pipeline, so attachment alone is not a live gate.
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.is_attached() && self.state == STATUS_STATE_RUNNING && self.applied
+        self.is_attached() && self.state == STATUS_STATE_RUNNING && self.applied && !self.fatal
     }
 }
 
@@ -299,6 +303,9 @@ fn not_ready_reason(document: &StatusSnapshot) -> String {
     if !document.applied {
         return "pipeline reports applied=false; the pipeline is not ready".to_owned();
     }
+    if document.fatal {
+        return "pipeline reports a fatal failure".to_owned();
+    }
     "pipeline is not ready".to_owned()
 }
 
@@ -334,6 +341,14 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
         .get("applied")
         .and_then(serde_json::Value::as_bool)
         .ok_or_else(|| "status document has no usable boolean field 'applied'".to_owned())?;
+    // A present but non-boolean fatal is malformed: defaulting it to false
+    // would fail open toward ready.
+    let fatal = match value.get("fatal") {
+        None => false,
+        Some(fatal) => fatal
+            .as_bool()
+            .ok_or_else(|| "status document has a malformed boolean field 'fatal'".to_owned())?,
+    };
     let snapshot = value
         .get("metrics")
         .and_then(|metrics| metrics.get("snapshot"))
@@ -377,6 +392,7 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
         state: text_field("state")?,
         pipeline: text_field("pipeline")?,
         applied,
+        fatal,
         config_version,
         filter_id,
         success: count_field("success")?,
@@ -393,7 +409,10 @@ mod tests {
     use std::cell::RefCell;
     use std::time::Duration;
 
-    use super::{parse_status_document, CliStatusSampler, StatusSampler, STATUS_SERVICE_NAME};
+    use super::{
+        not_ready_reason, parse_status_document, CliStatusSampler, StatusSampler,
+        STATUS_SERVICE_NAME,
+    };
     use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
 
     /// Builds the exact document the real service emits (relayed by
@@ -529,6 +548,37 @@ mod tests {
         let unapplied = parse_status_document(&unapplied.to_string()).expect("parse unapplied");
         assert!(unapplied.is_attached());
         assert!(!unapplied.is_ready());
+
+        // A latched fatal can still answer running/attached/applied.
+        let mut fatal: serde_json::Value =
+            serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
+        fatal["fatal"] = serde_json::json!(true);
+        let fatal = parse_status_document(&fatal.to_string()).expect("parse fatal");
+        assert!(fatal.is_attached());
+        assert!(fatal.applied);
+        assert!(!fatal.is_ready());
+        assert!(not_ready_reason(&fatal).contains("fatal"));
+
+        // The first blocking condition wins: an unapplied config is named
+        // before a fatal latch.
+        let mut both: serde_json::Value =
+            serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
+        both["applied"] = serde_json::json!(false);
+        both["fatal"] = serde_json::json!(true);
+        let both = parse_status_document(&both.to_string()).expect("parse both");
+        assert!(not_ready_reason(&both).contains("applied=false"));
+
+        let mut malformed: serde_json::Value =
+            serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
+        malformed["fatal"] = serde_json::json!("yes");
+        assert!(parse_status_document(&malformed.to_string()).is_err());
+
+        // Older documents have no fatal field at all and stay ready.
+        let mut absent: serde_json::Value =
+            serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
+        absent.as_object_mut().expect("object").remove("fatal");
+        let absent = parse_status_document(&absent.to_string()).expect("parse without fatal");
+        assert!(absent.is_ready());
     }
 
     #[test]

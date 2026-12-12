@@ -114,14 +114,15 @@ use adpi_config::{
     quic_capture_enabled, voice_capture_enabled, ConfigBundle, DomainRule, RuleAction,
     ServiceConfig, StrategyConfig, StrategyStep, SystemClock,
 };
+use adpi_core::learned::LearnedSeed;
 use adpi_core::rules::{DomainExclusion, RuleCandidates, RuleIndex};
 use adpi_core::selection::{
     SelectionPolicy, SelectionRuntime, SelectionStatus, SelectorController,
 };
 use adpi_core::{
     BreakerConfig, Clock, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig,
-    PipelineError, PipelineStep, QuicPipelineConfig, DEFAULT_MAX_SWITCHES_PER_HOUR,
-    DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
+    PipelineError, PipelineStep, QuicPipelineConfig, DEFAULT_FLOW_TTL,
+    DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
 use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 use adpi_strategies::{
@@ -129,10 +130,12 @@ use adpi_strategies::{
     TlsRecordSplitProfile, TlsSplitPosition, VoiceFakeProfile,
 };
 
+use crate::audit::{AuditController, RollingFileLog, DEFAULT_MAX_LOG_BYTES};
 use crate::divert::{
     AdapterStats, CloseOutcome, DivertError, WindowsPacketSink, WindowsPacketSource,
 };
 use crate::dns_cache::{SharedDnsCache, DEFAULT_TTL_MS};
+use crate::eventlog::{EventLevel, EventLogError, EventLogSink, WindowsEventLog};
 use crate::metrics::LocalMetrics;
 use crate::policy_types::{PolicySnapshot, RuleCounts};
 use crate::windivert_loader::{load_from_install_root, LoadedWinDivert, LoaderError};
@@ -160,6 +163,33 @@ const POLICY_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 /// Nothing is reaped retroactively on the returning packet.
 pub const HANDSHAKE_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Event Log channel for audit records.
+///
+/// The service source is usually registered by the installer, but a local
+/// build or an uninstalled run may not have it. Audit writes are best effort:
+/// the rolling file is the source of truth for `log-tail`, so an unavailable
+/// Event Log degrades to a no-op instead of disabling the file log.
+enum ProductionEventLog {
+    /// The registered `AdaptiveDPI` source accepted the handle.
+    Windows(WindowsEventLog),
+    /// Registration failed or the source is absent; records are dropped here.
+    Discard,
+}
+
+impl EventLogSink for ProductionEventLog {
+    fn write(
+        &mut self,
+        level: EventLevel,
+        event_id: u32,
+        message: &str,
+    ) -> Result<(), EventLogError> {
+        match self {
+            Self::Windows(events) => events.write(level, event_id, message),
+            Self::Discard => Ok(()),
+        }
+    }
+}
+
 /// Caller-supplied production data path inputs.
 ///
 /// The install root is the directory that contains WinDivert.dll and
@@ -172,6 +202,19 @@ pub struct DataPathConfig {
     pub config: ConfigBundle,
     /// Directory that contains the official WinDivert DLL and driver.
     pub install_root: PathBuf,
+    /// Directory for the rolling audit log.
+    ///
+    /// The packet thread writes flow decisions here and `log-tail` reads the
+    /// same file, so the producer and the reader must never disagree about the
+    /// path. A test or a caller that supplies its own directory gets an
+    /// isolated log instead of touching ProgramData.
+    pub log_dir: PathBuf,
+    /// Persisted rank and configuration fingerprint applied at startup.
+    ///
+    /// None is a clean start: the file is absent, corrupt or stale. Applying
+    /// fills only empty scores of existing candidates and changes no packet
+    /// decision by itself.
+    pub learned: Option<LearnedSeed>,
 }
 
 /// Why the production data path could not start or could not change state.
@@ -280,7 +323,7 @@ pub struct RuntimePolicy {
     /// affected domain direct. A wildcard allow or a CIDR allow is now
     /// representable, so a non-empty list is a real operator warning.
     pub skipped_rules: Vec<String>,
-    /// Opt-in UDP/QUIC handling, disabled unless the bundle enables it.
+    /// UDP/QUIC handling, disabled unless the bundle enables it.
     ///
     /// None keeps every UDP datagram direct. The allowlist is the same compiled
     /// rule set as the TCP selector, so enabling QUIC never invents a second
@@ -485,6 +528,14 @@ pub trait DataPathFactory {
     /// is covered by stop's join-error path.
     fn packet_thread_hook(&self) -> Box<dyn FnOnce() + Send + 'static> {
         Box::new(|| ())
+    }
+
+    /// Whether the packet thread opens the real Windows Event Log for audit.
+    ///
+    /// Production returns true. Tests return false so a source registered on
+    /// the machine is never written by the suite.
+    fn audit_event_log(&self) -> bool {
+        true
     }
 
     /// Test-only seam: makes the next strategy transform panic.
@@ -949,6 +1000,16 @@ impl DataPathControl {
         self.policy.selection.status()
     }
 
+    /// Returns the shared selection runtime.
+    ///
+    /// The learned-state writer runs outside the packet thread and can only
+    /// read the published rank snapshot through this handle; the selector
+    /// itself stays on the packet thread.
+    #[must_use]
+    pub fn selection_runtime(&self) -> Arc<SelectionRuntime> {
+        Arc::clone(&self.policy.selection)
+    }
+
     /// Enables or disables automatic outcome recording for the selector.
     ///
     /// This is an explicit administrative control, not part of
@@ -1328,8 +1389,8 @@ impl<L> Drop for DataPath<L> {
 /// Returns [DataPathError::Loader] when the install root or driver is rejected,
 /// [DataPathError::Adapter] when the handle cannot be opened, and
 /// [DataPathError::Policy] when the configuration cannot become a runtime
-/// policy. Every rollback closes the adapter exactly once through
-/// [DataPathState::close] and starts no thread; a normal close releases the
+/// policy. Every rollback closes the adapter exactly once through the private
+/// `DataPathState::close` and starts no thread; a normal close releases the
 /// loader. If the rollback close is Failed (or the adapter reports a sticky
 /// failure), the loader is leaked on purpose and
 /// [DataPathError::CloseFailed] is returned; the process must terminate.
@@ -1377,6 +1438,10 @@ where
         }
     };
     let live = Arc::new(LivePolicyState::new(policy));
+    // The writer is built inside the packet thread below: WindowsEventLog and
+    // SelectorController are not Send, and neither outlives the thread anyway.
+    let log_dir = config.log_dir.clone();
+    let learned = config.learned.clone();
     // The cache is shared, but empty at startup: the packet thread only reads
     // it and the control plane only publishes explicit observations.
     let resolver = SharedDnsCache::new(DEFAULT_TTL_MS);
@@ -1392,6 +1457,7 @@ where
     } = opened;
     let shutdown = Arc::clone(&state);
     let hook = factory.packet_thread_hook();
+    let audit_event_log = factory.audit_event_log();
     #[cfg(debug_assertions)]
     let transform_panic_for_test = factory.transform_panic_for_test();
     let job_live = Arc::clone(&live);
@@ -1415,25 +1481,50 @@ where
                 )
             };
             let rules = policy.rule_candidates();
-            let controller = SelectorController::with_metrics_and_runtime_rules(
+            let clock = SystemClock::new();
+            let mut controller = SelectorController::with_metrics_and_runtime_rules(
                 policy.selection,
                 rules,
                 Arc::new(metrics.clone()),
                 Arc::clone(&job_live.selection),
             );
+            // Rank priors are applied before the first packet: the controller
+            // reconciles the configured rules, then fills only empty scores.
+            // A stale fingerprint or a clock from the future seeds nothing.
+            if let Some(seed) = &learned {
+                controller.apply_learned(seed, clock.now(), clock.wall_clock_ms());
+            }
+            // Flow decisions become audit records only when the selector is
+            // wrapped: the bare SelectorController has an empty observe. The
+            // writer lives on this thread, so a failing disk is counted by the
+            // controller and never changes the packet outcome.
+            //
+            // The append is synchronous on purpose. Decisions are recorded per
+            // classified handshake/flow decision, not per packet, so one open
+            // and one append stay bounded; a queue would trade that for silent
+            // drops and a join contract the data path does not need to carry.
+            let log = RollingFileLog::new(log_dir, DEFAULT_MAX_LOG_BYTES);
+            let events = if audit_event_log {
+                match WindowsEventLog::open() {
+                    Ok(events) => ProductionEventLog::Windows(events),
+                    Err(_) => ProductionEventLog::Discard,
+                }
+            } else {
+                ProductionEventLog::Discard
+            };
+            let audit_metrics = metrics.clone();
+            let controller = AuditController::new(controller, log, events).with_failure_hook(
+                Box::new(move |_total| {
+                    audit_metrics.increment(crate::audit::AUDIT_FAILURE_METRIC, 1);
+                }),
+            );
             // The pipeline resolves through SharedDnsCache: no DNS query is
             // made here and the cache starts empty. Only an explicit
             // `DataPathControl::observe_dns` source publishes TTL-bounded
             // entries, so an unclassified flow stays direct until then.
-            let mut pipeline = Pipeline::new(
-                policy.pipeline,
-                source,
-                sink,
-                SystemClock::new(),
-                metrics,
-                resolver,
-            )
-            .with_controller(controller);
+            let mut pipeline =
+                Pipeline::new(policy.pipeline, source, sink, clock, metrics, resolver)
+                    .with_controller(controller);
             #[cfg(debug_assertions)]
             if transform_panic_for_test {
                 pipeline = pipeline.with_test_transform_panic();
@@ -1490,14 +1581,14 @@ fn release_after_rollback<L>(
 }
 
 /// Body of the packet thread.
-fn run_packet_loop<Source, Sink>(
+fn run_packet_loop<Source, Sink, E>(
     pipeline: &mut Pipeline<
         Source,
         Sink,
         SystemClock,
         LocalMetrics,
         SharedDnsCache,
-        SelectorController,
+        AuditController<SelectorController, RollingFileLog, E>,
     >,
     state: &DataPathState,
     live: &LivePolicyState,
@@ -1505,6 +1596,7 @@ fn run_packet_loop<Source, Sink>(
     Source: PacketSource,
     Sink: PacketSink,
     Source::Error: RecoverableSourceError,
+    E: EventLogSink,
 {
     let mut panicked = false;
     loop {
@@ -1540,10 +1632,16 @@ fn run_packet_loop<Source, Sink>(
             // The pipeline already tried the original once and does not retry a
             // partial delivery; the adapter closes the handle itself when send
             // failures become systematic. If that internal close already
-            // failed, capture is terminal: stop reading and let cleanup record
-            // the sticky failure.
+            // failed, or succeeded (the sink reported Closed and is_open is
+            // false), capture is terminal: stop reading and let cleanup record
+            // the outcome. Only an open handle keeps the fail-open retry.
             Ok(Err(PipelineError::Sink { .. } | PipelineError::SinkPanic { .. })) => {
-                if state.handle.close_failed_sticky() {
+                if state.handle.close_failed_sticky() || !state.handle.is_open() {
+                    // The failed output is back at the head of the FIFO and can
+                    // never be delivered again. Drop it with the rest of the
+                    // queue so the counter names the abandoned queue instead
+                    // of spinning on the same packet.
+                    pipeline.abandon_pending_delivery();
                     break;
                 }
             }
@@ -1562,6 +1660,14 @@ fn run_packet_loop<Source, Sink>(
     if shutdown.is_err() {
         state.mark_fatal();
     }
+    // Shutdown releases every held handshake into the delivery queue, and no
+    // reader is left to send it. Counting after shutdown is what makes the
+    // metric cover a normal stop and a fatal source error, not only the
+    // closed-handle sink error whose queue was already emptied above.
+    pipeline.abandon_pending_delivery();
+    // The service's learned-state writer flushes after joining this thread:
+    // publish the final rank even when the last decisions changed no status.
+    pipeline.controller_mut().inner_mut().publish_rank();
     let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
     if closed.is_err() {
         state.mark_fatal();
@@ -1576,19 +1682,20 @@ fn run_packet_loop<Source, Sink>(
 /// outside it, so status readers never wait on pipeline work and the packet
 /// thread never holds the policy lock while transforming a packet. A newer
 /// replace published during the apply is left pending for the next packet.
-fn apply_pending_policy<Source, Sink>(
+fn apply_pending_policy<Source, Sink, E>(
     pipeline: &mut Pipeline<
         Source,
         Sink,
         SystemClock,
         LocalMetrics,
         SharedDnsCache,
-        SelectorController,
+        AuditController<SelectorController, RollingFileLog, E>,
     >,
     live: &LivePolicyState,
 ) where
     Source: PacketSource,
     Sink: PacketSink,
+    E: EventLogSink,
 {
     let Some((generation, version, skipped_rules, rule_counts, policy)) = live.pending() else {
         return;
@@ -1605,6 +1712,7 @@ fn apply_pending_policy<Source, Sink>(
     pipeline.replace_config(policy.pipeline);
     pipeline
         .controller_mut()
+        .inner_mut()
         .replace_rules(policy.selection, rules, now);
     live.mark_applied(generation, version, skipped_rules, rule_counts);
 }
@@ -1644,7 +1752,19 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // change semantics.
             handshake_budget: Duration::from_micros(service.limits.handshake_budget_micros),
             max_data_packets: service.limits.max_data_packets,
-            strategies,
+            // The bound is stored with the passive configuration; the
+            // pipeline asks the controller whether the passive path is active
+            // and otherwise keeps flow_ttl, including after a runtime
+            // auto_switch toggle.
+            // The bound is stored whenever passive failover is configured;
+            // the controller decides at read time whether the passive path is
+            // active, so a runtime auto_switch toggle works both ways.
+            handshake_outcome_timeout: effective_passive_failover(service)
+                .then(|| {
+                    Duration::from_secs(u64::from(service.limits.passive_failover_timeout_secs))
+                })
+                .map(|timeout| timeout.min(DEFAULT_FLOW_TTL)),
+            strategies: strategies.into(),
             // Both the startup pipeline and the hot-reload path consume only
             // policy.pipeline, so the opt-in settings must live here too. The
             // RuntimePolicy field below is the same value for diagnostics and
@@ -1658,6 +1778,19 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
         skipped_rules,
         quic,
     })
+}
+
+/// Resolves the effective passive-failover switch.
+///
+/// The legacy [limits] value, when explicitly present, is authoritative for
+/// backwards compatibility; otherwise the P4 [learning] default applies.
+fn effective_passive_failover(service: &ServiceConfig) -> bool {
+    // An explicit legacy false is the kill switch and always wins; otherwise
+    // the P4 [learning] switch decides.
+    if service.limits.passive_failover == Some(false) {
+        return false;
+    }
+    service.learning.passive_failover
 }
 
 /// Maps the validated service limits onto the selector policy.
@@ -1676,6 +1809,10 @@ fn selection_policy(service: &ServiceConfig) -> SelectionPolicy {
             .limits
             .max_probes_per_domain_per_hour
             .min(MAX_PROBES_PER_DOMAIN_PER_HOUR),
+        // P4: passive failover is default for allowlist rules. Only an
+        // explicit legacy false wins (kill switch), so an operator who
+        // disabled it before the upgrade is not silently opted in.
+        passive_failover: effective_passive_failover(service),
         breaker: BreakerConfig {
             failures: service.breaker.failures,
             window: Duration::from_secs(service.breaker.window_seconds),
@@ -2460,13 +2597,14 @@ fn build_rule_index(
     index
 }
 
-/// Builds the opt-in QUIC pipeline settings from the service section.
+/// Builds the UDP/QUIC and voice pipeline settings from the service sections.
 ///
-/// Any inconsistency leaves UDP direct instead of failing startup: capture must
-/// be enabled deliberately, both filter switches must agree, the fake host must
-/// parse, and TTL/repeats must fit the profile ranges. Validation rejects the
-/// same cases earlier with a precise diagnostic; this builder is the runtime
-/// fail-closed backstop for a bundle assembled without validation.
+/// Any inconsistency leaves the affected branch direct instead of failing
+/// startup: capture must be enabled deliberately, the filter switches must
+/// agree with the enabled sections, the QUIC fake host must parse, and
+/// TTL/repeats must fit the profile ranges. Validation rejects the same cases
+/// earlier with a precise diagnostic; this builder is the runtime fail-closed
+/// backstop for a bundle assembled without validation.
 fn build_quic_policy(
     service: &ServiceConfig,
     candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
@@ -2580,6 +2718,17 @@ fn exact_domain(pattern: &str) -> Option<DomainName> {
     DomainName::parse(pattern).ok()
 }
 
+/// Builds the WinDivert filter the production factory opens for a bundle.
+///
+/// The filter comes from the same [DataPathConfig::config] the factory hands to
+/// the adapter, so an opt-in such as `filter.narrow_inbound` cannot be dropped
+/// between the configuration bundle and `WinDivertOpen`. Tests use this to
+/// prove that the flag reaches the filter builder without a real driver.
+#[must_use]
+pub fn capture_filter(config: &DataPathConfig) -> String {
+    crate::filter::build_filter(&config.config.service)
+}
+
 /// Production factory: the real loader and the real WinDivert adapter.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsDataPathFactory;
@@ -2604,9 +2753,14 @@ impl DataPathFactory for WindowsDataPathFactory {
         // whole adapter lifetime and closes the adapter before releasing it.
         let table = unsafe { DataPathLoader::binding(loader) };
         let sink_metrics: Arc<dyn Metrics + Send + Sync> = Arc::new(metrics.clone());
-        let source =
-            WindowsPacketSource::open_with_metrics(table, &config.config.service, sink_metrics)
-                .map_err(DataPathError::Adapter)?;
+        let filter = capture_filter(config);
+        let source = WindowsPacketSource::open_with_filter(
+            table,
+            &config.config.service,
+            filter,
+            sink_metrics,
+        )
+        .map_err(DataPathError::Adapter)?;
         let sink = source.sink();
         let handle: Arc<dyn AdapterHandle> = Arc::new(SinkAdapter {
             sink: source.sink(),
@@ -2942,6 +3096,8 @@ mod tests {
         use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
         use adpi_strategies::Strategy;
 
+        use crate::audit::{AuditController, RollingFileLog};
+        use crate::eventlog::MemoryEventLog;
         use crate::metrics::LocalMetrics;
 
         let domain = DomainName::parse("discord.com").expect("valid domain");
@@ -2956,7 +3112,8 @@ mod tests {
                     3,
                 )
                 .expect("fake tls profile"),
-            ],
+            ]
+            .into(),
             ..PipelineConfig::default()
         };
         let mut initial_candidates = BTreeMap::new();
@@ -2988,7 +3145,14 @@ mod tests {
             LocalMetrics::new(),
             crate::dns_cache::SharedDnsCache::default(),
         )
-        .with_controller(controller);
+        .with_controller(AuditController::new(
+            controller,
+            RollingFileLog::new(
+                std::env::temp_dir().join("adpi-production-policy-replace"),
+                crate::audit::DEFAULT_MAX_LOG_BYTES,
+            ),
+            MemoryEventLog::default(),
+        ));
 
         let live = super::LivePolicyState::new(super::RuntimePolicy {
             pipeline: pipeline_config.clone(),
@@ -3027,12 +3191,12 @@ mod tests {
         assert_eq!(snapshot.version, Some(9));
         assert_eq!(snapshot.skipped_rules, vec!["replaced".to_owned()]);
         assert_eq!(
-            pipeline.controller().pinned_strategy(&flow),
+            pipeline.controller().inner().pinned_strategy(&flow),
             Some(split),
             "the live swap must not clear an active flow pin"
         );
         assert_eq!(
-            pipeline.controller_mut().decide_at(
+            pipeline.controller_mut().inner_mut().decide_at(
                 &FlowKey::new(
                     IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
                     IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),

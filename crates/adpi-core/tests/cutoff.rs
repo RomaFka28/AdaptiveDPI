@@ -90,7 +90,8 @@ type CutoffPipeline = Pipeline<
 fn config(max_data_packets: u32) -> PipelineConfig {
     PipelineConfig {
         max_data_packets,
-        strategies: vec![Strategy::tcp_split(StrategyId::new("split"), 5).expect("split profile")],
+        strategies: vec![Strategy::tcp_split(StrategyId::new("split"), 5).expect("split profile")]
+            .into(),
         ..PipelineConfig::default()
     }
 }
@@ -140,12 +141,12 @@ fn tls_data(seq: u32) -> PacketRecord {
 
 fn inbound_packet(seq: u32, flags: u8, payload: &[u8]) -> PacketRecord {
     let mut packet = generate::tcp_packet(generate::HTTPS_PORT, seq, flags, payload);
-    packet.bytes[12..16].copy_from_slice(&generate::SERVER_IP);
-    packet.bytes[16..20].copy_from_slice(&generate::CLIENT_IP);
-    packet.bytes[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
-    packet.bytes[22..24].copy_from_slice(&generate::CLIENT_PORT.to_be_bytes());
-    fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
-    fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.bytes_mut()[12..16].copy_from_slice(&generate::SERVER_IP);
+    packet.bytes_mut()[16..20].copy_from_slice(&generate::CLIENT_IP);
+    packet.bytes_mut()[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
+    packet.bytes_mut()[22..24].copy_from_slice(&generate::CLIENT_PORT.to_be_bytes());
+    fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
     packet.addr = PacketAddr::inbound();
     packet
 }

@@ -50,6 +50,12 @@ pub fn decode_frame(frame: &[u8]) -> Result<&[u8], ProtocolError> {
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buffer: Vec<u8>,
+    /// Declared length of the frame that poisoned the stream, if any.
+    ///
+    /// A length prefix is authoritative, so the stream cannot resynchronise
+    /// after an oversized frame. Keeping the decoder poisoned stops the
+    /// buffer from growing on every later push.
+    poisoned: Option<usize>,
 }
 
 impl FrameDecoder {
@@ -65,6 +71,12 @@ impl FrameDecoder {
     /// фрагмента сохраняется и будет обработан следующими вызовами (в том числе
     /// с пустым срезом).
     pub fn push(&mut self, input: &[u8]) -> Result<Option<Vec<u8>>, ProtocolError> {
+        if let Some(actual) = self.poisoned {
+            return Err(ProtocolError::FrameTooLarge {
+                max: MAX_FRAME_SIZE,
+                actual,
+            });
+        }
         self.buffer.extend_from_slice(input);
 
         if self.buffer.len() < 4 {
@@ -77,6 +89,8 @@ impl FrameDecoder {
             self.buffer[3],
         ]) as usize;
         if len > MAX_FRAME_SIZE {
+            self.poisoned = Some(len);
+            self.buffer = Vec::new();
             return Err(ProtocolError::FrameTooLarge {
                 max: MAX_FRAME_SIZE,
                 actual: len,
@@ -90,5 +104,23 @@ impl FrameDecoder {
         let payload = self.buffer[4..total].to_vec();
         self.buffer.drain(..total);
         Ok(Some(payload))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameDecoder, MAX_FRAME_SIZE};
+
+    #[test]
+    fn an_oversized_frame_poisons_without_buffering_more() {
+        let mut decoder = FrameDecoder::new();
+        let header = ((MAX_FRAME_SIZE + 1) as u32).to_be_bytes();
+        assert!(decoder.push(&header).is_err());
+        assert!(decoder.buffer.is_empty(), "the oversized frame is dropped");
+        assert!(decoder.push(&[0u8; 4096]).is_err());
+        assert!(
+            decoder.buffer.is_empty(),
+            "a poisoned decoder must not grow on later input"
+        );
     }
 }

@@ -358,7 +358,7 @@ fn a_datagram_without_a_quic_initial_stays_direct() {
     // A structurally valid Initial whose ciphertext was altered must fail
     // authentication and keep the original only.
     let mut tampered = quic_capture("blocked.example");
-    tampered.bytes[200] ^= 0x80;
+    tampered.bytes_mut()[200] ^= 0x80;
     let tampered_original = tampered.clone();
     let (mut pipeline, metrics) = pipeline_with(
         quic_config("blocked.example", 3, 2),
@@ -1480,7 +1480,7 @@ fn voice_branch_sends_fakes_then_the_original_once() {
 
 #[test]
 fn a_udp_port_outside_the_voice_ranges_stays_direct() {
-    let packet = udp_packet(50_101, &voice_discovery());
+    let packet = udp_packet(49_999, &voice_discovery());
     let original = packet.clone();
     let config = PipelineConfig {
         quic: Some(QuicPipelineConfig {

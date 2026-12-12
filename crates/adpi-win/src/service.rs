@@ -6,9 +6,10 @@
 //! никогда не создаёт, не запускает и не удаляет службы.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceStartType, ServiceState,
@@ -28,6 +29,8 @@ pub const SERVICE_NAME: &str = "AdaptiveDPI";
 pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Slice in which a control wait re-checks the stopping flag.
+const CONTROL_POLL: Duration = Duration::from_millis(100);
 const DEFAULT_WAIT_HINT_MS: u32 = 5_000;
 
 /// Сколько IPC-команда ждёт ответа сервисного control-loop.
@@ -544,6 +547,13 @@ enum ServiceMessage {
 #[derive(Clone, Debug)]
 pub struct ControlHandle {
     sender: mpsc::Sender<ServiceMessage>,
+    /// Set by the service loop for a terminal SCM or IPC event.
+    ///
+    /// The loop then handles the stop, which joins the IPC threads; a thread
+    /// waiting for a control reply that the loop cannot produce would hold
+    /// that join for the whole CONTROL_TIMEOUT. Watching this flag ends the
+    /// wait as soon as stopping begins.
+    stopping: Arc<AtomicBool>,
 }
 
 impl ControlHandle {
@@ -555,11 +565,27 @@ impl ControlHandle {
             .map_err(|_| {
                 ServiceRunError::Control("service control loop is not running".to_owned())
             })?;
-        match receiver.recv_timeout(CONTROL_TIMEOUT) {
-            Ok(result) => result,
-            Err(_) => Err(ServiceRunError::Control(
-                "service control loop did not answer in time".to_owned(),
-            )),
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ServiceRunError::Control(
+                    "service control loop did not answer in time".to_owned(),
+                ));
+            }
+            match receiver.recv_timeout(remaining.min(CONTROL_POLL)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.stopping.load(Ordering::Acquire) {
+                        return Err(ServiceRunError::Control("service is stopping".to_owned()));
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(ServiceRunError::Control(
+                        "service control loop is not running".to_owned(),
+                    ))
+                }
+            }
         }
     }
 
@@ -673,6 +699,7 @@ where
     F: FnOnce(ControlHandle),
 {
     let (sender, receiver) = mpsc::channel();
+    let stopping = Arc::new(AtomicBool::new(false));
     let handler = {
         let sender = sender.clone();
         move |control: ServiceControl| -> ServiceControlHandlerResult {
@@ -690,7 +717,10 @@ where
     let status_handle = service_control_handler::register(service_name, handler)
         .map_err(|error| ServiceRunError::Control(error.to_string()))?;
     let mut driver = LifecycleDriver::new(ScmReporter::new(status_handle), lifecycle);
-    on_control(ControlHandle { sender });
+    on_control(ControlHandle {
+        sender,
+        stopping: Arc::clone(&stopping),
+    });
     driver.begin()?;
 
     let mut outcome = Ok(());
@@ -699,20 +729,40 @@ where
         // processing another message; check every iteration, not only on
         // receive timeout.
         if driver.shutdown_requested() {
+            stopping.store(true, Ordering::Release);
             if let Err(error) = driver.handle(ControlEvent::Shutdown) {
                 outcome = Err(error);
             }
             break;
         }
         match receiver.recv_timeout(STATUS_POLL_INTERVAL) {
-            Ok(message) => match handle_message(&mut driver, message) {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(error) => {
-                    outcome = Err(error);
-                    break;
+            Ok(message) => {
+                // A terminal event (SCM stop or an IPC shutdown) runs a
+                // lifecycle step that joins the IPC threads. The thread that
+                // waits for this reply would otherwise hold the join until
+                // the control timeout.
+                let terminal = match &message {
+                    ServiceMessage::Scm(event) => event.is_terminal(),
+                    ServiceMessage::Ipc(request) => request.event.is_terminal(),
+                };
+                if terminal {
+                    stopping.store(true, Ordering::Release);
                 }
-            },
+                match handle_message(&mut driver, message) {
+                    Ok(true) => break,
+                    Ok(false) => {
+                        // The terminal step failed and the service keeps
+                        // running; do not make every later wait fail.
+                        if terminal {
+                            stopping.store(false, Ordering::Release);
+                        }
+                    }
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 if let Err(error) = driver.finish() {
@@ -798,9 +848,38 @@ mod tests {
     }
 
     #[test]
+    fn a_control_wait_ends_when_the_service_is_stopping() {
+        let (sender, receiver) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let handle = ControlHandle {
+            sender,
+            stopping: Arc::clone(&stopping),
+        };
+        let worker = std::thread::spawn(move || handle.pause());
+        // Take the request so the worker blocks on the reply, as an IPC
+        // thread does while the loop is busy stopping.
+        let _request = receiver.recv().expect("control message");
+        let started = Instant::now();
+        stopping.store(true, Ordering::Release);
+        let result = worker.join().expect("worker joins");
+        assert!(
+            matches!(&result, Err(ServiceRunError::Control(message)) if message.contains("service is stopping")),
+            "the wait must end with the stopping reason, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < CONTROL_TIMEOUT / 2,
+            "the wait must not fall back to the timeout, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn control_handle_pause_reaches_the_driver_and_reporter() {
         let (sender, receiver) = mpsc::channel();
-        let handle = ControlHandle { sender };
+        let handle = ControlHandle {
+            sender,
+            stopping: Arc::new(AtomicBool::new(false)),
+        };
         let mut driver = driver(RecordingLifecycle::default());
         driver.begin().unwrap();
 

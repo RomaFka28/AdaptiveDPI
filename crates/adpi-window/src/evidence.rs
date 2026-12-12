@@ -1247,6 +1247,9 @@ impl Evidence {
             if !sample.applied {
                 return Err(invalid(format!("{label} must report applied=true")));
             }
+            if sample.fatal {
+                return Err(invalid(format!("{label} reports a fatal pipeline")));
+            }
             if Some(sample.config_version) != self.config_version {
                 return Err(invalid(format!(
                     "{label} config version {} does not match the run ({})",
@@ -1675,17 +1678,32 @@ impl EvidenceStore {
             return Err(invalid("serialized evidence is not ASCII"));
         }
         let path = self.pending_path();
+        // Publish through a sibling temporary and a rename: a crash or a full
+        // disk mid-write must keep the previous journal, not truncate it.
+        let temporary = path.with_extension("json.tmp");
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&path)
+            .open(&temporary)
             .map_err(|error| {
-                invalid(format!("cannot rewrite '{}': {error}", display_path(&path)))
+                invalid(format!(
+                    "cannot rewrite '{}': {error}",
+                    display_path(&temporary)
+                ))
             })?;
         file.write_all(&bytes)
             .and_then(|()| file.sync_all())
-            .map_err(|error| invalid(format!("cannot write '{}': {error}", display_path(&path))))?;
+            .map_err(|error| {
+                invalid(format!(
+                    "cannot write '{}': {error}",
+                    display_path(&temporary)
+                ))
+            })?;
+        drop(file);
+        std::fs::rename(&temporary, &path).map_err(|error| {
+            invalid(format!("cannot replace '{}': {error}", display_path(&path)))
+        })?;
         Ok(path)
     }
 
@@ -2086,6 +2104,7 @@ mod tests {
             state: "running".to_owned(),
             pipeline: "attached".to_owned(),
             applied: true,
+            fatal: false,
             config_version: 3,
             filter_id: None,
             success: 10,
@@ -2976,6 +2995,14 @@ mod tests {
             .expect_err("detached status")
             .message()
             .contains("attached pipeline"));
+
+        let mut fatal = passing();
+        fatal.status_before.as_mut().expect("before").fatal = true;
+        assert!(fatal
+            .validate()
+            .expect_err("a fatal sample cannot be a passing window")
+            .message()
+            .contains("fatal"));
     }
 
     #[test]

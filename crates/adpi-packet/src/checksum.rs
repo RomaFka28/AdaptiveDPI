@@ -105,16 +105,42 @@ pub fn fix_tcp_checksum(packet: &mut [u8]) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Adds the big-endian 16-bit words of `data` to `acc` without folding carries.
-fn add_bytes(mut acc: u64, data: &[u8]) -> u64 {
-    let mut chunks = data.chunks_exact(2);
+/// Adds the big-endian 16-bit words of `data` to `acc`, folding carries.
+///
+/// Eight bytes are read as a single big-endian `u64`. Its four 16-bit lanes sit
+/// at shifts of 0, 16, 32 and 48 bits, and a shift by 16 bits leaves the value
+/// unchanged modulo the one's-complement modulus `0xFFFF`, so summing whole
+/// blocks and folding the carries at the end gives exactly the same sum as
+/// adding one 16-bit word at a time.
+///
+/// The accumulator is `u128` on purpose: a packed block can be close to `2^64`,
+/// so a `u64` accumulator would lose carries after the first block. Each block
+/// adds less than `2^64`, a slice holds at most `2^61` blocks, and
+/// `2^61 * 2^64` still fits into 128 bits, so nothing overflows.
+fn add_bytes(acc: u64, data: &[u8]) -> u64 {
+    let mut sum = u128::from(acc);
+    let mut chunks = data.chunks_exact(8);
     for chunk in &mut chunks {
-        acc += u64::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        let mut block = [0_u8; 8];
+        block.copy_from_slice(chunk);
+        sum += u128::from(u64::from_be_bytes(block));
     }
-    if let [tail] = chunks.remainder() {
-        acc += u64::from(*tail) << 8;
+    let mut words = chunks.remainder().chunks_exact(2);
+    for chunk in &mut words {
+        sum += u128::from(u16::from_be_bytes([chunk[0], chunk[1]]));
     }
-    acc
+    if let [tail] = words.remainder() {
+        sum += u128::from(*tail) << 8;
+    }
+    fold128(sum)
+}
+
+/// Folds 128-bit carries back into the low 16 bits.
+fn fold128(mut acc: u128) -> u64 {
+    while acc > u128::from(u16::MAX) {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    acc as u64
 }
 
 /// Folds carries back into the low 16 bits.
@@ -159,4 +185,65 @@ fn pseudo_header_sum(
     acc = add_bytes(acc, &dst.octets());
     acc = add_bytes(acc, &[0, protocol]);
     Ok(acc + u64::from(len))
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::sum16;
+
+    /// Independent RFC 1071 reference: one big-endian 16-bit word at a time.
+    fn reference(data: &[u8]) -> u16 {
+        let mut acc: u32 = 0;
+        let mut chunks = data.chunks_exact(2);
+        for chunk in &mut chunks {
+            acc += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        if let [tail] = chunks.remainder() {
+            acc += u32::from(*tail) << 8;
+        }
+        while acc > u32::from(u16::MAX) {
+            acc = (acc & 0xffff) + (acc >> 16);
+        }
+        acc as u16
+    }
+
+    /// Deterministic pseudo-random bytes of the requested length.
+    fn sample(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sum16_matches_word_loop_for_short_and_odd_buffers() {
+        for len in 0..=64 {
+            let data = sample(len);
+            assert_eq!(sum16(&data), reference(&data), "length {len}");
+            // All-ones words hit the zero-residue edge of the carry fold.
+            let ones = vec![0xff_u8; len];
+            assert_eq!(sum16(&ones), reference(&ones), "ones length {len}");
+        }
+        // Whole eight-byte blocks with an even and an odd tail.
+        for len in [65_usize, 67, 1500, 1501, 4096] {
+            let data = sample(len);
+            assert_eq!(sum16(&data), reference(&data), "length {len}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn sum16_matches_word_loop_for_random_buffers(
+            data in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            prop_assert_eq!(sum16(&data), reference(&data));
+        }
+    }
 }

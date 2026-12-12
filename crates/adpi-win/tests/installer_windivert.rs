@@ -1,4 +1,7 @@
 #![cfg(windows)]
+// The whole file drives debug-only verification seams; the release test binary
+// would not link them, so the contract runs in debug builds.
+#![cfg(debug_assertions)]
 #![allow(unsafe_code)]
 //! WinDivert package installation contract.
 //!

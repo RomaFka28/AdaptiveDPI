@@ -12,6 +12,8 @@ pub mod classify;
 pub mod decision;
 pub mod domain_state;
 pub mod flow_table;
+pub mod health;
+pub mod learned;
 pub mod metric_names;
 pub mod pipeline;
 pub mod resolver;
@@ -19,7 +21,9 @@ pub mod rules;
 pub mod scoring;
 pub mod selection;
 pub mod testing;
+pub mod traffic;
 pub mod traits;
+pub mod verdicts;
 
 pub use breaker::{
     Breaker, BreakerConfig, CircuitBreaker, ProbeBudget, SwitchBudget, DEFAULT_BREAKER_COOLDOWN,
@@ -31,15 +35,15 @@ pub use classify::{
     DomainMatch, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
 pub use decision::{
-    PipelineConfig, PipelineStep, QuicPipelineConfig, DEFAULT_HANDSHAKE_CAPACITY, MAX_DATA_PACKETS,
-    MAX_FLOW_CAPACITY, MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL,
+    PipelineConfig, PipelineStep, QuicPipelineConfig, StrategySet, DEFAULT_HANDSHAKE_CAPACITY,
+    MAX_DATA_PACKETS, MAX_FLOW_CAPACITY, MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL,
 };
-pub use domain_state::DomainState;
+pub use domain_state::{DomainState, WouldSwitch, WouldSwitchReason};
 pub use flow_table::{
     FlowEntry, FlowTable, FlowTableConfig, FlowUpdate, DEFAULT_FLOW_CAPACITY, DEFAULT_FLOW_TTL,
 };
 pub use metric_names::{
-    ADAPTER_FAIL_OPEN_METRIC, ADAPTER_QUEUE_DROP_METRIC, HANDSHAKE_FAILURE_METRIC,
+    CounterId, ADAPTER_FAIL_OPEN_METRIC, ADAPTER_QUEUE_DROP_METRIC, HANDSHAKE_FAILURE_METRIC,
     HANDSHAKE_LATENCY_METRIC, HANDSHAKE_SUCCESS_METRIC, STRATEGY_SWITCH_METRIC,
 };
 pub use pipeline::{Pipeline, PipelineError, SinkDelivery};

@@ -3,6 +3,92 @@
 Задачи после MVP data-path. Порядок отражает приоритет, а не сроки.
 Каждый пункт — самостоятельный план с отдельным review.
 
+## Охота за багами (2026-12-09)
+
+Исправлено в `48a0aee..3e7a551` (каждый фикс с тестом и ревью):
+
+- installer/uninstall: preserved-файл больше не сметается temporary-sweep; `.old.<nonce>`
+  ограничен лог-именами; payload обновления и артефакты updater в allowlist; `.old`-образ;
+  rollback восстанавливает только свою опубликованную запись атомарно, uninstall —
+  с create-new и сообщением об ошибке; detach драйвера fail-closed; BOM в hosts;
+  uninstall захватывает `.update.lock` и отказывает живому updater-у по pid.
+- IPC: ошибка accept будит соединения перед join; абсолютный дедлайн кадра;
+  абсолютный дедлайн записи кадра; stop-проверки в цикле соединения.
+- DoH: общий бюджет запроса и тела, `DohError::Timeout`.
+- CLI: args_os (не-Unicode = usage), устойчивость к закрытому stdout/stderr, `help`
+  отвергает лишние аргументы, `--json help` — один JSON-документ, `--check` не рекламирует
+  и не ставит старый релиз, env-корни обязаны быть абсолютным локальным путём.
+- window: `fatal` строго парсится и отвергается всеми предикатами готовности;
+  не-Unicode argv и закрытые потоки; pending-журнал пишется temp+rename.
+- service: `narrow_inbound` входит в capture-подпись (warning о рестарте).
+- core: `flow_capacity = 0` не растит `direct_flows` (тест).
+- update: версия берётся из записи установщика при отсутствии updater-state (или явный
+  отказ), pending rollback определяется по маркеру и восстанавливается
+  `rollback-restore.ps1`, отсутствующая служба и downgrade отвергаются до замены/
+  скачивания, staging-попытки удерживают lock с TTL.
+- config/apply: `config apply` сохраняет коды `config_locked`/`config_stale`/
+  `invalid_config` с деталями; версия domains/strategies проверяется до парсинга.
+- status: `status`, `domains list` и ответ apply ограничены по размеру с
+  маркерами total/truncated.
+- window: откат residue после не-таймаутной ошибки install (по манифесту попытки).
+- CI: audit, deny, coverage, release-тесты `adpi-win`/`adpi-ipc`; serde/serde_json
+  обновлены выше advisory.
+- dns/config: NODATA (Status 0 без A) больше не замораживает весь пин-блок;
+  legacy `service.toml` с UTF-8 BOM мигрирует.
+- win: pin процесса-сервера pipe — обязательная session 0 и сверка пути образа
+  с путём службы из SCM, когда процесс доступен (`5de7844`).
+
+Осталось (подтверждено чтением кода, не исправлено):
+
+- **Important: updater ставит конфиги в install root, а служба читает data root.**
+  После `adpi update` новые `service.toml`/`domains.toml`/`strategies.toml` лежат в
+  `%ProgramFiles%\AdaptiveDPI`, `FileConfigStore` читает `%ProgramData%\AdaptiveDPI`;
+  отчёт `Installed`, а поведение старое. Нужно направить config-ассеты в data root
+  (передать его в updater) или явно задокументировать иной контракт.
+- **Important: DNS-pin проверяет сертификат по имени, а не по каждому адресу.**
+  `verify` пишет до 4 A-адресов, `probe_tls` проверяет только выбранный резолвером.
+  Решение: проба каждого адреса с SNI (сырой TLS) либо один адрес на имя.
+- **Low: pipe-сервер** теперь пиновается (обязательная session 0, путь из SCM при
+  доступе к процессу, `5de7844`); при отказе `OpenProcess` у non-admin клиента
+  сверка пути пропускается и остаётся только session-0 гарантия.
+- **Low: updater-state fallback** не сверяет `schema_version`/`install_root`/`data_root`
+  записи установщика с текущей установкой; чтение `product_version` обновлением не
+  освежается. **Low: staging-lock** при сбое `acquire` оставляет каталог; TTL-док
+  неточен; на не-Windows `is_held` не эксклюзивен. **Low: `ServiceControl`** док
+  всё ещё говорит, что отсутствующая служба = `Stopped`; отказ происходит в
+  `enter_maintenance` уже после staging.
+- **Medium: stop во время DNS-прохода** ждёт до ~20 с при phase-timeout; SCM
+  wait-hint 5 с может истечь. **Medium: pause в полёте во время stop** держит join
+  до `CONTROL_TIMEOUT` 5 с.
+- **Low:** resolve_system оставляет detached lookup-потоки; learned-lock при скачке
+  часов; prune staging может удалить активный attempt; apply-режим скачивает
+  payload до проверки Downgrade; evidence publish валидирует одни байты и хеширует путь
+  заново; overflow в pass-shape счётчиках; lowercase `ADPI_WINDOW_*` игнорируется;
+  мёртвая ASCII-проверка `controller_path`; dry-run не проверяет junction;
+  suspended-ребёнок при смерти контроллера между spawn и assign; вердикт TLS-окна
+  client app-data при разрыве считается непрерывным.
+- **Low: env-корни** отвергают легитимный verbatim-путь (`\\?\C:\...`) и путь с `..`;
+  реальный тип диска уже проверяется (`a4fbe02`).
+- **Low: `queue.batch_size`/`queue.max_wait_micros`** валидируются, но не читаются
+  рантаймом (QUEUE_TIME жёстко 2000 ms); либо реализовать, либо убрать из схемы.
+- **Low: выключенная `[dns_pin]`** всё равно раскрывает `auto` и даёт restart-warnings;
+  `effective_config` при `auto = false` не ограничивает список 8 именами.
+- **Low: `UpdateOutcome`** документация полей устарела после `--check`-фикса.
+- **Low: `BoundedList`** оценивает байты как `len + 4`, без JSON-экранирования; лимит
+  16 validation issues ограничивает число, но не байты сообщения.
+- **Low: `ensure_no_pending_rollback`** пропускает backup-каталог-симлинк (ручная
+  подмена ФС); ветки Host (не-файловый маркер, не-версионный каталог) без тестов.
+  Маркер пишется в `.update-backup/<target>` и при раннем отказе (backup не создавался):
+  старый orphan того же номера может ложно заблокировать обновление. Жизненный цикл
+  маркера не покрыт Rust-тестом (CLI-тест пишет маркер вручную).
+- **Low: staging cleanup** best-effort; pending-журнал без fsync каталога.
+
+Тесты, которых нет: restore_record-ветки, абсолютные дедлайны серверного кадра/записи и DoH-drip,
+non-Unicode argv/closed pipe (bin `adpi-window` и `adpi-cli`), BOM в `read_pins`,
+парсинг сгенерированного staging-имени, `help --json` на уровне процесса,
+обрыв `overwrite_pending`, fault-injection в `stage()`, усиленные проверки poisoned decoder,
+самопроверка claim по self-pid и pid, появившемуся в окне ретраев, исчерпание bounded-loop.
+
 ## Статус (2026-12-06)
 
 Закрыто и влито в main (PR #6, 1f5162a) вехами M0–M9:
@@ -31,12 +117,61 @@
   блокировка мёртвого /24 тоже не меняет поведение. Выбор узла серверный;
   единственный надёжный путь — split-tunnel VPN только для `*.googlevideo.com`.
   Остальные видео играют с локального кэша.
+- **Подмена DNS у провайдера (2026-12-06, исправлено):** на `yt3.ggpht.com`
+  провайдер отвечает своим узлом (188.186.154.79) с сертификатом
+  `*.ertelecom.ru`: аватарки YouTube падают с `ERR_CERT_COMMON_NAME_INVALID`,
+  хотя превью с других хостов грузятся. DoH отдаёт адрес Google
+  (74.125.131.198), прямой запрос туда — 200 и валидный сертификат. Пакетные
+  стратегии бесполезны, соединение уже идёт на чужой адрес. Сделан opt-in
+  `[dns_pin]`: служба сверяет системный ответ с DoH и держит отмеченный блок
+  в `hosts` только для имён, чей ответ отличается.
+- **Release-тесты (2026-12-09, частично):** `cargo test --release --no-run`
+  собирает весь workspace. Для этого `adpi-win/tests/installer_windivert.rs`
+  гейтится `#![cfg(debug_assertions)]`, а модуль verifier-локации в
+  `adpi-cli/tests/service_commands.rs` — `cfg(all(windows, debug_assertions))`:
+  они используют `*_for_test`-хуки, которых в release нет. CI линтует release-lib,
+  собирает docs adpi-win с `-D warnings` и компилирует release-тесты (`--no-run`);
+  сами release-тесты пока не прогоняются. Альтернатива на будущее — вынести хуки
+  в отдельный тестовый feature и вернуть полный release-прогон.
 - **Релиз:** updater, подпись и публикация заблокированы до реального ключа,
   custody и owner approval.
+- **Updater следы в install root (2026-12-09, сделано):** `install.json`
+  (состояние апдейтера), `.update.lock`, `.update-backup/`,
+  `.update-staging/`, атомарные `.<asset>.<pid>.<seq>.tmp` и весь payload
+  успешного обновления (`adpi-cli.exe`, `service.toml`, `domains.toml`,
+  `strategies.toml`, `verify-windivert-package.ps1`; `adpi-service.exe`
+  удалялся и раньше), а также `.<asset>.<pid>.<seq>.old` — образ, отложенный
+  self-update, — теперь входят в allowlist uninstall и удаляются (backup и
+  staging — рекурсивно), поэтому и прерванный, и завершённый `adpi update`
+  больше не блокируют удаление. Список payload один в `adpi-config`
+  (`UPDATE_PAYLOAD_FILES`), установщик и windows-хост берут имена оттуда;
+  служба и CLI считают те же имена контрактом релиза;
+  `install.json` апдейтера в install root не смешивается с записью установщика
+  в data root. Нестандартный каталог staging внутри install root CLI теперь
+  отвергает: uninstall знает только `.update-staging`, и произвольное имя иначе
+  осталось бы мусором. Файл с похожим именем (`.update-backup-evil` или
+  `.adpi-cli.exe.7.tmp`) чужим и считается: настоящий хост сохраняет его
+  вместе с install root, тестовый хост с пустым preserved отвечает отказом.
+- **Пересборка TLS и passive failover (2026-12-07, сделано):** fake/composite
+  на пересобранном ClientHello, хвостовые TLS-записи (0-RTT) с метрикой
+  `tail_bytes`, opt-in passive failover с коротким порогом хендшейка. Живой
+  прогон: YouTube с `tls_split` первым сам переключился на `tls_multidisorder`
+  (`breaker_failover`). Подробности — `docs/status.md`.
 - **Zapret-техники (2026-12-06):** сделаны `ip_id_zero` у fake-копий,
-  `badsum` и offset-позиции `sld+N`/`midsld-N`/`endhost-N`; все opt-in. Добавлен
-  opt-in `[voice]` для Discord voice (UDP-фейки), живой прогон в канале
-  остаётся. Не начаты `seqovl_pattern` и `hostfakesplit` — сначала живой A/B.
+  `badsum`, offset-позиции `sld+N`/`midsld-N`/`endhost-N` и opt-in `[voice]`
+  для Discord voice.
+- **Параметр `seqovl` (2026-12-07, закрыто):** живой A/B на X — `tls_split`/
+  `tls_multidisorder` с `seqovl` и со сплитом внутри имени дают таймаут (0/6),
+  fakes проходят (9/9). Причина в семантике: второй кусок начинается раньше
+  границы и снова содержит SNI целиком, поэтому перекрытие ничего не прячет.
+  Не включать. `seqovl_pattern` (перекрытие паттерном) так и не реализован, а
+  `hostfakesplit` не проверен: их преимущество над `tls_fake_sni` не доказано.
+- **Инертный план не даёт исхода для breaker'а (2026-12-07, найдено на гейте):**
+  если стратегия не может преобразовать поток (например, ClientHello не
+  восстановлен), он уходит direct без ServerHello/RST/Timeout в статистике
+  стратегии. Pre-existing поведение; при выключенном `auto_switch` это лишь
+  маскирует долю direct, но с включённым `passive_failover` такой поток не
+  сменит стратегию. Живьём не воспроизведено, отдельного фикса пока нет.
 
 Вне границ продукта остаются Lua-движок и «программируемый пакетный
 манипулятор»: ICMP-туннели и маскировка WireGuard не входят в контракт службы.

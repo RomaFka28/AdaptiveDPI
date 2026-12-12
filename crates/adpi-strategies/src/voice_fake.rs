@@ -1,4 +1,4 @@
-//! Fake QUIC-looking datagrams for the opt-in Discord voice bypass.
+//! Fake QUIC-looking datagrams for the Discord voice bypass.
 //!
 //! Discord voice media is plain UDP on a fixed set of high ports. On some
 //! networks the provider drops those flows unless the flow is first seen as
@@ -18,7 +18,13 @@ use crate::quic_fake::wrap_udp_with_id;
 use crate::ProfileError;
 
 /// Discord voice port ranges used by the client for discovery and media.
-pub const VOICE_PORT_RANGES: [(u16, u16); 2] = [(19_294, 19_344), (50_000, 50_100)];
+///
+/// The second range spans the whole high range: voice servers assign the
+/// media port anywhere in 50000..=65535, so the historical narrow
+/// 50000..=50100 range missed half the servers and the client hung on
+/// "Connecting to RTC" with no discovery reply ever decoyed. Only
+/// discovery/STUN datagrams are faked; media keeps the direct path.
+pub const VOICE_PORT_RANGES: [(u16, u16); 2] = [(19_294, 19_344), (50_000, u16::MAX)];
 
 /// Checked parameters of the Discord voice fake strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +190,19 @@ mod tests {
         payload[1] = 0x01;
         payload[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
         payload
+    }
+
+    #[test]
+    fn voice_port_range_covers_the_whole_high_range() {
+        // Voice servers are assigned ports across the whole high range, not
+        // only 50000..=50100: a narrow range misses half the servers and the
+        // client hangs on "Connecting to RTC" (zapret2 voice profile).
+        assert!(super::is_voice_port(50_000));
+        assert!(super::is_voice_port(50_101));
+        assert!(super::is_voice_port(54_321));
+        assert!(super::is_voice_port(65_535));
+        assert!(!super::is_voice_port(49_999));
+        assert!(!super::is_voice_port(19_345));
     }
 
     #[test]

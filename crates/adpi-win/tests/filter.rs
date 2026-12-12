@@ -278,7 +278,7 @@ fn a_complete_voice_profile_adds_only_the_voice_ranges() {
     assert!(filter.contains("udp.DstPort >= 19294"), "{filter}");
     assert!(filter.contains("udp.DstPort <= 19344"), "{filter}");
     assert!(filter.contains("udp.DstPort >= 50000"), "{filter}");
-    assert!(filter.contains("udp.DstPort <= 50100"), "{filter}");
+    assert!(filter.contains("udp.DstPort <= 65535"), "{filter}");
     assert!(filter.contains("outbound"), "{filter}");
     assert!(
         !filter.contains("udp.PayloadLength"),

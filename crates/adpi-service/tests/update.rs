@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use adpi_service::update::{
-    apply_update, classify_asset, sha256, AssetKind, AttestationStatement, AttestationTrust,
-    FailClosedTrust, HttpRequest, HttpResponse, InstallFault, InstallRoot, ReleaseClient,
-    ReleaseTransport, ReleaseVersion, UpdateError, UpdateHost, UpdatePlan, UpdateStatus,
+    apply_update, classify_asset, sha256, validate_release_transport_url, AssetKind,
+    AttestationStatement, AttestationTrust, FailClosedTrust, HttpRequest, HttpResponse,
+    InstallFault, InstallRoot, ReleaseClient, ReleaseTransport, ReleaseVersion, UpdateError,
+    UpdateHost, UpdatePlan, UpdateStatus,
 };
 use serde_json::{json, Value};
 
@@ -781,6 +782,76 @@ fn plan_without_verified_digests_fails_closed() {
 
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn release_asset_api_route_is_accepted_for_the_pinned_repository_only() {
+    assert!(validate_release_transport_url(
+        "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/841140850"
+    )
+    .is_ok());
+    for url in [
+        "https://api.github.com/repos/evil/AdaptiveDPI/releases/assets/841140850",
+        "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/abc",
+        "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/",
+        "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases",
+    ] {
+        assert!(
+            validate_release_transport_url(url).is_err(),
+            "expected {url} to be refused"
+        );
+    }
+}
+
+#[test]
+fn index_api_route_replaces_the_browser_download_url() {
+    let version = "0.2.0";
+    let mut fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+    let manifest_api =
+        "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/841140849";
+    let asset_api = "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/841140850";
+    let mut index: Value = serde_json::from_str(&fixture.index).unwrap();
+    index["assets"][0]["url"] = json!(manifest_api);
+    index["assets"][1]["url"] = json!(asset_api);
+    fixture.index = index.to_string();
+
+    let transport = transport_for(&fixture, version)
+        .route(manifest_api, fixture.manifest.clone())
+        .route(asset_api, b"exe-v2".to_vec());
+    let mut client = ReleaseClient::new(transport);
+    let metadata = client.latest_stable().unwrap();
+
+    assert_eq!(
+        metadata.asset("adpi-service.exe").unwrap().url,
+        asset_api,
+        "the API route replaces the browser download URL"
+    );
+    assert!(
+        client
+            .transport()
+            .requests
+            .contains(&manifest_api.to_owned()),
+        "the manifest is fetched from the API route: {:?}",
+        client.transport().requests
+    );
+}
+
+#[test]
+fn a_foreign_index_asset_route_is_rejected() {
+    let version = "0.2.0";
+    let mut fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+    let evil = "https://api.github.com/repos/evil/AdaptiveDPI/releases/assets/1";
+    let mut index: Value = serde_json::from_str(&fixture.index).unwrap();
+    index["assets"][1]["url"] = json!(evil);
+    fixture.index = index.to_string();
+
+    let mut client = ReleaseClient::new(transport_for(&fixture, version));
+    let error = client.latest_stable().unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::AssetUrlRejected { .. }),
+        "an index route outside the pinned repository must be refused: {error}"
+    );
 }
 
 #[test]

@@ -257,6 +257,7 @@ fn options(root: &Path, check: bool) -> UpdateOptions {
         check,
         install_root: root.to_path_buf(),
         staging_dir: root.join(DEFAULT_STAGING_DIR_NAME),
+        data_root: None,
     }
 }
 
@@ -350,6 +351,7 @@ fn a_validly_signed_release_installs_end_to_end_through_the_mock_transport() {
 #[test]
 fn check_only_accepts_a_validly_signed_manifest() {
     let root = TempRoot::new("check");
+    seed_installed(root.path(), INSTALLED_VERSION, b"old-service");
     let key = TestP256Key::generate().unwrap();
     let release = SignedRelease::signed(DRYRUN_VERSION, &key);
 
@@ -365,12 +367,19 @@ fn check_only_accepts_a_validly_signed_manifest() {
     assert!(outcome.check_only);
     assert_eq!(outcome.available, ReleaseVersion::new(0, 2, 0));
     assert!(outcome.report.is_none());
-    assert!(!root.path().join("install.json").exists());
+    // A check must not rewrite the installed state or the payload.
+    let state = fs::read_to_string(root.path().join("install.json")).unwrap();
+    assert!(state.contains(INSTALLED_VERSION), "{state}");
+    assert_eq!(
+        fs::read(root.path().join("adpi-service.exe")).unwrap(),
+        b"old-service"
+    );
 }
 
 #[test]
 fn a_manifest_signed_by_a_key_that_is_not_pinned_is_rejected() {
     let root = TempRoot::new("wrong-signer");
+    seed_installed(root.path(), INSTALLED_VERSION, b"old-service");
     let release_key = TestP256Key::generate().unwrap();
     let attacker_key = TestP256Key::generate().unwrap();
     let release = SignedRelease::signed(DRYRUN_VERSION, &attacker_key);
@@ -391,6 +400,7 @@ fn a_manifest_signed_by_a_key_that_is_not_pinned_is_rejected() {
 #[test]
 fn a_pinned_key_that_did_not_sign_the_manifest_is_rejected() {
     let root = TempRoot::new("pinned-other-key");
+    seed_installed(root.path(), INSTALLED_VERSION, b"old-service");
     // The contract has no thumbprint field: the trust anchor is a single
     // pinned P-256 point, so this case pins a key other than the signer's.
     let release_key = TestP256Key::generate().unwrap();
@@ -418,6 +428,7 @@ fn a_pinned_key_that_did_not_sign_the_manifest_is_rejected() {
 #[test]
 fn a_manifest_tampered_after_signing_is_rejected() {
     let root = TempRoot::new("tampered-manifest");
+    seed_installed(root.path(), INSTALLED_VERSION, b"old-service");
     let key = TestP256Key::generate().unwrap();
     let mut release = SignedRelease::signed(DRYRUN_VERSION, &key);
     release.swap_asset_without_signing("adpi-service.exe", &b"attacker-service"[..]);
@@ -433,6 +444,7 @@ fn a_manifest_tampered_after_signing_is_rejected() {
 #[test]
 fn a_manifest_with_a_rewritten_version_is_rejected() {
     let root = TempRoot::new("rewritten-version");
+    seed_installed(root.path(), INSTALLED_VERSION, b"old-service");
     let key = TestP256Key::generate().unwrap();
     let mut release = SignedRelease::signed(DRYRUN_VERSION, &key);
     release.rewrite_version_without_signing("0.3.0");
@@ -526,6 +538,7 @@ fn replaying_the_installed_version_is_an_idempotent_no_op() {
 #[test]
 fn an_oversized_manifest_response_is_rejected() {
     let root = TempRoot::new("oversized-manifest");
+    seed_installed(root.path(), INSTALLED_VERSION, b"old-service");
     let key = TestP256Key::generate().unwrap();
     let mut routes = BTreeMap::new();
     routes.insert(
@@ -587,6 +600,7 @@ fn production_refuses_a_release_signed_with_a_test_key() {
     );
 
     // Even a perfectly signed release is refused by the production default.
+    seed_installed(root.path(), INSTALLED_VERSION, b"old-service");
     let error = run_err(root.path(), true, release.routes(), &FailClosedTrust);
     assert!(
         matches!(&error, UpdateError::AttestationSignatureRejected { .. }),

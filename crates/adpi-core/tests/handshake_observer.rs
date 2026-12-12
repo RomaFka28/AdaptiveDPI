@@ -100,7 +100,7 @@ fn tcp_tail_split(split_at: usize) -> Strategy {
 fn config(strategies: Vec<Strategy>, ttl: Duration) -> PipelineConfig {
     PipelineConfig {
         flow_ttl: ttl,
-        strategies,
+        strategies: strategies.into(),
         ..PipelineConfig::default()
     }
 }
@@ -111,11 +111,42 @@ fn build(
     strategies: Vec<Strategy>,
     ttl: Duration,
 ) -> (ObserverPipeline, FakeMetrics, Rc<RefCell<ObservationLog>>) {
-    let strategy = strategies.first().expect("a strategy").id.clone();
+    build_with_timeout(clock, packets, strategies, ttl, None)
+}
+
+fn build_with_timeout(
+    clock: &FakeClock,
+    packets: impl IntoIterator<Item = PacketRecord>,
+    strategies: Vec<Strategy>,
+    ttl: Duration,
+    timeout: Option<Duration>,
+) -> (ObserverPipeline, FakeMetrics, Rc<RefCell<ObservationLog>>) {
+    build_with_config(
+        clock,
+        packets,
+        PipelineConfig {
+            handshake_outcome_timeout: timeout,
+            ..config(strategies, ttl)
+        },
+    )
+}
+
+fn build_with_config(
+    clock: &FakeClock,
+    packets: impl IntoIterator<Item = PacketRecord>,
+    config: PipelineConfig,
+) -> (ObserverPipeline, FakeMetrics, Rc<RefCell<ObservationLog>>) {
+    let strategy = config
+        .strategies
+        .iter()
+        .next()
+        .expect("a strategy")
+        .id
+        .clone();
     let log = Rc::new(RefCell::new(ObservationLog::default()));
     let metrics = FakeMetrics::new();
     let pipeline = Pipeline::new(
-        config(strategies, ttl),
+        config,
         FakePacketSource::new(packets),
         FakePacketSink::new(),
         clock.clone(),
@@ -124,6 +155,13 @@ fn build(
     )
     .with_controller(ObserverController::new(Rc::clone(&log), &strategy));
     (pipeline, metrics, log)
+}
+
+fn syn_on(port: u16) -> PacketRecord {
+    with_client_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+        port,
+    )
 }
 
 /// Controller that records the outcome and then panics: the pipeline must
@@ -197,12 +235,12 @@ fn server_hello_payload() -> Vec<u8> {
 
 fn inbound_packet_on(client_port: u16, seq: u32, flags: u8, payload: &[u8]) -> PacketRecord {
     let mut packet = generate::tcp_packet(generate::HTTPS_PORT, seq, flags, payload);
-    packet.bytes[12..16].copy_from_slice(&generate::SERVER_IP);
-    packet.bytes[16..20].copy_from_slice(&generate::CLIENT_IP);
-    packet.bytes[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
-    packet.bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
-    fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
-    fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.bytes_mut()[12..16].copy_from_slice(&generate::SERVER_IP);
+    packet.bytes_mut()[16..20].copy_from_slice(&generate::CLIENT_IP);
+    packet.bytes_mut()[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
+    packet.bytes_mut()[22..24].copy_from_slice(&client_port.to_be_bytes());
+    fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
     packet.addr = PacketAddr::inbound();
     packet
 }
@@ -212,9 +250,9 @@ fn inbound_packet(seq: u32, flags: u8, payload: &[u8]) -> PacketRecord {
 }
 
 fn with_client_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
-    packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
-    fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
-    fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
+    fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
     packet
 }
 
@@ -508,6 +546,191 @@ fn server_hello_after_the_pin_ttl_is_ignored_and_the_pin_times_out() {
     );
     assert_eq!(metrics.counter(HANDSHAKE_SUCCESS_METRIC), 0);
     assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+}
+
+#[test]
+fn a_short_outcome_bound_still_accepts_a_server_hello_before_the_deadline() {
+    let clock = FakeClock::new();
+    let timeout = Duration::from_secs(3);
+    let (mut pipeline, metrics, log) = build_with_timeout(
+        &clock,
+        [
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+            inbound_server_hello(),
+        ],
+        vec![tls_split()],
+        Duration::from_secs(120),
+        Some(timeout),
+    );
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    clock.advance(Duration::from_secs(2));
+    pipeline.run_next().expect("ServerHello");
+
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Success],
+        "a ServerHello before the shorter bound is still a success"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_SUCCESS_METRIC), 1);
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 0);
+
+    clock.advance(timeout);
+    pipeline.prune_pending_handshakes();
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Success],
+        "the success released the pin, so no Timeout can follow"
+    );
+}
+
+#[test]
+fn a_packet_after_the_bound_times_out_the_pin_without_an_explicit_prune() {
+    let clock = FakeClock::new();
+    let timeout = Duration::from_secs(3);
+    let (mut pipeline, metrics, log) = build_with_timeout(
+        &clock,
+        [
+            syn_on(generate::CLIENT_PORT),
+            client_hello(1),
+            syn_on(generate::CLIENT_PORT + 1),
+        ],
+        vec![tls_split()],
+        Duration::from_secs(120),
+        Some(timeout),
+    );
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    clock.advance(timeout);
+    pipeline
+        .run_next()
+        .expect("next packet runs the per-packet reap");
+
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Timeout],
+        "the per-packet gate applies the shortened bound without an explicit prune"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+}
+
+#[test]
+fn replace_config_keeps_the_outcome_bound_under_the_startup_flow_ttl() {
+    let clock = FakeClock::new();
+    let (mut pipeline, metrics, log) = build_with_timeout(
+        &clock,
+        [
+            syn_on(generate::CLIENT_PORT),
+            client_hello(1),
+            syn_on(generate::CLIENT_PORT + 2),
+            syn_on(generate::CLIENT_PORT + 3),
+        ],
+        vec![tls_split()],
+        Duration::from_secs(10),
+        Some(Duration::from_secs(4)),
+    );
+
+    // The hot reload raises both flow_ttl and the outcome bound. The live table
+    // keeps the startup TTL, so the bound must be re-clamped to it.
+    pipeline.replace_config(PipelineConfig {
+        flow_ttl: Duration::from_secs(999),
+        handshake_outcome_timeout: Some(Duration::from_secs(60)),
+        strategies: vec![tls_split()].into(),
+        ..PipelineConfig::default()
+    });
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    clock.advance(Duration::from_secs(5));
+    pipeline.run_next().expect("packet before the live ttl");
+    assert!(
+        outcomes(&log).is_empty(),
+        "the bound must not fall back to the old 4 s value"
+    );
+
+    clock.advance(Duration::from_secs(5));
+    pipeline.run_next().expect("packet at the live ttl");
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Timeout],
+        "the bound must not stay at the incoming 60 s above the live 10 s ttl"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+}
+
+#[test]
+fn capacity_pressure_reaps_an_observed_pin_by_the_shortened_bound() {
+    let clock = FakeClock::new();
+    let timeout = Duration::from_secs(3);
+    let (mut pipeline, metrics, log) = build_with_config(
+        &clock,
+        [
+            syn_on(generate::CLIENT_PORT),
+            with_client_port(client_hello(1), generate::CLIENT_PORT),
+            syn_on(generate::CLIENT_PORT + 1),
+            with_client_port(client_hello(1), generate::CLIENT_PORT + 1),
+            syn_on(generate::CLIENT_PORT + 2),
+            with_client_port(client_hello(1), generate::CLIENT_PORT + 2),
+        ],
+        PipelineConfig {
+            flow_ttl: Duration::from_secs(120),
+            handshake_capacity: 2,
+            handshake_outcome_timeout: Some(timeout),
+            strategies: vec![tls_split()].into(),
+            ..PipelineConfig::default()
+        },
+    );
+
+    pipeline.run_next().expect("first SYN");
+    pipeline.run_next().expect("first ClientHello");
+    // Refresh the per-packet reap gate just before the bound expires, so the
+    // next packet can only reclaim the first pin through the capacity sweep.
+    clock.advance(Duration::from_millis(2_900));
+    pipeline.run_next().expect("second SYN");
+    pipeline.run_next().expect("second ClientHello");
+    assert!(outcomes(&log).is_empty(), "the first pin is not stale yet");
+
+    clock.advance(Duration::from_millis(100));
+    pipeline
+        .run_next()
+        .expect("third SYN under capacity pressure");
+    pipeline
+        .run_next()
+        .expect("third ClientHello reaches the capacity check");
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Timeout],
+        "the capacity sweep uses the same shortened bound"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+}
+
+#[test]
+fn without_the_opt_in_a_silent_handshake_stays_pending() {
+    let clock = FakeClock::new();
+    let (mut pipeline, metrics, log) = build(
+        &clock,
+        [
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+        ],
+        vec![tls_split()],
+        Duration::from_secs(120),
+    );
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    clock.advance(Duration::from_secs(5));
+    pipeline.prune_pending_handshakes();
+
+    assert!(
+        outcomes(&log).is_empty(),
+        "without the opt-in the pin waits for flow_ttl, not for 5 s"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 0);
 }
 
 #[test]
