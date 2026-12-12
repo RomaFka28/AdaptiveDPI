@@ -149,11 +149,6 @@ pub(crate) fn data_root() -> Result<PathBuf, SetupFailure> {
     Ok(program_dir("ProgramData")?.join(PRODUCT_DIR))
 }
 
-/// Installed setup copy: `%ProgramFiles%\AdaptiveDPI\adpi-setup.exe`.
-pub(crate) fn setup_copy() -> Result<PathBuf, SetupFailure> {
-    Ok(install_root()?.join(SETUP_EXE))
-}
-
 fn program_dir(name: &str) -> Result<PathBuf, SetupFailure> {
     match std::env::var_os(name).filter(|value| !value.is_empty()) {
         Some(value) => Ok(PathBuf::from(value)),

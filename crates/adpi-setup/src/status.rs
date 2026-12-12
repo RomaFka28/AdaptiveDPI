@@ -182,8 +182,12 @@ impl CliSource {
     }
 
     fn run_action(&self, action: &str) {
-        if let Err(error) = Command::new(&self.path).arg(action).status() {
-            println!("Не удалось выполнить {action}: {error}");
+        match Command::new(&self.path).arg(action).status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                println!("Не удалось выполнить действие: служба вернула ошибку ({status}).")
+            }
+            Err(error) => println!("Не удалось выполнить {action}: {error}"),
         }
     }
 }

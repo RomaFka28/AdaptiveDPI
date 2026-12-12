@@ -120,6 +120,9 @@ fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, Setup
             let _ = schedule_delete_on_reboot(&parked);
         }
     }
+    // Only an empty parking directory is removed; preserved foreign files
+    // keep it in place.
+    let _ = fs::remove_dir(&parking);
     Ok(true)
 }
 

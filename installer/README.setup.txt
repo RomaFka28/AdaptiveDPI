@@ -14,6 +14,9 @@ AdaptiveDPI — установка
 
 Удаление: «Параметры» → «Приложения» → «AdaptiveDPI» → «Удалить»,
 или ярлык «Удалить AdaptiveDPI» в меню «Пуск».
+Удаление также стирает настройки в %ProgramData%\AdaptiveDPI
+(service.toml, domains.toml, strategies.toml) — сохраните их копию,
+если они понадобятся.
 
 Для опытных пользователей: установленные файлы лежат в
 %ProgramFiles%\AdaptiveDPI (программы и драйвер WinDivert), а настраиваемые

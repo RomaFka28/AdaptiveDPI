@@ -28,7 +28,7 @@ use adpi_win::{Scm, ServiceControlError, ServiceState};
 use crate::payload::{embedded_payload, extract_and_verify, TempPayload};
 use crate::shortcuts;
 use crate::status::{pipeline_attached, service_state};
-use crate::{data_root, install_root, service_dir, setup_copy, SetupFailure, CLI_EXE, SETUP_EXE};
+use crate::{data_root, install_root, service_dir, SetupFailure, CLI_EXE, SETUP_EXE};
 
 /// Configuration documents the installer copies into the data root.
 const CONFIG_FILES: [&str; 3] = ["service.toml", "domains.toml", "strategies.toml"];
@@ -47,6 +47,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Win32 codes for a file that another process is using.
 const SHARING_VIOLATION: i32 = 32;
 const LOCK_VIOLATION: i32 = 33;
+/// Fixed sibling staging directory below `%ProgramFiles%`.
+const STAGING_DIR: &str = ".adpi-setup-staging";
 
 /// Installs or refreshes AdaptiveDPI.
 pub fn run_install() -> Result<(), SetupFailure> {
@@ -54,43 +56,56 @@ pub fn run_install() -> Result<(), SetupFailure> {
     let install_root = install_root()?;
     let service_dir = service_dir()?;
     let data_root = data_root()?;
-    let setup_copy = setup_copy()?;
+    let running_exe = std::env::current_exe().map_err(|error| {
+        SetupFailure::plain(format!("Не удалось определить путь установщика: {error}"))
+    })?;
 
     println!("AdaptiveDPI: установка");
     if data_root.join(INSTALL_RECORD).is_file() || service_dir.join(CLI_EXE).is_file() {
         reinstall(
             &payload,
+            &running_exe,
             &install_root,
             &service_dir,
             &data_root,
-            &setup_copy,
         )
     } else {
-        fresh_install(&payload, &install_root, &service_dir, &setup_copy)
+        fresh_install(&payload, &running_exe, &install_root, &service_dir)
     }
 }
 
 fn fresh_install(
     payload: &TempPayload,
+    running_exe: &Path,
     install_root: &Path,
     service_dir: &Path,
-    setup_copy: &Path,
 ) -> Result<(), SetupFailure> {
     // The installer creates both product roots itself and refuses to run when
-    // either already exists, so nothing is staged below them before this call.
-    // The CLI's source directory is its own directory: the payload.
-    run_install_command(
-        &payload.dir().join(CLI_EXE),
-        &payload.dir().join(WINDIVERT_PACKAGE),
-        &payload.dir().join(WINDIVERT_VERIFIER),
-        payload.dir(),
-    )?;
+    // either already exists, so nothing is staged below them. The payload is
+    // staged in a protected sibling directory instead of %TEMP%: the verifier
+    // check walks the script's ancestors and rejects an interactive-user
+    // directory.
+    let program_files = install_root.parent().ok_or_else(|| {
+        SetupFailure::plain("Не удалось определить каталог Program Files.".to_owned())
+    })?;
+    let staging = program_files.join(STAGING_DIR);
+    stage_payload(payload.dir(), &staging)?;
+    let install = run_install_command(
+        &staging.join(CLI_EXE),
+        &staging.join(WINDIVERT_PACKAGE),
+        &staging.join(WINDIVERT_VERIFIER),
+        &staging,
+    );
+    // The staging tree is disposable either way; a leftover from a crashed
+    // run is removed by the next run before it is recreated.
+    let _ = fs::remove_dir_all(&staging);
+    install?;
     // The service is installed now; from here a failure is recoverable by
     // running the setup again, which takes the reinstall path.
     prepare_directory(install_root).map_err(after_install_error)?;
     prepare_directory(service_dir).map_err(after_install_error)?;
     copy_package(payload.dir(), service_dir).map_err(after_install_error)?;
-    let setup_exe = stage_setup_copy(setup_copy, install_root).map_err(after_install_error)?;
+    let setup_exe = stage_setup_copy(running_exe, install_root).map_err(after_install_error)?;
     let cli = service_dir.join(CLI_EXE);
     run_cli(&cli, &["start"])?;
     let attached = wait_for_pipeline(&cli)?;
@@ -99,12 +114,38 @@ fn fresh_install(
     Ok(())
 }
 
+/// Copies the verified payload into a protected sibling staging directory.
+///
+/// The directory sits below `%ProgramFiles%` but outside the product install
+/// root: the installer's absent-root preflight still passes, and the verifier
+/// script has administrator-protected ancestry. A leftover directory from a
+/// crashed run is removed first.
+fn stage_payload(payload_dir: &Path, staging: &Path) -> Result<(), SetupFailure> {
+    match fs::symlink_metadata(staging) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(SetupFailure::plain(format!(
+                "Не удалось проверить {}: {error}",
+                staging.display()
+            )))
+        }
+        Ok(_) => fs::remove_dir_all(staging).map_err(|error| {
+            SetupFailure::plain(format!(
+                "Не удалось удалить прошлую временную папку {}: {error}",
+                staging.display()
+            ))
+        })?,
+    }
+    create_secured_directory(staging, INSTALL_ROOT_SDDL).map_err(secured_error)?;
+    copy_package(payload_dir, staging)
+}
+
 fn reinstall(
     payload: &TempPayload,
+    running_exe: &Path,
     install_root: &Path,
     service_dir: &Path,
     data_root: &Path,
-    setup_copy: &Path,
 ) -> Result<(), SetupFailure> {
     // The service must be down before any file is replaced; a failed stop is a
     // plain error, not a silent replacement under a running image.
@@ -113,10 +154,16 @@ fn reinstall(
     prepare_directory(service_dir)?;
     copy_package(payload.dir(), service_dir)?;
     replace_service_binary(payload.dir(), install_root)?;
-    let setup_exe = stage_setup_copy(setup_copy, install_root)?;
+    let setup_exe = stage_setup_copy(running_exe, install_root)?;
     // Existing user configuration is never overwritten; only missing shipped
     // documents are filled in.
     fill_missing_configs(payload.dir(), data_root)?;
+    if scm_state_name().as_deref() == Some("not_installed") {
+        return Err(SetupFailure::plain(
+            "Служба AdaptiveDPI не зарегистрирована, хотя файлы установки остались. Удалите AdaptiveDPI через «Параметры → Приложения» и запустите установку снова."
+                .to_owned(),
+        ));
+    }
     let cli = service_dir.join(CLI_EXE);
     run_cli(&cli, &["start"])?;
     let attached = wait_for_pipeline(&cli)?;
@@ -157,20 +204,23 @@ fn ensure_service_stopped(service_dir: &Path, payload_dir: &Path) -> Result<(), 
 /// SCM state as the same lowercase names the status document uses.
 fn scm_state_name() -> Option<String> {
     let scm = WindowsScm::new().ok()?;
-    let state = scm.query().ok()?;
-    Some(
-        match state {
-            ServiceState::Stopped => "stopped",
-            ServiceState::Running => "running",
-            ServiceState::Paused => "paused",
-            ServiceState::StartPending => "start_pending",
-            ServiceState::StopPending => "stop_pending",
-            ServiceState::ContinuePending => "continue_pending",
-            ServiceState::PausePending => "pause_pending",
-            ServiceState::NotInstalled => "not_installed",
-        }
-        .to_owned(),
-    )
+    match scm.query() {
+        Ok(state) => Some(
+            match state {
+                ServiceState::Stopped => "stopped",
+                ServiceState::Running => "running",
+                ServiceState::Paused => "paused",
+                ServiceState::StartPending => "start_pending",
+                ServiceState::StopPending => "stop_pending",
+                ServiceState::ContinuePending => "continue_pending",
+                ServiceState::PausePending => "pause_pending",
+                ServiceState::NotInstalled => "not_installed",
+            }
+            .to_owned(),
+        ),
+        Err(ServiceControlError::NotFound) => Some("not_installed".to_owned()),
+        Err(_) => None,
+    }
 }
 
 /// Ensures a directory exists with the protected install-root DACL.
@@ -269,8 +319,10 @@ fn stage_setup_copy(source: &Path, install_root: &Path) -> Result<PathBuf, Setup
                 let _ = fs::remove_file(&staging);
                 return Err(setup_copy_error(&destination, &error));
             }
-            if let Err(error) = schedule_delete_on_reboot(&old) {
-                println!("Старая копия установщика останется до перезагрузки: {error}");
+            if fs::remove_file(&old).is_err() {
+                if let Err(error) = schedule_delete_on_reboot(&old) {
+                    println!("Старая копия установщика останется до перезагрузки: {error}");
+                }
             }
             Ok(destination)
         }
@@ -316,7 +368,7 @@ fn replace_service_binary(payload_dir: &Path, install_root: &Path) -> Result<(),
         let _ = fs::remove_file(&staging);
         return Err(copy_error(&destination, &error));
     }
-    if had_old {
+    if had_old && fs::remove_file(&old).is_err() {
         if let Err(error) = schedule_delete_on_reboot(&old) {
             println!("Старый файл службы останется до перезагрузки: {error}");
         }
@@ -434,7 +486,8 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use super::{fill_missing_configs, CONFIG_FILES};
+    use super::{fill_missing_configs, stage_setup_copy, CONFIG_FILES};
+    use crate::SETUP_EXE;
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
@@ -474,5 +527,21 @@ mod tests {
         fill_missing_configs(&payload, &data).expect("no-op");
         assert!(!data.exists());
         let _ = fs::remove_dir_all(&payload);
+    }
+
+    #[test]
+    fn setup_copy_stages_from_a_source_outside_the_destination() {
+        let source_dir = scratch("setup-source");
+        let root = scratch("setup-root");
+        let source = source_dir.join("downloaded-setup.exe");
+        fs::write(&source, b"new setup bytes").expect("source");
+        let staged = stage_setup_copy(&source, &root).expect("stages");
+        assert_eq!(staged, root.join(SETUP_EXE));
+        assert_eq!(fs::read(&staged).expect("read"), b"new setup bytes");
+        fs::write(&source, b"newer setup bytes").expect("source");
+        stage_setup_copy(&source, &root).expect("replaces");
+        assert_eq!(fs::read(&staged).expect("read"), b"newer setup bytes");
+        let _ = fs::remove_dir_all(&source_dir);
+        let _ = fs::remove_dir_all(&root);
     }
 }
