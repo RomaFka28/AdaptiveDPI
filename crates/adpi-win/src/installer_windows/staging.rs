@@ -791,15 +791,29 @@ where
 /// identity are all still the ones validated by the caller.
 fn remove_stage_if_unchanged(stage: &Path, expected: Option<StageIdentity>, name: &str) -> bool {
     let Some(expected) = expected else {
+        eprintln!("REAPDBG {}: no expected identity", stage.display());
         return false;
     };
     let metadata = match std::fs::symlink_metadata(stage) {
         Ok(metadata) => metadata,
-        Err(_) => return false,
+        Err(error) => {
+            eprintln!("REAPDBG {}: metadata {error}", stage.display());
+            return false;
+        }
     };
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        eprintln!("REAPDBG {}: not plain dir", stage.display());
         return false;
     }
+    eprintln!(
+        "REAPDBG {}: owned={} active={} marker={} creator_alive={} layout={:?}",
+        stage.display(),
+        stage_is_owned(stage),
+        stage_is_active(stage),
+        stage_marker_is_valid(stage),
+        stage_creator_is_alive(name),
+        validate_stage_layout(stage).map_err(|e| e.to_string())
+    );
     if !stage_is_owned(stage) || stage_is_active(stage) {
         return false;
     }
@@ -819,10 +833,18 @@ fn remove_stage_if_unchanged(stage: &Path, expected: Option<StageIdentity>, name
     {
         return false;
     }
+    eprintln!(
+        "REAPDBG {}: identity_final={:?} expected={:?}",
+        stage.display(),
+        stage_identity(stage),
+        Some(expected)
+    );
     if stage_identity(stage) != Some(expected) {
         return false;
     }
-    cleanup_staging(stage, None, Some(expected))
+    let cleaned = cleanup_staging(stage, None, Some(expected));
+    eprintln!("REAPDBG {}: cleanup={cleaned}", stage.display());
+    cleaned
 }
 
 #[cfg(debug_assertions)]
