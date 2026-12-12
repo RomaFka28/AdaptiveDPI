@@ -149,12 +149,17 @@ fail-closed.
 protected main и сборка релиза в CI по тегу.
 
 - [ ] release.json подписан и проверен криптографическим verifier.
-      BLOCKED: pinned release key отсутствует, а P-256 verifier ещё не подключён к
-      release.ps1. -RequireSigned — это fail-closed gate, а не проверка подписи:
-      он намеренно отклоняет любой манифест, включая placeholder, и не может быть
-      пройден до появления pinned key и signing procedure. Shape-валидация
-      (пункт «release.json собран и проверен валидатором» выше) подпись не
-      заменяет и не должна её изображать.
+      BLOCKED по подписанию: pinned release key задан
+      (`PINNED_RELEASE_PUBLIC_KEY`), P-256 verifier реализован и update dispatch
+      подключён (2026-12-06), но `release.ps1` по-прежнему собирает unsigned
+      placeholder, а подпись делает отдельная процедура `release-sign.ps1`
+      ключом владельца; сам скрипт подпись с pinned-ключом не сверяет, и неверный
+      ключ даст манифест, который verifier отклонит при обновлении.
+      -RequireSigned — это fail-closed gate, а не проверка
+      подписи: он намеренно отклоняет любой манифест, включая placeholder, и не
+      может быть пройден до подписания release.json. Shape-валидация (пункт
+      «release.json собран и проверен валидатором» выше) подпись не заменяет и
+      не должна её изображать.
 
 ## Updater contract
 

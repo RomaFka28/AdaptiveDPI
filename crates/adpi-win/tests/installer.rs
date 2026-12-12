@@ -1865,6 +1865,204 @@ fn mark_stage_owned(stage: &Path) {
     )
     .expect("ownership marker");
     std::fs::write(stage.join(TEST_STAGE_LOCK), b"").expect("stage lock");
+    harden_stage_for_release(stage);
+}
+
+/// Release-profile ownership hardening for staged fixtures.
+///
+/// The production reaper deletes a stage only when its owner is SYSTEM,
+/// Administrators or TrustedInstaller and its write ACEs are restricted
+/// to those principals. A plain user-owned fixture satisfies neither, so
+/// in release the fixture must reproduce what a real elevated install
+/// leaves behind: a restricted DACL (icacls) plus an Administrators
+/// owner (Set-Acl). Both need an elevated test token (the hosted runner
+/// provides one); without it this panics with an explicit prerequisite
+/// message instead of silently testing nothing, mirroring the
+/// access-denied loader test.
+///
+/// # Panics
+/// Panics when the hardening prerequisite cannot be applied or proven.
+#[allow(unsafe_code)]
+fn harden_stage_for_release(stage: &Path) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let wide: Vec<u16> = stage
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Contents keep their Temp-inherited DACLs, which may grant nobody in
+    // an elevated token; grant SY/BA recursively first so the reaper can
+    // read and delete them. The directory DACL itself is then replaced
+    // exactly below (a purely inherited user ACE must not survive there).
+    let grant = std::process::Command::new("icacls")
+        .arg(stage)
+        .args(["/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F", "/T"])
+        .status()
+        .expect("icacls runs");
+    assert!(
+        grant.success(),
+        "prerequisite: recursive SY/BA grant via icacls failed ({grant})"
+    );
+    // Protected DACL with exactly SY/BA full control, applied natively.
+    // icacls /inheritance:r proved runner-dependent (inherited user ACEs
+    // survived on hosted runners and failed the write-ACE policy), while
+    // an SDDL-built descriptor is exact. Contents keep their inherited
+    // ACEs, which still let the elevated reaper read and delete them.
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    let sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;BA)\0".encode_utf16().collect();
+    let mut descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: sddl is NUL-terminated and the out-pointer is valid; the
+    // returned descriptor is freed with LocalFree below.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(
+        ok != 0,
+        "prerequisite: ConvertStringSecurityDescriptor failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: wide is NUL-terminated and descriptor is valid for the call.
+    // SetFileSecurityW takes the whole descriptor (unlike
+    // SetNamedSecurityInfoW, whose DACL parameter is a bare ACL pointer —
+    // passing the descriptor there installs a NULL DACL instead).
+    let applied = unsafe {
+        windows_sys::Win32::Security::SetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    };
+    let status = if applied != 0 {
+        0
+    } else {
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(u32::MAX as i32) as u32
+    };
+    if !descriptor.is_null() {
+        // SAFETY: descriptor was allocated by the conversion above.
+        unsafe { LocalFree(descriptor.cast()) };
+    }
+    assert!(
+        status == 0,
+        "prerequisite: setting the restricted stage DACL failed (Win32 error {status})"
+    );
+    // Set the owner natively: the PowerShell Security module does not load
+    // on every runner, and this needs no shell at all.
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, GetLengthSid, WinBuiltinAdministratorsSid, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+    };
+    let mut sid_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sid_len = sid_buf.len() as u32;
+    // SAFETY: sid_buf is a valid writable SECURITY_MAX_SID_SIZE buffer and
+    // sid_len carries its capacity in and the needed length out.
+    let ok = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            sid_buf.as_mut_ptr().cast(),
+            &mut sid_len,
+        )
+    };
+    assert!(
+        ok != 0,
+        "prerequisite: CreateWellKnownSid failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let expected_sid = &sid_buf[..sid_len as usize];
+    // SAFETY: wide is NUL-terminated and expected_sid points at a valid SID
+    // for the call duration; the remaining pointers may be null per the API.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            expected_sid.as_ptr().cast_mut().cast::<std::ffi::c_void>(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    assert!(
+        status == 0,
+        "prerequisite: setting the stage owner to Administrators requires an elevated test token (Win32 error {status})"
+    );
+    let mut owner: PSID = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: wide is NUL-terminated and the out-pointers are valid; the
+    // returned descriptor is freed with LocalFree below.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert!(
+        status == 0 && !owner.is_null(),
+        "prerequisite: reading back the stage owner failed (Win32 error {status})"
+    );
+    // SAFETY: owner is a valid SID inside the returned descriptor, and
+    // GetLengthSid reports its readable length.
+    let owner_len = unsafe { GetLengthSid(owner) } as usize;
+    // SAFETY: owner points at owner_len readable SID bytes for as long as
+    // the descriptor is alive (freed below, after the comparison).
+    let owner_bytes: &[u8] = unsafe { std::slice::from_raw_parts(owner.cast(), owner_len) };
+    let landed = owner_bytes == expected_sid;
+    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW.
+    if !descriptor.is_null() {
+        unsafe { LocalFree(descriptor.cast()) };
+    }
+    assert!(
+        landed,
+        "prerequisite: stage owner did not land as Administrators"
+    );
+    // A just-hardened tree can be transiently held by on-access scanning
+    // (Defender on hosted runners): the lock file then cannot be opened
+    // exclusively and the reaper reads the stage as active. Poll briefly
+    // until the marker is readable and the lock opens exclusively, which
+    // is what a settled production stage looks like; fail hard on timeout
+    // instead of testing against a moving fixture.
+    let lock_path = stage.join(TEST_STAGE_LOCK);
+    let marker_path = stage.join(TEST_STAGE_MARKER);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let marker_readable = std::fs::read(&marker_path).is_ok();
+        let lock_free = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_path)
+            .is_ok();
+        if marker_readable && lock_free {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "prerequisite: hardened stage never settled (marker_readable={marker_readable}, lock_free={lock_free})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 fn write_stage_documents(stage: &Path) {
@@ -1882,10 +2080,6 @@ fn write_stage_documents(stage: &Path) {
     .expect("stage source offer");
 }
 
-// Debug-policy reaping only: in release the owner check additionally
-// requires a restricted DACL and trusted owner, which a user-owned
-// fixture cannot present (production policy is unit-tested directly).
-#[cfg(debug_assertions)]
 #[test]
 fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
     let fixture = Fixture::new("stale-stage-missing-record");
@@ -1907,10 +2101,6 @@ fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
     assert!(!stage.exists(), "the known stale stage is reaped");
 }
 
-// Debug-policy reaping only: in release the owner check additionally
-// requires a restricted DACL and trusted owner, which a user-owned
-// fixture cannot present (production policy is unit-tested directly).
-#[cfg(debug_assertions)]
 #[test]
 fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
     let fixture = Fixture::new("stale-stage-corrupt-record");
@@ -1935,10 +2125,6 @@ fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
     assert!(data_root.join(INSTALL_RECORD_FILE).is_file());
 }
 
-// Debug-policy reaping only: in release the owner check additionally
-// requires a restricted DACL and trusted owner, which a user-owned
-// fixture cannot present (production policy is unit-tested directly).
-#[cfg(debug_assertions)]
 #[test]
 fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
     let fixture = Fixture::new("nested-verify-temp");
@@ -1957,10 +2143,6 @@ fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
     );
 }
 
-// Debug-policy reaping only: in release the owner check additionally
-// requires a restricted DACL and trusted owner, which a user-owned
-// fixture cannot present (production policy is unit-tested directly).
-#[cfg(debug_assertions)]
 #[test]
 fn an_unknown_data_root_entry_survives_stale_stage_reaping() {
     let fixture = Fixture::new("stale-stage-foreign");
@@ -2005,10 +2187,6 @@ fn a_rejected_windivert_package_leaves_final_roots_and_service_untouched() {
     );
 }
 
-// Debug-policy reaping only: in release the owner check additionally
-// requires a restricted DACL and trusted owner, which a user-owned
-// fixture cannot present (production policy is unit-tested directly).
-#[cfg(debug_assertions)]
 #[test]
 fn install_reaps_a_stale_stage_in_the_staging_parent() {
     let fixture = Fixture::new("install-stale-stage");

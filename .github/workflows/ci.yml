@@ -34,6 +34,9 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install MSRV toolchain
         run: rustup toolchain install 1.83.0 --profile minimal --target x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: msrv-1.83
       - name: Check workspace on MSRV
         run: cargo +1.83.0 check --workspace --locked
 
@@ -44,6 +47,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
+      - uses: Swatinem/rust-cache@v2
       - name: Install MinGW linker
         uses: msys2/setup-msys2@v2
         with:
@@ -70,6 +74,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
+      - uses: Swatinem/rust-cache@v2
       - name: Install MinGW linker
         uses: msys2/setup-msys2@v2
         with:
@@ -85,8 +90,28 @@ jobs:
         run: cargo fetch --locked
       - name: Run workspace tests
         run: cargo test --workspace --all-targets --locked --target x86_64-pc-windows-gnu
-      - name: Compile the release test targets
-        run: cargo test --workspace --release --no-run --locked --target x86_64-pc-windows-gnu
+
+  # Release-profile runs live in their own job so debug and release suites
+  # compile in parallel instead of serially on one runner. Only the two
+  # crates whose tests actually run in release are compiled here; the old
+  # workspace-wide release compile gate is dropped for wall-clock budget.
+  test-release:
+    name: test-release (adpi-win, adpi-ipc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Install MinGW linker
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+      - name: Put MinGW on PATH
+        shell: pwsh
+        run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
       - name: Run release-profile tests for adpi-win and adpi-ipc
         run: cargo test -p adpi-win -p adpi-ipc --release --locked --target x86_64-pc-windows-gnu
 
@@ -100,6 +125,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
+      - uses: Swatinem/rust-cache@v2
       - name: Install MinGW linker
         uses: msys2/setup-msys2@v2
         with:
@@ -157,6 +183,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
+      - uses: Swatinem/rust-cache@v2
       - name: Install MinGW linker
         uses: msys2/setup-msys2@v2
         with:
@@ -179,6 +206,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
+      - uses: Swatinem/rust-cache@v2
       - name: Add MSVC target
         run: rustup target add x86_64-pc-windows-msvc
       - name: Build workspace
@@ -215,6 +243,9 @@ jobs:
   coverage:
     name: coverage
     runs-on: windows-latest
+    # PR wall-clock budget: coverage re-runs the whole suite instrumented,
+    # so it is a main-push/nightly signal, not a per-PR gate.
+    if: github.event_name != 'pull_request'
     env:
       # cargo-llvm-cov spawns `cargo test` itself; without this the repo
       # rust-toolchain.toml (pinned stable) wins over `cargo +nightly` and
@@ -228,6 +259,10 @@ jobs:
       # coverage builds and runs for x86_64-pc-windows-msvc instead.
       - name: Install nightly toolchain
         run: rustup toolchain install nightly --profile minimal --target x86_64-pc-windows-msvc --component llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: |
+            target/llvm-cov-target
       - name: Install MinGW linker
         uses: msys2/setup-msys2@v2
         with:

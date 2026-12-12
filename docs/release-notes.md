@@ -63,7 +63,7 @@ Commit/tag: 1f5162a (локальная main, PR #6); тег v0.1.0 на GitHub 
 - `curl` через Windows SChannel на x.com/discord.com отдаёт 000 даже при рабочем
   обходе — smoke по этим доменам оценивается браузером.
 - QUIC-контур opt-in и на тестовом ISP не помогает.
-- Релиз заблокирован: пакет unsigned, pinned key отсутствует, публикация отключена.
+- Релиз заблокирован: пакет unsigned (подпись — отдельная процедура `release-sign.ps1`), публикация отключена; pinned key задан, verifier подключён.
 
 ## Rollback
 См. [rollback.md](rollback.md).

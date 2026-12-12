@@ -1180,20 +1180,40 @@ fn process_exit_codes_follow_the_documented_contract() {
     assert!(String::from_utf8_lossy(&text_doctor.stdout).contains("verdict:"));
 
     // A remote command without a reachable service must fail in JSON on the
-    // same build-off platform pair, never as plain text on stderr.
+    // same build-off platform pair, never as plain text on stderr. On a
+    // machine where the service is installed and running this section
+    // cannot apply, so it skips explicitly instead of failing.
     let json_status = run(&["status", "--json"]);
-    assert!(json_status.stdout.is_empty());
-    if json_status.status.code() != Some(0) {
-        let status_error: serde_json::Value = serde_json::from_slice(&json_status.stderr)
-            .expect("status --json errors are JSON, not plain text");
-        assert_eq!(status_error["status"], "error");
-        assert!(status_error["code"].is_string(), "{status_error}");
+    if json_status.status.code() == Some(0) {
+        eprintln!(
+            "skip: a live AdaptiveDPI service answered status; \
+             the no-service assertions do not apply on this machine"
+        );
+        return;
     }
+    assert!(json_status.stdout.is_empty());
+    let status_error: serde_json::Value = serde_json::from_slice(&json_status.stderr)
+        .expect("status --json errors are JSON, not plain text");
+    assert_eq!(status_error["status"], "error");
+    assert!(status_error["code"].is_string(), "{status_error}");
 }
 
 #[test]
 fn process_doctor_json_transport_error_is_exactly_one_json_document() {
     let exe = env!("CARGO_BIN_EXE_adpi-cli");
+    // doctor --json talks to the service; when one is live it succeeds
+    // instead of reporting a transport error, so skip explicitly.
+    let probe = std::process::Command::new(exe)
+        .args(["status", "--json"])
+        .output()
+        .expect("run adpi-cli status probe");
+    if probe.status.code() == Some(0) {
+        eprintln!(
+            "skip: a live AdaptiveDPI service answered status; \
+             the transport-error assertions do not apply on this machine"
+        );
+        return;
+    }
     let output = std::process::Command::new(exe)
         .args(["doctor", "--json"])
         .output()

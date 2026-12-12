@@ -18,15 +18,15 @@ planned -> assigned -> implementing -> review-1 -> fix-1 -> review-2 -> fix-2 ->
 
 ## 2. Models
 
-- Available: DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash`, main gate) and Hy4 Flash (`opencode-go/hy4-flash`, fast reviewer). Beam, Tinsel Alpha and Muse Spark are not available on this account (geo/quota); SubQ Savant is auxiliary only and never the final gate.
+- Ruling 2026-12-13 (owner): only Muse Ember (`opencode-go/muse-ember-1.1-free`) and SubQ Savant (`opencode-go/subq-savant-1.4-free`) are available on this account, and no other reviewer models will become available (geo/quota). DeepSeek V4.1 Flash, Hy4 Flash, Beam, Tinsel Alpha and Muse Spark are unavailable. SubQ Savant is the delta filter reviewer; Muse Ember is the final reviewer/gate. The two models together satisfy the two-reviewer completion rule in section 4.
 - Reviewer order depends on the change class (section 3a):
-  - A (tests, docs, comments) and B (config without behaviour change): one Hy4 pass over the delta; mutations are mandatory for tests.
-  - C (runtime config such as strategy profiles or domain rules, or Rust code): Hy4 as a filter until clean, then DeepSeek full gate on the same final commit.
-- Hy4 is never the final gate for C.
+  - A (tests, docs, comments) and B (config without behaviour change): one SubQ pass over the delta; mutations are mandatory for tests.
+  - C (runtime config such as strategy profiles or domain rules, or Rust code): SubQ as a filter until clean, then a Muse Ember full gate on the same final commit.
+- SubQ alone never closes C; the Muse pass is the final gate.
 - Reviewers run strictly sequentially, one at a time. Never run two reviewers concurrently.
 - Reviewer prompts are neutral and delta-only: commit range, file list, what is claimed. Do not ask a reviewer to study the whole repository.
 - A fixer session never reviews its own fix.
-- Fixer is chosen by bug type: Windows/SCM/ACL/driver and integration/state machine — DeepSeek; mechanical/docs/PowerShell/tests — Hy4.
+- Fixer is chosen by bug type between the two available models: Windows/SCM/ACL/driver and integration/state machine work — Muse Ember; mechanical/docs/PowerShell/tests — SubQ Savant.
 - Do not keep one model in an unbounded fix loop.
 
 ## 3. Clean review definition
@@ -45,8 +45,8 @@ Minor findings are recorded as deferred in the ledger and do not block the task.
 - **B** — config without behaviour change (comments, ordering, formatting).
 - **C** — runtime config (strategy profiles, domain rules) or Rust code.
 
-A/B close after one Hy4 delta review with mutations where tests changed. C runs
-Hy4 until clean, then DeepSeek on the same final commit.
+A/B close after one SubQ delta review with mutations where tests changed. C runs
+SubQ until clean, then Muse Ember on the same final commit.
 
 ## 4. Task completion rule
 
@@ -59,7 +59,7 @@ A task is done when:
 
 The rotation determines the next reviewer. If the first review is clean and the next review is also clean, the task may close without a third review; if a review finds a bug, fix it and restart the clean-review count after the fix.
 
-If three consecutive reviews find errors, the cycle restarts from DeepSeek.
+If three consecutive reviews find errors, the cycle restarts from Muse Ember.
 
 ## 5. Ledger
 
@@ -133,7 +133,7 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
 - Clean = SPEC_COMPLIANT: yes, CRITICAL 0, IMPORTANT 0. Minor findings do not block.
 - Any fix after a review resets the count: two new clean reviews on the new commit are required.
 - Exception: documentation or comment-only changes may be checked by one review of the delta.
-- The final gate is DeepSeek V4.1 Flash for C; Hy4 alone closes A/B.
+- The final gate is Muse Ember for C under the 2026-12-13 ruling (section 2); SubQ alone closes A/B.
 - Before any merge and before any push to GitHub, refresh every text document
   (README, docs/spec, decisions, security-review, backlog, release notes and
   checklist, runbooks, installer README, PROGRESS.md) so it matches the code and
