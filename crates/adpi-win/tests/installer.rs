@@ -1882,11 +1882,11 @@ fn mark_stage_owned(stage: &Path) {
 ///
 /// # Panics
 /// Panics when the hardening prerequisite cannot be applied or proven.
+#[allow(unsafe_code)]
 fn harden_stage_for_release(stage: &Path) {
     if cfg!(debug_assertions) {
         return;
     }
-    let stage_arg = stage.to_string_lossy().replace('\'', "''");
     // /T covers the stage contents too: they keep the Temp-inherited DACLs
     // they were created with, which may grant nobody in an elevated token,
     // and the reaper must read and delete them.
@@ -1905,39 +1905,92 @@ fn harden_stage_for_release(stage: &Path) {
         status.success(),
         "prerequisite: restricted DACL via icacls failed ({status})"
     );
-    let set_owner = format!(
-        "$acl = Get-Acl -LiteralPath '{stage_arg}'; \
-         $acl.SetOwner([System.Security.Principal.NTAccount]::new('BUILTIN', 'Administrators')); \
-         Set-Acl -LiteralPath '{stage_arg}' -AclObject $acl"
-    );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &set_owner])
-        .output()
-        .expect("powershell runs");
+    // Set the owner natively: the PowerShell Security module does not load
+    // on every runner, and this needs no shell at all.
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, GetLengthSid, WinBuiltinAdministratorsSid, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+    };
+    let wide: Vec<u16> = stage
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sid_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sid_len = sid_buf.len() as u32;
+    // SAFETY: sid_buf is a valid writable SECURITY_MAX_SID_SIZE buffer and
+    // sid_len carries its capacity in and the needed length out.
+    let ok = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            sid_buf.as_mut_ptr().cast(),
+            &mut sid_len,
+        )
+    };
     assert!(
-        output.status.success(),
-        "prerequisite: setting the stage owner to Administrators requires an elevated test token: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
+        ok != 0,
+        "prerequisite: CreateWellKnownSid failed: {}",
+        std::io::Error::last_os_error()
     );
-    // Get-Acl surfaces Owner as a (localized) account-name string here,
-    // not an NTAccount, so re-parse it before translating to a SID.
-    let probe = format!(
-        "$owner = [string](Get-Acl -LiteralPath '{stage_arg}').Owner; \
-         ([System.Security.Principal.NTAccount]::new($owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value"
-    );
-    let probed = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &probe])
-        .output()
-        .expect("powershell runs");
+    let expected_sid = &sid_buf[..sid_len as usize];
+    // SAFETY: wide is NUL-terminated and expected_sid points at a valid SID
+    // for the call duration; the remaining pointers may be null per the API.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            expected_sid.as_ptr().cast_mut().cast::<std::ffi::c_void>(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
     assert!(
-        probed.status.success(),
-        "prerequisite: reading back the stage owner failed: {}",
-        String::from_utf8_lossy(&probed.stderr).trim()
+        status == 0,
+        "prerequisite: setting the stage owner to Administrators requires an elevated test token (Win32 error {status})"
     );
-    let sid = String::from_utf8_lossy(&probed.stdout).trim().to_owned();
-    assert_eq!(
-        sid, "S-1-5-32-544",
-        "prerequisite: stage owner did not land as Administrators (got {sid})"
+    let mut owner: PSID = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: wide is NUL-terminated and the out-pointers are valid; the
+    // returned descriptor is freed with LocalFree below.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert!(
+        status == 0 && !owner.is_null(),
+        "prerequisite: reading back the stage owner failed (Win32 error {status})"
+    );
+    // SAFETY: owner is a valid SID inside the returned descriptor, and
+    // GetLengthSid reports its readable length.
+    let owner_len = unsafe { GetLengthSid(owner) } as usize;
+    // SAFETY: owner points at owner_len readable SID bytes for as long as
+    // the descriptor is alive (freed below, after the comparison).
+    let owner_bytes: &[u8] = unsafe { std::slice::from_raw_parts(owner.cast(), owner_len) };
+    let landed = owner_bytes == expected_sid;
+    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW.
+    if !descriptor.is_null() {
+        unsafe { LocalFree(descriptor.cast()) };
+    }
+    assert!(
+        landed,
+        "prerequisite: stage owner did not land as Administrators"
     );
 }
 
