@@ -1,18 +1,85 @@
 //! AdaptiveDPI setup installer.
 //!
-//! This task scope: argument dispatch, --help and --extract-only
-//! against the embedded payload. Full installation orchestration
-//! arrives in a later task.
+//! Modes: no arguments installs, `--status` opens the status window,
+//! `--uninstall` removes the product, and `--extract-only <dir>` is the hidden
+//! smoke mode that only unpacks and verifies the payload. Every mode except
+//! extract-only requires administrator rights and relaunches itself through
+//! UAC when needed. Interactive modes end with an Enter pause unless
+//! `--no-pause` is given.
 
+mod install;
 mod payload;
+mod shortcuts;
+mod status;
+mod uninstall;
 
+use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use payload::{embedded_payload, extract_and_verify};
+use adpi_win::service_manager_windows::{relaunch_elevated, WindowsScm};
+use adpi_win::{Scm, ServiceControlError};
 
-const NOT_YET_MESSAGE: &str = "Установка доступна в следующей сборке";
-const HELP_TEXT: &str = "AdaptiveDPI setup\n\nИспользование:\n  adpi-setup --help\n  adpi-setup --extract-only <каталог> [--no-pause]\n\n--extract-only извлекает встроенный payload, проверяет контрольные суммы по SHA256SUMS.txt и копирует файлы в указанный каталог. Без каталога печатается список файлов payload.\n--no-pause отключает паузу (в extract-only паузы нет никогда).\n";
+use payload::{embedded_payload, extract_and_verify, SetupError};
+
+/// Product directory below `%ProgramFiles%` and `%ProgramData%`.
+pub(crate) const PRODUCT_DIR: &str = "AdaptiveDPI";
+/// Protected package directory below the install root.
+pub(crate) const SERVICE_SUBDIR: &str = "service";
+/// Name of the installed setup copy.
+pub(crate) const SETUP_EXE: &str = "adpi-setup.exe";
+/// Name of the embedded CLI.
+pub(crate) const CLI_EXE: &str = "adpi-cli.exe";
+
+const HELP_TEXT: &str = "AdaptiveDPI setup
+
+Использование:
+  adpi-setup                      установить AdaptiveDPI
+  adpi-setup --status             открыть окно статуса
+  adpi-setup --uninstall          удалить AdaptiveDPI
+  adpi-setup --extract-only <dir>  распаковать payload без установки
+  adpi-setup --no-pause           не ждать Enter в конце
+
+--extract-only извлекает встроенный payload, проверяет контрольные суммы по SHA256SUMS.txt и копирует файлы в указанный каталог. Без каталога печатается список файлов payload.
+";
+
+/// Failure of one setup mode.
+#[derive(Debug)]
+pub(crate) enum SetupFailure {
+    /// Payload extraction or verification failed.
+    Payload(SetupError),
+    /// An orchestration step failed with a plain Russian message.
+    Plain(String),
+}
+
+impl SetupFailure {
+    pub(crate) fn plain(message: impl Into<String>) -> Self {
+        Self::Plain(message.into())
+    }
+}
+
+impl From<SetupError> for SetupFailure {
+    fn from(error: SetupError) -> Self {
+        Self::Payload(error)
+    }
+}
+
+impl fmt::Display for SetupFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Payload(error) => write!(f, "{error}"),
+            Self::Plain(message) => f.write_str(message),
+        }
+    }
+}
+
+/// What the command line asked for.
+enum Mode {
+    Install,
+    Status,
+    Uninstall,
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os()
@@ -24,10 +91,7 @@ fn main() -> ExitCode {
         print!("{HELP_TEXT}");
         return ExitCode::SUCCESS;
     }
-
-    // Accepted for compatibility; no mode pauses in this task, and
-    // extract-only never pauses.
-    let _no_pause = args.iter().any(|arg| arg == "--no-pause");
+    let no_pause = args.iter().any(|arg| arg == "--no-pause");
 
     if let Some(position) = args.iter().position(|arg| arg == "--extract-only") {
         let target = args
@@ -37,8 +101,113 @@ fn main() -> ExitCode {
         return run_extract_only(target.as_deref());
     }
 
-    println!("{NOT_YET_MESSAGE}");
-    ExitCode::SUCCESS
+    let mode = if args.iter().any(|arg| arg == "--status") {
+        Mode::Status
+    } else if args.iter().any(|arg| arg == "--uninstall") {
+        Mode::Uninstall
+    } else {
+        Mode::Install
+    };
+
+    match is_elevated() {
+        Ok(true) => {}
+        Ok(false) => return relaunch(&args),
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(1);
+        }
+    }
+
+    let outcome = match mode {
+        Mode::Install => install::run_install(),
+        Mode::Status => status::run_status(),
+        Mode::Uninstall => uninstall::run_uninstall(),
+    };
+    let code = match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(1)
+        }
+    };
+    pause_unless_disabled(no_pause);
+    code
+}
+
+/// Install root: `%ProgramFiles%\AdaptiveDPI`.
+pub(crate) fn install_root() -> Result<PathBuf, SetupFailure> {
+    Ok(program_dir("ProgramFiles")?.join(PRODUCT_DIR))
+}
+
+/// Setup-owned package directory: `%ProgramFiles%\AdaptiveDPI\service`.
+pub(crate) fn service_dir() -> Result<PathBuf, SetupFailure> {
+    Ok(install_root()?.join(SERVICE_SUBDIR))
+}
+
+/// Installer data root: `%ProgramData%\AdaptiveDPI`.
+pub(crate) fn data_root() -> Result<PathBuf, SetupFailure> {
+    Ok(program_dir("ProgramData")?.join(PRODUCT_DIR))
+}
+
+/// Installed setup copy: `%ProgramFiles%\AdaptiveDPI\adpi-setup.exe`.
+pub(crate) fn setup_copy() -> Result<PathBuf, SetupFailure> {
+    Ok(install_root()?.join(SETUP_EXE))
+}
+
+fn program_dir(name: &str) -> Result<PathBuf, SetupFailure> {
+    match std::env::var_os(name).filter(|value| !value.is_empty()) {
+        Some(value) => Ok(PathBuf::from(value)),
+        None => Err(SetupFailure::plain(format!(
+            "Переменная окружения {name} не задана."
+        ))),
+    }
+}
+
+/// Checks whether this process is running with administrator rights.
+fn is_elevated() -> Result<bool, SetupFailure> {
+    let scm = WindowsScm::new().map_err(|error| {
+        SetupFailure::plain(format!(
+            "Не удалось проверить права администратора: {error}"
+        ))
+    })?;
+    scm.is_elevated().map_err(|error| {
+        SetupFailure::plain(format!(
+            "Не удалось проверить права администратора: {error}"
+        ))
+    })
+}
+
+/// Relaunches the setup elevated and forwards the child's exit code.
+fn relaunch(args: &[String]) -> ExitCode {
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("Не удалось определить путь установщика: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    match relaunch_elevated(&executable, args) {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(ServiceControlError::AdminRequired) => {
+            eprintln!("Нужны права администратора");
+            ExitCode::from(1)
+        }
+        Err(error) => {
+            eprintln!("Не удалось перезапустить установщик с правами администратора: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Keeps a double-clicked console open so the result stays readable.
+fn pause_unless_disabled(no_pause: bool) {
+    if no_pause {
+        return;
+    }
+    println!("Нажмите Enter, чтобы закрыть...");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
 }
 
 fn run_extract_only(target: Option<&Path>) -> ExitCode {
