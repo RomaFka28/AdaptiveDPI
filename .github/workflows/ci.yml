@@ -244,8 +244,10 @@ jobs:
           name: coverage-lcov
           path: lcov.info
       - name: Upload to Coveralls
-        if: ${{ secrets.COVERALLS_TOKEN != '' }}
+        if: ${{ env.COVERALLS_TOKEN != '' }}
         continue-on-error: true
+        env:
+          COVERALLS_TOKEN: ${{ secrets.COVERALLS_TOKEN }}
         uses: coverallsapp/github-action@v2
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
