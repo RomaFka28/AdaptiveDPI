@@ -78,10 +78,13 @@ TrafficCell 72 B + строки домена/стратегии), суммарн
 Reason-счётчики не стирают измеренные байты, вытеснение помечается Evicted.
 ## Репозиторий
 
-- `origin/main = d6250c8` (2026-12-06); локальная `main` ушла вперёд. PR #6
-  «Data-path v2 milestones M0-M9 and live DPI bypass» влит squash-мёржем в
-  1f5162a. PR #3 — portable control plane MVP, PR #4 — WinDivert data path.
-- Локальная история до squash сохранена в `archive/local-history-2026-12-05`.
+- `origin/main = 27e95fd` (2026-12-12): PR #7 «fix(voice): Discord voice on
+  the wide high-port range and sync local history» влит squash-мёржем;
+  локальная `main` синхронизирована с ним. PR #6 «Data-path v2 milestones
+  M0-M9 and live DPI bypass» влит squash-мёржем в 1f5162a. PR #3 — portable
+  control plane MVP, PR #4 — WinDivert data path.
+- До-squash локальная история (258 коммитов) отдельной веткой на GitHub не
+  сохранена; копия осталась только в reflog локального клона.
 - Перед каждым мёржем и перед пушем на GitHub обновлять текстовые документы
   (правило владельца, 2026-12-05).
 

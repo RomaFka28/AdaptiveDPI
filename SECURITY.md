@@ -2,7 +2,7 @@
 
 ## Поддерживаемые версии
 
-AdaptiveDPI находится в alpha. Публичного стабильного release нет. Installer и WinDivert trust anchor реализованы и проверены живьём; release-канал отключён до закрытия signing/pinned key, production HTTPS transport, soak, cross-user ACL и owner approval. Текущее состояние — docs/status.md.
+AdaptiveDPI находится в alpha. Публичного стабильного release нет. Installer и WinDivert trust anchor реализованы и проверены живьём; release-канал отключён до закрытия release-подписи (pinned key и P-256 verifier уже подключены), soak, cross-user ACL и owner approval. Текущее состояние — docs/status.md.
 
 ## Сообщение об уязвимости
 
@@ -27,4 +27,4 @@ WinDivert и реальные packet-тесты разрешены только 
 
 ## Release status
 
-Манифест готовится unsigned. FailClosedTrust отклоняет любой релиз до появления pinned key и криптографического verifier. Публикация запрещена.
+Манифест готовится unsigned. Pinned release key задан, криптографический P-256 verifier и production update dispatch подключены; публикация запрещена до подписания манифеста отдельной процедурой (`release-sign.ps1`) и owner approval.
