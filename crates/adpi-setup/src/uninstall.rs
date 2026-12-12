@@ -24,7 +24,7 @@ const PACKAGE_FILES: [&str; 12] = [
     "WinDivert-NOTICE.txt",
     "WinDivert-SOURCE-OFFER.txt",
     "LICENSE",
-    "README.txt",
+    "README.setup.txt",
     "SHA256SUMS.txt",
 ];
 

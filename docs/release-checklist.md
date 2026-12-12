@@ -61,7 +61,9 @@ fail-closed.
    (`PINNED_RELEASE_PUBLIC_KEY`) уже выполнен вместе с подключением update
    dispatch (2026-12-06): ключ владельца закреплён в исходниках, `adpi update`
    проверяет подпись и управляет службой через SCM.
-4. Подготовить и подписать выпуск:
+4. Подготовить и подписать выпуск. Для сборки нужен официальный WinDivert ZIP:
+   задайте `ADPI_WINDIVERT_PACKAGE` или передайте `-WinDivertPackage <путь>`
+   в `release.ps1` (размер и SHA-256 сверяются с `installer/windivert-trust.json`):
 
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-sign.ps1 -DistDirectory dist/X.Y.Z -KeyPath D:\adpi-release-key\adpi-release-key.pem
@@ -70,8 +72,8 @@ fail-closed.
    Rust-верификатор (`adaptivedpi-attestation-v1`), подписывает SHA-256
    ECDSA P-256 в формате R||S и сам проверяет подпись перед записью.
 5. Опубликовать вручную: GitHub → Releases → Draft a new release → тег
-   `vX.Y.Z` → приложить файлы из `dist/X.Y.Z` (включая `release.json`,
-   `checksums.txt`, `release-blocked.txt`) → Publish.
+   `vX.Y.Z` → приложить файлы из `dist/X.Y.Z` (включая `AdaptiveDPI-Setup.exe`,
+   `release.json`, `checksums.txt`, `release-blocked.txt`) → Publish.
 
 `-Publish` в `scripts/release.ps1` остаётся выключенным: публикация — ручное
 действие владельца. Подпись снимает блокер «release key», но не остальные
@@ -135,6 +137,9 @@ fail-closed.
       плейсхолдеры шаблона не остались.
 - [ ] Partial dist не остался после сбоя: удаляется только каталог, созданный
       этим запуском, а ошибка очистки не подменяет исходную ошибку упаковки.
+
+Для полной сборки `ADPI_WINDIVERT_PACKAGE` (или `-WinDivertPackage <путь>`)
+обязан указывать официальный WinDivert ZIP.
 
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -CheckOnly
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z

@@ -21,9 +21,11 @@ It then fails when
     that only the CLI and configs ship;
   * the notice repeats stale claims that the installer is missing, WinDivert
     installer wiring is pending, or the LGPL notice/source offer is not shipped;
-  * one of the still-open gates (publication, unsigned attestation, official
-    downloader, signing/publication, admin/live driver, loopback/runtime, HTTPS
-    transport) disappears from the notice.
+  * one of the still-open gates (publication, unsigned attestation,
+    signing/publication with the pinned P-256 key, clean-machine admin/live
+    driver, loopback/runtime/soak at final HEAD, manual publication with HTTPS
+    transport and pinned P-256 trust) disappears from the notice, or the
+    removed official-downloader claim reappears.
 
 No build and no release are performed; only the shipped script is inspected.
 #>
@@ -192,20 +194,20 @@ Assert-Case 'blocked notice drops the stale installer and licence claims' {
 Assert-Case 'blocked notice keeps every open gate' {
     $gates = [ordered]@{
         'publication disabled' = 'Publication is disabled'
-        'unsigned attestation' = 'UNSIGNED'
-        'official downloader' = 'official WinDivert package downloader is not implemented'
-        'release signing' = 'signing is a manual owner step'
-        'admin/live driver' = 'real admin install/uninstall and live driver gates have not run'
-        'loopback/runtime' = 'loopback self-test, queue overflow and runtime/soak gates have not run'
-        'signature verification' = 'signature'
-        'HTTPS transport' = 'HTTPS'
+        'unsigned attestation' = 'UNSIGNED: release.json carries the placeholder attestation signature'
+        'manual signing with pinned P-256 key' = 'signing is a manual owner step (scripts/release-sign.ps1) with the pinned P-256 key'
+        'clean-machine admin/live driver' = 'clean-machine admin install/uninstall and live driver gates have not run on a real service'
+        'loopback/runtime/soak at final HEAD' = 'loopback self-test, queue overflow and runtime/soak gates (soak at final HEAD) have not run'
+        'manual publication with HTTPS/P-256 trust' = 'publication is manual; the HTTPS transport and the pinned P-256 trust are implemented in the client'
     }
     foreach ($gate in $gates.Keys) {
         Assert-True ($blockedText -match [regex]::Escape($gates[$gate])) "blocked notice must keep the $gate gate"
     }
-    # downloader, signing/publication, admin/live, loopback/runtime, HTTPS.
+    Assert-True (-not ($blockedText -match [regex]::Escape('official WinDivert package downloader is not implemented'))) 'blocked notice must not repeat the removed official-downloader claim'
+    Assert-True (-not ($blockedText -match [regex]::Escape('downloader'))) 'blocked notice must not keep any downloader gate line'
+    # signing/publication, clean-machine admin/live, loopback/runtime/soak, manual publication/HTTPS.
     $blockedCount = @($blockedLines | Where-Object { $_ -match '^BLOCKED:' }).Count
-    Assert-True ($blockedCount -ge 5) "expected at least 5 BLOCKED lines, found $blockedCount"
+    Assert-True ($blockedCount -eq 4) "expected exactly 4 BLOCKED lines, found $blockedCount"
 }
 
 Assert-Case 'the WinDivert verifier script is a packaged manifest asset' {
