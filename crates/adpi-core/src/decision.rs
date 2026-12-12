@@ -183,9 +183,11 @@ pub struct PipelineConfig {
     pub strategies: StrategySet,
     /// Opt-in UDP/QUIC handling, disabled by default.
     ///
-    /// None keeps every UDP datagram on the original direct path, which is the
-    /// default configuration. Some(..) enables the narrow outbound UDP/443
-    /// Initial branch, the Discord voice fake burst, or both; the TCP path is
+    /// None keeps every UDP datagram on the original direct path; that is
+    /// the built-in default. The shipped `service.toml` builds `Some(..)`
+    /// for the voice branch alone, so the shipped configuration is not
+    /// `None`. `Some(..)` enables the narrow outbound UDP/443 Initial
+    /// branch, the Discord voice fake burst, or both; the TCP path is
     /// unchanged.
     pub quic: Option<QuicPipelineConfig>,
     /// Opt-in upper bound for an observed TLS handshake outcome.
