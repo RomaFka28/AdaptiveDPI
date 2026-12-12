@@ -1865,6 +1865,80 @@ fn mark_stage_owned(stage: &Path) {
     )
     .expect("ownership marker");
     std::fs::write(stage.join(TEST_STAGE_LOCK), b"").expect("stage lock");
+    harden_stage_for_release(stage);
+}
+
+/// Release-profile ownership hardening for staged fixtures.
+///
+/// The production reaper deletes a stage only when its owner is SYSTEM,
+/// Administrators or TrustedInstaller and its write ACEs are restricted
+/// to those principals. A plain user-owned fixture satisfies neither, so
+/// in release the fixture must reproduce what a real elevated install
+/// leaves behind: a restricted DACL (icacls) plus an Administrators
+/// owner (Set-Acl). Both need an elevated test token (the hosted runner
+/// provides one); without it this panics with an explicit prerequisite
+/// message instead of silently testing nothing, mirroring the
+/// access-denied loader test.
+///
+/// # Panics
+/// Panics when the hardening prerequisite cannot be applied or proven.
+fn harden_stage_for_release(stage: &Path) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let stage_arg = stage.to_string_lossy().replace('\'', "''");
+    // /T covers the stage contents too: they keep the Temp-inherited DACLs
+    // they were created with, which may grant nobody in an elevated token,
+    // and the reaper must read and delete them.
+    let status = std::process::Command::new("icacls")
+        .arg(stage)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:F",
+            "*S-1-5-32-544:F",
+            "/T",
+        ])
+        .status()
+        .expect("icacls runs");
+    assert!(
+        status.success(),
+        "prerequisite: restricted DACL via icacls failed ({status})"
+    );
+    let set_owner = format!(
+        "$acl = Get-Acl -LiteralPath '{stage_arg}'; \
+         $acl.SetOwner([System.Security.Principal.NTAccount]::new('BUILTIN', 'Administrators')); \
+         Set-Acl -LiteralPath '{stage_arg}' -AclObject $acl"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &set_owner])
+        .output()
+        .expect("powershell runs");
+    assert!(
+        output.status.success(),
+        "prerequisite: setting the stage owner to Administrators requires an elevated test token: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    // Get-Acl surfaces Owner as a (localized) account-name string here,
+    // not an NTAccount, so re-parse it before translating to a SID.
+    let probe = format!(
+        "$owner = [string](Get-Acl -LiteralPath '{stage_arg}').Owner; \
+         ([System.Security.Principal.NTAccount]::new($owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value"
+    );
+    let probed = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &probe])
+        .output()
+        .expect("powershell runs");
+    assert!(
+        probed.status.success(),
+        "prerequisite: reading back the stage owner failed: {}",
+        String::from_utf8_lossy(&probed.stderr).trim()
+    );
+    let sid = String::from_utf8_lossy(&probed.stdout).trim().to_owned();
+    assert_eq!(
+        sid, "S-1-5-32-544",
+        "prerequisite: stage owner did not land as Administrators (got {sid})"
+    );
 }
 
 fn write_stage_documents(stage: &Path) {
@@ -1882,10 +1956,6 @@ fn write_stage_documents(stage: &Path) {
     .expect("stage source offer");
 }
 
-// Debug-policy reaping only: in release the owner check additionally
-// requires a restricted DACL and trusted owner, which a user-owned
-// fixture cannot present (production policy is unit-tested directly).
-#[cfg(debug_assertions)]
 #[test]
 fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
     let fixture = Fixture::new("stale-stage-missing-record");
@@ -1907,10 +1977,6 @@ fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
     assert!(!stage.exists(), "the known stale stage is reaped");
 }
 
-// Debug-policy reaping only: in release the owner check additionally
-// requires a restricted DACL and trusted owner, which a user-owned
-// fixture cannot present (production policy is unit-tested directly).
-#[cfg(debug_assertions)]
 #[test]
 fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
     let fixture = Fixture::new("stale-stage-corrupt-record");
@@ -1935,10 +2001,6 @@ fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
     assert!(data_root.join(INSTALL_RECORD_FILE).is_file());
 }
 
-// Debug-policy reaping only: in release the owner check additionally
-// requires a restricted DACL and trusted owner, which a user-owned
-// fixture cannot present (production policy is unit-tested directly).
-#[cfg(debug_assertions)]
 #[test]
 fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
     let fixture = Fixture::new("nested-verify-temp");
@@ -1957,10 +2019,6 @@ fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
     );
 }
 
-// Debug-policy reaping only: in release the owner check additionally
-// requires a restricted DACL and trusted owner, which a user-owned
-// fixture cannot present (production policy is unit-tested directly).
-#[cfg(debug_assertions)]
 #[test]
 fn an_unknown_data_root_entry_survives_stale_stage_reaping() {
     let fixture = Fixture::new("stale-stage-foreign");
@@ -2005,10 +2063,6 @@ fn a_rejected_windivert_package_leaves_final_roots_and_service_untouched() {
     );
 }
 
-// Debug-policy reaping only: in release the owner check additionally
-// requires a restricted DACL and trusted owner, which a user-owned
-// fixture cannot present (production policy is unit-tested directly).
-#[cfg(debug_assertions)]
 #[test]
 fn install_reaps_a_stale_stage_in_the_staging_parent() {
     let fixture = Fixture::new("install-stale-stage");
