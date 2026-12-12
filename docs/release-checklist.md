@@ -153,7 +153,9 @@ protected main и сборка релиза в CI по тегу.
       (`PINNED_RELEASE_PUBLIC_KEY`), P-256 verifier реализован и update dispatch
       подключён (2026-12-06), но `release.ps1` по-прежнему собирает unsigned
       placeholder, а подпись делает отдельная процедура `release-sign.ps1`
-      ключом владельца. -RequireSigned — это fail-closed gate, а не проверка
+      ключом владельца; сам скрипт подпись с pinned-ключом не сверяет, и неверный
+      ключ даст манифест, который verifier отклонит при обновлении.
+      -RequireSigned — это fail-closed gate, а не проверка
       подписи: он намеренно отклоняет любой манифест, включая placeholder, и не
       может быть пройден до подписания release.json. Shape-валидация (пункт
       «release.json собран и проверен валидатором» выше) подпись не заменяет и
