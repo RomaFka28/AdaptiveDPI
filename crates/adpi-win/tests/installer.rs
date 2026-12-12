@@ -1882,6 +1882,10 @@ fn write_stage_documents(stage: &Path) {
     .expect("stage source offer");
 }
 
+// Debug-policy reaping only: in release the owner check additionally
+// requires a restricted DACL and trusted owner, which a user-owned
+// fixture cannot present (production policy is unit-tested directly).
+#[cfg(debug_assertions)]
 #[test]
 fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
     let fixture = Fixture::new("stale-stage-missing-record");
@@ -1903,6 +1907,10 @@ fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
     assert!(!stage.exists(), "the known stale stage is reaped");
 }
 
+// Debug-policy reaping only: in release the owner check additionally
+// requires a restricted DACL and trusted owner, which a user-owned
+// fixture cannot present (production policy is unit-tested directly).
+#[cfg(debug_assertions)]
 #[test]
 fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
     let fixture = Fixture::new("stale-stage-corrupt-record");
@@ -1927,6 +1935,10 @@ fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
     assert!(data_root.join(INSTALL_RECORD_FILE).is_file());
 }
 
+// Debug-policy reaping only: in release the owner check additionally
+// requires a restricted DACL and trusted owner, which a user-owned
+// fixture cannot present (production policy is unit-tested directly).
+#[cfg(debug_assertions)]
 #[test]
 fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
     let fixture = Fixture::new("nested-verify-temp");
@@ -1945,6 +1957,10 @@ fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
     );
 }
 
+// Debug-policy reaping only: in release the owner check additionally
+// requires a restricted DACL and trusted owner, which a user-owned
+// fixture cannot present (production policy is unit-tested directly).
+#[cfg(debug_assertions)]
 #[test]
 fn an_unknown_data_root_entry_survives_stale_stage_reaping() {
     let fixture = Fixture::new("stale-stage-foreign");
@@ -1989,6 +2005,10 @@ fn a_rejected_windivert_package_leaves_final_roots_and_service_untouched() {
     );
 }
 
+// Debug-policy reaping only: in release the owner check additionally
+// requires a restricted DACL and trusted owner, which a user-owned
+// fixture cannot present (production policy is unit-tested directly).
+#[cfg(debug_assertions)]
 #[test]
 fn install_reaps_a_stale_stage_in_the_staging_parent() {
     let fixture = Fixture::new("install-stale-stage");
