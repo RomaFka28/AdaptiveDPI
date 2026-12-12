@@ -21,7 +21,7 @@ jobs:
     name: fmt
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
       - name: Check formatting
@@ -31,7 +31,7 @@ jobs:
     name: MSRV 1.83
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install MSRV toolchain
         run: rustup toolchain install 1.83.0 --profile minimal --target x86_64-pc-windows-gnu
       - name: Check workspace on MSRV
@@ -41,7 +41,7 @@ jobs:
     name: clippy
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
       - name: Install MinGW linker
@@ -67,7 +67,7 @@ jobs:
     name: test
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
       - name: Install MinGW linker
@@ -97,7 +97,7 @@ jobs:
     name: live-mode (test-only feature)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
       - name: Install MinGW linker
@@ -154,7 +154,7 @@ jobs:
     name: build (x86_64-pc-windows-gnu)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
       - name: Install MinGW linker
@@ -176,7 +176,7 @@ jobs:
     runs-on: windows-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
       - name: Add MSVC target
@@ -188,7 +188,7 @@ jobs:
     name: cargo audit
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
       - name: Install cargo-audit
@@ -202,7 +202,7 @@ jobs:
     name: cargo deny
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show
       - name: Install cargo-deny
@@ -221,7 +221,7 @@ jobs:
       # the inner rustc lacks profiler_builtins again (E0463).
       RUSTUP_TOOLCHAIN: nightly
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # cargo-llvm-cov needs profiler_builtins for the coverage target
       # (E0463). The windows-gnu target does not ship it on either host
       # toolchain tried; the MSVC target on a nightly MSVC host does, so
