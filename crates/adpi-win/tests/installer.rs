@@ -1992,6 +1992,32 @@ fn harden_stage_for_release(stage: &Path) {
         landed,
         "prerequisite: stage owner did not land as Administrators"
     );
+    // A just-hardened tree can be transiently held by on-access scanning
+    // (Defender on hosted runners): the lock file then cannot be opened
+    // exclusively and the reaper reads the stage as active. Poll briefly
+    // until the marker is readable and the lock opens exclusively, which
+    // is what a settled production stage looks like; fail hard on timeout
+    // instead of testing against a moving fixture.
+    let lock_path = stage.join(TEST_STAGE_LOCK);
+    let marker_path = stage.join(TEST_STAGE_MARKER);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let marker_readable = std::fs::read(&marker_path).is_ok();
+        let lock_free = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_path)
+            .is_ok();
+        if marker_readable && lock_free {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "prerequisite: hardened stage never settled (marker_readable={marker_readable}, lock_free={lock_free})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 fn write_stage_documents(stage: &Path) {
