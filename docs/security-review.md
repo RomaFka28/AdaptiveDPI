@@ -128,7 +128,7 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 - `AuditEvent.timestamp_ms = 0` означает «время неизвестно»; такие записи сортируются как epoch.
 - Новое `DoctorReport::Paused` несовместимо со старым CLI: старый потребитель fail-closed через schema mismatch.
 - Контракт checksum WinDivert: при выставленном флаге сумма уже должна быть верной и драйвер её не пересчитывает; при снятом флаге драйвер пересчитывает сумму внутренним helper при отправке. Сам адаптер WinDivertHelperCalcChecksums не вызывает. Реальное поведение reinject/close/timeout взято из документации и mock-тестов, но не измерено на драйвере.
-- MSVC, hosted CI, MSRV 1.83 и Linux target не проверены.
+- MSVC, hosted CI, MSRV 1.85 и Linux target не проверены.
 
 ## Финальная проверка после интеграции
 
