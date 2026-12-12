@@ -215,6 +215,11 @@ jobs:
   coverage:
     name: coverage
     runs-on: windows-latest
+    env:
+      # cargo-llvm-cov spawns `cargo test` itself; without this the repo
+      # rust-toolchain.toml (pinned stable) wins over `cargo +nightly` and
+      # the inner rustc lacks profiler_builtins again (E0463).
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v4
       # cargo-llvm-cov needs the profiler runtime, which the pinned stable
