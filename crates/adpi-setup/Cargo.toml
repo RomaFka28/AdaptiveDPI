@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 sha2 = "0.11.0"
-zip = { version = "7.3.0", features = ["deflate"] }
+zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

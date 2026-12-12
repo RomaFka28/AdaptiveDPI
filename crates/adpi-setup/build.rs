@@ -27,6 +27,10 @@ fn main() {
             println!("cargo:rustc-env=ADPI_PAYLOAD_PATH={}", absolute.display());
             return;
         }
+        println!(
+            "cargo:warning=ADPI_PAYLOAD_ZIP points to a missing file ({}); falling back to the empty placeholder payload",
+            absolute.display()
+        );
     }
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));

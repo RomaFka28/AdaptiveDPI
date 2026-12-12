@@ -167,13 +167,18 @@ fn verify_payload(dir: &Path) -> Result<(), SetupError> {
     }
     let sums_text = std::fs::read_to_string(&sums_path)?;
     let expected = parse_sums(&sums_text)?;
+    if expected.is_empty() {
+        // An empty sums file lists no files and would verify vacuously as
+        // a zero-file payload; treat it like a missing sums file.
+        return Err(SetupError::MissingSums);
+    }
     for (name, expected_hash) in &expected {
         let path = dir.join(name);
         if !path.is_file() || hash_file(&path)? != *expected_hash {
             return Err(SetupError::ChecksumMismatch(name.clone()));
         }
     }
-    for relative in relative_files(dir) {
+    for relative in relative_files(dir)? {
         if relative == "SHA256SUMS.txt" {
             continue;
         }
@@ -219,23 +224,22 @@ fn hash_file(path: &Path) -> Result<String, SetupError> {
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn relative_files(dir: &Path) -> Vec<String> {
-    fn walk(dir: &Path, current: &Path, out: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(current) else {
-            return;
-        };
-        for entry in entries.flatten() {
+fn relative_files(dir: &Path) -> Result<Vec<String>, SetupError> {
+    fn walk(dir: &Path, current: &Path, out: &mut Vec<String>) -> Result<(), SetupError> {
+        for entry in std::fs::read_dir(current)? {
+            let entry = entry?;
             let path = entry.path();
             if path.is_dir() {
-                walk(dir, &path, out);
+                walk(dir, &path, out)?;
             } else if let Ok(relative) = path.strip_prefix(dir) {
                 out.push(relative.to_string_lossy().replace('\\', "/"));
             }
         }
+        Ok(())
     }
     let mut files = Vec::new();
-    walk(dir, dir, &mut files);
-    files
+    walk(dir, dir, &mut files)?;
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -332,5 +336,45 @@ mod tests {
             payload.dir().to_path_buf()
         };
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn extract_refuses_missing_sums() {
+        let zip = zip_with_entry("adpi-cli.exe", b"fake");
+        let error = extract_and_verify(&zip).expect_err("missing sums is refused");
+        assert!(matches!(error, SetupError::MissingSums));
+    }
+
+    #[test]
+    fn extract_refuses_malformed_sums_line() {
+        let zip = build_zip(&[
+            ("adpi-cli.exe", b"fake adpi-cli bytes"),
+            ("SHA256SUMS.txt", b"not-a-hash  adpi-cli.exe\n"),
+        ]);
+        let error = extract_and_verify(&zip).expect_err("malformed sums is refused");
+        assert!(matches!(error, SetupError::ChecksumMismatch(_)));
+    }
+
+    #[test]
+    fn extract_refuses_duplicate_sums_entries() {
+        let content = b"fake adpi-cli bytes";
+        let line = format!("{}  adpi-cli.exe\n", digest_hex(content));
+        let sums = format!("{line}{line}");
+        let zip = build_zip(&[
+            ("adpi-cli.exe", content),
+            ("SHA256SUMS.txt", sums.as_bytes()),
+        ]);
+        let error = extract_and_verify(&zip).expect_err("duplicate sums is refused");
+        assert!(matches!(error, SetupError::ChecksumMismatch(_)));
+    }
+
+    #[test]
+    fn extract_refuses_empty_sums_file() {
+        let zip = build_zip(&[
+            ("adpi-cli.exe", b"fake adpi-cli bytes"),
+            ("SHA256SUMS.txt", b""),
+        ]);
+        let error = extract_and_verify(&zip).expect_err("empty sums is refused");
+        assert!(matches!(error, SetupError::MissingSums));
     }
 }
