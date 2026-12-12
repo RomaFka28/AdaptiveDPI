@@ -1,13 +1,18 @@
-//! Installation orchestration: protected package staging, the `adpi-cli
-//! install` hand-off, start and pipeline polling, shortcuts and the uninstall
+//! Installation orchestration: the embedded `adpi-cli install`, protected
+//! package staging, start and pipeline polling, shortcuts and the uninstall
 //! registry entry.
 //!
-//! A fresh machine runs the full embedded `adpi-cli install`. An existing
-//! installation is refreshed in place after the service is stopped: the CLI
-//! package and the service binary are replaced, user configuration in
-//! `%ProgramData%` is never overwritten, and the service is started again.
-//! `adpi-cli install` itself refuses an existing service, so a reinstall must
-//! not call it.
+//! A fresh machine runs the full embedded `adpi-cli install` from the
+//! temporary payload first: the installer creates both product roots itself
+//! and refuses to run when either already exists, so nothing is staged below
+//! them before that call. The setup package directory, the setup copy and the
+//! bypass polling follow only after a successful install.
+//!
+//! An existing installation is refreshed in place after the service is
+//! stopped: the CLI package and the service binary are replaced, user
+//! configuration in `%ProgramData%` is never overwritten, and the service is
+//! started again. `adpi-cli install` itself refuses an existing service, so a
+//! reinstall must not call it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,13 +66,7 @@ pub fn run_install() -> Result<(), SetupFailure> {
             &setup_copy,
         )
     } else {
-        fresh_install(
-            &payload,
-            &install_root,
-            &service_dir,
-            &data_root,
-            &setup_copy,
-        )
+        fresh_install(&payload, &install_root, &service_dir, &setup_copy)
     }
 }
 
@@ -75,15 +74,23 @@ fn fresh_install(
     payload: &TempPayload,
     install_root: &Path,
     service_dir: &Path,
-    data_root: &Path,
     setup_copy: &Path,
 ) -> Result<(), SetupFailure> {
-    prepare_directory(install_root)?;
-    prepare_directory(service_dir)?;
-    copy_package(payload.dir(), service_dir)?;
-    let setup_exe = stage_setup_copy(setup_copy, install_root)?;
-    fill_missing_configs(payload.dir(), data_root)?;
-    run_install_command(service_dir, payload.dir())?;
+    // The installer creates both product roots itself and refuses to run when
+    // either already exists, so nothing is staged below them before this call.
+    // The CLI's source directory is its own directory: the payload.
+    run_install_command(
+        &payload.dir().join(CLI_EXE),
+        &payload.dir().join(WINDIVERT_PACKAGE),
+        &payload.dir().join(WINDIVERT_VERIFIER),
+        payload.dir(),
+    )?;
+    // The service is installed now; from here a failure is recoverable by
+    // running the setup again, which takes the reinstall path.
+    prepare_directory(install_root).map_err(after_install_error)?;
+    prepare_directory(service_dir).map_err(after_install_error)?;
+    copy_package(payload.dir(), service_dir).map_err(after_install_error)?;
+    let setup_exe = stage_setup_copy(setup_copy, install_root).map_err(after_install_error)?;
     let cli = service_dir.join(CLI_EXE);
     run_cli(&cli, &["start"])?;
     let attached = wait_for_pipeline(&cli)?;
@@ -338,19 +345,17 @@ fn fill_missing_configs(payload_dir: &Path, data_root: &Path) -> Result<(), Setu
     Ok(())
 }
 
-fn run_install_command(service_dir: &Path, payload_dir: &Path) -> Result<(), SetupFailure> {
-    let cli = service_dir.join(CLI_EXE);
-    let status = Command::new(&cli)
+fn run_install_command(
+    cli: &Path,
+    windivert_package: &Path,
+    windivert_verifier: &Path,
+    working_directory: &Path,
+) -> Result<(), SetupFailure> {
+    let status = Command::new(cli)
         .arg("install")
-        .current_dir(service_dir)
-        .env(
-            "ADPI_WINDIVERT_PACKAGE",
-            payload_dir.join(WINDIVERT_PACKAGE),
-        )
-        .env(
-            "ADPI_WINDIVERT_VERIFIER",
-            service_dir.join(WINDIVERT_VERIFIER),
-        )
+        .current_dir(working_directory)
+        .env("ADPI_WINDIVERT_PACKAGE", windivert_package)
+        .env("ADPI_WINDIVERT_VERIFIER", windivert_verifier)
         .status()
         .map_err(|error| {
             SetupFailure::plain(format!("Не удалось запустить {}: {error}", cli.display()))
@@ -361,6 +366,14 @@ fn run_install_command(service_dir: &Path, payload_dir: &Path) -> Result<(), Set
         ));
     }
     Ok(())
+}
+
+/// Rewords a post-install staging failure: the service is already in place,
+/// so rerunning the setup takes the reinstall path and finishes the job.
+fn after_install_error(error: SetupFailure) -> SetupFailure {
+    SetupFailure::plain(format!(
+        "Служба AdaptiveDPI уже установлена, но файлы установщика не удалось разложить: {error}. Запустите установку ещё раз, чтобы завершить."
+    ))
 }
 
 fn run_cli(cli: &Path, args: &[&str]) -> Result<(), SetupFailure> {
