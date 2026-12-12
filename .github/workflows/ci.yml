@@ -219,14 +219,15 @@ jobs:
       # cargo-llvm-cov spawns `cargo test` itself; without this the repo
       # rust-toolchain.toml (pinned stable) wins over `cargo +nightly` and
       # the inner rustc lacks profiler_builtins again (E0463).
-      RUSTUP_TOOLCHAIN: nightly-x86_64-pc-windows-gnu
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v4
-      # cargo-llvm-cov needs profiler_builtins for the GNU target (E0463),
-      # which neither the pinned stable MSVC-host toolchain nor an
-      # MSVC-host nightly ships; a GNU-host nightly does.
+      # cargo-llvm-cov needs profiler_builtins for the coverage target
+      # (E0463). The windows-gnu target does not ship it on either host
+      # toolchain tried; the MSVC target on a nightly MSVC host does, so
+      # coverage builds and runs for x86_64-pc-windows-msvc instead.
       - name: Install nightly toolchain
-        run: rustup toolchain install nightly-x86_64-pc-windows-gnu --profile minimal --target x86_64-pc-windows-gnu --component llvm-tools-preview
+        run: rustup toolchain install nightly --profile minimal --target x86_64-pc-windows-msvc --component llvm-tools-preview
       - name: Install MinGW linker
         uses: msys2/setup-msys2@v2
         with:
@@ -243,7 +244,7 @@ jobs:
       - name: Fetch locked dependencies
         run: cargo fetch --locked
       - name: Generate coverage report
-        run: cargo llvm-cov --workspace --all-targets --locked --target x86_64-pc-windows-gnu --lcov --output-path lcov.info
+        run: cargo llvm-cov --workspace --all-targets --locked --target x86_64-pc-windows-msvc --lcov --output-path lcov.info
       - name: Upload coverage artifact
         uses: actions/upload-artifact@v4
         with:
