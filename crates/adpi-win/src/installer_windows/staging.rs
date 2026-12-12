@@ -873,6 +873,24 @@ fn stage_is_owned_with_policy(stage: &Path, production: bool) -> bool {
     let marker = stage_marker_is_valid(stage);
     let acl = stage_write_acl_is_restricted(stage);
     let trusted_owner = stage_owner_is_trusted(stage);
+    {
+        let sec_dbg = match super::security::read_path_security(stage) {
+            Ok(s) => format!(
+                "owner={} aces={}",
+                s.owner_sid,
+                s.aces
+                    .iter()
+                    .map(|a| format!("{}:mask={:x}:flags={}", a.sid, a.mask, a.flags))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Err(e) => format!("ERR {e}"),
+        };
+        eprintln!(
+            "REAPDBG owned-check {}: marker={marker} acl={acl} trusted={trusted_owner} {sec_dbg}",
+            stage.display()
+        );
+    }
     if marker {
         if acl && trusted_owner {
             return true;
