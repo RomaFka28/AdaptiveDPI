@@ -1887,23 +1887,73 @@ fn harden_stage_for_release(stage: &Path) {
     if cfg!(debug_assertions) {
         return;
     }
-    // /T covers the stage contents too: they keep the Temp-inherited DACLs
-    // they were created with, which may grant nobody in an elevated token,
-    // and the reaper must read and delete them.
-    let status = std::process::Command::new("icacls")
+    let wide: Vec<u16> = stage
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Contents keep their Temp-inherited DACLs, which may grant nobody in
+    // an elevated token; grant SY/BA recursively first so the reaper can
+    // read and delete them. The directory DACL itself is then replaced
+    // exactly below (a purely inherited user ACE must not survive there).
+    let grant = std::process::Command::new("icacls")
         .arg(stage)
-        .args([
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:F",
-            "*S-1-5-32-544:F",
-            "/T",
-        ])
+        .args(["/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F", "/T"])
         .status()
         .expect("icacls runs");
     assert!(
-        status.success(),
-        "prerequisite: restricted DACL via icacls failed ({status})"
+        grant.success(),
+        "prerequisite: recursive SY/BA grant via icacls failed ({grant})"
+    );
+    // Protected DACL with exactly SY/BA full control, applied natively.
+    // icacls /inheritance:r proved runner-dependent (inherited user ACEs
+    // survived on hosted runners and failed the write-ACE policy), while
+    // an SDDL-built descriptor is exact. Contents keep their inherited
+    // ACEs, which still let the elevated reaper read and delete them.
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    let sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;BA)\0".encode_utf16().collect();
+    let mut descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: sddl is NUL-terminated and the out-pointer is valid; the
+    // returned descriptor is freed with LocalFree below.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(
+        ok != 0,
+        "prerequisite: ConvertStringSecurityDescriptor failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: wide is NUL-terminated and descriptor is valid for the call.
+    // SetFileSecurityW takes the whole descriptor (unlike
+    // SetNamedSecurityInfoW, whose DACL parameter is a bare ACL pointer —
+    // passing the descriptor there installs a NULL DACL instead).
+    let applied = unsafe {
+        windows_sys::Win32::Security::SetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    };
+    let status = if applied != 0 {
+        0
+    } else {
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(u32::MAX as i32) as u32
+    };
+    if !descriptor.is_null() {
+        // SAFETY: descriptor was allocated by the conversion above.
+        unsafe { LocalFree(descriptor.cast()) };
+    }
+    assert!(
+        status == 0,
+        "prerequisite: setting the restricted stage DACL failed (Win32 error {status})"
     );
     // Set the owner natively: the PowerShell Security module does not load
     // on every runner, and this needs no shell at all.
@@ -1917,11 +1967,6 @@ fn harden_stage_for_release(stage: &Path) {
         CreateWellKnownSid, GetLengthSid, WinBuiltinAdministratorsSid, OWNER_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
     };
-    let wide: Vec<u16> = stage
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
     let mut sid_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut sid_len = sid_buf.len() as u32;
     // SAFETY: sid_buf is a valid writable SECURITY_MAX_SID_SIZE buffer and
