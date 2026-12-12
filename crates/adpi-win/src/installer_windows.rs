@@ -114,6 +114,7 @@ pub use security::{
     write_aces_are_trusted, write_owner_sid_file, PathAce, PathSecurity, DATA_ROOT_SDDL,
     DATA_ROOT_SDDL_TRUSTED, INSTALL_ROOT_SDDL,
 };
+pub use win32::schedule_delete_on_reboot;
 
 pub(crate) use staging::process_is_alive;
 #[cfg(debug_assertions)]

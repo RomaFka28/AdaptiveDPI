@@ -16,7 +16,8 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, PSID};
 use windows_sys::Win32::Storage::FileSystem::{
-    FlushFileBuffers, WriteFile, FILE_ATTRIBUTE_REPARSE_POINT,
+    FlushFileBuffers, MoveFileExW, WriteFile, FILE_ATTRIBUTE_REPARSE_POINT,
+    MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_WRITE_THROUGH,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegQueryValueExW, RegSetValueExW, HKEY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
@@ -167,6 +168,36 @@ pub(super) fn wide_path(path: &Path) -> Vec<u16> {
 
 pub(super) fn wide_str(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Registers the file for deletion on the next reboot.
+///
+/// MoveFileExW with MOVEFILE_DELAY_UNTIL_REBOOT writes a pending rename into
+/// the registry and a null destination means "delete";
+/// MOVEFILE_WRITE_THROUGH flushes that write before the call returns.
+/// Administrator rights are required because the pending operations live
+/// under HKLM.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] with the Win32 code when the
+/// registration is rejected.
+pub fn schedule_delete_on_reboot(path: &Path) -> Result<(), ServiceControlError> {
+    let path_wide = wide_path(path);
+    // SAFETY: the name is NUL-terminated and lives until the call returns; a
+    // null destination with MOVEFILE_DELAY_UNTIL_REBOOT means "delete on
+    // reboot", and MOVEFILE_WRITE_THROUGH makes the registry write durable.
+    let scheduled = unsafe {
+        MoveFileExW(
+            path_wide.as_ptr(),
+            null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if scheduled == 0 {
+        return Err(win32_error("MoveFileExW", path));
+    }
+    Ok(())
 }
 
 pub(super) fn sid_to_string(sid: PSID) -> Result<String, ServiceControlError> {
