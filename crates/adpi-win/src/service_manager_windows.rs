@@ -191,8 +191,28 @@ fn open_service(access: ServiceAccess) -> Result<Service, ServiceControlError> {
 pub fn service_image_path() -> Result<PathBuf, ServiceControlError> {
     open_service(ServiceAccess::QUERY_CONFIG)?
         .query_config()
-        .map(|config| config.executable_path)
+        .map(|config| executable_path_without_quotes(&config.executable_path))
         .map_err(map_scm_error)
+}
+
+/// Strips SCM quoting from a binary path.
+///
+/// `windows-service` returns `lpBinaryPathName` verbatim, and the SCM stores
+/// it quoted when the path contains spaces (`"C:\\Program Files\\..."`,
+/// optionally followed by launch arguments). Comparing that verbatim string
+/// against the pipe server image from `QueryFullProcessImageNameW` can never
+/// match, which broke every elevated CLI call (status/apply) while
+/// non-elevated calls masked it behind the access-denied early return.
+fn executable_path_without_quotes(raw: &Path) -> PathBuf {
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        return match rest.find('"') {
+            Some(end) => PathBuf::from(&rest[..end]),
+            None => PathBuf::from(rest),
+        };
+    }
+    PathBuf::from(trimmed)
 }
 /// Отсутствие службы — наблюдаемое `NotFound`; прочие ошибки WinAPI остаются
 /// `Scm`, причём числовой код и текст источника сохраняются в сообщении:
@@ -266,7 +286,7 @@ mod tests {
         ERROR_SERVICE_MARKED_FOR_DELETE,
     };
 
-    use super::map_scm_error;
+    use super::{executable_path_without_quotes, map_scm_error};
     use crate::service_manager::ServiceControlError;
 
     fn winapi_error(code: u32) -> ScmError {
@@ -319,6 +339,29 @@ mod tests {
             ),
             other => panic!("expected Scm, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn quoted_scm_image_path_loses_its_quotes_and_arguments() {
+        // The SCM stores the binary path quoted when it contains spaces;
+        // windows-service returns it verbatim. An elevated client could
+        // therefore never match the pipe server image against it.
+        assert_eq!(
+            executable_path_without_quotes(std::path::Path::new(
+                "\"C:\\Program Files\\AdaptiveDPI\\adpi-service.exe\""
+            )),
+            std::path::PathBuf::from("C:\\Program Files\\AdaptiveDPI\\adpi-service.exe")
+        );
+        assert_eq!(
+            executable_path_without_quotes(std::path::Path::new(
+                "\"C:\\Program Files\\AdaptiveDPI\\adpi-service.exe\" --flag"
+            )),
+            std::path::PathBuf::from("C:\\Program Files\\AdaptiveDPI\\adpi-service.exe")
+        );
+        assert_eq!(
+            executable_path_without_quotes(std::path::Path::new("C:\\svc\\adpi-service.exe")),
+            std::path::PathBuf::from("C:\\svc\\adpi-service.exe")
+        );
     }
 
     #[test]

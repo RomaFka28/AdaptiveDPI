@@ -1761,9 +1761,17 @@ fn shipped_config_builds_the_fake_tls_profile() {
         policy.skipped_rules
     );
     assert!(policy.rule_counts().exact > 0);
+    let quic_policy = policy
+        .quic
+        .as_ref()
+        .expect("the shipped configuration enables the UDP branch for voice");
     assert!(
-        policy.quic.is_none(),
+        quic_policy.fake.is_none(),
         "the shipped configuration must not enable QUIC"
+    );
+    assert!(
+        quic_policy.voice.is_some(),
+        "the shipped configuration enables Discord voice"
     );
 
     let id = adpi_model::StrategyId::new("tls_fake_sni");

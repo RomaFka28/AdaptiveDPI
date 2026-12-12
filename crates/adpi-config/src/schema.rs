@@ -47,7 +47,7 @@ pub struct ServiceConfig {
     /// keeps rollback to a pre-QUIC binary possible.
     #[serde(default, skip_serializing_if = "quic_is_default")]
     pub quic: QuicConfig,
-    /// Opt-in Discord voice UDP fake settings.
+    /// Discord voice UDP fake settings.
     ///
     /// A default section is omitted from persisted snapshots, so a build
     /// without voice support can still read one written here.
@@ -281,11 +281,11 @@ pub fn quic_capture_enabled(service: &ServiceConfig) -> bool {
         && (1..=QUIC_FAKE_MAX_REPEATS).contains(&fake.repeats)
 }
 
-/// Opt-in Discord voice UDP fake settings.
+/// Discord voice UDP fake settings.
 ///
-/// The section is absent from the shipped document, so voice stays direct.
-/// Enabling it requires `filter.udp = true` and a complete fake section; the
-/// port ranges are protocol constants, not policy.
+/// The shipped document enables the section alongside `filter.udp = true`;
+/// disabling voice requires removing both. The port ranges are protocol
+/// constants, not policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceConfig {
@@ -297,7 +297,7 @@ pub struct VoiceConfig {
     pub fake: Option<VoiceFakeConfig>,
 }
 
-/// Fake burst parameters from the opt-in voice section.
+/// Fake burst parameters from the voice section.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceFakeConfig {

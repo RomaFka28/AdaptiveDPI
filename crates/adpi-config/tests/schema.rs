@@ -1148,8 +1148,18 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     assert!(service.filter.ipv4);
     assert!(service.filter.tcp);
     assert!(!service.filter.ipv6);
-    assert!(!service.filter.udp);
+    assert!(
+        service.filter.udp,
+        "the shipped document enables UDP capture for Discord voice"
+    );
     assert!(!service.filter.quic);
+    assert!(
+        service.voice.enabled,
+        "the shipped document enables Discord voice"
+    );
+    let voice_fake = service.voice.fake.as_ref().expect("voice fake profile");
+    assert_eq!(voice_fake.ttl, 0);
+    assert_eq!(voice_fake.repeats, 6);
     assert_eq!(service.filter.ports, vec![80, 443]);
 
     let allow: Vec<&str> = bundle

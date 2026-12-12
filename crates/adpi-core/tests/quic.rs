@@ -1480,7 +1480,7 @@ fn voice_branch_sends_fakes_then_the_original_once() {
 
 #[test]
 fn a_udp_port_outside_the_voice_ranges_stays_direct() {
-    let packet = udp_packet(50_101, &voice_discovery());
+    let packet = udp_packet(49_999, &voice_discovery());
     let original = packet.clone();
     let config = PipelineConfig {
         quic: Some(QuicPipelineConfig {
