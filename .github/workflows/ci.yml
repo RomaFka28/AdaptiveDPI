@@ -217,8 +217,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install pinned toolchain
-        run: rustup show
+      # cargo-llvm-cov needs the profiler runtime, which the pinned stable
+      # MSVC-host toolchain does not ship for the GNU target (E0463:
+      # "can't find crate for profiler_builtins"); nightly ships it.
+      - name: Install nightly toolchain
+        run: rustup toolchain install nightly --profile minimal --target x86_64-pc-windows-gnu --component llvm-tools-preview
       - name: Install MinGW linker
         uses: msys2/setup-msys2@v2
         with:
@@ -228,16 +231,14 @@ jobs:
       - name: Put MinGW on PATH
         shell: pwsh
         run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
-      - name: Add llvm-tools component
-        run: rustup component add llvm-tools-preview
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
       - name: Fetch locked dependencies
-        run: cargo fetch --locked
+        run: cargo +nightly fetch --locked
       - name: Generate coverage report
-        run: cargo llvm-cov --workspace --all-targets --locked --target x86_64-pc-windows-gnu --lcov --output-path lcov.info
+        run: cargo +nightly llvm-cov --workspace --all-targets --locked --target x86_64-pc-windows-gnu --lcov --output-path lcov.info
       - name: Upload coverage artifact
         uses: actions/upload-artifact@v4
         with:

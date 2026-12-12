@@ -848,8 +848,8 @@ impl WindowsPipeClient {
 
     /// Verifies the connected server process against the expected image.
     ///
-    /// See [verify_server_process] for why the pipe owner and DACL alone do
-    /// not identify the server.
+    /// See the private `verify_server_process` helper below for why the
+    /// pipe owner and DACL alone do not identify the server.
     pub fn verify_server_process(
         &self,
         expected_image: &Path,
