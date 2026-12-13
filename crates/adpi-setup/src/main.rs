@@ -36,6 +36,7 @@ const HELP_TEXT: &str = "AdaptiveDPI setup
 
 Использование:
   adpi-setup                      установить AdaptiveDPI
+  adpi-setup (установленная копия) открыть главное меню
   adpi-setup --status             открыть окно статуса
   adpi-setup --uninstall          удалить AdaptiveDPI
   adpi-setup --extract-only <dir>  распаковать payload без установки
@@ -77,6 +78,8 @@ impl fmt::Display for SetupFailure {
 /// What the command line asked for.
 enum Mode {
     Install,
+    /// Main menu of the installed copy.
+    Menu,
     Status,
     Uninstall,
 }
@@ -101,10 +104,18 @@ fn main() -> ExitCode {
         return run_extract_only(target.as_deref());
     }
 
+    // A Start-menu shortcut sets the install root as the working directory.
+    // Holding it as CWD keeps the directory busy, so the uninstaller could
+    // never remove it. Non-extract modes release it before any relaunch, and
+    // the elevated child inherits the released directory.
+    let _ = std::env::set_current_dir(std::env::temp_dir());
+
     let mode = if args.iter().any(|arg| arg == "--status") {
         Mode::Status
     } else if args.iter().any(|arg| arg == "--uninstall") {
         Mode::Uninstall
+    } else if installed_copy_is_running() {
+        Mode::Menu
     } else {
         Mode::Install
     };
@@ -118,8 +129,10 @@ fn main() -> ExitCode {
         }
     }
 
+    let menu = matches!(mode, Mode::Menu);
     let outcome = match mode {
         Mode::Install => install::run_install(),
+        Mode::Menu => status::run_menu(),
         Mode::Status => status::run_status(),
         Mode::Uninstall => uninstall::run_uninstall(),
     };
@@ -130,7 +143,11 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     };
-    pause_unless_disabled(no_pause);
+    // The menu is its own interactive session: [0] closes without an extra
+    // Enter. `--no-pause` still governs every other mode.
+    if !menu {
+        pause_unless_disabled(no_pause);
+    }
     code
 }
 
@@ -147,6 +164,36 @@ pub(crate) fn service_dir() -> Result<PathBuf, SetupFailure> {
 /// Installer data root: `%ProgramData%\AdaptiveDPI`.
 pub(crate) fn data_root() -> Result<PathBuf, SetupFailure> {
     Ok(program_dir("ProgramData")?.join(PRODUCT_DIR))
+}
+
+/// Installed setup copy: `%ProgramFiles%\AdaptiveDPI\adpi-setup.exe`.
+fn setup_copy() -> Result<PathBuf, SetupFailure> {
+    Ok(install_root()?.join(SETUP_EXE))
+}
+
+/// Returns true when `running` is the installed setup copy.
+///
+/// Both paths are canonicalized when they exist; otherwise they are compared
+/// as text, case-insensitively (Windows path semantics).
+fn is_installed_copy(running: &Path, installed: &Path) -> bool {
+    fn normalize(path: &Path) -> String {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    }
+    normalize(running).eq_ignore_ascii_case(&normalize(installed))
+}
+
+/// True when this process is the installed copy launched without arguments.
+fn installed_copy_is_running() -> bool {
+    let Ok(running) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(installed) = setup_copy() else {
+        return false;
+    };
+    is_installed_copy(&running, &installed)
 }
 
 fn program_dir(name: &str) -> Result<PathBuf, SetupFailure> {
@@ -272,5 +319,28 @@ fn print_file_list(root: &Path) {
     println!("Файлы payload:");
     for file in files {
         println!("  {file}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::is_installed_copy;
+
+    #[test]
+    fn installed_copy_matches_ignoring_case() {
+        assert!(is_installed_copy(
+            Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
+            Path::new(r"c:\program files\adaptivedpi\ADPI-SETUP.EXE"),
+        ));
+    }
+
+    #[test]
+    fn downloaded_copy_is_not_the_installed_copy() {
+        assert!(!is_installed_copy(
+            Path::new(r"C:\Users\Roman\Desktop\AdaptiveDPI-Setup.exe"),
+            Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
+        ));
     }
 }

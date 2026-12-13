@@ -91,6 +91,7 @@ fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, Setup
         if !cli.is_file() {
             restore(&parked_service, service_dir, service_parked);
             restore_setup(parked_setup.as_deref(), &setup_copy);
+            let _ = fs::remove_dir(&parking);
             return Err(SetupFailure::plain(
                 "Не найден adpi-cli.exe: удаление невозможно. Переустановите AdaptiveDPI."
                     .to_owned(),
@@ -100,15 +101,17 @@ fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, Setup
     } else {
         restore(&parked_service, service_dir, service_parked);
         restore_setup(parked_setup.as_deref(), &setup_copy);
+        let _ = fs::remove_dir(&parking);
         return Err(SetupFailure::plain(
             "Не найден adpi-cli.exe: удаление невозможно. Переустановите AdaptiveDPI.".to_owned(),
         ));
     };
 
     println!("Удаляю службу AdaptiveDPI...");
-    if let Err(error) = run_cli(&cli, &["uninstall"]) {
+    if let Err(error) = run_cli(&cli, &["uninstall"], &parking) {
         restore(&parked_service, service_dir, service_parked);
         restore_setup(parked_setup.as_deref(), &setup_copy);
+        let _ = fs::remove_dir(&parking);
         return Err(error);
     }
 
@@ -240,10 +243,16 @@ fn schedule_leftovers(install_root: &Path) -> Result<(), SetupFailure> {
     Ok(())
 }
 
-fn run_cli(cli: &Path, args: &[&str]) -> Result<(), SetupFailure> {
-    let status = Command::new(cli).args(args).status().map_err(|error| {
-        SetupFailure::plain(format!("Не удалось запустить {}: {error}", cli.display()))
-    })?;
+fn run_cli(cli: &Path, args: &[&str], working_directory: &Path) -> Result<(), SetupFailure> {
+    let status = Command::new(cli)
+        .args(args)
+        // The install root must never be the working directory of the
+        // process that removes it.
+        .current_dir(working_directory)
+        .status()
+        .map_err(|error| {
+            SetupFailure::plain(format!("Не удалось запустить {}: {error}", cli.display()))
+        })?;
     if !status.success() {
         return Err(SetupFailure::plain(format!(
             "Удаление службы не удалось. Подробности выше (код {status})."

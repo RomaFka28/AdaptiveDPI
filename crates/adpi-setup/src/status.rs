@@ -127,6 +127,67 @@ pub fn run_status() -> Result<(), SetupFailure> {
     }
 }
 
+/// Runs the main menu of the installed copy: status plus the usual actions.
+///
+/// The menu is the interactive session itself, so it exits on [0] without the
+/// extra pause the other modes add.
+pub fn run_menu() -> Result<(), SetupFailure> {
+    let source = CliSource::locate()?;
+    loop {
+        render_once(source.path());
+        println!();
+        println!("[1] Включить службу");
+        println!("[2] Выключить службу");
+        println!("[3] Перезапустить службу");
+        println!("[4] Обновить (установить заново)");
+        println!("[5] Открыть папку настроек");
+        println!("[6] Удалить AdaptiveDPI");
+        println!("[0] Закрыть");
+        print!("Выбор: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(_) => {}
+        }
+        match line.trim() {
+            "1" => {
+                source.run_action("start");
+                std::thread::sleep(MENU_ACTION_DELAY);
+            }
+            "2" => {
+                source.run_action("stop");
+                std::thread::sleep(MENU_ACTION_DELAY);
+            }
+            "3" => {
+                source.run_action("stop");
+                std::thread::sleep(MENU_ACTION_DELAY);
+                source.run_action("start");
+                std::thread::sleep(MENU_ACTION_DELAY);
+            }
+            "4" => return crate::install::run_install(),
+            "5" => open_settings_folder(),
+            "6" => return crate::uninstall::run_uninstall(),
+            "0" => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+/// Opens `%ProgramData%\AdaptiveDPI` in Explorer without waiting for it.
+fn open_settings_folder() {
+    let folder = match crate::data_root() {
+        Ok(folder) => folder,
+        Err(error) => {
+            println!("{error}");
+            return;
+        }
+    };
+    if let Err(error) = Command::new("explorer.exe").arg(&folder).spawn() {
+        println!("Не удалось открыть папку настроек: {error}");
+    }
+}
+
 fn render_once(cli: &Path) {
     match status_document(cli) {
         Some(document) => match render_status(&document) {

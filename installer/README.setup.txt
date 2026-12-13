@@ -22,7 +22,8 @@ AdaptiveDPI — установка
 %ProgramFiles%\AdaptiveDPI (программы и драйвер WinDivert), а настраиваемые
 конфиги — в %ProgramData%\AdaptiveDPI (service.toml, domains.toml,
 strategies.toml). При повторной установке существующие конфиги не
-перезаписываются.
+перезаписываются. Установленная копия adpi-setup.exe без параметров
+открывает главное меню.
 
 Лицензии WinDivert (LGPL) и текст предложения исходного кода лежат в
 том же каталоге установки (WinDivert-NOTICE.txt,
