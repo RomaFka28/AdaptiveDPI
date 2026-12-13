@@ -21,4 +21,4 @@
 
 ## Откат
 
-См. [rollback.md](rollback.md).
+См. [docs/rollback.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/rollback.md).
