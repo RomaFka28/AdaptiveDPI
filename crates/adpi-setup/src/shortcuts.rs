@@ -79,7 +79,7 @@ pub fn registry_delete_args() -> Vec<String> {
 pub fn shortcut_commands(start_menu_dir: &Path, setup_exe: &Path) -> Vec<String> {
     let working_directory = setup_exe.parent().unwrap_or_else(|| Path::new(""));
     [
-        (start_menu_dir.join(SHORTCUT_FILES[0]), "--status"),
+        (start_menu_dir.join(SHORTCUT_FILES[0]), ""),
         (start_menu_dir.join(SHORTCUT_FILES[1]), "--uninstall"),
     ]
     .into_iter()
@@ -307,7 +307,8 @@ mod tests {
         assert!(
             commands[0].contains("TargetPath = 'C:\\Program Files\\AdaptiveDPI\\adpi-setup.exe'")
         );
-        assert!(commands[0].contains("Arguments = '--status'"));
+        assert!(commands[0].contains("Arguments = ''"));
+        assert!(!commands[0].contains("--status"));
         assert!(commands[1].contains("Arguments = '--uninstall'"));
     }
 
