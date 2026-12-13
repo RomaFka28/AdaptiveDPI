@@ -113,7 +113,7 @@ $env:ADPI_WINDIVERT_VERIFIER = 'C:\path\to\package\verify-windivert-package.ps1'
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
-cargo test --workspace --locked
+cargo test --workspace --locked --target x86_64-pc-windows-gnu
 cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
