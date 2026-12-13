@@ -314,7 +314,7 @@ pub fn clear_console() {
 
 /// Relaunches the executable elevated and returns the exit code of the child.
 ///
-/// The arguments are quoted with [`quote_command_line`] and passed as the
+/// The arguments are quoted with `quote_command_line` and passed as the
 /// parameter string, so the child parses them back exactly as given. The UAC
 /// prompt is raised through ShellExecuteExW with the `runas` verb and
 /// SW_SHOWNORMAL: an elevated child always gets its own console, so no
@@ -380,7 +380,7 @@ pub fn relaunch_elevated(executable: &Path, args: &[String]) -> Result<u32, Serv
 /// SEE_MASK_NOCLOSEPROCESS: no process handle is requested, nothing is
 /// waited for and the caller returns immediately. The non-elevated parent
 /// can exit and close its console while only the elevated child window
-/// stays visible. The arguments are quoted with [`quote_command_line`].
+/// stays visible. The arguments are quoted with `quote_command_line`.
 ///
 /// # Errors
 ///
