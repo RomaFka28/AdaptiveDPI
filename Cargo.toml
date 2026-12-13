@@ -41,3 +41,8 @@ rc_buffer = "warn"
 wildcard_imports = "warn"
 dbg_macro = "warn"
 todo = "warn"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

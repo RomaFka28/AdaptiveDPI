@@ -19,6 +19,7 @@ body:
     attributes:
       label: Область
       options:
+        - Installer / Setup
         - CLI
         - Service / SCM
         - Named pipe / ACL
@@ -33,7 +34,7 @@ body:
     id: version
     attributes:
       label: Версия или commit
-      placeholder: 0.1.0 / SHA
+      placeholder: 1.0.0 / SHA
     validations:
       required: true
   - type: input

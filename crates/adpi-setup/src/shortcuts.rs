@@ -362,9 +362,9 @@ mod tests {
     fn desktop_shortcut_targets_setup_with_no_arguments() {
         let command = desktop_shortcut_command_in(
             Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
-            Path::new(r"C:\Users\Roman\Desktop\AdaptiveDPI.lnk"),
+            Path::new(r"C:\Users\TestUser\Desktop\AdaptiveDPI.lnk"),
         );
-        assert!(command.contains("CreateShortcut('C:\\Users\\Roman\\Desktop\\AdaptiveDPI.lnk')"));
+        assert!(command.contains("CreateShortcut('C:\\Users\\TestUser\\Desktop\\AdaptiveDPI.lnk')"));
         assert!(command.contains("TargetPath = 'C:\\Program Files\\AdaptiveDPI\\adpi-setup.exe'"));
         assert!(command.contains("Arguments = ''"));
         assert!(command.contains("WorkingDirectory = 'C:\\Program Files\\AdaptiveDPI'"));
