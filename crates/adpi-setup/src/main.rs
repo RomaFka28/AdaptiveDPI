@@ -31,6 +31,8 @@ pub(crate) const SERVICE_SUBDIR: &str = "service";
 pub(crate) const SETUP_EXE: &str = "adpi-setup.exe";
 /// Name of the embedded CLI.
 pub(crate) const CLI_EXE: &str = "adpi-cli.exe";
+/// Name of the service binary in the payload and the install root.
+pub(crate) const SERVICE_EXE: &str = "adpi-service.exe";
 
 const HELP_TEXT: &str = "AdaptiveDPI setup
 

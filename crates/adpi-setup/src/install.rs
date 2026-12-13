@@ -28,7 +28,7 @@ use adpi_win::{Scm, ServiceControlError, ServiceState};
 use crate::payload::{embedded_payload, extract_and_verify, TempPayload};
 use crate::shortcuts;
 use crate::status::{pipeline_attached, service_state};
-use crate::{data_root, install_root, service_dir, SetupFailure, CLI_EXE, SETUP_EXE};
+use crate::{data_root, install_root, service_dir, SetupFailure, CLI_EXE, SERVICE_EXE, SETUP_EXE};
 
 /// Configuration documents the installer copies into the data root.
 const CONFIG_FILES: [&str; 3] = ["service.toml", "domains.toml", "strategies.toml"];
@@ -36,8 +36,6 @@ const CONFIG_FILES: [&str; 3] = ["service.toml", "domains.toml", "strategies.tom
 const WINDIVERT_PACKAGE: &str = "WinDivert-2.2.2-A.zip";
 /// Verifier script inside the payload.
 const WINDIVERT_VERIFIER: &str = "verify-windivert-package.ps1";
-/// Service binary inside the payload and the install root.
-const SERVICE_BINARY: &str = "adpi-service.exe";
 /// Installer record inside the data root.
 const INSTALL_RECORD: &str = "install.json";
 /// How long to wait for the bypass pipeline after `start`.
@@ -343,16 +341,14 @@ fn setup_copy_error(path: &Path, error: &std::io::Error) -> SetupFailure {
 /// Replaces the installed service binary, keeping the old one until the new
 /// one is in place.
 fn replace_service_binary(payload_dir: &Path, install_root: &Path) -> Result<(), SetupFailure> {
-    let source = payload_dir.join(SERVICE_BINARY);
+    let source = payload_dir.join(SERVICE_EXE);
     if !source.is_file() {
-        return Err(SetupFailure::plain(format!(
-            "В payload нет {SERVICE_BINARY}."
-        )));
+        return Err(SetupFailure::plain(format!("В payload нет {SERVICE_EXE}.")));
     }
-    let destination = install_root.join(SERVICE_BINARY);
-    let staging = install_root.join(format!("{SERVICE_BINARY}.new"));
+    let destination = install_root.join(SERVICE_EXE);
+    let staging = install_root.join(format!("{SERVICE_EXE}.new"));
     fs::copy(&source, &staging).map_err(|error| copy_error(&staging, &error))?;
-    let old = install_root.join(format!("{SERVICE_BINARY}.old-{}", std::process::id()));
+    let old = install_root.join(format!("{SERVICE_EXE}.old-{}", std::process::id()));
     let had_old = match fs::rename(&destination, &old) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,

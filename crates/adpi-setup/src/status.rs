@@ -10,13 +10,10 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::payload::{embedded_payload, extract_and_verify, SetupError, TempPayload};
-use crate::{service_dir, SetupFailure, CLI_EXE};
+use crate::{service_dir, SetupFailure, CLI_EXE, SERVICE_EXE};
 
 /// Delay between a menu action and the re-rendered status.
 const MENU_ACTION_DELAY: Duration = Duration::from_millis(500);
-
-/// Service binary the installer places in the install root.
-const SERVICE_EXE: &str = "adpi-service.exe";
 
 /// Renders the machine status document as plain Russian lines.
 ///
@@ -158,7 +155,7 @@ pub fn run_menu() -> Result<(), SetupFailure> {
         println!("[1] Включить службу");
         println!("[2] Выключить службу");
         println!("[3] Перезапустить службу");
-        println!("[4] Проверить обновления");
+        println!("[4] Обновить с GitHub");
         println!("[5] Переустановить (из встроенного)");
         println!("[6] Открыть папку настроек");
         println!("[7] Удалить AdaptiveDPI");
@@ -307,20 +304,40 @@ impl CliSource {
 
 /// Copies the updater-installed root binaries over the package copies the
 /// menu runs. Best effort: a missing source or a busy destination is
-/// ignored.
+/// ignored, and a failure never leaves a half-written destination.
 fn sync_root_binaries(install_root: &Path) {
     let service_dir = install_root.join(crate::SERVICE_SUBDIR);
     for name in [CLI_EXE, SERVICE_EXE] {
         let source = install_root.join(name);
-        if source.is_file() {
-            let _ = fs::copy(&source, service_dir.join(name));
+        if !source.is_file() {
+            continue;
+        }
+        let temporary = service_dir.join(format!("{name}.sync-tmp"));
+        if fs::copy(&source, &temporary).is_err() {
+            let _ = fs::remove_file(&temporary);
+            continue;
+        }
+        // Rename replaces the destination atomically on the same volume.
+        if fs::rename(&temporary, service_dir.join(name)).is_err() {
+            let _ = fs::remove_file(&temporary);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::render_status;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::{render_status, sync_root_binaries};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("adpi-setup-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
 
     #[test]
     fn render_status_running_plain_russian_lines() {
@@ -344,5 +361,43 @@ mod tests {
     fn render_status_refuses_non_json() {
         let error = render_status("service state: running").expect_err("text is refused");
         assert!(error.to_string().contains("Некорректный ответ службы"));
+    }
+
+    #[test]
+    fn sync_root_binaries_replaces_package_copies() {
+        let root = scratch("sync-root");
+        let service = root.join(crate::SERVICE_SUBDIR);
+        fs::create_dir_all(&service).expect("service dir");
+        fs::write(root.join(crate::CLI_EXE), b"new cli").expect("root cli");
+        fs::write(root.join(crate::SERVICE_EXE), b"new service").expect("root service");
+        fs::write(service.join(crate::CLI_EXE), b"old cli").expect("stale cli");
+        fs::write(service.join(crate::SERVICE_EXE), b"old service").expect("stale service");
+        sync_root_binaries(&root);
+        assert_eq!(
+            fs::read(service.join(crate::CLI_EXE)).expect("cli"),
+            b"new cli"
+        );
+        assert_eq!(
+            fs::read(service.join(crate::SERVICE_EXE)).expect("service"),
+            b"new service"
+        );
+        assert!(!service
+            .join(format!("{}.sync-tmp", crate::CLI_EXE))
+            .exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_root_binaries_keeps_destination_without_a_source() {
+        let root = scratch("sync-root-absent");
+        let service = root.join(crate::SERVICE_SUBDIR);
+        fs::create_dir_all(&service).expect("service dir");
+        fs::write(service.join(crate::CLI_EXE), b"old cli").expect("stale cli");
+        sync_root_binaries(&root);
+        assert_eq!(
+            fs::read(service.join(crate::CLI_EXE)).expect("cli"),
+            b"old cli"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
