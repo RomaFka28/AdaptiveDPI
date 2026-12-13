@@ -1190,7 +1190,7 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
         "the shipped fake TLS profile splits right after the record header"
     );
     // A/B 2026-12-08: две копии дают тот же результат, что шесть, но без
-    // трёхкратных дублей и лишних ACK (docs/p3-experiments-2026-12-08.md).
+    // трёхкратных дублей и лишних ACK.
     assert_eq!(
         fake.parameters
             .get("repeats")
