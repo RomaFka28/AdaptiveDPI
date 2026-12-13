@@ -1,7 +1,15 @@
+<div align="center">
+
 # AdaptiveDPI
+
+[![CI](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml/badge.svg)](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/RomaFka28/AdaptiveDPI)](https://github.com/RomaFka28/AdaptiveDPI/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/RomaFka28/AdaptiveDPI)](LICENSE)
 
 Служба Windows, которая перехватывает исходящий трафик через WinDivert и обходит
 DPI-блокировки по SNI на уровне пакетов — без VPN, прокси и сторонних серверов.
+
+</div>
 
 > **Важно.** Доступность не гарантируется: обход рассчитан на конкретное поведение
 > DPI и может перестать работать после его изменения. Используйте инструмент только
