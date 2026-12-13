@@ -135,7 +135,7 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
 - Exception: documentation or comment-only changes may be checked by one review of the delta.
 - The final gate is Muse Ember for C under the 2026-12-13 ruling (section 2); SubQ alone closes A/B.
 - Before any merge and before any push to GitHub, refresh every text document
-  (README, docs/spec, decisions, security-review, backlog, release notes and
+  (README, docs/spec, decisions, security-review, release notes and
   checklist, runbooks, installer README, PROGRESS.md) so it matches the code and
   the live state. Do not publish stale docs. Current state lives in docs/status.md.
 - Force-push is forbidden without separate approval.

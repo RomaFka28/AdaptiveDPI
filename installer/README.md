@@ -5,13 +5,14 @@
 файлы, создают demand-start-службу AdaptiveDPI от LocalSystem и удаляют только
 записанную установку. WinDivert устанавливается опционально из локального ZIP
 при явно заданном `ADPI_WINDIVERT_PACKAGE`: Task 8 verifier, protected staging,
-loader self-test и запись `windivert.json` реализованы. Официального downloader,
-подписи релиза и публикации нет; реальная admin-установка выполнялась в живых
-окнах, включая 2026-12-05.
+loader self-test и запись `windivert.json` реализованы. Для пользователя релизный путь — `AdaptiveDPI-Setup.exe`: встроенный payload
+содержит официальный WinDivert ZIP, сверенный при сборке с
+`installer/windivert-trust.json`, а установку выполняет тот же embedded
+`adpi-cli install`. Подписи релиза и публикации по-прежнему нет; реальная
+admin-установка выполнялась в живых окнах, включая 2026-12-05.
 `scripts/package-portable.ps1` по-прежнему собирает unsigned development ZIP и
 сам службу не устанавливает. Реальные install/start/stop/uninstall на этой машине выполнены многократно,
-включая 2026-12-05 (пакет из 1f5162a). Открытыми остаются официальный
-downloader, подпись релиза и публикация.
+включая 2026-12-05 (пакет из 1f5162a). Открытыми остаются подпись релиза и публикация.
 
 ## Область
 
@@ -89,7 +90,9 @@ downloader, подпись релиза и публикация.
 - Uninstall сверяет DLL/SYS/LICENSE с pinned anchor, а авторские NOTICE/
   SOURCE-OFFER — с hash/size установленной записи; чужие/изменённые файлы
   сохраняются с отчётом `preserved_files`.
-- Официальный downloader отсутствует: пакет должен быть предоставлен локально.
+- Через `AdaptiveDPI-Setup.exe` ZIP поставляется внутри установщика; ручной путь
+  `adpi-cli install` по-прежнему принимает только локальный ZIP через
+  `ADPI_WINDIVERT_PACKAGE`.
 
 ## Crash and manual recovery
 
@@ -111,7 +114,8 @@ downloader, подпись релиза и публикация.
 
 ## Blocked gates
 
-1. Нет официального downloader: WinDivert принимается только локальным ZIP.
+1. Публикация `AdaptiveDPI-Setup.exe` не выполнена (сборка не подписана);
+   ручной путь по-прежнему принимает WinDivert только локальным ZIP.
 2. Реальная admin-установка/удаление и DACL install root выполнялись в живых
    окнах (2026-12-01, 2026-12-05); cross-user ACL на установленной службе — нет.
 3. Loopback self-test Task 6/9 не реализован; loader self-test реализован.

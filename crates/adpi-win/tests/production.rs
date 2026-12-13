@@ -1783,7 +1783,7 @@ fn shipped_config_builds_the_fake_tls_profile() {
         adpi_strategies::StrategyProfile::FakeTls(profile) => {
             assert_eq!(profile.ttl(), 8);
             // A/B 2026-12-08: две копии дают тот же результат без лишних
-            // дублей (docs/p3-experiments-2026-12-08.md).
+            // дублей.
             assert_eq!(profile.repeats(), 2);
             assert_eq!(profile.seq_offset(), 1000);
             assert_eq!(profile.split_at(), 1);

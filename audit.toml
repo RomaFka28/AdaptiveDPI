@@ -1,4 +1,0 @@
-[advisories]
-ignore = []
-informational_warnings = ["unmaintained"]
-severity-threshold = "low"

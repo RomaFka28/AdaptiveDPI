@@ -74,7 +74,7 @@ cost = 20
 
 [strategies.parameters]
 fake_host = "www.google.com"
-# Живой A/B 2026-12-08 (docs/p3-experiments-2026-12-08.md): в матрице
+# Живой A/B 2026-12-08: в матрице
 # repeats 2/3/4/6 дали 6/6, repeats 1 — 10/10. Финальная конфигурация с двумя
 # копиями прошла 30/30 на x.com и 30/30 на discord.com и по 5 рукопожатий на
 # девяти других fake-first хостах (i.ytimg.com — multidisorder-first). Шесть

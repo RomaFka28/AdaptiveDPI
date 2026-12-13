@@ -13,6 +13,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
@@ -20,11 +21,19 @@ use windows_service::service::{Service, ServiceAccess};
 use windows_service::service_manager::ServiceManager;
 use windows_service::Error as ScmError;
 use windows_sys::Win32::Foundation::{
-    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
+    CloseHandle, ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid, SECURITY_MAX_SID_SIZE,
 };
+use windows_sys::Win32::System::Console::{
+    FillConsoleOutputAttribute, FillConsoleOutputCharacterW, GetConsoleScreenBufferInfo,
+    GetStdHandle, SetConsoleCursorPosition, CONSOLE_SCREEN_BUFFER_INFO, COORD, STD_OUTPUT_HANDLE,
+};
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::service::SERVICE_NAME;
 use crate::service_manager::{Scm, ServiceControlError, ServiceState};
@@ -268,6 +277,216 @@ fn is_elevated() -> Result<bool, ServiceControlError> {
     Ok(member != 0)
 }
 
+/// Clears the standard-output console buffer and homes the cursor.
+///
+/// Best effort: a redirected or missing console is a no-op. VT escape
+/// sequences are not printed because classic conhost does not interpret
+/// them unless virtual-terminal processing is enabled.
+pub fn clear_console() {
+    // SAFETY: GetStdHandle takes no arguments and returns a borrowed handle.
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    // SAFETY: the handle comes from GetStdHandle and info is a writable,
+    // correctly sized structure.
+    if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } == 0 {
+        return;
+    }
+    let (width, height) = (info.dwSize.X, info.dwSize.Y);
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let cells = u32::from(width as u16) * u32::from(height as u16);
+    let origin = COORD { X: 0, Y: 0 };
+    let mut written = 0u32;
+    // SAFETY: the handle is an open console handle and origin lies inside
+    // the buffer measured above; written is writable. Individual failures
+    // leave a partially cleared screen, which is acceptable for a menu
+    // redraw.
+    unsafe {
+        FillConsoleOutputCharacterW(handle, u16::from(b' '), cells, origin, &mut written);
+        FillConsoleOutputAttribute(handle, info.wAttributes, cells, origin, &mut written);
+        SetConsoleCursorPosition(handle, origin);
+    }
+}
+
+/// Relaunches the executable elevated and returns the exit code of the child.
+///
+/// The arguments are quoted with `quote_command_line` and passed as the
+/// parameter string, so the child parses them back exactly as given. The UAC
+/// prompt is raised through ShellExecuteExW with the `runas` verb and
+/// SW_SHOWNORMAL: an elevated child always gets its own console, so no
+/// console-inheritance flags are set. The call waits for the child to exit.
+///
+/// # Errors
+///
+/// Returns [`ServiceControlError::AdminRequired`] when the user dismisses the
+/// UAC prompt, and [`ServiceControlError::Scm`] when the child cannot be
+/// started, waited for or queried.
+pub fn relaunch_elevated(executable: &Path, args: &[String]) -> Result<u32, ServiceControlError> {
+    let file: Vec<u16> = executable
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let parameters: Vec<u16> = quote_command_line(args)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // SAFETY: info is fully initialized; every string pointer refers to a
+    // NUL-terminated buffer that lives until the call returns, and cbSize
+    // matches the struct. The returned process handle is owned by the guard.
+    let launched = unsafe { ShellExecuteExW(&mut info) };
+    if launched == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Err(ServiceControlError::AdminRequired);
+        }
+        return Err(ServiceControlError::Scm(format!(
+            "ShellExecuteExW failed: {error}"
+        )));
+    }
+    let process = ProcessHandle(info.hProcess);
+    // SAFETY: the handle comes from ShellExecuteExW with
+    // SEE_MASK_NOCLOSEPROCESS and stays open in the guard until after the wait.
+    let waited = unsafe { WaitForSingleObject(process.0, INFINITE) };
+    if waited != WAIT_OBJECT_0 {
+        return Err(win32_error("WaitForSingleObject"));
+    }
+    let mut exit_code = 0u32;
+    // SAFETY: the process handle is still open and exit_code is writable.
+    let queried = unsafe { GetExitCodeProcess(process.0, &mut exit_code) };
+    if queried == 0 {
+        return Err(win32_error("GetExitCodeProcess"));
+    }
+    Ok(exit_code)
+}
+
+/// Relaunches the executable elevated without waiting for it.
+///
+/// ShellExecuteExW with the `runas` verb and SW_SHOWNORMAL, but without
+/// SEE_MASK_NOCLOSEPROCESS: no process handle is requested, nothing is
+/// waited for and the caller returns immediately. The non-elevated parent
+/// can exit and close its console while only the elevated child window
+/// stays visible. The arguments are quoted with `quote_command_line`.
+///
+/// # Errors
+///
+/// Returns [`ServiceControlError::AdminRequired`] when the user dismisses
+/// the UAC prompt, and [`ServiceControlError::Scm`] when the child cannot
+/// be started.
+pub fn relaunch_elevated_detached(
+    executable: &Path,
+    args: &[String],
+) -> Result<(), ServiceControlError> {
+    let file: Vec<u16> = executable
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let parameters: Vec<u16> = quote_command_line(args)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // SAFETY: info is fully initialized; every string pointer refers to a
+    // NUL-terminated buffer that lives until the call returns, and cbSize
+    // matches the struct. No process handle is requested, so none leaks.
+    let launched = unsafe { ShellExecuteExW(&mut info) };
+    if launched == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Err(ServiceControlError::AdminRequired);
+        }
+        return Err(ServiceControlError::Scm(format!(
+            "ShellExecuteExW failed: {error}"
+        )));
+    }
+    Ok(())
+}
+
+/// Quotes arguments so CommandLineToArgvW parses them back unchanged.
+///
+/// An argument is quoted when it is empty, contains a space, tab or quote, or
+/// ends with a backslash: unquoted, a trailing backslash would escape the
+/// closing quote. Backslashes before a quote or the closing quote are doubled,
+/// and embedded quotes are escaped.
+fn quote_command_line(args: &[String]) -> String {
+    let mut command_line = String::new();
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            command_line.push(' ');
+        }
+        let needs_quotes = arg.is_empty()
+            || arg
+                .chars()
+                .any(|character| matches!(character, ' ' | '\t' | '"'))
+            || arg.ends_with('\\');
+        if !needs_quotes {
+            command_line.push_str(arg);
+            continue;
+        }
+        command_line.push('"');
+        let mut backslashes = 0;
+        for character in arg.chars() {
+            match character {
+                '\\' => backslashes += 1,
+                '"' => {
+                    // 2n backslashes plus the escaped quote itself.
+                    command_line.push_str(&"\\".repeat(backslashes * 2 + 1));
+                    command_line.push('"');
+                    backslashes = 0;
+                }
+                other => {
+                    command_line.push_str(&"\\".repeat(backslashes));
+                    command_line.push(other);
+                    backslashes = 0;
+                }
+            }
+        }
+        // Double the trailing backslashes so they stay literal before the
+        // closing quote.
+        command_line.push_str(&"\\".repeat(backslashes * 2));
+        command_line.push('"');
+    }
+    command_line
+}
+
+/// Owns the process handle returned by ShellExecuteExW with
+/// SEE_MASK_NOCLOSEPROCESS; it is closed exactly once, on every path.
+struct ProcessHandle(HANDLE);
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the guard owns the handle and closes it once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 /// Ошибка WinAPI с именем операции; код сохраняется в тексте для диагностики.
 fn win32_error(operation: &str) -> ServiceControlError {
     ServiceControlError::Scm(format!(
@@ -286,7 +505,7 @@ mod tests {
         ERROR_SERVICE_MARKED_FOR_DELETE,
     };
 
-    use super::{executable_path_without_quotes, map_scm_error};
+    use super::{executable_path_without_quotes, map_scm_error, quote_command_line};
     use crate::service_manager::ServiceControlError;
 
     fn winapi_error(code: u32) -> ScmError {
@@ -362,6 +581,25 @@ mod tests {
             executable_path_without_quotes(std::path::Path::new("C:\\svc\\adpi-service.exe")),
             std::path::PathBuf::from("C:\\svc\\adpi-service.exe")
         );
+    }
+
+    #[test]
+    fn quote_plain_and_spaced_args() {
+        assert_eq!(quote_command_line(&["plain".to_string()]), "plain");
+        assert_eq!(
+            quote_command_line(&["C:\\Program Files\\a b.exe".to_string()]),
+            "\"C:\\Program Files\\a b.exe\""
+        );
+    }
+
+    #[test]
+    fn quote_empty_trailing_backslash_and_embedded_quote() {
+        assert_eq!(quote_command_line(&[String::new()]), "\"\"");
+        assert_eq!(
+            quote_command_line(&["C:\\dir\\".to_string()]),
+            "\"C:\\dir\\\\\""
+        );
+        assert_eq!(quote_command_line(&["a\"b".to_string()]), "\"a\\\"b\"");
     }
 
     #[test]

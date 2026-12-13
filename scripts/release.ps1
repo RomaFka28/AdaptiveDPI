@@ -1,15 +1,24 @@
+[CmdletBinding(DefaultParameterSetName = 'Release')]
 param(
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Release')]
     [ValidatePattern('^\d+\.\d+\.\d+$')]
     [string]$Version,
+    [Parameter(ParameterSetName = 'Release')]
     [switch]$Publish,
-    [switch]$CheckOnly
+    [Parameter(ParameterSetName = 'Release')]
+    [switch]$CheckOnly,
+    [Parameter(Mandatory = $true, ParameterSetName = 'PayloadOnly')]
+    [switch]$PayloadOnly,
+    [string]$WinDivertPackage = $env:ADPI_WINDIVERT_PACKAGE,
+    [string]$OutDirectory
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-if ($Publish) {
+$isPayloadOnly = ($PSCmdlet.ParameterSetName -eq 'PayloadOnly')
+
+if (-not $isPayloadOnly -and $Publish) {
     throw 'Publication is disabled until the owner approves the tag, signing policy, installer/downloader and the remaining release checklist items.'
 }
 
@@ -20,7 +29,7 @@ $channel = 'stable'
 $downloadBase = "https://github.com/$repository/releases/download"
 $attestationType = "https://github.com/$repository/release-attestation/v1"
 $unsignedSignature = 'UNSIGNED-DO-NOT-PUBLISH'
-$dist = Join-Path $root "dist/$Version"
+$dist = $null
 
 function Get-WorkspaceVersion([string]$ManifestPath) {
     $section = ''
@@ -87,6 +96,14 @@ function Invoke-Cli([string[]]$Arguments) {
 }
 
 $workspaceVersion = Get-WorkspaceVersion (Join-Path $root 'Cargo.toml')
+if (-not [string]::IsNullOrWhiteSpace($OutDirectory)) {
+    $dist = if ([System.IO.Path]::IsPathRooted($OutDirectory)) { $OutDirectory } else { Join-Path $root $OutDirectory }
+}
+else {
+    $dist = Join-Path $root "dist/$workspaceVersion"
+}
+
+if (-not $isPayloadOnly) {
 if ($workspaceVersion -ne $Version) {
     throw "Release version $Version does not match workspace Cargo.toml version $workspaceVersion"
 }
@@ -179,6 +196,27 @@ Write-Output 'Remote branch protection is still a CI/remote property; this scrip
 if ($CheckOnly) {
     Write-Output "Preflight passed for v$Version at $headCommit (-CheckOnly: nothing was built or packaged)."
     return
+}
+}
+
+# Resolve the official WinDivert ZIP in the body, after the Publish throw
+# and (Release set) after the CheckOnly return: an explicit non-empty
+# -WinDivertPackage wins, otherwise the env default already bound applies.
+if ([string]::IsNullOrWhiteSpace($WinDivertPackage)) {
+    throw 'WinDivert package ZIP is required: pass -WinDivertPackage <path to WinDivert-2.2.2-A.zip> or set the ADPI_WINDIVERT_PACKAGE environment variable.'
+}
+if (-not (Test-Path -LiteralPath $WinDivertPackage -PathType Leaf)) {
+    throw "WinDivert package ZIP not found: $WinDivertPackage"
+}
+$winDivertTrustPath = Join-Path $root 'installer/windivert-trust.json'
+$winDivertTrust = Get-Content -LiteralPath $winDivertTrustPath -Raw | ConvertFrom-Json
+$winDivertItem = Get-Item -LiteralPath $WinDivertPackage
+if ($winDivertItem.Length -ne [long]$winDivertTrust.package_size) {
+    throw "WinDivert package ZIP size $($winDivertItem.Length) does not match installer/windivert-trust.json package_size $($winDivertTrust.package_size): $WinDivertPackage"
+}
+$winDivertHash = (Get-FileHash -LiteralPath $WinDivertPackage -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($winDivertHash -cne ([string]$winDivertTrust.package_sha256).ToLowerInvariant()) {
+    throw "WinDivert package ZIP SHA-256 $winDivertHash does not match installer/windivert-trust.json: $WinDivertPackage"
 }
 
 if (Test-Path -LiteralPath $dist) {
@@ -321,6 +359,7 @@ try {
     $binaryNames = @($binaries | ForEach-Object { $_.Name })
     $assetNames = @((@($binaryNames) + @($configNames) + @($verifierName)) | Sort-Object -Unique)
 
+    if (-not $isPayloadOnly) {
     $records = @()
     $checksums = [ordered]@{}
     foreach ($name in $assetNames) {
@@ -373,11 +412,10 @@ try {
     $blockedLines = @(
         "AdaptiveDPI $Version release candidate. Publication is disabled.",
         'UNSIGNED: release.json carries the placeholder attestation signature; run scripts/release-sign.ps1 with the owner key before publishing.',
-        'BLOCKED: official WinDivert package downloader is not implemented; installation accepts only a local ZIP supplied through ADPI_WINDIVERT_PACKAGE.',
         'BLOCKED: publication stays disabled; signing is a manual owner step (scripts/release-sign.ps1) with the pinned P-256 key.',
         'Assets: the release build is limited to -p adpi-cli -p adpi-service; executable names are limited to adpi-cli.exe (required) and adpi-service.exe, and the set is whatever the current cargo build reports, plus service.toml, domains.toml, strategies.toml and verify-windivert-package.ps1.',
-        'BLOCKED: real admin install/uninstall and live driver gates have not run on a real service.',
-        'BLOCKED: loopback self-test, queue overflow and runtime/soak gates have not run.',
+        'BLOCKED: clean-machine admin install/uninstall and live driver gates have not run on a real service.',
+        'BLOCKED: loopback self-test, queue overflow and runtime/soak gates (soak at final HEAD) have not run.',
         'BLOCKED: publication is manual; the HTTPS transport and the pinned P-256 trust are implemented in the client.',
         'See docs/security-review.md and docs/release-checklist.md.'
     )
@@ -388,6 +426,77 @@ try {
 
     $validatorPath = Join-Path $PSScriptRoot 'validate-release-manifest.ps1'
     & $validatorPath -Path (Join-Path $dist 'release.json') -AssetDirectory $dist
+    }
+
+    # Stage the embedded payload, build adpi-setup with it and copy the
+    # result into the dist directory as AdaptiveDPI-Setup.exe. The setup
+    # binary is never a release.json subject; in Release mode its hash only
+    # gains a line in checksums.txt.
+    $setupName = 'AdaptiveDPI-Setup.exe'
+    $payloadStageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("adpi-payload-" + $PID + "-" + [System.Guid]::NewGuid().ToString('N'))
+    $payloadStageDir = Join-Path $payloadStageRoot 'payload'
+    $payloadZip = Join-Path $payloadStageRoot 'payload.zip'
+    try {
+        New-Item -ItemType Directory -Path $payloadStageDir | Out-Null
+        foreach ($name in $assetNames) {
+            Copy-Item -LiteralPath (Join-Path $dist $name) -Destination (Join-Path $payloadStageDir $name)
+        }
+        $extraPayload = [ordered]@{
+            'WinDivert-2.2.2-A.zip' = $WinDivertPackage
+            'WinDivert-NOTICE.txt' = Join-Path $root 'installer/WinDivert-NOTICE.txt'
+            'WinDivert-SOURCE-OFFER.txt' = Join-Path $root 'installer/WinDivert-SOURCE-OFFER.txt'
+            'LICENSE' = Join-Path $root 'LICENSE'
+            'README.setup.txt' = Join-Path $root 'installer/README.setup.txt'
+        }
+        foreach ($entry in $extraPayload.GetEnumerator()) {
+            if (-not (Test-Path -LiteralPath $entry.Value -PathType Leaf)) {
+                throw "Missing payload file: $($entry.Value)"
+            }
+            Copy-Item -LiteralPath $entry.Value -Destination (Join-Path $payloadStageDir $entry.Key)
+        }
+        $payloadNames = @(@($assetNames) + @($extraPayload.Keys) | Sort-Object -Unique)
+        $payloadSums = foreach ($name in $payloadNames) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $payloadStageDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+        }
+        [System.IO.File]::WriteAllText((Join-Path $payloadStageDir 'SHA256SUMS.txt'), (($payloadSums -join [Environment]::NewLine) + [Environment]::NewLine), [System.Text.UTF8Encoding]::new($false))
+        Compress-Archive -Path (Join-Path $payloadStageDir '*') -DestinationPath $payloadZip
+        $previousPayloadZip = [System.Environment]::GetEnvironmentVariable('ADPI_PAYLOAD_ZIP')
+        [System.Environment]::SetEnvironmentVariable('ADPI_PAYLOAD_ZIP', $payloadZip)
+        try {
+            $setupBuildStdout = Join-Path ([System.IO.Path]::GetTempPath()) "adpi-setup-build-$PID.out"
+            $setupBuildStderr = Join-Path ([System.IO.Path]::GetTempPath()) "adpi-setup-build-$PID.err"
+            try {
+                $setupBuild = Start-Process -FilePath $cargo -ArgumentList @('build', '--release', '-p', 'adpi-setup', '--locked', '--target', $target) -WorkingDirectory $root -NoNewWindow -Wait -PassThru -RedirectStandardOutput $setupBuildStdout -RedirectStandardError $setupBuildStderr
+                if ($setupBuild.ExitCode -ne 0) {
+                    $tail = @(Get-Content -LiteralPath $setupBuildStderr -Tail 40 -ErrorAction SilentlyContinue)
+                    $detail = if ($tail.Count -gt 0) { ($tail -join [Environment]::NewLine) } else { 'no compiler output captured' }
+                    throw ("adpi-setup build failed (exit $($setupBuild.ExitCode))" + [Environment]::NewLine + $detail)
+                }
+            }
+            finally {
+                Remove-Item -LiteralPath $setupBuildStdout -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $setupBuildStderr -Force -ErrorAction SilentlyContinue
+            }
+        }
+        finally {
+            [System.Environment]::SetEnvironmentVariable('ADPI_PAYLOAD_ZIP', $previousPayloadZip)
+        }
+        $setupSource = Join-Path $root "target/$target/release/adpi-setup.exe"
+        if (-not (Test-Path -LiteralPath $setupSource -PathType Leaf)) {
+            throw "adpi-setup build did not produce $setupSource"
+        }
+        Copy-Item -LiteralPath $setupSource -Destination (Join-Path $dist $setupName)
+        if (-not $isPayloadOnly) {
+            $setupHash = (Get-FileHash -LiteralPath (Join-Path $dist $setupName) -Algorithm SHA256).Hash.ToLowerInvariant()
+            Add-Content -LiteralPath (Join-Path $dist 'checksums.txt') -Value "$setupHash  $setupName" -Encoding ASCII
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $payloadStageRoot) {
+            Remove-Item -LiteralPath $payloadStageRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 catch {
     $failure = $_
@@ -405,5 +514,11 @@ catch {
     throw $failure
 }
 
-Write-Output "Prepared unsigned release assets in $dist"
-Write-Output 'Publication remains disabled until signing, the official downloader, admin/live/loopback/runtime gates and the remaining checklist items are approved.'
+if ($isPayloadOnly) {
+    Write-Output "Prepared payload setup in $dist"
+    Write-Output 'Publication remains disabled until signing and the remaining checklist items are approved.'
+}
+else {
+    Write-Output "Prepared unsigned release assets in $dist"
+    Write-Output 'Publication remains disabled until signing, admin/live/loopback/runtime gates and the remaining checklist items are approved.'
+}

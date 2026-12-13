@@ -196,6 +196,56 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --locked --target x86_64-pc-windows-gnu
 
+  # PayloadOnly packaging smoke: builds AdaptiveDPI-Setup.exe with the
+  # official WinDivert ZIP embedded and proves --extract-only unpacks and
+  # verifies the payload. Never installs or loads the driver.
+  setup-smoke:
+    name: setup-smoke (payload extract-only)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install MinGW linker
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+      - name: Put MinGW on PATH
+        shell: pwsh
+        run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+      - name: Download and verify official WinDivert package
+        shell: pwsh
+        run: |
+          $trust = Get-Content installer/windivert-trust.json -Raw | ConvertFrom-Json
+          $zip = Join-Path $env:RUNNER_TEMP 'WinDivert-2.2.2-A.zip'
+          Invoke-WebRequest -Uri $trust.package_url -OutFile $zip
+          $item = Get-Item -LiteralPath $zip
+          if ($item.Length -ne [long]$trust.package_size) {
+            throw "WinDivert package size $($item.Length) does not match installer/windivert-trust.json package_size $($trust.package_size)"
+          }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne ([string]$trust.package_sha256).ToLowerInvariant()) {
+            throw "WinDivert package SHA-256 $hash does not match installer/windivert-trust.json"
+          }
+      - name: Build payload setup (PayloadOnly)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -PayloadOnly -WinDivertPackage "$env:RUNNER_TEMP\WinDivert-2.2.2-A.zip" -OutDirectory "$env:RUNNER_TEMP\dist-test"
+          if ($LASTEXITCODE -ne 0) { throw "release.ps1 -PayloadOnly failed with exit $LASTEXITCODE" }
+      - name: Extract-only smoke and payload assertions
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'dist-test\AdaptiveDPI-Setup.exe'
+          if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "built setup not found: $setup" }
+          & $setup --extract-only "$env:RUNNER_TEMP\extract-test" --no-pause
+          if ($LASTEXITCODE -ne 0) { throw "AdaptiveDPI-Setup.exe --extract-only failed with exit $LASTEXITCODE" }
+          foreach ($name in @('adpi-cli.exe', 'WinDivert-2.2.2-A.zip', 'SHA256SUMS.txt')) {
+            $extracted = Join-Path $env:RUNNER_TEMP "extract-test\$name"
+            if (-not (Test-Path -LiteralPath $extracted -PathType Leaf)) { throw "missing extracted payload file: $name" }
+          }
+
   # MSVC remains best effort per the accepted Task 9 ADR: GNU is the primary
   # target, this job runs with continue-on-error and must not block merges.
   build-msvc:
