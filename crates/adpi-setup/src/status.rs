@@ -1,6 +1,7 @@
 //! Status window: plain-Russian rendering of `adpi-cli status --json` and a
 //! small console menu that starts and stops the service through the same CLI.
 
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +14,9 @@ use crate::{service_dir, SetupFailure, CLI_EXE};
 
 /// Delay between a menu action and the re-rendered status.
 const MENU_ACTION_DELAY: Duration = Duration::from_millis(500);
+
+/// Service binary the installer places in the install root.
+const SERVICE_EXE: &str = "adpi-service.exe";
 
 /// Renders the machine status document as plain Russian lines.
 ///
@@ -154,9 +158,10 @@ pub fn run_menu() -> Result<(), SetupFailure> {
         println!("[1] Включить службу");
         println!("[2] Выключить службу");
         println!("[3] Перезапустить службу");
-        println!("[4] Обновить (установить заново)");
-        println!("[5] Открыть папку настроек");
-        println!("[6] Удалить AdaptiveDPI");
+        println!("[4] Проверить обновления");
+        println!("[5] Переустановить (из встроенного)");
+        println!("[6] Открыть папку настроек");
+        println!("[7] Удалить AdaptiveDPI");
         println!("[0] Закрыть");
         print!("Выбор: ");
         let _ = std::io::stdout().flush();
@@ -180,9 +185,13 @@ pub fn run_menu() -> Result<(), SetupFailure> {
                 source.run_action("start");
                 std::thread::sleep(MENU_ACTION_DELAY);
             }
-            "4" => return crate::install::run_install(),
-            "5" => open_settings_folder(),
-            "6" => return crate::uninstall::run_uninstall(),
+            "4" => {
+                source.run_update();
+                std::thread::sleep(MENU_ACTION_DELAY);
+            }
+            "5" => return crate::install::run_install(),
+            "6" => open_settings_folder(),
+            "7" => return crate::uninstall::run_uninstall(),
             "0" => return Ok(()),
             _ => {}
         }
@@ -264,6 +273,47 @@ impl CliSource {
                 println!("Не удалось выполнить действие: служба вернула ошибку ({status}).")
             }
             Err(error) => println!("Не удалось выполнить {action}: {error}"),
+        }
+    }
+
+    /// Runs the signed GitHub updater with the install root it needs.
+    ///
+    /// Output is inherited so the updater's own progress stays visible;
+    /// after a successful run the refreshed root binaries are copied over
+    /// the package copies this menu drives.
+    fn run_update(&self) {
+        let install_root = match crate::install_root() {
+            Ok(root) => root,
+            Err(error) => {
+                println!("{error}");
+                return;
+            }
+        };
+        match Command::new(&self.path)
+            .arg("update")
+            .env("ADPI_INSTALL_ROOT", &install_root)
+            .status()
+        {
+            Ok(status) if status.success() => sync_root_binaries(&install_root),
+            Ok(status) => {
+                println!(
+                    "Не удалось проверить обновления: updater завершился с ошибкой ({status})."
+                )
+            }
+            Err(error) => println!("Не удалось проверить обновления: {error}"),
+        }
+    }
+}
+
+/// Copies the updater-installed root binaries over the package copies the
+/// menu runs. Best effort: a missing source or a busy destination is
+/// ignored.
+fn sync_root_binaries(install_root: &Path) {
+    let service_dir = install_root.join(crate::SERVICE_SUBDIR);
+    for name in [CLI_EXE, SERVICE_EXE] {
+        let source = install_root.join(name);
+        if source.is_file() {
+            let _ = fs::copy(&source, service_dir.join(name));
         }
     }
 }
