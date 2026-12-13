@@ -335,6 +335,57 @@ pub fn relaunch_elevated(executable: &Path, args: &[String]) -> Result<u32, Serv
     Ok(exit_code)
 }
 
+/// Relaunches the executable elevated without waiting for it.
+///
+/// ShellExecuteExW with the `runas` verb and SW_SHOWNORMAL, but without
+/// SEE_MASK_NOCLOSEPROCESS: no process handle is requested, nothing is
+/// waited for and the caller returns immediately. The non-elevated parent
+/// can exit and close its console while only the elevated child window
+/// stays visible. The arguments are quoted with [`quote_command_line`].
+///
+/// # Errors
+///
+/// Returns [`ServiceControlError::AdminRequired`] when the user dismisses
+/// the UAC prompt, and [`ServiceControlError::Scm`] when the child cannot
+/// be started.
+pub fn relaunch_elevated_detached(
+    executable: &Path,
+    args: &[String],
+) -> Result<(), ServiceControlError> {
+    let file: Vec<u16> = executable
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let parameters: Vec<u16> = quote_command_line(args)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // SAFETY: info is fully initialized; every string pointer refers to a
+    // NUL-terminated buffer that lives until the call returns, and cbSize
+    // matches the struct. No process handle is requested, so none leaks.
+    let launched = unsafe { ShellExecuteExW(&mut info) };
+    if launched == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Err(ServiceControlError::AdminRequired);
+        }
+        return Err(ServiceControlError::Scm(format!(
+            "ShellExecuteExW failed: {error}"
+        )));
+    }
+    Ok(())
+}
+
 /// Quotes arguments so CommandLineToArgvW parses them back unchanged.
 ///
 /// An argument is quoted when it is empty, contains a space, tab or quote, or

@@ -18,7 +18,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use adpi_win::service_manager_windows::{relaunch_elevated, WindowsScm};
+use adpi_win::service_manager_windows::{relaunch_elevated_detached, WindowsScm};
 use adpi_win::{Scm, ServiceControlError};
 
 use payload::{embedded_payload, extract_and_verify, SetupError};
@@ -122,7 +122,7 @@ fn main() -> ExitCode {
 
     match is_elevated() {
         Ok(true) => {}
-        Ok(false) => return relaunch(&args),
+        Ok(false) => return relaunch(&args, no_pause),
         Err(error) => {
             eprintln!("{error}");
             return ExitCode::from(1);
@@ -219,8 +219,13 @@ fn is_elevated() -> Result<bool, SetupFailure> {
     })
 }
 
-/// Relaunches the setup elevated and forwards the child's exit code.
-fn relaunch(args: &[String]) -> ExitCode {
+/// Relaunches the setup elevated and exits this copy.
+///
+/// The child is started detached, so this process returns at once and its
+/// console closes: only the elevated child window remains. The parent no
+/// longer forwards the child exit code; a quiet uninstall from Settings
+/// therefore returns 0 while the elevated child performs the removal.
+fn relaunch(args: &[String], no_pause: bool) -> ExitCode {
     let executable = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => {
@@ -228,14 +233,17 @@ fn relaunch(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match relaunch_elevated(&executable, args) {
-        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+    match relaunch_elevated_detached(&executable, args) {
+        // The child owns the only visible console from here on.
+        Ok(()) => ExitCode::SUCCESS,
         Err(ServiceControlError::AdminRequired) => {
             eprintln!("Нужны права администратора");
+            pause_unless_disabled(no_pause);
             ExitCode::from(1)
         }
         Err(error) => {
             eprintln!("Не удалось перезапустить установщик с правами администратора: {error}");
+            pause_unless_disabled(no_pause);
             ExitCode::from(1)
         }
     }
