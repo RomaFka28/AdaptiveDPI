@@ -5,7 +5,16 @@
 all-features = false
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0367", reason = "extract_into in crates/adpi-setup/src/payload.rs uses only ZipArchive::new and by_index with manual io::copy to File::create; ZipArchive::extract is never called, no unix_mode permissions are applied to created files, and the Windows Compress-Archive payload carries no SUID/SGID bits to preserve." },
+    { id = "RUSTSEC-2026-0368", reason = "ZipArchive::extract is never called: payload.rs writes entries itself as regular files only (File::create + io::copy), never creates symlinks, and refuses any entry whose enclosed_name() is None before writing, so no symlink with an outside target can be materialized." },
+    { id = "RUSTSEC-2026-0369", reason = "Neither ZipStreamReader nor ZipArchive::extract is used anywhere in adpi-setup; extraction is manual per-entry reads via by_index, enclosed_name() traversal refusal, and regular-file writes under the temp payload dir, with every file then SHA-256-verified against SHA256SUMS.txt." },
+    { id = "RUSTSEC-2026-0429", reason = "ZipArchive::extract is never called, so its large-symlink-entry abort path is unreachable; a symlink entry would be copied by io::copy as a regular file containing its target bytes, never created as a symlink, and the payload is embedded at build time by scripts/release.ps1 (Compress-Archive), not fetched at runtime." },
+    { id = "RUSTSEC-2026-0545", reason = "The AES feature is not enabled: zip is built with default-features = false and features = [deflate] only (no aes-crypto), so AES entries cannot be decrypted or returned by by_index reads at all; release payloads are Compress-Archive deflate/stored archives, and every extracted file is additionally SHA-256-verified." },
+    { id = "RUSTSEC-2026-0546", reason = "ZipArchive::extract is never called and no symlinks are created: payload.rs joins each central-directory entry path only after enclosed_name() accepts it (absolute, parent-traversing and otherwise escaping names are refused as UnsafeEntry), then writes a regular file under the temp payload directory." },
+    { id = "RUSTSEC-2026-0547", reason = "Legacy Shrink/Reduce/Implode decoders are not enabled: zip uses default-features = false with only the deflate feature, so legacy-compressed entries fail to read instead of invoking a preallocating decoder; release payloads produced by Compress-Archive contain only stored/deflate entries." },
+    { id = "RUSTSEC-2026-0548", reason = "ZipStreamReader is never used: payload.rs reads the central directory via ZipArchive::new and by_index, derives destination paths from enclosed_name() on central-directory names, and SHA-256-verifies every extracted file against SHA256SUMS.txt, so local-header name divergence in the streaming reader cannot affect extraction." },
+]
 
 [licenses]
 allow = [
