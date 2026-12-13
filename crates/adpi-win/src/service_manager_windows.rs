@@ -22,10 +22,14 @@ use windows_service::service_manager::ServiceManager;
 use windows_service::Error as ScmError;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
-    HANDLE, WAIT_OBJECT_0,
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid, SECURITY_MAX_SID_SIZE,
+};
+use windows_sys::Win32::System::Console::{
+    FillConsoleOutputAttribute, FillConsoleOutputCharacterW, GetConsoleScreenBufferInfo,
+    GetStdHandle, SetConsoleCursorPosition, CONSOLE_SCREEN_BUFFER_INFO, COORD, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -271,6 +275,41 @@ fn is_elevated() -> Result<bool, ServiceControlError> {
         return Err(win32_error("CheckTokenMembership"));
     }
     Ok(member != 0)
+}
+
+/// Clears the standard-output console buffer and homes the cursor.
+///
+/// Best effort: a redirected or missing console is a no-op. VT escape
+/// sequences are not printed because classic conhost does not interpret
+/// them unless virtual-terminal processing is enabled.
+pub fn clear_console() {
+    // SAFETY: GetStdHandle takes no arguments and returns a borrowed handle.
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    // SAFETY: the handle comes from GetStdHandle and info is a writable,
+    // correctly sized structure.
+    if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } == 0 {
+        return;
+    }
+    let (width, height) = (info.dwSize.X, info.dwSize.Y);
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let cells = u32::from(width as u16) * u32::from(height as u16);
+    let origin = COORD { X: 0, Y: 0 };
+    let mut written = 0u32;
+    // SAFETY: the handle is an open console handle and origin lies inside
+    // the buffer measured above; written is writable. Individual failures
+    // leave a partially cleared screen, which is acceptable for a menu
+    // redraw.
+    unsafe {
+        FillConsoleOutputCharacterW(handle, u16::from(b' '), cells, origin, &mut written);
+        FillConsoleOutputAttribute(handle, info.wAttributes, cells, origin, &mut written);
+        SetConsoleCursorPosition(handle, origin);
+    }
 }
 
 /// Relaunches the executable elevated and returns the exit code of the child.

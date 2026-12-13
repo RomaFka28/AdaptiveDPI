@@ -91,13 +91,13 @@ pub fn pipeline_attached(status_json: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Clears the console and homes the cursor.
+/// Clears the console before a redraw.
 ///
-/// The VT sequence is understood by Windows Terminal and modern conhost;
-/// a console menu may rely on it to redraw in place.
+/// The Win32 console clear is used instead of a VT escape sequence:
+/// classic conhost prints the escape literally unless VT processing is
+/// enabled.
 fn clear_screen() {
-    print!("\x1b[2J\x1b[H");
-    let _ = std::io::stdout().flush();
+    adpi_win::service_manager_windows::clear_console();
 }
 
 /// Runs the status window: render once, then a menu until the user exits.
