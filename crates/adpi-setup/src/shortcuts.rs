@@ -138,6 +138,52 @@ pub fn create_shortcuts(start_menu_dir: &Path, setup_exe: &Path) -> Result<(), S
     Ok(())
 }
 
+/// Desktop shortcut of the installed copy: `%USERPROFILE%\Desktop\AdaptiveDPI.lnk`.
+pub fn desktop_shortcut_path() -> Result<PathBuf, SetupFailure> {
+    let profile = std::env::var_os("USERPROFILE")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            SetupFailure::plain("Переменная окружения USERPROFILE не задана.".to_owned())
+        })?;
+    Ok(PathBuf::from(profile)
+        .join("Desktop")
+        .join("AdaptiveDPI.lnk"))
+}
+
+/// PowerShell command that creates the Desktop shortcut.
+///
+/// The shortcut carries no arguments, so the installed copy opens the main
+/// menu instead of installing or uninstalling anything.
+pub fn desktop_shortcut_command(setup_exe: &Path) -> Result<String, SetupFailure> {
+    let link = desktop_shortcut_path()?;
+    Ok(desktop_shortcut_command_in(setup_exe, &link))
+}
+
+/// Pure part of [desktop_shortcut_command] with the link path given.
+fn desktop_shortcut_command_in(setup_exe: &Path, link: &Path) -> String {
+    let working_directory = setup_exe.parent().unwrap_or_else(|| Path::new(""));
+    shortcut_command(link, setup_exe, "", working_directory)
+}
+
+/// Creates the Desktop shortcut through PowerShell.
+pub fn create_desktop_shortcut(setup_exe: &Path) -> Result<(), SetupFailure> {
+    let command = desktop_shortcut_command(setup_exe)?;
+    run_powershell(&command)
+}
+
+/// Removes the Desktop shortcut; a missing link is fine.
+pub fn remove_desktop_shortcut() -> Result<(), SetupFailure> {
+    let link = desktop_shortcut_path()?;
+    match fs::remove_file(&link) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(SetupFailure::plain(format!(
+            "Не удалось удалить ярлык {}: {error}",
+            link.display()
+        ))),
+    }
+}
+
 /// Removes both Start-menu links and the folder when it becomes empty.
 pub fn remove_shortcuts() -> Result<(), SetupFailure> {
     let dir = start_menu_dir()?;
@@ -229,8 +275,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        ps_quote, registry_delete_args, registry_value_args, shortcut_commands,
-        uninstall_registry_values, UNINSTALL_KEY,
+        desktop_shortcut_command_in, ps_quote, registry_delete_args, registry_value_args,
+        shortcut_commands, uninstall_registry_values, UNINSTALL_KEY,
     };
 
     #[test]
@@ -310,6 +356,18 @@ mod tests {
         assert!(commands[0].contains("Arguments = ''"));
         assert!(!commands[0].contains("--status"));
         assert!(commands[1].contains("Arguments = '--uninstall'"));
+    }
+
+    #[test]
+    fn desktop_shortcut_targets_setup_with_no_arguments() {
+        let command = desktop_shortcut_command_in(
+            Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
+            Path::new(r"C:\Users\Roman\Desktop\AdaptiveDPI.lnk"),
+        );
+        assert!(command.contains("CreateShortcut('C:\\Users\\Roman\\Desktop\\AdaptiveDPI.lnk')"));
+        assert!(command.contains("TargetPath = 'C:\\Program Files\\AdaptiveDPI\\adpi-setup.exe'"));
+        assert!(command.contains("Arguments = ''"));
+        assert!(command.contains("WorkingDirectory = 'C:\\Program Files\\AdaptiveDPI'"));
     }
 
     #[test]

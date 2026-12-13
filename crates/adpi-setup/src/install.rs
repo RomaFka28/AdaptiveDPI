@@ -468,6 +468,7 @@ fn wait_for_pipeline(cli: &Path) -> Result<bool, SetupFailure> {
 fn register_front_end(setup_exe: &Path) -> Result<(), SetupFailure> {
     let start_menu = shortcuts::start_menu_dir()?;
     shortcuts::create_shortcuts(&start_menu, setup_exe)?;
+    shortcuts::create_desktop_shortcut(setup_exe)?;
     shortcuts::register_uninstall(setup_exe, env!("CARGO_PKG_VERSION"))
 }
 

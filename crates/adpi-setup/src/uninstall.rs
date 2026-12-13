@@ -35,6 +35,7 @@ pub fn run_uninstall() -> Result<(), SetupFailure> {
     println!("AdaptiveDPI: удаление");
     let removed = remove_service(&install_root, &service_dir)?;
     shortcuts::remove_shortcuts()?;
+    shortcuts::remove_desktop_shortcut()?;
     shortcuts::remove_uninstall_registry()?;
     if removed {
         schedule_leftovers(&install_root)?;
