@@ -6,6 +6,12 @@
 
 ## Текущий статус
 
+Релиз **1.0.0** подписан и опубликован (2026-12-13); актуальный снимок состояния
+проекта и известных ограничений ведётся в [docs/status.md](status.md).
+
+Ниже приведены исторические заметки по прохождению release gates и чеклист для
+подготовки следующих выпусков.
+
 На 2026-12-05 main = 1f5162a (PR #6, M0–M9 слиты squash-мёржем), GitHub CI
 на PR и на main — 7/7 зелёных. Live-окна выполнены 2026-12-01 (install/start/
 attached/stop/uninstall) и 2026-12-05: пакет пересобран и переустановлен,
@@ -73,7 +79,7 @@ fail-closed.
    ECDSA P-256 в формате R||S и сам проверяет подпись перед записью.
 5. Опубликовать вручную: GitHub → Releases → Draft a new release → тег
    `vX.Y.Z` → приложить файлы из `dist/X.Y.Z` (включая `AdaptiveDPI-Setup.exe`,
-   `release.json`, `checksums.txt`, `release-blocked.txt`) → Publish.
+   `release.json`, `checksums.txt` — без локального `release-blocked.txt`) → Publish.
 
 `-Publish` в `scripts/release.ps1` остаётся выключенным: публикация — ручное
 действие владельца. Подпись снимает блокер «release key», но не остальные
@@ -168,7 +174,7 @@ protected main и сборка релиза в CI по тегу.
 
 ## Updater contract
 
-- [ ] Приватный репозиторий: `ADPI_UPDATE_TOKEN` (GitHub token с доступом к repo) задан в окружении. Без него GitHub отвечает 404 и `update --check` закрывается fail-closed. Ассеты качаются через `api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/<id>` с `Accept: application/octet-stream`: browser download URL приватного релиза анонимному и токен-клиенту возвращает 404, редирект ведёт на `release-assets.githubusercontent.com` (оба object-хоста закреплены).
+- [ ] Публичный репозиторий: `ADPI_UPDATE_TOKEN` не требуется — анонимный запрос к `api.github.com/repos/RomaFka28/AdaptiveDPI/releases/latest` работает напрямую. Для приватного форка или повышения лимита GitHub API можно задать `ADPI_UPDATE_TOKEN` в окружении: в приватном режиме ассеты качаются через `api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/<id>` с `Accept: application/octet-stream`, редирект ведёт на `release-assets.githubusercontent.com` (оба object-хоста закреплены).
 
 - [ ] Asset contract имеет единственного producer — Task 16 `scripts/release.ps1`: flat-имена (`adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`, `strategies.toml`, `verify-windivert-package.ps1`), оба бинарника из cargo `compiler-artifact`, `size` = длина упакованного файла (> 0); verifier-скрипт — единственный не-бинарный, не-TOML asset, включён в `release.json`, `checksums.txt` и attestation.
 - [ ] Updater не дублирует packaging: он только валидирует контракт и устанавливает уже упакованные assets, включая замену `adpi-cli.exe` и `adpi-service.exe`.
