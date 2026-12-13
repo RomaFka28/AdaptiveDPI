@@ -91,6 +91,15 @@ pub fn pipeline_attached(status_json: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Clears the console and homes the cursor.
+///
+/// The VT sequence is understood by Windows Terminal and modern conhost;
+/// a console menu may rely on it to redraw in place.
+fn clear_screen() {
+    print!("\x1b[2J\x1b[H");
+    let _ = std::io::stdout().flush();
+}
+
 /// Runs the status window: render once, then a menu until the user exits.
 ///
 /// # Errors
@@ -100,6 +109,9 @@ pub fn pipeline_attached(status_json: &str) -> bool {
 pub fn run_status() -> Result<(), SetupFailure> {
     let source = CliSource::locate()?;
     loop {
+        clear_screen();
+        println!("AdaptiveDPI — состояние");
+        println!();
         render_once(source.path());
         println!();
         println!("[1] Включить службу");
@@ -134,6 +146,9 @@ pub fn run_status() -> Result<(), SetupFailure> {
 pub fn run_menu() -> Result<(), SetupFailure> {
     let source = CliSource::locate()?;
     loop {
+        clear_screen();
+        println!("AdaptiveDPI — главное меню");
+        println!();
         render_once(source.path());
         println!();
         println!("[1] Включить службу");
