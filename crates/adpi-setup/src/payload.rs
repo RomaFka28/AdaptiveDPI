@@ -161,7 +161,7 @@ impl Drop for TempPayload {
     }
 }
 
-/// Extracts the archive under a fresh AdaptiveDPI-Setup-<pid>-<counter>
+/// Extracts the archive under a fresh `AdaptiveDPI-Setup-<pid>-<counter>`
 /// directory in the system temp dir and verifies every extracted file
 /// against SHA256SUMS.txt (lowercase hex, two spaces, flat file name).
 /// Every extracted file except SHA256SUMS.txt itself must be listed.

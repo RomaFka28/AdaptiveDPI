@@ -124,7 +124,7 @@ pub struct QuicInitial {
     /// Chrome splits the ClientHello over several Initial datagrams, so a
     /// single datagram can hold fragments that neither start at offset zero
     /// nor form a contiguous prefix. The pipeline reassembles them per flow.
-    /// The total bytes are capped by [`MAX_CRYPTO_BYTES`].
+    /// The total bytes are capped by `MAX_CRYPTO_BYTES`.
     pub crypto: Vec<QuicCryptoFragment>,
 }
 

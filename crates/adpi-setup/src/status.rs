@@ -176,7 +176,7 @@ pub fn run_status() -> Result<(), SetupFailure> {
 
 /// Runs the main menu of the installed copy: status plus the usual actions.
 ///
-/// The menu is the interactive session itself, so it exits on [0] without the
+/// The menu is the interactive session itself, so it exits on `[0]` without the
 /// extra pause the other modes add.
 pub fn run_menu() -> Result<(), SetupFailure> {
     let source = CliSource::locate()?;

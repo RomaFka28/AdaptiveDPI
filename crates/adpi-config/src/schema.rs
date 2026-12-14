@@ -68,17 +68,17 @@ pub struct ServiceConfig {
     /// Passive self-tuning for allowlist rules.
     ///
     /// The section is input-only and never written to a snapshot. An explicit
-    /// off is encoded in the legacy [limits] switch, so a rollback to a build
+    /// off is encoded in the legacy `[limits]` switch, so a rollback to a build
     /// without this section keeps parsing and keeps the feature disabled.
     #[serde(default, skip_serializing)]
     pub learning: LearningConfig,
     /// Provenance of the resolved passive-failover switch, captured by
-    /// `resolve_learning` before the [learning] section is normalised away.
+    /// `resolve_learning` before the `[learning]` section is normalised away.
     ///
     /// It is never persisted: snapshots stay byte-compatible and an older
     /// snapshot without the field still loads (the field then re-derives
-    /// from the legacy [limits] key). A snapshot-loaded bundle therefore
-    /// reports a [learning] kill switch as the [limits] source.
+    /// from the legacy `[limits]` key). A snapshot-loaded bundle therefore
+    /// reports a `[learning]` kill switch as the `[limits]` source.
     #[serde(default, skip)]
     pub learning_provenance: Option<LearningProvenance>,
     /// Circuit breaker thresholds.
@@ -362,7 +362,7 @@ pub struct DnsPinConfig {
     /// These names bypass the DoH comparison: the operator states the address
     /// on purpose. The certificate probe still applies, so a mapping that does
     /// not serve the name is removed in the same pass. The map counts towards
-    /// the same eight-name limit as [hosts] and [auto].
+    /// the same eight-name limit as `[hosts]` and `[auto]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub static_hosts: BTreeMap<String, std::net::Ipv4Addr>,
     /// Whether a written pin is proven by an HTTPS request to the name.
@@ -480,9 +480,9 @@ pub struct LimitsConfig {
     pub auto_switch: bool,
     /// Legacy passive-failover switch.
     ///
-    /// P4 moved the operator-facing switch to [learning]. An explicit false
-    /// here is a kill switch that beats [learning] and is mirrored into
-    /// snapshots; an explicit true is only a legacy opt-in when [learning]
+    /// P4 moved the operator-facing switch to `[learning]`. An explicit false
+    /// here is a kill switch that beats `[learning]` and is mirrored into
+    /// snapshots; an explicit true is only a legacy opt-in when `[learning]`
     /// also leaves the feature on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passive_failover: Option<bool>,
@@ -551,7 +551,7 @@ pub struct LearningConfig {
     /// switch is still bounded by the switch budget and the breaker cooldown.
     /// Defaults to true for allowlist rules; set false to return to Direct.
     // The section is input-only: persisted snapshots carry the effective
-    // value in [limits].passive_failover, which older builds already know, so
+    // value in `[limits]`.passive_failover, which older builds already know, so
     // rollback keeps working with either value.
     #[serde(default = "default_learning_passive_failover", skip_serializing)]
     pub passive_failover: bool,
@@ -567,15 +567,15 @@ impl Default for LearningConfig {
 
 /// Provenance of the effective passive-failover switch.
 ///
-/// Captured from the raw [learning] and [limits] values before
+/// Captured from the raw `[learning]` and `[limits]` values before
 /// `ServiceConfig::resolve_learning` normalises them, because the
 /// normalised state (learning off, limits set to false) no longer says
 /// which section turned the feature off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LearningProvenance {
-    /// Raw [learning] passive_failover value before normalisation.
+    /// Raw `[learning]` passive_failover value before normalisation.
     pub learning_value: bool,
-    /// Raw [limits] passive_failover value before normalisation, if present.
+    /// Raw `[limits]` passive_failover value before normalisation, if present.
     pub limits_value: Option<bool>,
     /// Effective switch after the documented priority is applied.
     pub effective: bool,
@@ -592,9 +592,9 @@ impl Default for LearningProvenance {
 impl LearningProvenance {
     /// Computes provenance from the raw section values.
     ///
-    /// An explicit [limits] false is a kill switch and always wins;
-    /// otherwise [learning] decides, and the feature is on by default.
-    /// An explicit [learning] true is indistinguishable from the absent
+    /// An explicit `[limits]` false is a kill switch and always wins;
+    /// otherwise `[learning]` decides, and the feature is on by default.
+    /// An explicit `[learning]` true is indistinguishable from the absent
     /// section (the raw field is a plain bool), so it reports "default".
     #[must_use]
     pub fn from_raw(learning_value: bool, limits_value: Option<bool>) -> Self {
@@ -635,10 +635,10 @@ impl ServiceConfig {
         })
     }
 
-    /// Resolves the input-only [learning] section against the legacy switch.
+    /// Resolves the input-only `[learning]` section against the legacy switch.
     ///
     /// An explicit legacy false is a kill switch that always wins; otherwise
-    /// [learning] decides. Normalizing at load keeps a snapshot and its source
+    /// `[learning]` decides. Normalizing at load keeps a snapshot and its source
     /// documents equal, so re-applying the same configuration is a no-op.
     ///
     /// Provenance is captured before normalisation. Load, config apply
@@ -667,7 +667,7 @@ impl ServiceConfig {
         }
         if self.limits.passive_failover == Some(false) || !self.learning.passive_failover {
             self.learning.passive_failover = false;
-            // The [learning] section is input-only, so a kill switch must be
+            // The `[learning]` section is input-only, so a kill switch must be
             // encoded in the legacy key before a snapshot drops the section.
             self.limits.passive_failover = Some(false);
         }

@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 ///
 /// service.limits.auto_switch is deliberately not applied here: see
 /// [RuntimePolicy]. The selector always keeps its adaptive policy, but outcome
-/// recording stays behind the explicit admin gate on [DataPathControl].
+/// recording stays behind the explicit admin gate on [super::DataPathControl].
 pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, DataPathError> {
     let service = &bundle.service;
     let strategies = build_strategy_registry(&bundle.strategies)?;

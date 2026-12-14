@@ -83,7 +83,7 @@ pub fn parse_json(json: &str) -> Result<DoctorReport, serde_json::Error> {
 ///
 /// # Errors
 ///
-/// Значение не соответствует схеме [\`DoctorReport\`].
+/// Значение не соответствует схеме [`DoctorReport`].
 pub fn from_ipc_value(value: Value) -> Result<DoctorReport, serde_json::Error> {
     serde_json::from_value(value)
 }
@@ -92,7 +92,7 @@ pub fn from_ipc_value(value: Value) -> Result<DoctorReport, serde_json::Error> {
 ///
 /// # Errors
 ///
-/// Значение не соответствует схеме [\`DoctorReport\`].
+/// Значение не соответствует схеме [`DoctorReport`].
 pub fn parse_response(value: &Value) -> Result<DoctorReport, serde_json::Error> {
     from_ipc_value(value.clone())
 }
@@ -114,7 +114,7 @@ pub fn is_report_output(text: &str, json: bool) -> bool {
 ///
 /// # Errors
 ///
-/// Ответ службы не соответствует схеме [\`DoctorReport\`].
+/// Ответ службы не соответствует схеме [`DoctorReport`].
 pub fn run_ipc(value: Value, json: bool) -> Result<(ExitCode, String), serde_json::Error> {
     let report = from_ipc_value(value)?;
     let code = exit_code(&report);

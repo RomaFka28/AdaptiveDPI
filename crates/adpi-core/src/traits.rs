@@ -180,7 +180,7 @@ pub struct IpFlowDecision {
 }
 
 impl IpFlowDecision {
-    /// Создаёт решение для адреса `ip`; ключ всегда [`RuleKey::Ipv4(ip)`].
+    /// Создаёт решение для адреса `ip`; ключ всегда `RuleKey::Ipv4(ip)`.
     #[must_use]
     pub fn new(ip: Ipv4Addr, decision: Decision) -> Self {
         Self {

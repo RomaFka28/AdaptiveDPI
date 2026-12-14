@@ -1264,7 +1264,7 @@ where
     /// packet itself stays direct and no timeout is invented.
     ///
     /// The pass has its own cadence instant, separate from the per-packet reap
-    /// gate in [`Self::maybe_reap_handshakes`]. Sharing that gate would starve
+    /// gate in `Self::maybe_reap_handshakes`. Sharing that gate would starve
     /// this pass whenever packets arrive at or above the cadence: every such
     /// packet refreshes the per-packet instant, so the periodic call that
     /// follows it in the loop would never be due.

@@ -5,7 +5,7 @@
 //! overview notation, port syntax, surrounding whitespace, a prefix above 32
 //! and an address whose host bits are set are rejected instead of being
 //! silently normalized. A rule therefore always names the network address, and
-//! [`Ipv4Cidr::to_string`] is the canonical form stored in the configuration.
+//! `Ipv4Cidr::to_string()` is the canonical form stored in the configuration.
 
 use std::fmt;
 use std::net::Ipv4Addr;
