@@ -1550,53 +1550,61 @@ fn wait_overlapped(
     stop_event: Option<HANDLE>,
     operation: &'static str,
 ) -> Result<u32, IpcServerError> {
-    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        cancel_overlapped(handle, overlapped);
-        return Err(IpcServerError::Cancelled);
-    }
-    let timeout_ms = match deadline {
-        Some(deadline) => {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                cancel_overlapped(handle, overlapped);
-                return Err(IpcServerError::Timeout { operation });
-            }
-            u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX - 1)
-        }
-        None => INFINITE,
-    };
-
-    let wait_result = if let Some(stop_evt) = stop_event {
-        let handles = [op_event, stop_evt];
-        // SAFETY: both event handles stay valid for the duration of the wait.
-        unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) }
-    } else {
-        // SAFETY: op_event is valid for the duration of the wait.
-        unsafe { WaitForSingleObject(op_event, timeout_ms) }
-    };
-
-    if wait_result == WAIT_OBJECT_0 {
-        let mut transferred = 0u32;
-        // SAFETY: overlapped completed on op_event; read result.
-        let completed = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, 1) };
-        if completed != 0 {
-            return Ok(transferred);
-        }
-        let code = unsafe { GetLastError() };
-        if code == ERROR_OPERATION_ABORTED {
+    loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            cancel_overlapped(handle, overlapped);
             return Err(IpcServerError::Cancelled);
         }
-        return Err(IpcServerError::Win32 { operation, code });
-    }
+        let timeout_ms = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    cancel_overlapped(handle, overlapped);
+                    return Err(IpcServerError::Timeout { operation });
+                }
+                let ms = remaining.as_nanos().div_ceil(1_000_000).max(1);
+                u32::try_from(ms).unwrap_or(u32::MAX - 1)
+            }
+            None => INFINITE,
+        };
 
-    cancel_overlapped(handle, overlapped);
-    if wait_result == WAIT_OBJECT_0 + 1 || stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return Err(IpcServerError::Cancelled);
+        let wait_result = if let Some(stop_evt) = stop_event {
+            let handles = [op_event, stop_evt];
+            // SAFETY: both event handles stay valid for the duration of the wait.
+            unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) }
+        } else {
+            // SAFETY: op_event is valid for the duration of the wait.
+            unsafe { WaitForSingleObject(op_event, timeout_ms) }
+        };
+
+        if wait_result == WAIT_OBJECT_0 {
+            let mut transferred = 0u32;
+            // SAFETY: overlapped completed on op_event; read result.
+            let completed = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, 1) };
+            if completed != 0 {
+                return Ok(transferred);
+            }
+            let code = unsafe { GetLastError() };
+            if code == ERROR_OPERATION_ABORTED {
+                return Err(IpcServerError::Cancelled);
+            }
+            return Err(IpcServerError::Win32 { operation, code });
+        }
+
+        if wait_result == WAIT_TIMEOUT && deadline.is_some_and(|d| Instant::now() < d) {
+            continue;
+        }
+
+        cancel_overlapped(handle, overlapped);
+        if wait_result == WAIT_OBJECT_0 + 1 || stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(IpcServerError::Cancelled);
+        }
+        if wait_result == WAIT_TIMEOUT {
+            return Err(IpcServerError::Timeout { operation });
+        }
+        return Err(IpcServerError::win32(operation));
     }
-    if wait_result == WAIT_TIMEOUT {
-        return Err(IpcServerError::Timeout { operation });
-    }
-    Err(IpcServerError::win32(operation))
 }
 
 fn cancel_overlapped(handle: HANDLE, overlapped: &mut OVERLAPPED) {
