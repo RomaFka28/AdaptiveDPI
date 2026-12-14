@@ -21,10 +21,9 @@ use std::time::{Duration, Instant};
 
 use adpi_win::installer_windows::{
     create_secured_directory, pinned_windivert_trust_anchor, read_windivert_record,
-    schedule_delete_on_reboot, set_dacl_sddl, system_powershell, uninstall_windivert,
-    LoaderWindivertSelfTest, ScriptWindivertVerifier, WindivertInstallOptions, WindivertInstaller,
-    WindivertPackageVerifier, INSTALL_ROOT_SDDL, WINDIVERT_INSTALL_ROOT_FILE_NAMES,
-    WINDIVERT_RECORD_FILE,
+    schedule_delete_on_reboot, set_dacl_sddl, uninstall_windivert, LoaderWindivertSelfTest,
+    ScriptWindivertVerifier, WindivertInstallOptions, WindivertInstaller, WindivertPackageVerifier,
+    INSTALL_ROOT_SDDL, WINDIVERT_INSTALL_ROOT_FILE_NAMES, WINDIVERT_RECORD_FILE,
 };
 use adpi_win::service_manager_windows::WindowsScm;
 use adpi_win::{Scm, ServiceControlError, ServiceState};
@@ -408,12 +407,9 @@ fn refresh_windivert_on_reinstall(
             "Не удалось загрузить якорь доверия WinDivert: {error}"
         ))
     })?;
-    let sys_ps = system_powershell().map_err(|error| {
-        SetupFailure::plain(format!("Не удалось найти системный PowerShell: {error}"))
-    })?;
     let verifier = ScriptWindivertVerifier::new(
-        sys_ps.powershell,
         verifier_script,
+        payload_dir.to_path_buf(),
         payload_dir.to_path_buf(),
     )
     .map_err(|error| {
