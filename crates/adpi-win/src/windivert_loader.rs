@@ -558,6 +558,14 @@ unsafe fn resolve_binding(module: HMODULE) -> Result<WinDivertBinding, LoaderErr
     let close: WinDivertCloseFn = export!(module, "WinDivertClose", WinDivertCloseFn);
     let set_param: WinDivertSetParamFn = export!(module, "WinDivertSetParam", WinDivertSetParamFn);
     let get_param: WinDivertGetParamFn = export!(module, "WinDivertGetParam", WinDivertGetParamFn);
+    // SAFETY: WinDivertRecvEx is optional for older mocks, present in WinDivert 2.2.
+    let recv_ex = unsafe { GetProcAddress(module, c"WinDivertRecvEx".as_ptr().cast()) }.map(
+        |proc| unsafe {
+            mem::transmute::<unsafe extern "system" fn() -> isize, crate::binding::WinDivertRecvExFn>(
+                proc,
+            )
+        },
+    );
 
     let kernel32_name = wide_path(Path::new("kernel32.dll"))?;
     // SAFETY: kernel32 is always loaded; GetModuleHandleW does not take a new
@@ -570,7 +578,7 @@ unsafe fn resolve_binding(module: HMODULE) -> Result<WinDivertBinding, LoaderErr
     let get_last_error: WinDivertGetLastErrorFn =
         export!(kernel32, "GetLastError", WinDivertGetLastErrorFn);
 
-    Ok(WinDivertBinding::new(
+    let mut binding = WinDivertBinding::new(
         open,
         recv,
         send,
@@ -579,7 +587,11 @@ unsafe fn resolve_binding(module: HMODULE) -> Result<WinDivertBinding, LoaderErr
         set_param,
         get_param,
         get_last_error,
-    ))
+    );
+    if let Some(recv_ex) = recv_ex {
+        binding = binding.with_recv_ex(recv_ex);
+    }
+    Ok(binding)
 }
 
 #[cfg(test)]

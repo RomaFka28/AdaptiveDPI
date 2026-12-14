@@ -72,6 +72,7 @@
 //! `service does not exist` (1060) стали бы неразличимы. Сбои до вызова
 //! драйвера помечаются `NO_WIN32_CODE` и печатаются без «Win32 error 0».
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,7 +87,8 @@ use adpi_model::{PacketAddr, PacketRecord};
 use crate::addr;
 use crate::binding::{
     self, Address, Handle, Param, WinDivertCloseFn, WinDivertGetLastErrorFn, WinDivertGetParamFn,
-    WinDivertOpenFn, WinDivertRecvFn, WinDivertSendFn, WinDivertSetParamFn, WinDivertShutdownFn,
+    WinDivertOpenFn, WinDivertRecvExFn, WinDivertRecvFn, WinDivertSendFn, WinDivertSetParamFn,
+    WinDivertShutdownFn,
 };
 use crate::checksum;
 use crate::filter::{build_filter, build_legacy_filter};
@@ -94,6 +96,12 @@ use crate::watchdog::Watchdog;
 
 /// Максимальная длина IPv4-пакета, принимаемая за один `recv`.
 pub const RECV_BUFFER_LEN: usize = 65_535;
+
+/// Максимальный размер батча для `WinDivertRecvEx`.
+pub const MAX_BATCH_SIZE: usize = 64;
+
+/// Win32 `ERROR_INVALID_PARAMETER`: используется для сужения fallback-фильтра.
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Приоритет handle: 0 — обычный порядок захвата WinDivert.
 pub const OPEN_PRIORITY: i16 = 0;
@@ -376,6 +384,8 @@ pub struct WinDivertBinding {
     /// читает код сразу после отказа, пока другой Win32-вызов в том же
     /// потоке его не заменил.
     pub get_last_error: WinDivertGetLastErrorFn,
+    /// Опциональный `WinDivertRecvEx` для батчевого чтения.
+    pub recv_ex: Option<WinDivertRecvExFn>,
 }
 
 impl WinDivertBinding {
@@ -404,7 +414,15 @@ impl WinDivertBinding {
             set_param,
             get_param,
             get_last_error,
+            recv_ex: None,
         }
+    }
+
+    /// Подключает `WinDivertRecvEx` для батчевого чтения.
+    #[must_use]
+    pub const fn with_recv_ex(mut self, recv_ex: WinDivertRecvExFn) -> Self {
+        self.recv_ex = Some(recv_ex);
+        self
     }
 }
 
@@ -442,7 +460,9 @@ struct Channel {
     /// Сколько пакетов разрешено держать между `recv` и `send`.
     capacity: usize,
     /// Изъятые, но ещё не возвращённые в сеть пакеты.
-    pending: Vec<PacketRecord>,
+    pending: VecDeque<PacketRecord>,
+    /// Остаток батча `WinDivertRecvEx`, ещё не переданный в `pipeline`.
+    staged_batch: VecDeque<PacketRecord>,
     /// Сторож систематических ошибок.
     watchdog: Watchdog,
     /// Счётчики.
@@ -483,9 +503,38 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn recv_packet(&self, buffer: &mut [u8]) -> Result<Option<PacketRecord>, DivertError> {
+    fn recv_packet(
+        &self,
+        buffer: &mut [u8],
+        addrs: &mut [Address],
+    ) -> Result<Option<PacketRecord>, DivertError> {
         let mut drained = 0usize;
         loop {
+            {
+                let mut channel = self.lock();
+                if let Some(packet) = channel.staged_batch.pop_front() {
+                    if channel.closed {
+                        channel.stats.lost_after_close += 1;
+                        count_lost_packet(&channel);
+                        return Ok(None);
+                    }
+                    if channel.closing || channel.close_failed {
+                        channel.pending.push_back(packet);
+                        continue;
+                    }
+                    let absorbed = absorb_packet(&mut channel, packet, &mut drained);
+                    if channel.close_failed {
+                        channel.close_failed = false;
+                        close_channel(&mut channel, false);
+                    }
+                    self.settled.notify_all();
+                    match absorbed {
+                        Absorbed::Done(result) => return result,
+                        Absorbed::Again => continue,
+                    }
+                }
+            }
+
             // Фаза 1: снимок под мьютексом. Блокирующий WinDivertRecv идёт ниже
             // без мьютекса: иначе close() из другого потока не смог бы вызвать
             // WinDivertShutdown и остановка зависла бы на простаивающей машине.
@@ -499,11 +548,64 @@ impl Shared {
             };
 
             // Фаза 2: блокирующий вызов драйвера без мьютекса.
-            let received = receive_ffi(ffi, handle, buffer);
+            let received = if addrs.len() > 1 {
+                if let Some(recv_ex) = ffi.recv_ex {
+                    receive_batch_ffi(ffi, recv_ex, handle, buffer, addrs)
+                } else {
+                    receive_ffi(ffi, handle, buffer).map(|(len, addr)| {
+                        vec![PacketRecord::new(
+                            &buffer[..len.min(buffer.len())],
+                            addr::to_packet_addr(&addr),
+                        )]
+                    })
+                }
+            } else {
+                receive_ffi(ffi, handle, buffer).map(|(len, addr)| {
+                    vec![PacketRecord::new(
+                        &buffer[..len.min(buffer.len())],
+                        addr::to_packet_addr(&addr),
+                    )]
+                })
+            };
 
             // Фаза 3: учёт результата под мьютексом.
             let mut channel = self.lock();
-            let absorbed = absorb_recv(&mut channel, received, buffer, &mut drained);
+            let absorbed = match received {
+                Ok(mut packets) => {
+                    channel.watchdog.feed(true);
+                    let count = packets.len() as u64;
+                    channel.stats.captured += count;
+                    if packets.is_empty() {
+                        Absorbed::Again
+                    } else if channel.closed {
+                        channel.stats.lost_after_close += count;
+                        count_lost_packets(&channel, count);
+                        Absorbed::Done(Ok(None))
+                    } else if channel.closing || channel.close_failed {
+                        for pkt in packets {
+                            channel.pending.push_back(pkt);
+                        }
+                        Absorbed::Done(Ok(None))
+                    } else {
+                        let first = packets.remove(0);
+                        for pkt in packets {
+                            channel.staged_batch.push_back(pkt);
+                        }
+                        absorb_packet(&mut channel, first, &mut drained)
+                    }
+                }
+                Err(code) => {
+                    if channel.closed || channel.closing || channel.close_failed {
+                        Absorbed::Done(Ok(None))
+                    } else {
+                        channel.stats.errors += 1;
+                        if channel.watchdog.feed(false) {
+                            close_channel(&mut channel, false);
+                        }
+                        Absorbed::Done(Err(DivertError::Recv { code }))
+                    }
+                }
+            };
             // Флаг снимается последним: close, разбуженный condvar, увидит либо
             // `true` (и продолжит ждать), либо уже переинжектированный пакет
             // в pending.
@@ -597,10 +699,12 @@ impl Shared {
                 // закрытие сдаётся и оставляет handle драйверу. Очередь
                 // вернуть уже нечем, поэтому она учитывается как потерянная
                 // и не удерживается в памяти.
-                let lost = u64::try_from(channel.pending.len()).unwrap_or(u64::MAX);
+                let lost = u64::try_from(channel.pending.len() + channel.staged_batch.len())
+                    .unwrap_or(u64::MAX);
                 channel.stats.lost_after_close += lost;
                 count_lost_packets(&channel, lost);
                 channel.pending.clear();
+                channel.staged_batch.clear();
                 channel.stats.close_timeouts += 1;
                 channel.closing = false;
                 channel.close_failed = true;
@@ -636,6 +740,7 @@ impl Drop for Shared {
 pub struct WindowsPacketSource {
     shared: Arc<Shared>,
     buffer: Vec<u8>,
+    addrs: Vec<Address>,
     filter: String,
 }
 
@@ -705,12 +810,10 @@ impl WindowsPacketSource {
     ) -> Result<Self, DivertError> {
         let (filter, channel) = match open_channel(ffi, &narrow, config, metrics.clone()) {
             Ok(channel) => (narrow, channel),
-            Err(DivertError::Open { code }) => {
-                // Any open failure is retried once with the legacy filter that
-                // shipped before M7: a rejected predicate must not leave the
-                // product without capture. filter() returns the filter that
-                // was actually passed to the driver, for diagnostics and
-                // tests; the fallback itself is not otherwise reported.
+            Err(DivertError::Open { code }) if code == ERROR_INVALID_PARAMETER => {
+                // Only filter syntax errors (ERROR_INVALID_PARAMETER) fall back
+                // once to the legacy filter that shipped before M7. Permission,
+                // driver signature, or missing-service errors must fail fast.
                 let legacy = build_legacy_filter(config);
                 if legacy == narrow {
                     return Err(DivertError::Open { code });
@@ -720,13 +823,20 @@ impl WindowsPacketSource {
             }
             Err(error) => return Err(error),
         };
+        let batch_size = if config.queue.max_wait_micros == 0 {
+            1
+        } else {
+            (config.queue.batch_size as usize).clamp(1, MAX_BATCH_SIZE)
+        };
+        let buffer_len = RECV_BUFFER_LEN.max(batch_size * 2048);
         Ok(Self {
             shared: Arc::new(Shared {
                 inner: Mutex::new(channel),
                 settled: Condvar::new(),
                 sticky_close_failure: AtomicBool::new(false),
             }),
-            buffer: vec![0; RECV_BUFFER_LEN],
+            buffer: vec![0; buffer_len],
+            addrs: vec![Address::default(); batch_size],
             filter,
         })
     }
@@ -809,7 +919,7 @@ impl PacketSource for WindowsPacketSource {
     type Error = DivertError;
 
     fn recv(&mut self) -> Result<Option<PacketRecord>, Self::Error> {
-        self.shared.recv_packet(&mut self.buffer)
+        self.shared.recv_packet(&mut self.buffer, &mut self.addrs)
     }
 }
 
@@ -970,7 +1080,8 @@ fn open_channel(
         close_requested: false,
         close_failed: false,
         capacity: config.queue.capacity.max(1) as usize,
-        pending: Vec::new(),
+        pending: VecDeque::new(),
+        staged_batch: VecDeque::new(),
         watchdog: Watchdog::default(),
         stats: AdapterStats::default(),
         metrics,
@@ -1114,6 +1225,7 @@ fn count_lost_packets(channel: &Channel, count: u64) {
 ///
 /// Пакет, успешно вернувшийся во время закрытия, кладётся в `pending`, а не
 /// отбрасывается: `finish_close` переинжектирует его после возврата из FFI.
+#[cfg_attr(not(test), allow(dead_code))]
 fn absorb_recv(
     channel: &mut Channel,
     received: Result<(usize, Address), u32>,
@@ -1154,10 +1266,14 @@ fn absorb_recv(
         // close уже начался или сдался по таймауту и ждёт именно этого
         // возврата из FFI: пакет кладётся в очередь, чтобы закрытие
         // довершилось и вернуло его в сеть, а не потеряло молча.
-        channel.pending.push(packet);
+        channel.pending.push_back(packet);
         return Absorbed::Done(Ok(None));
     }
 
+    absorb_packet(channel, packet, drained)
+}
+
+fn absorb_packet(channel: &mut Channel, packet: PacketRecord, drained: &mut usize) -> Absorbed {
     let direct =
         channel.pending.len() >= channel.capacity || packet.addr.impostor || packet.addr.loopback;
 
@@ -1170,7 +1286,7 @@ fn absorb_recv(
         // Overflow and impostor/loopback packets stay on the immediate
         // adapter-direct path above, even when they arrive inbound. Outbound and
         // inbound share this path; direction only changes the send address.
-        channel.pending.push(packet.clone());
+        channel.pending.push_back(packet.clone());
         return Absorbed::Done(Ok(Some(packet)));
     }
 
@@ -1179,7 +1295,8 @@ fn absorb_recv(
     // отклонил direct-отправку, исправить это нечем, но потеря не должна
     // остаться незамеченной: она попадает в stats и в opt-in
     // adapter.queue_drops. Успешный overflow-direct потерей не считается.
-    if send_one(channel, &packet).is_ok() {
+    // Пакет не изменялся — передаём passthrough=true без пересчёта чексумм.
+    if send_parts_one_with_mode(channel, &packet.bytes, &packet.addr, true).is_ok() {
         channel.stats.direct += 1;
     } else {
         channel.stats.lost_after_close += 1;
@@ -1197,6 +1314,76 @@ fn absorb_recv(
         return Absorbed::Done(Err(DivertError::Overloaded));
     }
     Absorbed::Again
+}
+
+/// Выполняет батчевый `WinDivertRecvEx` без мьютекса состояния.
+fn receive_batch_ffi(
+    ffi: WinDivertBinding,
+    recv_ex: WinDivertRecvExFn,
+    handle: Handle,
+    buffer: &mut [u8],
+    addrs: &mut [Address],
+) -> Result<Vec<PacketRecord>, u32> {
+    let mut recv_len: u32 = 0;
+    let buffer_len = u32::try_from(buffer.len()).map_err(|_| NO_WIN32_CODE)?;
+    let mut addr_len = u32::try_from(std::mem::size_of_val(addrs)).map_err(|_| NO_WIN32_CODE)?;
+
+    // SAFETY: buffer and addrs are valid writable slices for the duration of the call.
+    // Overlapped is null (synchronous batch recv).
+    let ok = unsafe {
+        recv_ex(
+            handle,
+            buffer.as_mut_ptr().cast(),
+            buffer_len,
+            &mut recv_len,
+            0,
+            addrs.as_mut_ptr(),
+            &mut addr_len,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != binding::TRUE {
+        return Err(last_error(ffi));
+    }
+    let bytes_len = (recv_len as usize).min(buffer.len());
+    let addr_count = (addr_len as usize / std::mem::size_of::<Address>()).min(addrs.len());
+    Ok(split_recv_ex_batch(
+        &buffer[..bytes_len],
+        &addrs[..addr_count],
+    ))
+}
+
+fn split_recv_ex_batch(buf: &[u8], addrs: &[Address]) -> Vec<PacketRecord> {
+    let mut out = Vec::with_capacity(addrs.len());
+    let mut offset = 0usize;
+    for (idx, addr) in addrs.iter().enumerate() {
+        if offset >= buf.len() {
+            break;
+        }
+        let version = buf[offset] >> 4;
+        let pkt_len = match version {
+            4 if offset + 4 <= buf.len() => {
+                u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]) as usize
+            }
+            6 if offset + 6 <= buf.len() => {
+                40 + u16::from_be_bytes([buf[offset + 4], buf[offset + 5]]) as usize
+            }
+            _ => 0,
+        };
+        let slice_len = if pkt_len > 0 && offset + pkt_len <= buf.len() {
+            pkt_len
+        } else if idx + 1 == addrs.len() {
+            buf.len() - offset
+        } else {
+            break;
+        };
+        out.push(PacketRecord::new(
+            &buf[offset..offset + slice_len],
+            addr::to_packet_addr(addr),
+        ));
+        offset += slice_len;
+    }
+    out
 }
 
 /// Выполняет один блокирующий `WinDivertRecv` без мьютекса состояния.
@@ -1237,9 +1424,15 @@ fn receive_ffi(
 
 /// Отправляет один пакет без учёта ошибок и очереди.
 ///
-/// Байты и адрес заимствуются: мгновенный inject не должен выделять
-/// `PacketRecord` только для того, чтобы сразу отдать пакет драйверу.
-fn transmit(channel: &Channel, bytes: &[u8], addr: &PacketAddr) -> Result<(), DivertError> {
+/// При `passthrough == true` (немодифицированный пакет, вернувшийся из
+/// `pending`, direct-path или `finish_close`) флаги чексумм берутся из
+/// исходного `PacketAddr` без разбора заголовков в Rust.
+fn transmit_with_mode(
+    channel: &Channel,
+    bytes: &[u8],
+    addr: &PacketAddr,
+    passthrough: bool,
+) -> Result<(), DivertError> {
     if channel.handle == 0 {
         return Err(DivertError::Closed);
     }
@@ -1247,9 +1440,17 @@ fn transmit(channel: &Channel, bytes: &[u8], addr: &PacketAddr) -> Result<(), Di
     let len = u32::try_from(bytes.len()).map_err(|_| DivertError::Send {
         code: NO_WIN32_CODE,
     })?;
-    // Флаги описывают именно эти байты: снятый флаг заставит драйвер
-    // пересчитать сумму при отправке, выставленный — оставит её как есть.
-    let checksums = checksum::inspect(bytes);
+    // Флаги описывают именно эти байты: для passthrough сохраняем исходные
+    // флаги захвата без пересчёта в Rust; для изменённых/синтетических —
+    // проверяем байты.
+    let checksums = if passthrough {
+        checksum::ChecksumState {
+            ip: addr.ip_checksum,
+            tcp: addr.tcp_checksum,
+        }
+    } else {
+        checksum::inspect(bytes)
+    };
     let address = addr::from_packet_addr(addr, checksums);
     let mut send_len: u32 = 0;
 
@@ -1277,7 +1478,8 @@ fn transmit(channel: &Channel, bytes: &[u8], addr: &PacketAddr) -> Result<(), Di
 }
 
 fn send_one(channel: &mut Channel, packet: &PacketRecord) -> Result<(), DivertError> {
-    let result = send_parts_one(channel, &packet.bytes, &packet.addr);
+    let passthrough = is_unmodified_passthrough(channel, packet);
+    let result = send_parts_one_with_mode(channel, &packet.bytes, &packet.addr, passthrough);
     if result.is_ok() {
         forget_pending(channel, packet);
     }
@@ -1296,11 +1498,20 @@ fn send_parts_one(
     bytes: &[u8],
     addr: &PacketAddr,
 ) -> Result<(), DivertError> {
+    send_parts_one_with_mode(channel, bytes, addr, false)
+}
+
+fn send_parts_one_with_mode(
+    channel: &mut Channel,
+    bytes: &[u8],
+    addr: &PacketAddr,
+    passthrough: bool,
+) -> Result<(), DivertError> {
     if channel.closed || channel.closing || channel.close_failed {
         return Err(DivertError::Closed);
     }
 
-    match transmit(channel, bytes, addr) {
+    match transmit_with_mode(channel, bytes, addr, passthrough) {
         Ok(()) => {
             channel.watchdog.feed(true);
             channel.stats.sent += 1;
@@ -1335,13 +1546,36 @@ fn send_parts_one(
 /// отдельный уровень учёта: pipeline сообщает `SinkDelivery::Partial` с
 /// числом доставленных реальных пакетов, а адаптер не пытается восстановить
 /// уже снятый захват и не считает частичную доставку успешной.
-fn forget_pending(channel: &mut Channel, packet: &PacketRecord) {
-    if let Some(position) = channel
+fn is_unmodified_passthrough(channel: &Channel, packet: &PacketRecord) -> bool {
+    if packet.addr.impostor {
+        return false;
+    }
+    let matches_entry = |entry: &PacketRecord| {
+        (Arc::ptr_eq(&entry.bytes, &packet.bytes) || entry.bytes == packet.bytes)
+            && entry.addr == packet.addr
+    };
+    if let Some(front) = channel.pending.front() {
+        if same_capture(&front.addr, &packet.addr) {
+            return matches_entry(front);
+        }
+    }
+    channel
         .pending
         .iter()
-        .position(|pending| pending.bytes == packet.bytes && pending.addr == packet.addr)
+        .find(|pending| same_capture(&pending.addr, &packet.addr))
+        .is_some_and(matches_entry)
+}
+
+fn forget_pending(channel: &mut Channel, packet: &PacketRecord) {
+    if packet.addr.impostor {
+        return;
+    }
+    if channel
+        .pending
+        .front()
+        .is_some_and(|front| same_capture(&front.addr, &packet.addr))
     {
-        channel.pending.remove(position);
+        channel.pending.pop_front();
         return;
     }
     if let Some(position) = channel
@@ -1388,11 +1622,16 @@ fn close_channel(channel: &mut Channel, already_shut_down: bool) -> bool {
 /// `already_shut_down` сообщает, что `WinDivertShutdown(RECV)` уже вызван без
 /// мьютекса, чтобы разбудить блокирующий recv: тогда второй shutdown не нужен.
 fn finish_close(channel: &mut Channel, already_shut_down: bool) {
-    for packet in std::mem::take(&mut channel.pending) {
-        if transmit(channel, &packet.bytes, &packet.addr).is_ok() {
+    let staged = std::mem::take(&mut channel.staged_batch);
+    for packet in std::mem::take(&mut channel.pending)
+        .into_iter()
+        .chain(staged)
+    {
+        if transmit_with_mode(channel, &packet.bytes, &packet.addr, true).is_ok() {
             channel.stats.reinjected_on_close += 1;
         } else {
             channel.stats.errors += 1;
+            channel.stats.lost_after_close += 1;
             // Очередь уже изъята из драйвера, вернуть пакет не удалось:
             // это настоящая потеря.
             count_lost_packet(channel);
@@ -1543,7 +1782,8 @@ mod tests {
             close_requested: false,
             close_failed,
             capacity: 1,
-            pending: Vec::new(),
+            pending: VecDeque::new(),
+            staged_batch: VecDeque::new(),
             watchdog: Watchdog::default(),
             stats: AdapterStats::default(),
             metrics,
@@ -1623,7 +1863,7 @@ mod tests {
         channel.capacity = 4;
         channel
             .pending
-            .push(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
+            .push_back(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
 
         // handle 0: transmit возвращает Closed, очередь вернуть нечем.
         finish_close(&mut channel, true);
@@ -1631,6 +1871,7 @@ mod tests {
         assert!(channel.closed);
         assert!(channel.pending.is_empty());
         assert_eq!(channel.stats.reinjected_on_close, 0);
+        assert_eq!(channel.stats.lost_after_close, 1);
         assert_eq!(counter.queue_drops(), 1);
     }
 
@@ -1645,7 +1886,7 @@ mod tests {
         for _ in 0..3 {
             channel
                 .pending
-                .push(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
+                .push_back(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
         }
         let shared = Shared {
             inner: Mutex::new(channel),
@@ -1681,7 +1922,7 @@ mod tests {
         channel.capacity = 1;
         channel
             .pending
-            .push(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
+            .push_back(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
         let buffer = vec![0x46u8; 20];
         let mut drained = 0;
 
@@ -1751,5 +1992,65 @@ mod tests {
         );
         assert_eq!(channel.stats.captured, 1);
         assert_eq!(channel.stats.lost_after_close, 1);
+    }
+
+    #[test]
+    fn split_recv_ex_batch_separates_ipv4_and_ipv6_packets() {
+        let mut buf = Vec::new();
+        // IPv4 packet of total length 24
+        let mut ipv4 = vec![0x45u8; 24];
+        ipv4[2] = 0;
+        ipv4[3] = 24;
+        buf.extend_from_slice(&ipv4);
+        // IPv6 packet of payload length 8 -> total 48 bytes
+        let mut ipv6 = vec![0x60u8; 48];
+        ipv6[4] = 0;
+        ipv6[5] = 8;
+        buf.extend_from_slice(&ipv6);
+
+        let addr4 = Address {
+            timestamp: 101,
+            ..Default::default()
+        };
+        let addr6 = Address {
+            timestamp: 202,
+            flags: binding::address_flag::IPV6,
+            ..Default::default()
+        };
+
+        let packets = split_recv_ex_batch(&buf, &[addr4, addr6]);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(*packets[0].bytes, ipv4);
+        assert_eq!(packets[0].addr.timestamp, 101);
+        assert_eq!(*packets[1].bytes, ipv6);
+        assert_eq!(packets[1].addr.timestamp, 202);
+        assert!(packets[1].addr.ipv6);
+    }
+
+    #[test]
+    fn forget_pending_removes_matching_capture_without_dropping_others() {
+        let mut channel = closed_channel(false, false);
+        let p1 = PacketRecord::new(vec![0x45; 20], PacketAddr::outbound().with_timestamp(1));
+        let p2 = PacketRecord::new(vec![0x45; 24], PacketAddr::outbound().with_timestamp(2));
+        let p3 = PacketRecord::new(vec![0x45; 28], PacketAddr::outbound().with_timestamp(3));
+        channel.pending.push_back(p1.clone());
+        channel.pending.push_back(p2.clone());
+        channel.pending.push_back(p3.clone());
+
+        assert!(is_unmodified_passthrough(&channel, &p1));
+        let mut modified_p2 = p2.clone();
+        Arc::make_mut(&mut modified_p2.bytes)[0] = 0x46;
+        assert!(!is_unmodified_passthrough(&channel, &modified_p2));
+
+        // Non-front removal
+        forget_pending(&mut channel, &modified_p2);
+        assert_eq!(channel.pending.len(), 2);
+        assert_eq!(channel.pending[0].addr.timestamp, 1);
+        assert_eq!(channel.pending[1].addr.timestamp, 3);
+
+        // Front O(1) removal
+        forget_pending(&mut channel, &p1);
+        assert_eq!(channel.pending.len(), 1);
+        assert_eq!(channel.pending[0].addr.timestamp, 3);
     }
 }

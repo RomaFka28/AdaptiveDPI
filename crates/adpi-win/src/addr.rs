@@ -75,6 +75,9 @@ pub fn from_packet_addr(addr: &PacketAddr, checksums: ChecksumState) -> Address 
     if checksums.tcp || addr.preserve_tcp_checksum {
         flags |= address_flag::TCP_CHECKSUM;
     }
+    if addr.udp_checksum {
+        flags |= address_flag::UDP_CHECKSUM;
+    }
 
     Address::for_send(addr.timestamp, flags, addr.if_idx, addr.sub_if_idx)
 }
@@ -115,5 +118,14 @@ mod tests {
             !sent.tcp_checksum(),
             "an unmarked packet must let WinDivert recalculate the checksum"
         );
+    }
+
+    #[test]
+    fn from_packet_addr_preserves_udp_checksum_flag() {
+        let addr = PacketAddr::outbound().with_udp_checksum(true);
+
+        let sent = from_packet_addr(&addr, no_checksums());
+
+        assert!(sent.udp_checksum());
     }
 }

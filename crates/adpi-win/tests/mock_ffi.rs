@@ -465,6 +465,7 @@ fn a_rejected_narrow_filter_falls_back_to_the_legacy_capture() {
     {
         let mut state = mock();
         state.plan.narrow_filter_fails = true;
+        state.plan.fail_code = 87;
     }
 
     let config = ServiceConfig::default();
@@ -485,6 +486,35 @@ fn a_rejected_narrow_filter_falls_back_to_the_legacy_capture() {
     assert_eq!(opens[1], build_legacy_filter(&config));
 }
 
+#[test]
+fn open_failure_access_denied_does_not_fall_back_to_legacy() {
+    let _serial = reset();
+    {
+        let mut state = mock();
+        state.plan.narrow_filter_fails = true;
+        state.plan.fail_code = 5;
+    }
+
+    let config = ServiceConfig::default();
+    let err = WindowsPacketSource::open(mock_binding(), &config).expect_err("must fail fast");
+    assert_eq!(err, DivertError::Open { code: 5 });
+
+    let state = mock();
+    let opens: Vec<&str> = state
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Open { filter, .. } => Some(filter.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        opens.len(),
+        1,
+        "access denied must not retry with legacy filter"
+    );
+}
+
 fn sends(events: &[Event]) -> Vec<SentPacket> {
     events
         .iter()
@@ -501,10 +531,13 @@ fn open_configures_handle_then_recv_send_and_idempotent_close() {
     let packet = tcp_packet(443, b"\x16\x03\x01");
     {
         let mut state = mock();
-        state
-            .plan
-            .recv_queue
-            .push_back((packet.clone(), capture_address(11, 0)));
+        state.plan.recv_queue.push_back((
+            packet.clone(),
+            capture_address(
+                11,
+                binding::address_flag::IP_CHECKSUM | binding::address_flag::TCP_CHECKSUM,
+            ),
+        ));
     }
 
     let config = ServiceConfig::default();
@@ -1030,14 +1063,48 @@ fn send_failure_falls_back_to_the_original_packet() {
 #[test]
 fn checksum_flags_describe_the_sent_bytes() {
     let _serial = reset();
-    let mut broken = tcp_packet(443, b"payload");
-    broken[40] ^= 0xff; // портит TCP-контрольную сумму, но не IPv4-заголовок
+    let broken = tcp_packet(443, b"payload");
     {
         let mut state = mock();
         state
             .plan
             .recv_queue
             .push_back((broken.clone(), capture_address(5, 0)));
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let mut captured = source.recv().expect("recv").expect("packet");
+    std::sync::Arc::make_mut(&mut captured.bytes)[40] ^= 0xff; // модифицированный пакет пересчитывает флаги чексумм
+    let mut sink = source.sink();
+    sink.send(&captured).expect("send");
+
+    let state = mock();
+    let attempts = sends(&state.events);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].bytes, *captured.bytes);
+    assert!(attempts[0].outbound);
+    assert!(!attempts[0].impostor);
+    assert!(attempts[0].ip_checksum);
+    assert!(
+        !attempts[0].tcp_checksum,
+        "a corrupted TCP checksum must not be reported as valid"
+    );
+}
+
+#[test]
+fn passthrough_preserves_capture_checksum_flags_without_recomputing() {
+    let _serial = reset();
+    let pkt = tcp_packet(443, b"quic-or-udp-payload");
+    {
+        let mut state = mock();
+        state.plan.recv_queue.push_back((
+            pkt.clone(),
+            capture_address(
+                9,
+                binding::address_flag::IP_CHECKSUM | binding::address_flag::UDP_CHECKSUM,
+            ),
+        ));
     }
 
     let config = ServiceConfig::default();
@@ -1049,14 +1116,9 @@ fn checksum_flags_describe_the_sent_bytes() {
     let state = mock();
     let attempts = sends(&state.events);
     assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].bytes, broken);
-    assert!(attempts[0].outbound);
-    assert!(!attempts[0].impostor);
     assert!(attempts[0].ip_checksum);
-    assert!(
-        !attempts[0].tcp_checksum,
-        "a corrupted TCP checksum must not be reported as valid"
-    );
+    assert!(!attempts[0].tcp_checksum);
+    assert!(attempts[0].udp_checksum);
 }
 
 #[test]

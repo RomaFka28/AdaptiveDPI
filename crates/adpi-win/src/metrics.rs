@@ -273,8 +273,11 @@ impl LocalMetrics {
         // A variant that is missing from `CounterId::ALL` must neither panic
         // nor disappear: index by name in the extras map instead.
         let mut state = self.lock();
-        let entry = state.extras.entry(id.name().to_owned()).or_default();
-        *entry = entry.saturating_add(delta);
+        if let Some(entry) = state.extras.get_mut(id.name()) {
+            *entry = entry.saturating_add(delta);
+        } else {
+            state.extras.insert(id.name().to_owned(), delta);
+        }
     }
 
     fn value(&self, id: CounterId) -> u64 {
@@ -303,8 +306,11 @@ impl Metrics for LocalMetrics {
             return;
         }
         let mut state = self.lock();
-        let entry = state.extras.entry(metric.to_owned()).or_default();
-        *entry = entry.saturating_add(delta);
+        if let Some(entry) = state.extras.get_mut(metric) {
+            *entry = entry.saturating_add(delta);
+        } else {
+            state.extras.insert(metric.to_owned(), delta);
+        }
     }
 
     fn increment_id(&self, id: CounterId, delta: u64) {
