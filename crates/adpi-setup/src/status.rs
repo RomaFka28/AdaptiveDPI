@@ -59,7 +59,17 @@ pub fn render_status_with_config(
         .and_then(Value::as_bool)
         .or_else(|| value.get("auto_switch").and_then(Value::as_bool));
 
-    let mut lines = vec![format!("Служба: {}", state_text(state))];
+    let version = value
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|ver| !ver.is_empty());
+
+    let mut lines = Vec::new();
+    if let Some(version) = version {
+        lines.push(format!("Версия службы: {version}"));
+    }
+    lines.push(format!("Служба: {}", state_text(state)));
     lines.push(format!(
         "Обход: {}",
         if attached {
@@ -143,7 +153,7 @@ pub fn run_status() -> Result<(), SetupFailure> {
     let source = CliSource::locate()?;
     loop {
         clear_screen();
-        println!("AdaptiveDPI — состояние");
+        println!("AdaptiveDPI v{} — состояние", display_version());
         println!();
         render_once(source.path());
         println!();
@@ -182,7 +192,7 @@ pub fn run_menu() -> Result<(), SetupFailure> {
     let source = CliSource::locate()?;
     loop {
         clear_screen();
-        println!("AdaptiveDPI — главное меню");
+        println!("AdaptiveDPI v{} — главное меню", display_version());
         println!();
         render_once(source.path());
         println!();
@@ -264,6 +274,24 @@ fn open_settings_folder() {
 fn read_service_toml() -> Option<String> {
     let path = data_root().ok()?.join("service.toml");
     fs::read_to_string(path).ok()
+}
+
+fn read_installed_version_from_json(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let version = value.get("product_version")?.as_str()?.trim();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version.to_owned())
+    }
+}
+
+fn display_version() -> String {
+    let installed = install_root()
+        .ok()
+        .and_then(|root| fs::read_to_string(root.join("install.json")).ok())
+        .and_then(|raw| read_installed_version_from_json(&raw));
+    installed.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
 }
 
 fn render_once(cli: &Path) {
@@ -494,5 +522,23 @@ mod tests {
             b"old cli"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn render_status_includes_service_version_when_present() {
+        let json = r#"{"version":"1.0.1","state":"running","pipeline":"attached","applied":true}"#;
+        let text = render_status_with_config(json, None).expect("renders");
+        assert!(text.contains("Версия службы: 1.0.1"));
+        assert!(text.contains("Служба: работает"));
+    }
+
+    #[test]
+    fn installed_version_reads_product_version_from_install_json() {
+        let raw = r#"{"product_version":"1.0.1","install_root":"C:\\Program Files\\AdaptiveDPI"}"#;
+        assert_eq!(
+            super::read_installed_version_from_json(raw).as_deref(),
+            Some("1.0.1")
+        );
+        assert_eq!(super::read_installed_version_from_json("{}"), None);
     }
 }
