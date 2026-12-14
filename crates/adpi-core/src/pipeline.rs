@@ -52,7 +52,7 @@ use adpi_model::{
 };
 use adpi_packet::{
     fix_ipv4_checksum, fix_tcp_checksum, fnv1a64, fragment_udp_datagram,
-    quic::{parse_quic_initial, QuicCryptoFragment, QUIC_INITIAL_MIN_DATAGRAM_LEN},
+    quic::{parse_quic_initial, QuicCryptoFragment, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1},
     tls::{
         client_hello_record_len, extract_sni_from_partial_handshake, TLS_CONTENT_TYPE_HANDSHAKE,
     },
@@ -2281,7 +2281,8 @@ where
             if packet.addr.direction == PacketDirection::Outbound {
                 if let Some(config) = self.config.quic.as_ref() {
                     if datagram.header.dst_port == QUIC_PORT {
-                        return self.process_quic(packet);
+                        let outcome = self.quic_outcome(&view, datagram.payload, started);
+                        return self.process_quic(packet, outcome);
                     }
                     // Discord voice branch: fakes are separate impostor
                     // datagrams and the captured packet is forwarded unchanged.
@@ -2308,20 +2309,30 @@ where
             // Входящий пакет — только observer-свидетельство. Он уходит direct
             // байт-в-байт до любой записи исхода: сбой observer'а не может
             // задержать или потерять reinject. Очередь и pin не создаются.
-            let evidence = inbound_evidence(&view);
+            let Some(tcp) = view.tcp() else {
+                return self.forward(packet);
+            };
             let flow = view.flow_key().reversed();
+            let flags = tcp.header.flags;
+            let payload = tcp.payload;
+            let payload_bytes = payload.len();
+            if self.inbound_cutoff_allows_fast_direct(
+                &flow,
+                tcp.header.src_port,
+                flags,
+                payload_bytes,
+                started,
+            ) {
+                self.increment_id(CounterId::FastDirect, 1);
+                return self.forward(packet);
+            }
+            let evidence = inbound_evidence(&view);
             let mss = view.tcp_mss();
             let ttl = view.ipv4().ttl;
-            let flags = view.tcp().map_or(0, |tcp| tcp.header.flags);
-            let payload = view.tcp().map_or(&[][..], |tcp| tcp.payload);
-            let payload_bytes = payload.len();
             let server_hello_total =
                 looks_like_server_hello(payload).then(|| server_hello_record_total(payload));
-            let alert = view.tcp().is_some_and(|tcp| is_tls_alert(tcp.payload));
-            let relevant_port = matches!(
-                view.tcp().map(|tcp| tcp.header.src_port),
-                Some(HTTP_PORT | TLS_PORT)
-            );
+            let alert = is_tls_alert(payload);
+            let relevant_port = matches!(tcp.header.src_port, HTTP_PORT | TLS_PORT);
             let established = self
                 .flows
                 .lookup(&flow, started)
@@ -2475,20 +2486,24 @@ where
             return result;
         }
 
-        if !matches!(
-            view.tcp().map(|tcp| tcp.header.dst_port),
-            Some(HTTP_PORT | TLS_PORT)
-        ) {
-            return self.forward(packet);
-        }
-        self.maybe_reap_handshakes(started);
-
-        let key = view.flow_key();
         let tcp = match view.tcp() {
             Some(tcp) => tcp,
             None => return self.forward(packet),
         };
+        if !matches!(tcp.header.dst_port, HTTP_PORT | TLS_PORT) {
+            return self.forward(packet);
+        }
+        let key = view.flow_key();
         let payload = tcp.payload;
+
+        // Ограниченный осмотр потока: после лимита решённый поток уходит
+        // direct без классификации, traffic, verdicts, health, resolver и
+        // стратегии. Ноль отключает ветку и сохраняет прежнее поведение.
+        if self.cutoff_allows_fast_direct(&key, tcp.header.flags, payload.len(), started) {
+            self.increment_id(CounterId::FastDirect, 1);
+            return self.forward(packet);
+        }
+        self.maybe_reap_handshakes(started);
         if key.dst_port == TLS_PORT && !payload.is_empty() {
             if matches!(key.dst_ip, IpAddr::V4(_)) {
                 if self.traffic.on_client_payload(key, payload, started)
@@ -2590,17 +2605,14 @@ where
             self.reset_reused_flow(&key, tcp.header.seq.wrapping_add(1), started);
         }
 
-        // Ограниченный осмотр потока: после лимита решённый поток уходит
-        // direct без классификации, resolver, controller и стратегии. Ноль
-        // отключает ветку и сохраняет прежнее поведение байт-в-байт.
-        if self.cutoff_allows_fast_direct(&key, tcp.header.flags, payload.len(), started) {
-            self.increment_id(CounterId::FastDirect, 1);
-            return self.forward(packet);
-        }
-
         if let Some(sticky) = self.direct_flows.get(&key).copied() {
             if sticky.until > started {
                 if self.flush_held_flow(&key) {
+                    self.pending_delivery.push_back(PendingDelivery::Original {
+                        packet,
+                        flushed: false,
+                        fail_open: None,
+                    });
                     self.increment_id(CounterId::StickyDirect, 1);
                     return Ok(PipelineStep::Held);
                 }
@@ -3181,9 +3193,9 @@ where
     fn process_quic(
         &mut self,
         packet: PacketRecord,
+        outcome: QuicOutcome,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         self.increment_id(CounterId::UdpCaptured, 1);
-        let outcome = self.quic_outcome(&packet);
         if outcome.reassembled {
             self.increment_id(CounterId::UdpReassembled, 1);
         }
@@ -3330,36 +3342,34 @@ where
     /// Fragments that do not yet yield an SNI are buffered per flow, so the
     /// call mutates the bounded reassembly map. The captured datagram itself is
     /// never modified.
-    fn quic_outcome(&mut self, packet: &PacketRecord) -> QuicOutcome {
-        let Some(config) = self.config.quic.clone() else {
-            return QuicOutcome::simple(QuicKind::NotInitial);
-        };
-        let Ok(view) = PacketView::parse(&packet.bytes, &packet.addr) else {
-            return QuicOutcome::simple(QuicKind::NotInitial);
-        };
-        let Some(datagram) = view.udp() else {
-            return QuicOutcome::simple(QuicKind::NotInitial);
-        };
-        if datagram.payload.len() < QUIC_INITIAL_MIN_DATAGRAM_LEN {
+    fn quic_outcome(
+        &mut self,
+        view: &PacketView<'_>,
+        payload: &[u8],
+        now: Duration,
+    ) -> QuicOutcome {
+        if payload.len() < QUIC_INITIAL_MIN_DATAGRAM_LEN
+            || (payload[0] & 0xf0) != 0xc0
+            || payload[1..5] != QUIC_VERSION_1.to_be_bytes()
+        {
             return QuicOutcome::simple(QuicKind::NotInitial);
         }
-        let Ok(initial) = parse_quic_initial(datagram.payload) else {
+        let Ok(initial) = parse_quic_initial(payload) else {
             return QuicOutcome::simple(QuicKind::NotInitial);
         };
+        let Some(config) = self.config.quic.as_ref() else {
+            return QuicOutcome::simple(QuicKind::NotInitial);
+        };
+        let key = view.flow_key();
         if let Some(sni) = initial.sni.as_deref() {
-            let Some(now) = self.clock_now() else {
-                return QuicOutcome::simple(QuicKind::NoSni);
-            };
-            let key = view.flow_key();
             // A full reassembly map must not cost the fake: without an entry
             // the flow simply cannot deduplicate its retransmissions.
-            let retransmission = self
-                .quic_flow(key, now)
+            let retransmission = Self::quic_flow(&mut self.quic_flows, key, now)
                 .is_some_and(|flow| flow.last_faked_pn == Some(initial.packet_number));
             if retransmission {
                 return QuicOutcome::simple(QuicKind::Faked);
             }
-            let outcome = Self::quic_decision(&config, &view, sni);
+            let outcome = Self::quic_decision(config, view, sni);
             if matches!(outcome.kind, QuicKind::Fakes(_)) {
                 if let Some(flow) = self.quic_flows.get_mut(&key) {
                     flow.last_faked_pn = Some(initial.packet_number);
@@ -3370,11 +3380,7 @@ where
         // Chrome splits its ClientHello over several Initials, so the SNI is
         // often in a fragment that does not start at offset zero. Buffer the
         // fragments per flow and retry the name on every datagram.
-        let Some(now) = self.clock_now() else {
-            return QuicOutcome::simple(QuicKind::NoSni);
-        };
-        let key = view.flow_key();
-        let Some(entry) = self.quic_flow(key, now) else {
+        let Some(entry) = Self::quic_flow(&mut self.quic_flows, key, now) else {
             return QuicOutcome::simple(QuicKind::NoSni);
         };
         for fragment in &initial.crypto {
@@ -3390,7 +3396,7 @@ where
         let Some(sni) = extract_sni_from_partial_handshake(&prefix) else {
             return QuicOutcome::simple(QuicKind::NoSni);
         };
-        let mut outcome = Self::quic_decision(&config, &view, sni);
+        let mut outcome = Self::quic_decision(config, view, sni);
         // The name came from more than one datagram, whatever the allowlist
         // or the fake builder decide next.
         outcome.reassembled = true;
@@ -3408,17 +3414,19 @@ where
     /// then forwards the datagram without a fake; the direct-SNI branch still
     /// sends its own, because without an entry it has nothing to deduplicate
     /// against. Both are fail-open: the original is always delivered.
-    fn quic_flow(&mut self, key: FlowKey, now: Duration) -> Option<&mut QuicReassembly> {
-        if !self.quic_flows.contains_key(&key) && self.quic_flows.len() >= MAX_QUIC_FLOWS {
+    fn quic_flow(
+        quic_flows: &mut HashMap<FlowKey, QuicReassembly>,
+        key: FlowKey,
+        now: Duration,
+    ) -> Option<&mut QuicReassembly> {
+        if !quic_flows.contains_key(&key) && quic_flows.len() >= MAX_QUIC_FLOWS {
             let ttl = QUIC_FLOW_TTL;
-            self.quic_flows
-                .retain(|_, flow| now.saturating_sub(flow.last_seen) < ttl);
-            if self.quic_flows.len() >= MAX_QUIC_FLOWS {
+            quic_flows.retain(|_, flow| now.saturating_sub(flow.last_seen) < ttl);
+            if quic_flows.len() >= MAX_QUIC_FLOWS {
                 return None;
             }
         }
-        let entry = self
-            .quic_flows
+        let entry = quic_flows
             .entry(key)
             .or_insert_with(|| QuicReassembly::new(now));
         let idle = now.saturating_sub(entry.last_seen);
@@ -3594,7 +3602,10 @@ where
         now: Duration,
     ) -> bool {
         let limit = self.config.max_data_packets;
-        if limit == 0 || payload_len == 0 || flags & TCP_FLAG_SYN != 0 {
+        if limit == 0
+            || payload_len == 0
+            || flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST) != 0
+        {
             return false;
         }
         let Some(entry) = self.flows.get_or_create(*key, now) else {
@@ -3604,12 +3615,62 @@ where
         if counted <= limit {
             return false;
         }
-        let settled = entry.is_classified()
+        let classified = entry.is_classified();
+        let has_pending_handshake = entry.has_pending_handshake();
+        self.cutoff_flow_ready(key, classified, has_pending_handshake, now)
+    }
+
+    /// Проверяет быстрый путь для входящего сегмента уже решённого потока,
+    /// когда вердикт уже закрыт (или поток без открытого свидетельства).
+    fn inbound_cutoff_allows_fast_direct(
+        &mut self,
+        key: &FlowKey,
+        src_port: u16,
+        flags: u8,
+        payload_len: usize,
+        now: Duration,
+    ) -> bool {
+        let limit = self.config.max_data_packets;
+        if limit == 0
+            || payload_len == 0
+            || flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST) != 0
+            || !matches!(src_port, HTTP_PORT | TLS_PORT)
+        {
+            return false;
+        }
+        let Some((classified, has_pending_handshake, data_packets)) =
+            self.flows.lookup(key, now).map(|entry| {
+                (
+                    entry.is_classified(),
+                    entry.has_pending_handshake(),
+                    entry.data_packets(),
+                )
+            })
+        else {
+            return false;
+        };
+        if data_packets <= limit || !self.verdicts.is_verdict_closed(key) {
+            return false;
+        }
+        self.cutoff_flow_ready(key, classified, has_pending_handshake, now)
+    }
+
+    fn cutoff_flow_ready(
+        &mut self,
+        key: &FlowKey,
+        classified: bool,
+        has_pending_handshake: bool,
+        now: Duration,
+    ) -> bool {
+        if has_pending_handshake || (self.has_held_flows() && self.flow_is_holding(key)) {
+            return false;
+        }
+        let settled = classified
             || self
                 .direct_flows
                 .get(key)
                 .is_some_and(|sticky| sticky.until > now);
-        if !settled || entry.has_pending_handshake() {
+        if !settled {
             return false;
         }
         match self.pending_handshakes.get_mut(key) {

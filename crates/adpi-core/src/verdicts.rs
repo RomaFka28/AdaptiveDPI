@@ -268,12 +268,15 @@ impl ConnEvidence {
             // окна; конец окна не откатывается.
             self.client_app_records = self.client_app_records.saturating_add(1);
             self.client_app_seq_start = Some(seq);
-            end_from_start as u32
+            prev_start.wrapping_sub(seq)
         } else {
-            // Накрывает окно целиком: учитывается только хвост за концом.
+            // Накрывает окно целиком: учитываются и голова до начала окна,
+            // и хвост за концом.
             self.client_app_seq_start = Some(seq);
             self.client_app_seq_end = Some(end);
-            end_from_end as u32
+            prev_start
+                .wrapping_sub(seq)
+                .saturating_add(end.wrapping_sub(prev_end))
         };
         self.client_app_bytes = self.client_app_bytes.saturating_add(u64::from(added));
         if self.client_app_bytes >= 256 || self.client_app_records >= 2 {
@@ -571,11 +574,7 @@ impl AttemptTable {
     ) -> Option<&mut TcpAttempt> {
         self.prune(now);
         if !self.attempts.contains_key(&flow) {
-            let count = self
-                .attempts
-                .values()
-                .filter(|(key_ip, _)| *key_ip == ip)
-                .count();
+            let count = self.by_ip.get(&ip).map_or(0, BTreeSet::len);
             if count >= self.per_ip_capacity {
                 self.evict_one_of(ip);
             }
@@ -1389,6 +1388,15 @@ impl VerdictState {
         self.conns.get(flow).is_some()
     }
 
+    /// Возвращает true, если по потоку больше не ожидается вердикт
+    /// (вердикт уже защёлкнут или открытого свидетельства нет).
+    #[must_use]
+    pub fn is_verdict_closed(&self, flow: &FlowKey) -> bool {
+        self.conns
+            .get(flow)
+            .is_none_or(|evidence| evidence.verdict.is_some())
+    }
+
     /// Возвращает true, если поток уже получил ServerHello.
     #[must_use]
     pub fn has_server_hello(&self, flow: &FlowKey) -> bool {
@@ -2129,12 +2137,12 @@ mod tests {
     #[test]
     fn a_head_that_ends_inside_the_window_adds_only_the_head_bytes() {
         let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_418, Duration::ZERO);
-        // Окно [1000, 1060), затем голова 940..1030.
+        // Окно [1000, 1060), затем голова 940..1030 (60 новых байт до 1000).
         conn.add_client_app_data(1_000, 60, Duration::from_secs(1));
         conn.add_client_app_data(940, 90, Duration::from_secs(2));
-        assert_eq!(conn.client_app_bytes, 90, "30 head bytes plus the 60 tail");
+        assert_eq!(conn.client_app_bytes, 120, "60 head bytes plus the 60 tail");
         assert_eq!(conn.client_app_records, 2);
-        // Второй record уже payload, но байтов только 90.
+        // Второй record уже payload.
         assert!(conn.client_payload);
     }
 
@@ -2718,5 +2726,25 @@ mod tests {
             );
         }
         assert_eq!(state.strategies.len(), 2);
+    }
+
+    #[test]
+    fn out_of_order_head_and_spanning_segment_account_all_new_bytes() {
+        // Head ending inside the window: [1000, 1060) then [940, 1010)
+        // adds 60 new head bytes before prev_start (not the 10 overlap bytes).
+        let mut head = ConnEvidence::new(strategy("tls_fake_sni"), 40_420, Duration::ZERO);
+        head.add_client_app_data(1_000, 60, Duration::from_secs(1));
+        let outcome = head.add_client_app_data(940, 70, Duration::from_secs(2));
+        assert!(!outcome.retransmit);
+        assert_eq!(head.client_app_bytes, 120);
+        assert_eq!(head.client_app_records, 2);
+
+        // Segment spanning the entire window: [1000, 1060) then [940, 1090)
+        // adds 60 head bytes before prev_start + 30 tail bytes after prev_end.
+        let mut span = ConnEvidence::new(strategy("tls_fake_sni"), 40_421, Duration::ZERO);
+        span.add_client_app_data(1_000, 60, Duration::from_secs(1));
+        let outcome = span.add_client_app_data(940, 150, Duration::from_secs(2));
+        assert!(!outcome.retransmit);
+        assert_eq!(span.client_app_bytes, 150);
     }
 }

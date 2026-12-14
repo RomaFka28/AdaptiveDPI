@@ -1901,3 +1901,154 @@ fn an_expired_pending_handshake_records_a_timeout() {
     pipeline.prune_at(Duration::from_secs(1_000_000), true);
     assert_eq!(metrics.counter("detect.timeout"), 1);
 }
+
+#[test]
+fn sticky_direct_flush_held_flow_keeps_current_packet() {
+    let mut pipeline = empty_pipeline();
+    let client = 41_200_u16;
+    let flow = key_with_client_port(client);
+    let held = with_source_port(
+        generate::tcp_packet(TLS_PORT, 20, 0x18, b"held-segment"),
+        client,
+    );
+    let current = with_source_port(
+        generate::tcp_packet(TLS_PORT, 32, 0x18, b"current-segment"),
+        client,
+    );
+
+    seed_hold(&mut pipeline, flow, &held, b"held-segment", Duration::ZERO);
+    pipeline.direct_flows.insert(
+        flow,
+        DirectFlow {
+            until: Duration::from_secs(60),
+            origin: Some(20),
+        },
+    );
+
+    let step = pipeline
+        .process(current.clone())
+        .expect("sticky direct flush");
+    assert_eq!(step, PipelineStep::Held);
+    assert!(!pipeline.flow_is_holding(&flow));
+    assert_eq!(pipeline.pending_delivery.len(), 2);
+
+    let queued: Vec<Vec<u8>> = pipeline
+        .pending_delivery
+        .iter()
+        .map(|item| match item {
+            PendingDelivery::Original { packet, .. } => packet.bytes.to_vec(),
+            other => panic!("expected Original in FIFO, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(queued, vec![held.bytes.to_vec(), current.bytes.to_vec()]);
+}
+
+#[test]
+fn inbound_fast_direct_triggers_only_after_verdict_is_closed() {
+    struct ApplySplit;
+    impl Controller for ApplySplit {
+        fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+            Decision::Apply(StrategyId::new("split"))
+        }
+
+        fn observe(&self, _event: &AuditEvent) {}
+    }
+
+    let metrics = FakeMetrics::new();
+    let config = PipelineConfig {
+        max_data_packets: 1,
+        strategies:
+            vec![Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile")].into(),
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(ApplySplit);
+
+    let client = 41_201_u16;
+    let flow = key_with_client_port(client);
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let syn = with_source_port(generate::tcp_packet(TLS_PORT, 10, 0x02, b""), client);
+    let synack = inbound_packet(client, TLS_PORT, 1, 0x12);
+    let hello_pkt = with_source_port(generate::tcp_packet(TLS_PORT, 11, 0x18, &hello), client);
+    let mut server_hello = vec![0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00];
+    let server_hello_pkt = {
+        let packet = generate::tcp_packet(TLS_PORT, 2, 0x18, &server_hello);
+        let mut bytes = packet.bytes().to_vec();
+        bytes[20..22].copy_from_slice(&TLS_PORT.to_be_bytes());
+        bytes[22..24].copy_from_slice(&client.to_be_bytes());
+        let src = bytes[12..16].to_vec();
+        let dst = bytes[16..20].to_vec();
+        bytes[12..16].copy_from_slice(&dst);
+        bytes[16..20].copy_from_slice(&src);
+        fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+        PacketRecord::new(bytes, PacketAddr::inbound())
+    };
+    server_hello.clear();
+
+    let make_inbound_app = |seq: u32, payload_len: usize| {
+        let mut rec = vec![0x17, 0x03, 0x03];
+        rec.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        rec.resize(5 + payload_len, 0xaa);
+        let packet = generate::tcp_packet(TLS_PORT, seq, 0x18, &rec);
+        let mut bytes = packet.bytes().to_vec();
+        bytes[20..22].copy_from_slice(&TLS_PORT.to_be_bytes());
+        bytes[22..24].copy_from_slice(&client.to_be_bytes());
+        let src = bytes[12..16].to_vec();
+        let dst = bytes[16..20].to_vec();
+        bytes[12..16].copy_from_slice(&dst);
+        bytes[16..20].copy_from_slice(&src);
+        fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+        PacketRecord::new(bytes, PacketAddr::inbound())
+    };
+
+    pipeline.process(syn).expect("SYN");
+    pipeline.process(synack).expect("SYN-ACK");
+    pipeline.process(hello_pkt).expect("ClientHello");
+    pipeline.process(server_hello_pkt).expect("ServerHello");
+
+    // Client app data #1 (past max_data_packets=1) takes outbound fast_direct,
+    // skipping traffic/verdicts accounting.
+    let client_app = with_source_port(
+        generate::tcp_packet(
+            TLS_PORT,
+            11 + hello.len() as u32,
+            0x18,
+            &[0x17, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4],
+        ),
+        client,
+    );
+    pipeline.process(client_app).expect("outbound fast direct");
+    assert_eq!(metrics.counter(METRIC_FAST_DIRECT), 1);
+    assert!(!pipeline.verdicts.is_verdict_closed(&flow));
+
+    // Inbound app data #1: verdict is still open, so inbound must NOT fast-direct;
+    // it reaches HEALTHY_BYTES (32 KiB) and closes the verdict as Healthy.
+    let big_inbound = make_inbound_app(100, crate::verdicts::HEALTHY_BYTES as usize);
+    pipeline
+        .process(big_inbound)
+        .expect("inbound closes verdict");
+    assert_eq!(
+        metrics.counter(METRIC_FAST_DIRECT),
+        1,
+        "inbound must still inspect while verdict is open"
+    );
+    assert!(pipeline.verdicts.is_verdict_closed(&flow));
+
+    // Inbound app data #2: verdict is now closed and cutoff is exceeded -> inbound fast-direct!
+    let next_inbound = make_inbound_app(40_000, 500);
+    pipeline.process(next_inbound).expect("inbound fast direct");
+    assert_eq!(
+        metrics.counter(METRIC_FAST_DIRECT),
+        2,
+        "inbound takes fast-direct once cutoff is reached and verdict is closed"
+    );
+}
