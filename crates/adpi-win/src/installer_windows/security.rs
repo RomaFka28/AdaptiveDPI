@@ -1,6 +1,5 @@
 //! Security descriptors, path ACLs and protected-ancestry checks for the installer.
 
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
@@ -14,15 +13,13 @@ use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl, SetFileSecurityW,
-    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    GetSecurityDescriptorControl, SetFileSecurityW, ACL, DACL_SECURITY_INFORMATION,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_WRITE_THROUGH,
 };
-use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
 use super::reject_reparse_components;
 use super::win32::{
@@ -237,46 +234,22 @@ fn parse_path_security(
         )));
     }
 
-    let mut info = ACL_SIZE_INFORMATION {
-        AceCount: 0,
-        AclBytesInUse: 0,
-        AclBytesFree: 0,
-    };
     // SAFETY: the DACL is valid until the descriptor guard drops.
-    let sized = unsafe {
-        GetAclInformation(
-            dacl,
-            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
-            size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    };
-    if sized == 0 {
-        return Err(io_error(format!("GetAclInformation failed for {label}")));
-    }
+    let parsed = unsafe { crate::acl::read_win32_acl(dacl) }
+        .map_err(|error| io_error(format!("invalid DACL for {label}: {error}")))?;
 
-    let mut aces = Vec::with_capacity(info.AceCount as usize);
-    for index in 0..info.AceCount {
-        let mut ace: *mut c_void = null_mut();
-        // SAFETY: index is within AceCount and the DACL outlives the loop.
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
-            return Err(io_error(format!("GetAce failed for {label}")));
+    let mut aces = Vec::with_capacity(parsed.aces.len());
+    for ace in parsed.aces {
+        match ace {
+            crate::acl::ParsedAce::Allow { sid, mask, flags } => {
+                aces.push(PathAce { sid, mask, flags });
+            }
+            crate::acl::ParsedAce::Other { ace_type, .. } => {
+                return Err(io_error(format!(
+                    "{label} contains ACE type {ace_type} which is not modelled"
+                )));
+            }
         }
-        // SAFETY: the ACE header is shared by every ACE type; mask and SID are
-        // read only for plain allow-ACEs.
-        let ace = unsafe { &*(ace.cast::<ACCESS_ALLOWED_ACE>()) };
-        if u32::from(ace.Header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
-            return Err(io_error(format!(
-                "{label} contains ACE type {} which is not modelled",
-                ace.Header.AceType
-            )));
-        }
-        let sid = std::ptr::addr_of!(ace.SidStart).cast::<c_void>() as PSID;
-        aces.push(PathAce {
-            sid: sid_to_string(sid)?,
-            mask: ace.Mask,
-            flags: ace.Header.AceFlags,
-        });
     }
 
     Ok(PathSecurity {

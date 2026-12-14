@@ -41,16 +41,14 @@ use windows_sys::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
+    SDDL_REVISION, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, CheckTokenMembership, GetAce, GetAclInformation,
-    GetSecurityDescriptorControl, GetTokenInformation, LookupAccountSidW, RevertToSelf,
-    SidTypeUser, TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED, SID_NAME_USE, TOKEN_QUERY,
-    TOKEN_USER,
+    CheckTokenMembership, GetSecurityDescriptorControl, GetTokenInformation, LookupAccountSidW,
+    RevertToSelf, SidTypeUser, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -61,7 +59,6 @@ use windows_sys::Win32::System::Pipes::{
     GetNamedPipeServerSessionId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
     QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1084,20 +1081,11 @@ fn client_identity(token: HANDLE) -> Result<(String, bool), IpcServerError> {
 }
 
 fn sid_to_string(sid: PSID) -> Result<String, IpcServerError> {
-    let mut raw = null_mut();
-    // SAFETY: SID валиден для длительности вызова, строка освобождается ниже.
-    unsafe {
-        if ConvertSidToStringSidW(sid, &mut raw) == 0 {
-            return Err(IpcServerError::win32("ConvertSidToStringSidW"));
-        }
-        let mut length = 0usize;
-        while *raw.add(length) != 0 {
-            length += 1;
-        }
-        let value = String::from_utf16_lossy(std::slice::from_raw_parts(raw, length));
-        LocalFree(raw.cast::<c_void>() as HLOCAL);
-        Ok(value)
-    }
+    // SAFETY: SID валиден для длительности вызова.
+    unsafe { crate::acl::sid_to_string(sid) }.map_err(|code| IpcServerError::Win32 {
+        operation: "ConvertSidToStringSidW",
+        code,
+    })
 }
 
 fn read_dacl(handle: HANDLE) -> Result<PipeDacl, IpcServerError> {
@@ -1134,33 +1122,20 @@ fn read_dacl(handle: HANDLE) -> Result<PipeDacl, IpcServerError> {
         }
         let owner_sid = sid_to_string(owner)?;
 
-        let mut info = ACL_SIZE_INFORMATION {
-            AceCount: 0,
-            AclBytesInUse: 0,
-            AclBytesFree: 0,
-        };
-        if GetAclInformation(
-            dacl,
-            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
-            size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        ) == 0
-        {
-            return Err(IpcServerError::win32("GetAclInformation"));
-        }
-
-        let mut sids = Vec::new();
-        for index in 0..info.AceCount {
-            let mut ace: *mut c_void = null_mut();
-            if GetAce(dacl, index, &mut ace) == 0 {
-                return Err(IpcServerError::win32("GetAce"));
+        let parsed = crate::acl::read_win32_acl(dacl).map_err(|error| match error {
+            crate::acl::AclParseError::Win32 { operation, code } => {
+                IpcServerError::Win32 { operation, code }
             }
-            let ace = &*(ace.cast::<ACCESS_ALLOWED_ACE>());
-            if u32::from(ace.Header.AceType) == ACCESS_ALLOWED_ACE_TYPE {
-                let sid = std::ptr::addr_of!(ace.SidStart).cast::<c_void>() as PSID;
-                sids.push(sid_to_string(sid)?);
-            }
-        }
+            other => IpcServerError::DaclMismatch(format!("invalid pipe DACL: {other}")),
+        })?;
+        let sids: Vec<String> = parsed
+            .aces
+            .into_iter()
+            .filter_map(|ace| match ace {
+                crate::acl::ParsedAce::Allow { sid, .. } => Some(sid),
+                crate::acl::ParsedAce::Other { .. } => None,
+            })
+            .collect();
 
         let mut control: SECURITY_DESCRIPTOR_CONTROL = 0;
         let mut revision = 0u32;
@@ -1170,7 +1145,7 @@ fn read_dacl(handle: HANDLE) -> Result<PipeDacl, IpcServerError> {
         Ok(PipeDacl {
             owner_sid,
             sids,
-            ace_count: info.AceCount,
+            ace_count: parsed.ace_count,
             protected: control & SE_DACL_PROTECTED != 0,
         })
     }

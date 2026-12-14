@@ -33,6 +33,9 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod acl;
 #[allow(unsafe_code)]
 pub mod addr;
 pub mod audit;
