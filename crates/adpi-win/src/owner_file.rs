@@ -21,7 +21,7 @@
 //! реальная admin-установка на этой машине не выполнялась и остаётся за
 //! runtime gate.
 
-use std::ffi::{c_void, OsStr};
+use std::ffi::OsStr;
 use std::fmt;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -34,8 +34,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, ReadFile, BY_HANDLE_FILE_INFORMATION, DELETE,
@@ -43,7 +42,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
     FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING, WRITE_DAC, WRITE_OWNER,
 };
-use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
 /// Well-known SID LocalSystem.
 pub const SYSTEM_SID: &str = "S-1-5-18";
@@ -267,42 +265,20 @@ fn read_security(handle: HANDLE) -> Result<(String, Vec<FileAce>), OwnerFileErro
     }
 
     let owner_sid = sid_to_string(owner)?;
-    let mut info = ACL_SIZE_INFORMATION {
-        AceCount: 0,
-        AclBytesInUse: 0,
-        AclBytesFree: 0,
-    };
-    // SAFETY: dacl валиден до LocalFree в guard-е.
-    if unsafe {
-        GetAclInformation(
-            dacl,
-            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
-            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    } == 0
-    {
-        return Err(io_error("GetAclInformation"));
-    }
+    // SAFETY: `dacl` проверен на non-null и живёт до освобождения `_descriptor`.
+    let parsed = unsafe { crate::acl::read_win32_acl(dacl) }
+        .map_err(|error| OwnerFileError::Io(error.to_string()))?;
 
-    let mut aces = Vec::new();
-    for index in 0..info.AceCount {
-        let mut ace: *mut c_void = null_mut();
-        // SAFETY: index внутри AceCount, указатель живёт до LocalFree.
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
-            return Err(io_error("GetAce"));
+    let mut aces = Vec::with_capacity(parsed.aces.len());
+    for ace in parsed.aces {
+        match ace {
+            crate::acl::ParsedAce::Allow { sid, mask, .. } => {
+                aces.push(FileAce { sid, mask });
+            }
+            crate::acl::ParsedAce::Other { ace_type, .. } => {
+                return Err(OwnerFileError::UnexpectedAceType(ace_type));
+            }
         }
-        // SAFETY: ACE прочитан как ACCESS_ALLOWED_ACE: header одинаков для всех
-        // типов ACE, а поля mask/SidStart читаются только для allow-типа.
-        let ace = unsafe { &*(ace.cast::<ACCESS_ALLOWED_ACE>()) };
-        if u32::from(ace.Header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
-            return Err(OwnerFileError::UnexpectedAceType(ace.Header.AceType));
-        }
-        let sid = std::ptr::addr_of!(ace.SidStart).cast::<c_void>() as PSID;
-        aces.push(FileAce {
-            sid: sid_to_string(sid)?,
-            mask: ace.Mask,
-        });
     }
     Ok((owner_sid, aces))
 }
@@ -350,20 +326,12 @@ fn io_error(operation: &str) -> OwnerFileError {
 }
 
 fn sid_to_string(sid: PSID) -> Result<String, OwnerFileError> {
-    let mut raw = null_mut();
-    // SAFETY: SID валиден на время вызова, строка освобождается ниже.
-    unsafe {
-        if windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut raw) == 0 {
-            return Err(io_error("ConvertSidToStringSidW"));
-        }
-        let mut length = 0usize;
-        while *raw.add(length) != 0 {
-            length += 1;
-        }
-        let value = String::from_utf16_lossy(std::slice::from_raw_parts(raw, length));
-        LocalFree(raw.cast::<c_void>() as HLOCAL);
-        Ok(value)
-    }
+    // SAFETY: SID валиден на время вызова.
+    unsafe { crate::acl::sid_to_string(sid) }.map_err(|code| {
+        OwnerFileError::Io(format!(
+            "ConvertSidToStringSidW failed with Win32 error {code}"
+        ))
+    })
 }
 
 struct HandleGuard(HANDLE);

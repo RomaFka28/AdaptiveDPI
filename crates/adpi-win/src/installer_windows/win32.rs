@@ -1,6 +1,5 @@
 //! Registry, IO and guard helpers for the Windows installer.
 
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
@@ -12,7 +11,7 @@ use windows_sys::Win32::Foundation::{
     WIN32_ERROR,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, PSID};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -201,20 +200,12 @@ pub fn schedule_delete_on_reboot(path: &Path) -> Result<(), ServiceControlError>
 }
 
 pub(super) fn sid_to_string(sid: PSID) -> Result<String, ServiceControlError> {
-    let mut raw = null_mut();
-    // SAFETY: the SID is valid for the call and the string is released below.
-    unsafe {
-        if ConvertSidToStringSidW(sid, &mut raw) == 0 {
-            return Err(win32_error("ConvertSidToStringSidW", Path::new("<sid>")));
-        }
-        let mut length = 0usize;
-        while *raw.add(length) != 0 {
-            length += 1;
-        }
-        let value = String::from_utf16_lossy(std::slice::from_raw_parts(raw, length));
-        LocalFree(raw.cast::<c_void>() as HLOCAL);
-        Ok(value)
-    }
+    // SAFETY: the SID is valid for the call.
+    unsafe { crate::acl::sid_to_string(sid) }.map_err(|code| {
+        io_error(format!(
+            "ConvertSidToStringSidW failed for <sid> with Win32 error {code}"
+        ))
+    })
 }
 
 pub(super) fn io_error(message: impl Into<String>) -> ServiceControlError {

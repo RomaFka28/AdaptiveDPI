@@ -1075,7 +1075,8 @@ mod windows_probe {
         WTD_SAFER_FLAG, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FFI_SIGNATURE,
+        VS_FIXEDFILEINFO,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -1421,14 +1422,27 @@ mod windows_probe {
         // подблок; value и len — валидные out-параметры.
         let found =
             unsafe { VerQueryValueW(buffer.as_ptr().cast(), root.as_ptr(), &mut value, &mut len) };
-        if found == 0 || value.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+        if found == 0 || value.is_null() {
             return None;
         }
 
         // SAFETY: VerQueryValueW для корневого блока возвращает указатель на
-        // VS_FIXEDFILEINFO внутри buffer; указатель выровнен API и жив, пока
-        // жив buffer.
-        let info = unsafe { &*(value.cast::<VS_FIXEDFILEINFO>()) };
+        // буфер длиной len байт внутри buffer, который живёт до конца функции.
+        let bytes = unsafe { std::slice::from_raw_parts(value.cast::<u8>(), len as usize) };
+        parse_fixed_file_version_bytes(bytes)
+    }
+
+    /// Reads `(major, minor)` from a raw `VS_FIXEDFILEINFO` byte slice without assuming alignment.
+    pub(super) fn parse_fixed_file_version_bytes(bytes: &[u8]) -> Option<(u64, u64)> {
+        if bytes.len() < size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        // SAFETY: `bytes.len() >= size_of::<VS_FIXEDFILEINFO>()`; `read_unaligned`
+        // avoids alignment UB on byte buffers returned by `GetFileVersionInfoW`.
+        let info = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<VS_FIXEDFILEINFO>()) };
+        if info.dwSignature != VS_FFI_SIGNATURE as u32 {
+            return None;
+        }
         Some((
             u64::from(info.dwFileVersionMS >> 16),
             u64::from(info.dwFileVersionMS & 0xffff),
@@ -1758,5 +1772,29 @@ mod tests {
         assert!(report.summary().contains("zapret"));
         assert!(report.summary().contains("winws"));
         assert!(report.summary().contains("WinDivert"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fixed_file_version_reads_unaligned_and_rejects_short_buffers() {
+        use std::mem::size_of;
+        use windows_sys::Win32::Storage::FileSystem::{VS_FFI_SIGNATURE, VS_FIXEDFILEINFO};
+
+        use super::windows_probe::parse_fixed_file_version_bytes;
+
+        let mut unaligned = vec![0u8; 1 + size_of::<VS_FIXEDFILEINFO>()];
+        // VS_FIXEDFILEINFO layout: dwSignature (u32 @ 0), dwStrucVersion (u32 @ 4), dwFileVersionMS (u32 @ 8)
+        unaligned[1..5].copy_from_slice(&(VS_FFI_SIGNATURE as u32).to_le_bytes());
+        unaligned[9..13].copy_from_slice(&((2u32 << 16) | 2u32).to_le_bytes());
+
+        assert_eq!(
+            parse_fixed_file_version_bytes(&unaligned[1..]),
+            Some((2, 2))
+        );
+        assert_eq!(
+            parse_fixed_file_version_bytes(&unaligned[1..size_of::<VS_FIXEDFILEINFO>()]),
+            None
+        );
+        assert_eq!(parse_fixed_file_version_bytes(&[]), None);
     }
 }

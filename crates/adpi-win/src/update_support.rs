@@ -1342,15 +1342,21 @@ fn last_winhttp(operation: &'static str) -> UpdateSupportError {
     UpdateSupportError::WinHttp { operation, code }
 }
 
+fn close_winhttp_handle(handle: *mut c_void) {
+    if !handle.is_null() {
+        // SAFETY: the non-null handle came from WinHTTP and is closed once.
+        unsafe {
+            WinHttpCloseHandle(handle);
+        }
+    }
+}
+
 /// RAII owner of a WinHTTP session handle.
 struct Session(*mut c_void);
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // SAFETY: the handle came from WinHttpOpen and is closed once.
-        unsafe {
-            WinHttpCloseHandle(self.0);
-        }
+        close_winhttp_handle(self.0);
     }
 }
 
@@ -1359,10 +1365,7 @@ struct Connect(*mut c_void);
 
 impl Drop for Connect {
     fn drop(&mut self) {
-        // SAFETY: the handle came from WinHttpConnect and is closed once.
-        unsafe {
-            WinHttpCloseHandle(self.0);
-        }
+        close_winhttp_handle(self.0);
     }
 }
 
@@ -1371,10 +1374,7 @@ struct Request(*mut c_void);
 
 impl Drop for Request {
     fn drop(&mut self) {
-        // SAFETY: the handle came from WinHttpOpenRequest and is closed once.
-        unsafe {
-            WinHttpCloseHandle(self.0);
-        }
+        close_winhttp_handle(self.0);
     }
 }
 
@@ -1717,5 +1717,24 @@ mod tests {
                 "expected {header:?} to be refused"
             );
         }
+    }
+
+    #[test]
+    fn dropping_null_winhttp_handles_does_not_call_close_handle() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        const SENTINEL: u32 = 0x1234_5678;
+
+        // SAFETY: SetLastError / GetLastError only access thread-local state.
+        unsafe { SetLastError(SENTINEL) };
+        drop(Session(null_mut()));
+        assert_eq!(unsafe { GetLastError() }, SENTINEL);
+
+        unsafe { SetLastError(SENTINEL) };
+        drop(Connect(null_mut()));
+        assert_eq!(unsafe { GetLastError() }, SENTINEL);
+
+        unsafe { SetLastError(SENTINEL) };
+        drop(Request(null_mut()));
+        assert_eq!(unsafe { GetLastError() }, SENTINEL);
     }
 }

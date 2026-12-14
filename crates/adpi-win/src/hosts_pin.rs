@@ -485,19 +485,54 @@ fn replace_file(temp: &Path, path: &Path) -> Result<(), HostsPinError> {
 /// Flushes the Windows resolver cache so the new mapping is used immediately.
 #[cfg(windows)]
 fn flush_resolver_cache() {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
 
-    let module_name: Vec<u16> = "dnsapi.dll\0".encode_utf16().collect();
-    // SAFETY: the module name is NUL-terminated and the handle is only used to
-    // resolve one exported symbol. dnsapi.dll is a system library; loading it
-    // keeps the reference for the rest of the process, which is harmless. A
-    // missing module or symbol simply skips the flush.
-    unsafe {
-        let module = LoadLibraryW(module_name.as_ptr());
+    type DnsFlushResolverCacheFn = unsafe extern "system" fn() -> i32;
+    static DNS_FLUSH_RESOLVER_CACHE: OnceLock<Option<DnsFlushResolverCacheFn>> = OnceLock::new();
+
+    let resolved = *DNS_FLUSH_RESOLVER_CACHE.get_or_init(|| {
+        let module_name: Vec<u16> = "dnsapi.dll\0".encode_utf16().collect();
+        // SAFETY: `module_name` is NUL-terminated and `LOAD_LIBRARY_SEARCH_SYSTEM32`
+        // restricts loading to System32, preventing DLL hijacking. The handle is
+        // loaded once per process in `OnceLock` (or freed if the export is absent).
+        let module = unsafe {
+            LoadLibraryExW(
+                module_name.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         if module.is_null() {
-            return;
+            return None;
         }
-        if let Some(flush) = GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast()) {
+        // SAFETY: `module` is a live handle and the export name is NUL-terminated.
+        let Some(proc) =
+            (unsafe { GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast()) })
+        else {
+            // SAFETY: `module` was opened above and is not retained without the export.
+            unsafe {
+                FreeLibrary(module);
+            }
+            return None;
+        };
+        // SAFETY: `DnsFlushResolverCache` takes no parameters and returns `BOOL` (`i32`),
+        // matching `unsafe extern "system" fn() -> i32`. `module` stays loaded for the
+        // lifetime of the process so the function pointer remains valid.
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, DnsFlushResolverCacheFn>(
+                proc,
+            )
+        })
+    });
+
+    if let Some(flush) = resolved {
+        // SAFETY: resolved `DnsFlushResolverCache` takes no arguments and the
+        // backing `dnsapi.dll` module remains loaded for the process lifetime.
+        unsafe {
             let _ = flush();
         }
     }
@@ -809,5 +844,12 @@ mod tests {
         ));
         assert_eq!(fs::read(&path).unwrap(), vec![0xff, 0xfe, 0x00]);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flush_resolver_cache_can_be_called_repeatedly_from_system32() {
+        flush_resolver_cache();
+        flush_resolver_cache();
     }
 }
