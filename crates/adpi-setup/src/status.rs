@@ -278,7 +278,11 @@ fn read_service_toml() -> Option<String> {
 
 fn read_installed_version_from_json(raw: &str) -> Option<String> {
     let value: Value = serde_json::from_str(raw).ok()?;
-    let version = value.get("product_version")?.as_str()?.trim();
+    let version = value
+        .get("version")
+        .or_else(|| value.get("product_version"))?
+        .as_str()?
+        .trim();
     if version.is_empty() {
         None
     } else {
@@ -534,10 +538,16 @@ mod tests {
 
     #[test]
     fn installed_version_reads_product_version_from_install_json() {
-        let raw = r#"{"product_version":"1.0.1","install_root":"C:\\Program Files\\AdaptiveDPI"}"#;
+        let raw_installer =
+            r#"{"product_version":"1.0.1","install_root":"C:\\Program Files\\AdaptiveDPI"}"#;
+        let raw_updater = r#"{"version":"1.0.2","channel":"stable"}"#;
         assert_eq!(
-            super::read_installed_version_from_json(raw).as_deref(),
+            super::read_installed_version_from_json(raw_installer).as_deref(),
             Some("1.0.1")
+        );
+        assert_eq!(
+            super::read_installed_version_from_json(raw_updater).as_deref(),
+            Some("1.0.2")
         );
         assert_eq!(super::read_installed_version_from_json("{}"), None);
     }
