@@ -968,7 +968,7 @@ fn request_once(
     } else {
         None
     };
-    let body = read_body(&request, &session, budget)?;
+    let body = read_body(&request, budget)?;
     Ok(RawResponse {
         status,
         location,
@@ -1164,16 +1164,10 @@ fn query_status(request: &Request) -> Result<u32, UpdateSupportError> {
     Ok(status)
 }
 
-fn read_body(
-    request: &Request,
-    session: &Session,
-    budget: RequestBudget,
-) -> Result<Vec<u8>, UpdateSupportError> {
+fn read_body(request: &Request, budget: RequestBudget) -> Result<Vec<u8>, UpdateSupportError> {
     let mut body = Vec::new();
+    let mut chunk = Vec::new();
     loop {
-        // Each data-available/read pair is its own blocking phase: cap the
-        // receive timeout to the remaining budget and check it again after.
-        set_session_timeouts(session, budget)?;
         budget.remaining(Instant::now())?;
         let mut available: u32 = 0;
         // SAFETY: the request handle is live and the output size is written
@@ -1195,12 +1189,13 @@ fn read_body(
         let wanted = usize::try_from(available)
             .unwrap_or(usize::MAX)
             .min(remaining);
-        let mut chunk = vec![0u8; wanted];
-        set_session_timeouts(session, budget)?;
+        if chunk.len() < wanted {
+            chunk.resize(wanted, 0);
+        }
         budget.remaining(Instant::now())?;
         let mut read: u32 = 0;
-        // SAFETY: the request handle is live, the buffer is allocated for
-        // exactly wanted bytes and the count is written only on success.
+        // SAFETY: the request handle is live, the buffer has at least
+        // wanted bytes and the count is written only on success.
         let loaded = unsafe {
             WinHttpReadData(
                 request.0,

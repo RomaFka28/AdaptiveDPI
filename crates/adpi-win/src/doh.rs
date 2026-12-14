@@ -181,7 +181,7 @@ pub fn probe_tls(host: &str, timeout: Duration) -> bool {
     // No proxy: the probe must reach the address the hosts block names, and a
     // proxy would resolve the name itself and prove nothing about the pin.
     let Ok((_session, _connect, request)) =
-        open_request(host, "/", timeout, WINHTTP_ACCESS_TYPE_NO_PROXY)
+        open_request(host, "/", timeout, WINHTTP_ACCESS_TYPE_NO_PROXY, None)
     else {
         return false;
     };
@@ -203,8 +203,13 @@ fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, DohEr
     // phase can still overrun it by at most one phase timeout, but the
     // formerly unbounded drip is closed.
     let deadline = Instant::now() + timeout;
-    let (_session, _connect, request) =
-        open_request(host, path, timeout, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)?;
+    let (_session, _connect, request) = open_request(
+        host,
+        path,
+        timeout,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        Some(ACCEPT_HEADER),
+    )?;
     if Instant::now() >= deadline {
         return Err(DohError::Timeout);
     }
@@ -221,6 +226,7 @@ fn open_request(
     path: &str,
     timeout: Duration,
     access_type: u32,
+    accept_header: Option<&str>,
 ) -> Result<(Session, Connect, Request), DohError> {
     let timeout_ms = i32::try_from(timeout.as_millis())
         .unwrap_or(i32::MAX)
@@ -296,19 +302,21 @@ fn open_request(
         return Err(last_winhttp("WinHttpSetOption"));
     }
 
-    let headers = wide(ACCEPT_HEADER);
-    // SAFETY: the request handle is live, the header is NUL-terminated and the
-    // explicit length excludes the terminator.
-    let added = unsafe {
-        WinHttpAddRequestHeaders(
-            request.0,
-            headers.as_ptr(),
-            (headers.len() - 1) as u32,
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-        )
-    };
-    if added == 0 {
-        return Err(last_winhttp("WinHttpAddRequestHeaders"));
+    if let Some(accept_header) = accept_header {
+        let headers = wide(accept_header);
+        // SAFETY: the request handle is live, the header is NUL-terminated and the
+        // explicit length excludes the terminator.
+        let added = unsafe {
+            WinHttpAddRequestHeaders(
+                request.0,
+                headers.as_ptr(),
+                (headers.len() - 1) as u32,
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            )
+        };
+        if added == 0 {
+            return Err(last_winhttp("WinHttpAddRequestHeaders"));
+        }
     }
     Ok((session, connect, request))
 }
