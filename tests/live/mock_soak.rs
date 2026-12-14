@@ -184,7 +184,7 @@ fn run_accounting() -> AccountingReport {
                 expected_sends += plan.outputs.len() + plan.fake_packets.len();
             }
             // A segmented ClientHello is held; its packets are drained later.
-            Ok(PipelineStep::Held) => {}
+            Ok(PipelineStep::Held | PipelineStep::Dropped) => {}
             Ok(PipelineStep::Shutdown) => break,
             Err(error) => panic!("synthetic accounting pipeline failed: {error:?}"),
         }

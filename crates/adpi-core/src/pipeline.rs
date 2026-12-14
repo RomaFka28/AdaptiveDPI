@@ -51,7 +51,8 @@ use adpi_model::{
     PacketRecord, StrategyId,
 };
 use adpi_packet::{
-    fix_ipv4_checksum, fix_tcp_checksum, fnv1a64, fragment_udp_datagram,
+    build_icmp_port_unreachable, fix_ipv4_checksum, fix_tcp_checksum, fnv1a64,
+    fragment_udp_datagram,
     quic::{parse_quic_initial, QuicCryptoFragment, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1},
     tls::{
         client_hello_record_len, extract_sni_from_partial_handshake, TLS_CONTENT_TYPE_HANDSHAKE,
@@ -515,6 +516,10 @@ enum QuicKind {
     FakeEmpty,
     /// An allowlisted SNI with ready fake datagrams.
     Fakes(Vec<OutPacket>),
+    /// An allowlisted SNI rejected silently so the browser falls back to TCP.
+    Drop,
+    /// An allowlisted SNI rejected with an inbound ICMPv4 Port Unreachable packet.
+    IcmpUnreachable,
     /// This flow already got a fake for this packet number; stay direct.
     Faked,
 }
@@ -2337,6 +2342,20 @@ where
                 .flows
                 .lookup(&flow, started)
                 .is_some_and(|entry| entry.has_payload());
+            if self.config.drop_injected_rst
+                && relevant_port
+                && matches!(evidence, Some(InboundEvidence::Reset))
+                && matches!(flow.dst_ip, IpAddr::V4(_))
+            {
+                let had_hello =
+                    catch_unwind(AssertUnwindSafe(|| self.health.has_hello(flow, started)))
+                        .unwrap_or(false);
+                if had_hello && self.verdicts.peek_reset_origin(&flow, ttl) == RstOrigin::Injector {
+                    self.sink.discard(&packet);
+                    self.increment("pipeline.tcp.rst_dropped", 1);
+                    return Ok(PipelineStep::Dropped);
+                }
+            }
             let result = self.forward(packet);
             self.maybe_reap_handshakes(started);
             if let Some(mss) = mss {
@@ -3226,6 +3245,25 @@ where
                 self.increment_id(CounterId::UdpInitial, 1);
                 fakes
             }
+            QuicKind::Drop => {
+                self.increment_id(CounterId::UdpInitial, 1);
+                self.increment("pipeline.udp.rejected", 1);
+                self.sink.discard(&packet);
+                return Ok(PipelineStep::Dropped);
+            }
+            QuicKind::IcmpUnreachable => {
+                self.increment_id(CounterId::UdpInitial, 1);
+                self.increment("pipeline.udp.rejected", 1);
+                if let Some(icmp_bytes) = build_icmp_port_unreachable(&packet.bytes) {
+                    let icmp_addr = PacketAddr::new(PacketDirection::Inbound)
+                        .with_if_idx(packet.addr.if_idx)
+                        .with_sub_if_idx(packet.addr.sub_if_idx)
+                        .with_impostor(true);
+                    let _ = self.sink.send_parts(&icmp_bytes, &icmp_addr);
+                }
+                self.sink.discard(&packet);
+                return Ok(PipelineStep::Dropped);
+            }
             QuicKind::Faked => {
                 self.increment_id(CounterId::UdpInitial, 1);
                 self.increment_id(CounterId::UdpFailOpen, 1);
@@ -3454,6 +3492,13 @@ where
         };
         if config.allowlist.candidates_for(&domain).is_none() {
             return QuicOutcome::simple(QuicKind::NotAllowed);
+        }
+        match config.action {
+            crate::decision::QuicAction::Drop => return QuicOutcome::simple(QuicKind::Drop),
+            crate::decision::QuicAction::IcmpUnreachable => {
+                return QuicOutcome::simple(QuicKind::IcmpUnreachable);
+            }
+            crate::decision::QuicAction::Fake => {}
         }
         let Some(fake) = config.fake.as_ref() else {
             return QuicOutcome::simple(QuicKind::FakeEmpty);

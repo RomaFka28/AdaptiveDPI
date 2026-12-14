@@ -23,6 +23,7 @@ pub mod checksum;
 pub mod dns;
 pub mod hash;
 pub mod http;
+pub mod icmp;
 pub mod ip;
 pub mod ipfrag;
 pub mod quic;
@@ -41,6 +42,10 @@ pub use dns::{
 };
 pub use hash::fnv1a64;
 pub use http::{extract_http_host, HttpError};
+pub use icmp::{
+    build_icmp_port_unreachable, ICMP_CODE_PORT_UNREACHABLE, ICMP_HEADER_LEN,
+    ICMP_TYPE_DEST_UNREACHABLE, IPPROTO_ICMP,
+};
 pub use ip::{Ipv4Header, IPPROTO_TCP, IPPROTO_UDP, IPV4_MIN_HEADER_LEN};
 pub use ipfrag::{
     fragment_udp_datagram, valid_fragment_bytes, Ipv4FragmentPair, IPV4_FRAGMENT_MAX_BYTES,

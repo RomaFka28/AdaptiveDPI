@@ -2411,7 +2411,7 @@ fn drain_release(
                 ));
             }
             PipelineStep::Forwarded(packet) => released.push(packet),
-            PipelineStep::Held => {}
+            PipelineStep::Held | PipelineStep::Dropped => {}
             PipelineStep::Shutdown => break,
         }
     }
@@ -4290,7 +4290,7 @@ proptest! {
         loop {
             match pipeline.run_next().unwrap() {
                 PipelineStep::Shutdown => break,
-                PipelineStep::Held => {}
+                PipelineStep::Held | PipelineStep::Dropped => {}
                 PipelineStep::Forwarded(packet) => {
                     forwarded += 1;
                     released.push(packet);
@@ -6394,4 +6394,60 @@ mod traffic_property {
             prop_assert_eq!(poisoned, clean);
         }
     }
+}
+
+#[test]
+fn rst_protection_drops_injected_rst_and_forwards_server_and_local_rst() {
+    let client_injected = 48_100_u16;
+    let client_server = 48_101_u16;
+    let client_local = 48_102_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+
+    let packets = vec![
+        // Flow 1: server SYN-ACK TTL 47 (17 hops), then DPI injects RST TTL 60 (4 hops -> Injector).
+        outbound_on(generate::HTTPS_PORT, client_injected, 10, 0x02, &[]),
+        inbound_on(client_injected, 70, 0x12, &[], 47),
+        outbound_on(generate::HTTPS_PORT, client_injected, 11, 0x18, &hello),
+        inbound_on(client_injected, 71, 0x04, &[], 60), // MUST BE DROPPED
+        inbound_on(client_injected, 72, 0x18, &server_hello_record(), 47),
+        // Flow 2: real server RST (TTL 47 == SYN-ACK TTL) -> MUST BE FORWARDED.
+        outbound_on(generate::HTTPS_PORT, client_server, 10, 0x02, &[]),
+        inbound_on(client_server, 70, 0x12, &[], 47),
+        outbound_on(generate::HTTPS_PORT, client_server, 11, 0x18, &hello),
+        inbound_on(client_server, 71, 0x04, &[], 47),
+        // Flow 3: local RST (TTL 64 -> 0 hops -> Local) -> MUST BE FORWARDED.
+        outbound_on(generate::HTTPS_PORT, client_local, 10, 0x02, &[]),
+        inbound_on(client_local, 70, 0x12, &[], 47),
+        outbound_on(generate::HTTPS_PORT, client_local, 11, 0x18, &hello),
+        inbound_on(client_local, 71, 0x04, &[], 64),
+    ];
+
+    let metrics = FakeMetrics::new();
+    let mut cfg = config();
+    cfg.drop_injected_rst = true;
+    let mut pipeline = Pipeline::new(
+        cfg,
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply_to(generate::ALLOWED_HOST, "split"));
+
+    let mut dropped_steps = 0usize;
+    loop {
+        match pipeline.run_next().expect("packet processed") {
+            PipelineStep::Dropped => dropped_steps += 1,
+            PipelineStep::Shutdown => break,
+            _ => {}
+        }
+    }
+
+    assert_eq!(dropped_steps, 1, "only the injected RST must be dropped");
+    assert_eq!(metrics.counter("pipeline.tcp.rst_dropped"), 1);
+    assert!(
+        pipeline.controller().bans().is_empty(),
+        "dropping the spoofed RST must not poison or ban the strategy"
+    );
 }

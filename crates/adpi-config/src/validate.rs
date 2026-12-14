@@ -413,6 +413,12 @@ fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valida
         // can prepare the parameters before turning capture on.
         return;
     }
+    if matches!(
+        quic.mode,
+        crate::schema::QuicMode::Drop | crate::schema::QuicMode::IcmpUnreachable
+    ) {
+        return;
+    }
 
     let Some(fake) = quic.fake.as_ref() else {
         push(
@@ -664,6 +670,17 @@ fn validate_strategies(
                 format!(
                     "strategy id {:?} must use lowercase ASCII letters, digits, '-' or '_'",
                     strategy.id.as_str()
+                ),
+            );
+        }
+        if strategy.window_size == Some(0) {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                format!("strategies[{index}].window_size"),
+                format!(
+                    "strategy {} window_size must be at least 1 (zero would advertise a closed TCP window)",
+                    strategy.id
                 ),
             );
         }

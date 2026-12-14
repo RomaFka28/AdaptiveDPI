@@ -1206,6 +1206,63 @@ pub fn write_install_record(
     write_install_record_owned(path, record).map_err(|failure| failure.error)
 }
 
+/// Updates `product_version` in an existing `install.json` atomically while
+/// preserving all other recorded fields (`install_id`, roots, `service_name`).
+///
+/// Returns `Ok(false)` when `path` does not exist or already records
+/// `product_version`.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] when reading, serializing, writing, or
+/// replacing the record fails.
+pub fn update_install_record_version(
+    path: &Path,
+    product_version: &str,
+) -> Result<bool, ServiceControlError> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let mut record = read_install_record(path)?;
+    if record.product_version == product_version {
+        return Ok(false);
+    }
+    record.product_version = product_version.to_owned();
+    let bytes = serde_json::to_vec_pretty(&record).map_err(|error| {
+        ServiceControlError::Io(format!("install record cannot be serialized: {error}"))
+    })?;
+    let temporary = path.with_file_name(format!("{INSTALL_RECORD_FILE}.reinstall.tmp"));
+    let _ = fs::remove_file(&temporary);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| {
+            ServiceControlError::Io(format!(
+                "cannot create temporary install record {}: {error}",
+                temporary.display()
+            ))
+        })?;
+    if let Err(error) = std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(ServiceControlError::Io(format!(
+            "cannot write temporary install record {}: {error}",
+            temporary.display()
+        )));
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(ServiceControlError::Io(format!(
+            "cannot update install record {}: {error}",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
 /// [write_install_record] that also reports which paths this attempt created.
 ///
 /// The installer records that ownership for rollback; a foreign
@@ -2537,5 +2594,33 @@ mod tests {
         )
         .expect("an absent driver needs no delete");
         assert_eq!(driver.calls(), vec!["image_path", "query"]);
+    }
+
+    #[test]
+    fn update_install_record_version_updates_only_product_version() {
+        let dir = std::env::temp_dir().join(format!("adpi-install-rec-ver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(INSTALL_RECORD_FILE);
+        assert!(!update_install_record_version(&path, "1.1.0").expect("absent is false"));
+
+        let initial = InstallRecord {
+            schema_version: INSTALL_RECORD_SCHEMA_VERSION,
+            product_version: "1.0.2".to_owned(),
+            service_name: SERVICE_NAME.to_owned(),
+            install_id: "test-install-id".to_owned(),
+            install_root: PathBuf::from(r"C:\Program Files\AdaptiveDPI"),
+            data_root: PathBuf::from(r"C:\ProgramData\AdaptiveDPI"),
+        };
+        write_install_record(&path, &initial).expect("write initial record");
+        assert!(!update_install_record_version(&path, "1.0.2").expect("same version is no-op"));
+        assert!(update_install_record_version(&path, "1.1.0").expect("updates version"));
+
+        let updated = read_install_record(&path).expect("read updated record");
+        assert_eq!(updated.product_version, "1.1.0");
+        assert_eq!(updated.install_id, initial.install_id);
+        assert_eq!(updated.install_root, initial.install_root);
+        assert_eq!(updated.data_root, initial.data_root);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

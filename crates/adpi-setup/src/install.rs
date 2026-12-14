@@ -164,6 +164,14 @@ fn reinstall(
     // Existing user configuration is never overwritten; only missing shipped
     // documents are filled in.
     fill_missing_configs(payload.dir(), data_root)?;
+    let record_path = data_root.join(INSTALL_RECORD);
+    adpi_win::installer::update_install_record_version(&record_path, env!("CARGO_PKG_VERSION"))
+        .map_err(|error| {
+            SetupFailure::plain(format!(
+                "Не удалось обновить версию в {}: {error}",
+                record_path.display()
+            ))
+        })?;
     if scm_state_name().as_deref() == Some("not_installed") {
         return Err(SetupFailure::plain(
             "Служба AdaptiveDPI не зарегистрирована, хотя файлы установки остались. Удалите AdaptiveDPI через «Параметры → Приложения» и запустите установку снова."

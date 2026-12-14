@@ -22,7 +22,7 @@ pub use migrate::migrate_service_toml;
 pub use schema::{
     canonical_domain_pattern, canonical_rule_pattern, quic_capture_enabled, voice_capture_enabled,
     BreakerConfig, ConfigBundle, DnsPinConfig, DomainRule, DomainsFile, FilterConfig,
-    LearningProvenance, LimitsConfig, QueueConfig, QuicConfig, QuicFakeConfig, RiskLevel,
+    LearningProvenance, LimitsConfig, QueueConfig, QuicConfig, QuicFakeConfig, QuicMode, RiskLevel,
     RuleAction, ServiceConfig, StartMode, StrategiesFile, StrategyConfig, StrategyParameters,
     StrategyStep, UpdateMode, UpdatePolicy, UpdateSource, VoiceConfig, VoiceFakeConfig,
     DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS, DOMAINS_FILE,

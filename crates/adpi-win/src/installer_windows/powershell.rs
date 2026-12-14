@@ -6,6 +6,7 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
+use windows_sys::Win32::System::Console::GetConsoleOutputCP;
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 
 use crate::service_manager::ServiceControlError;
@@ -376,8 +377,12 @@ pub fn decode_console_output(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&wide[..written as usize])
 }
 
-/// Strictly decodes PowerShell redirected output from the OEM code page.
+/// Strictly decodes PowerShell redirected output from the active console
+/// output code page (or `CP_OEMCP` when the process has no attached console).
 ///
+/// PowerShell 5.1 writes redirected stdout using `[Console]::OutputEncoding`,
+/// which follows `GetConsoleOutputCP()` (for example `65001`/UTF-8 in ConPTY
+/// or `CP_OEMCP` such as CP866 in classic conhost and headless services).
 /// Unlike [decode_console_output], invalid bytes or malformed UTF-16 are an
 /// error, so a damaged verifier result cannot silently become JSON.
 ///
@@ -386,7 +391,11 @@ pub fn decode_console_output(bytes: &[u8]) -> String {
 /// Returns [ServiceControlError::Io] when MultiByteToWideChar rejects a byte
 /// sequence or the result is not valid UTF-16.
 pub fn decode_console_output_strict(bytes: &[u8]) -> Result<String, ServiceControlError> {
-    decode_code_page_strict(bytes, CP_OEMCP)
+    // SAFETY: GetConsoleOutputCP takes no pointers and returns 0 when no
+    // console is attached.
+    let active_cp = unsafe { GetConsoleOutputCP() };
+    let code_page = if active_cp != 0 { active_cp } else { CP_OEMCP };
+    decode_code_page_strict(bytes, code_page)
 }
 
 /// Strict code-page decoder used by the OEM console path and tests.

@@ -306,7 +306,10 @@ fn measure_real_pipeline(
     loop {
         match pipeline.run_next().expect("real pipeline replay packet") {
             PipelineStep::Shutdown => break,
-            PipelineStep::Forwarded(_) | PipelineStep::Injected(_) | PipelineStep::Held => {}
+            PipelineStep::Forwarded(_)
+            | PipelineStep::Injected(_)
+            | PipelineStep::Held
+            | PipelineStep::Dropped => {}
         }
     }
 

@@ -1,5 +1,6 @@
 //! CLI parser, IPC mapping and safe lifecycle plans.
 
+mod diagnose;
 pub mod service;
 pub mod update;
 
@@ -202,6 +203,8 @@ pub enum CliCommand {
     ConfigValidate(String),
     /// Сравнить системный DNS и DoH для домена.
     DnsCheck(String),
+    /// Read-only диагностика DPI (DNS, TCP/443, TLS/SNI) для домена.
+    Diagnose(String),
     /// Применить конфигурацию через сервис.
     ConfigApply(String),
     /// Показать домены.
@@ -310,6 +313,14 @@ where
                 ));
             }
             CliCommand::DnsCheck(validate_exact_domain(&rest[1])?)
+        }
+        "diagnose" if rest.len() == 1 => {
+            if rest[0].parse::<std::net::IpAddr>().is_ok() {
+                return Err(CliError::Usage(
+                    "diagnose expects a DNS name, not an IP literal".to_owned(),
+                ));
+            }
+            CliCommand::Diagnose(validate_exact_domain(&rest[0])?)
         }
         "domains" if rest.first().map(String::as_str) == Some("list") => {
             let flags = &rest[1..];
@@ -663,6 +674,7 @@ pub fn render_help() -> String {
   dns check <domain>         compare the system resolver with DoH; changes nothing
                              mismatch means answer sets differ (CDN/round-robin),
                              not necessarily a block
+  diagnose <domain>          read-only DPI detector (DNS vs DoH, TCP/443, TLS/SNI)
 
   domains list
   domains list --selection [--offset N] [--limit N]
@@ -693,7 +705,7 @@ Elevation:
   IPC mutating commands also require the IPC client to be a member of Administrators.
   Owning the pipe is not enough: a non-admin owner stays read-only and
   receives access_denied. Read-only commands: status, doctor,
-  config validate, dns check, domains list, probe, log-tail.
+  config validate, dns check, diagnose, domains list, probe, log-tail.
 
 Service composition:
   The production data path attaches the packet pipeline when the install root
@@ -723,6 +735,7 @@ impl Cli {
             CliCommand::ConfigValidate(_)
             | CliCommand::ConfigApply(_)
             | CliCommand::DnsCheck(_)
+            | CliCommand::Diagnose(_)
             | CliCommand::Help => {
                 return Err(CliError::Usage(
                     "command requires local validation or has no IPC request".to_owned(),
@@ -835,6 +848,9 @@ pub fn run_with_streams_timeout(
 
     if let CliCommand::DnsCheck(domain) = &cli.command {
         return run_dns_check(domain, cli.json);
+    }
+    if let CliCommand::Diagnose(domain) = &cli.command {
+        return diagnose::run(domain, cli.json);
     }
 
     if let CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) = &cli.command {

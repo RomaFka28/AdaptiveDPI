@@ -131,6 +131,7 @@ fn requires_ipc(cli: &Cli) -> bool {
             CliCommand::Help
                 | CliCommand::ConfigValidate(_)
                 | CliCommand::DnsCheck(_)
+                | CliCommand::Diagnose(_)
                 | CliCommand::Install
                 | CliCommand::Start
                 | CliCommand::Stop
@@ -221,6 +222,7 @@ mod tests {
             vec!["adpi", "stop"],
             vec!["adpi", "uninstall"],
             vec!["adpi", "doctor", "--local"],
+            vec!["adpi", "diagnose", "example.com"],
         ] {
             let cli = parse(args).expect("command parses");
             assert!(!requires_ipc(&cli), "{:?} must stay local", cli.command);

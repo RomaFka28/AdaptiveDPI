@@ -111,7 +111,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use adpi_config::{
-    quic_capture_enabled, voice_capture_enabled, ConfigBundle, DomainRule, RuleAction,
+    quic_capture_enabled, voice_capture_enabled, ConfigBundle, DomainRule, QuicMode, RuleAction,
     ServiceConfig, StrategyConfig, StrategyStep, SystemClock,
 };
 use adpi_core::learned::LearnedSeed;
@@ -121,7 +121,7 @@ use adpi_core::selection::{
 };
 use adpi_core::{
     BreakerConfig, Clock, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig,
-    PipelineError, PipelineStep, QuicPipelineConfig, DEFAULT_FLOW_TTL,
+    PipelineError, PipelineStep, QuicAction, QuicPipelineConfig, DEFAULT_FLOW_TTL,
     DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
 use adpi_model::{DomainName, Ipv4Cidr, StrategyId};

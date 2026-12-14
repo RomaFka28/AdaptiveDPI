@@ -20,6 +20,7 @@ pub mod split_position;
 pub mod tcp_split;
 pub mod tls_record_split;
 pub mod voice_fake;
+pub mod wssize;
 
 use std::fmt;
 
@@ -130,13 +131,26 @@ pub struct Strategy {
     pub id: StrategyId,
     /// Профиль, определяющий преобразование.
     pub profile: StrategyProfile,
+    /// Опциональное ограничение TCP Window Size (`wssize`) на реальных выходах.
+    pub window_size: Option<u16>,
 }
 
 impl Strategy {
     /// Создаёт стратегию из идентификатора и профиля.
     #[must_use]
     pub fn new(id: StrategyId, profile: StrategyProfile) -> Self {
-        Self { id, profile }
+        Self {
+            id,
+            profile,
+            window_size: None,
+        }
+    }
+
+    /// Задаёт опциональное ограничение TCP Window Size (`wssize`).
+    #[must_use]
+    pub fn with_window_size(mut self, window_size: Option<u16>) -> Self {
+        self.window_size = window_size;
+        self
     }
 
     /// Создаёт стратегию Direct с идентификатором `direct`.
@@ -258,12 +272,16 @@ impl Strategy {
         if packet.addr().impostor {
             return TransformPlan::direct_view(packet);
         }
-        match &self.profile {
+        let plan = match &self.profile {
             StrategyProfile::Direct => direct::apply(packet),
             StrategyProfile::TlsRecordSplit(profile) => tls_record_split::apply(profile, packet),
             StrategyProfile::TcpSplit(profile) => tcp_split::apply(profile, packet),
             StrategyProfile::FakeTls(profile) => fake_tls::apply(profile, packet),
             StrategyProfile::Composite(profile) => composite::apply(profile, packet),
+        };
+        match self.window_size {
+            Some(window) => wssize::clamp_plan(plan, window),
+            None => plan,
         }
     }
 

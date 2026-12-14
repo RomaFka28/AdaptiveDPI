@@ -44,6 +44,10 @@ pub trait PacketSink {
     fn send_parts(&mut self, bytes: &[u8], addr: &PacketAddr) -> Result<(), Self::Error> {
         self.send(&PacketRecord::new(bytes, *addr))
     }
+
+    /// Освобождает захваченный пакет из in-flight очереди при намеренном сбросе
+    /// (например, при быстром отбое QUIC для allowlist-доменов).
+    fn discard(&mut self, _packet: &PacketRecord) {}
 }
 
 /// Источник времени с раздельными monotonic и wall-clock представлениями.

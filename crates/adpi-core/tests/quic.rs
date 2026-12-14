@@ -187,6 +187,7 @@ fn quic_config(allowed: &str, ttl: u8, repeats: u8) -> PipelineConfig {
     exact.insert(domain(allowed), vec![StrategyId::new("direct")]);
     PipelineConfig {
         quic: Some(QuicPipelineConfig {
+            action: adpi_core::QuicAction::Fake,
             fake: Some(
                 QuicFakeProfile::new(domain(DECOY_HOST), ttl, repeats).expect("valid fake profile"),
             ),
@@ -1443,6 +1444,7 @@ fn voice_branch_sends_fakes_then_the_original_once() {
     let original = packet.clone();
     let config = PipelineConfig {
         quic: Some(QuicPipelineConfig {
+            action: adpi_core::QuicAction::Fake,
             fake: None,
             allowlist: RuleCandidates::from_exact(BTreeMap::new()),
             fragment_bytes: 0,
@@ -1484,6 +1486,7 @@ fn a_udp_port_outside_the_voice_ranges_stays_direct() {
     let original = packet.clone();
     let config = PipelineConfig {
         quic: Some(QuicPipelineConfig {
+            action: adpi_core::QuicAction::Fake,
             fake: None,
             allowlist: RuleCandidates::from_exact(BTreeMap::new()),
             fragment_bytes: 0,
@@ -1514,6 +1517,7 @@ fn voice_discovery() -> Vec<u8> {
 fn voice_config() -> PipelineConfig {
     PipelineConfig {
         quic: Some(QuicPipelineConfig {
+            action: adpi_core::QuicAction::Fake,
             fake: None,
             allowlist: RuleCandidates::from_exact(BTreeMap::new()),
             fragment_bytes: 0,
@@ -1605,4 +1609,96 @@ fn voice_fake_copies_the_captured_ttl_and_identification() {
         0x1234,
         "the decoy reuses the captured identification"
     );
+}
+
+#[test]
+fn quic_drop_mode_drops_allowlisted_initial_and_forwards_unlisted() {
+    let mut exact = BTreeMap::new();
+    exact.insert(domain("youtube.com"), vec![StrategyId::new("direct")]);
+    let config = PipelineConfig {
+        quic: Some(QuicPipelineConfig {
+            action: adpi_core::QuicAction::Drop,
+            fake: None,
+            allowlist: RuleCandidates::from_exact(exact),
+            fragment_bytes: 0,
+            voice: None,
+        }),
+        ..PipelineConfig::default()
+    };
+
+    let allowed = quic_capture("youtube.com");
+    let unlisted = quic_capture("example.com");
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new([allowed, unlisted.clone()]),
+        FakePacketSink::new(),
+        FakeClock::default(),
+        FakeMetrics::default(),
+        InMemoryResolver::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("drop step"),
+        PipelineStep::Dropped
+    );
+    assert!(
+        pipeline.sink().sent().is_empty(),
+        "allowlisted QUIC Initial must be dropped"
+    );
+
+    assert!(
+        matches!(
+            pipeline.run_next().expect("unlisted step"),
+            PipelineStep::Forwarded(_)
+        ),
+        "unlisted QUIC Initial must stay direct"
+    );
+    assert_eq!(
+        pipeline.sink().sent().len(),
+        1,
+        "unlisted QUIC Initial must stay direct"
+    );
+    assert_eq!(pipeline.sink().sent()[0].bytes, unlisted.bytes);
+}
+
+#[test]
+fn quic_icmp_unreachable_mode_injects_inbound_icmp_and_drops_allowlisted_initial() {
+    let mut exact = BTreeMap::new();
+    exact.insert(domain("youtube.com"), vec![StrategyId::new("direct")]);
+    let config = PipelineConfig {
+        quic: Some(QuicPipelineConfig {
+            action: adpi_core::QuicAction::IcmpUnreachable,
+            fake: None,
+            allowlist: RuleCandidates::from_exact(exact),
+            fragment_bytes: 0,
+            voice: None,
+        }),
+        ..PipelineConfig::default()
+    };
+
+    let allowed = quic_capture("youtube.com");
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new([allowed]),
+        FakePacketSink::new(),
+        FakeClock::default(),
+        FakeMetrics::default(),
+        InMemoryResolver::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("icmp step"),
+        PipelineStep::Dropped
+    );
+    assert_eq!(
+        pipeline.sink().sent().len(),
+        1,
+        "only synthetic inbound ICMP is sent"
+    );
+    let sent = &pipeline.sink().sent()[0];
+    assert_eq!(sent.addr.direction, adpi_model::PacketDirection::Inbound);
+    assert!(sent.addr.impostor);
+    assert_eq!(sent.bytes[9], adpi_packet::IPPROTO_ICMP);
+    assert_eq!(sent.bytes[20], adpi_packet::ICMP_TYPE_DEST_UNREACHABLE);
+    assert_eq!(sent.bytes[21], adpi_packet::ICMP_CODE_PORT_UNREACHABLE);
 }

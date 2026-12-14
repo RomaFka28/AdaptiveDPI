@@ -1044,6 +1044,12 @@ impl PacketSink for WindowsPacketSink {
         }
         result
     }
+
+    fn discard(&mut self, packet: &PacketRecord) {
+        let mut channel = self.shared.lock();
+        forget_pending(&mut channel, packet);
+        self.shared.settled.notify_all();
+    }
 }
 
 fn open_channel(

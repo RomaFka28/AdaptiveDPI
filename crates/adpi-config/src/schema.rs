@@ -178,6 +178,15 @@ pub struct FilterConfig {
     /// TCP capture and changes nothing else in the filter.
     #[serde(default, skip_serializing_if = "is_false")]
     pub narrow_inbound: bool,
+    /// Whether to drop inbound TCP RST packets classified as DPI-injected.
+    ///
+    /// Off by default (pure observer fail-open). When enabled, an inbound TCP
+    /// RST on a classified IPv4 flow whose TTL proves an on-path injector (at
+    /// least 5 hops closer than the flow's SYN-ACK and not local) is discarded
+    /// instead of forwarded, allowing the real server's reply to complete the
+    /// connection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub drop_injected_rst: bool,
     /// TCP destination ports included in the filter.
     pub ports: Vec<u16>,
 }
@@ -191,6 +200,7 @@ impl Default for FilterConfig {
             udp: false,
             quic: false,
             narrow_inbound: false,
+            drop_injected_rst: false,
             ports: MVP_TCP_PORTS.to_vec(),
         }
     }
@@ -201,13 +211,30 @@ impl Default for FilterConfig {
 /// The section is absent from the shipped document, so QUIC capture stays off.
 /// Both filter switches and this section must agree before capture is enabled;
 /// no combination turns QUIC on by itself.
+/// Action taken when a captured QUIC Initial matches an allowlisted domain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuicMode {
+    /// Inject fake Initial datagrams (and optionally fragment the real one).
+    #[default]
+    Fake,
+    /// Silently drop allowlisted QUIC Initial datagrams so browsers fall back to TCP.
+    Drop,
+    /// Drop allowlisted QUIC Initial datagrams and inject an inbound ICMPv4 Port Unreachable.
+    IcmpUnreachable,
+}
+
+/// QUIC/UDP bypass configuration (`[quic]` section in `service.toml`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuicConfig {
     /// Whether the UDP/QUIC branch participates in capture and transformation.
     #[serde(default)]
     pub enabled: bool,
-    /// Fake Initial parameters; required when enabled is true.
+    /// Action taken on allowlisted QUIC Initial datagrams (`fake`, `drop`, or `icmp_unreachable`).
+    #[serde(default)]
+    pub mode: QuicMode,
+    /// Fake Initial parameters; required when `enabled` is true and `mode` is `fake`.
     #[serde(default)]
     pub fake: Option<QuicFakeConfig>,
     /// Split an outbound Initial into two IPv4 fragments at this many bytes of
@@ -273,6 +300,12 @@ pub fn quic_capture_enabled(service: &ServiceConfig) -> bool {
     let filter = &service.filter;
     if !service.quic.enabled || !filter.ipv4 || filter.ipv6 || !filter.udp || !filter.quic {
         return false;
+    }
+    if matches!(
+        service.quic.mode,
+        QuicMode::Drop | QuicMode::IcmpUnreachable
+    ) {
+        return true;
     }
     let Some(fake) = service.quic.fake.as_ref() else {
         return false;
@@ -862,6 +895,10 @@ pub struct StrategyConfig {
     /// persisted snapshot stays byte-compatible with the earlier format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<StrategyStep>>,
+    /// Optional TCP Window Size clamp (`wssize`) applied to real outbound TCP
+    /// outputs of this strategy (1..=65535). Absent keeps the OS window intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<u16>,
 }
 
 /// One typed step of a composed strategy profile.

@@ -1247,6 +1247,17 @@ impl VerdictState {
         (!was_intercepted && self.snis.intercepted(ip, now)).then_some(Verdict::Intercepted)
     }
 
+    /// Классифицирует входящий TCP RST по наблюдённому SYN-ACK TTL без
+    /// изменения состояния вердиктов.
+    #[must_use]
+    pub fn peek_reset_origin(&self, flow: &FlowKey, rst_ttl: u8) -> RstOrigin {
+        let server_ttl = self
+            .attempts
+            .get(flow)
+            .and_then(|attempt| attempt.synack_ttl);
+        classify_rst_origin(server_ttl, rst_ttl)
+    }
+
     /// Учитывает входящий RST после ClientHello.
     ///
     /// Происхождение считается по TTL SYN-ACK и TTL RST: injector кормит

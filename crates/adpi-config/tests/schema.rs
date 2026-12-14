@@ -2622,3 +2622,42 @@ fn voice_requires_ipv4_only_capture() {
         "service.filter",
     );
 }
+
+#[test]
+fn quic_drop_and_icmp_unreachable_validate_without_fake() {
+    let udp_quic_on = SERVICE
+        .replace("udp = false", "udp = true")
+        .replace("quic = false", "quic = true");
+    for mode in ["drop", "icmp_unreachable"] {
+        let text = format!("{udp_quic_on}\n[quic]\nenabled = true\nmode = \"{mode}\"\n");
+        let bundle = bundle_with_service(&text);
+        validate_bundle(&bundle).expect("fast-reject mode must validate without [quic.fake]");
+    }
+
+    let fake_without_table = format!("{udp_quic_on}\n[quic]\nenabled = true\nmode = \"fake\"\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&fake_without_table)).unwrap_err(),
+        ValidationCode::InvalidQuicConfig,
+        "service.quic",
+    );
+}
+
+#[test]
+fn filter_drop_injected_rst_and_strategy_window_size_validate() {
+    let service = SERVICE.replace("udp = false", "udp = false\ndrop_injected_rst = true");
+    let strategies_ok = STRATEGIES.replace("cost = 10", "cost = 10\nwindow_size = 2");
+    let bundle = ConfigBundle::from_toml_strs(&service, DOMAINS, &strategies_ok)
+        .expect("parses drop_injected_rst and window_size");
+    validate_bundle(&bundle).expect("validates drop_injected_rst and window_size");
+    assert!(bundle.service.filter.drop_injected_rst);
+    assert_eq!(bundle.strategies[0].window_size, Some(2));
+
+    let strategies_zero = STRATEGIES.replace("cost = 10", "cost = 10\nwindow_size = 0");
+    let bundle_zero =
+        ConfigBundle::from_toml_strs(SERVICE, DOMAINS, &strategies_zero).expect("parses zero");
+    assert_issue(
+        &validate_bundle(&bundle_zero).unwrap_err(),
+        ValidationCode::InvalidStrategyParameter,
+        "strategies[0].window_size",
+    );
+}

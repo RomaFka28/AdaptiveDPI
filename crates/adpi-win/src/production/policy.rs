@@ -3,11 +3,11 @@
 use super::{
     quic_capture_enabled, voice_capture_enabled, BreakerConfig, CompositeProfile, ConfigBundle,
     DataPathError, DomainExclusion, DomainName, DomainRule, Duration, FakeTlsOptions,
-    FakeTlsProfile, Ipv4Cidr, PipelineConfig, QuicFakeProfile, QuicPipelineConfig, RuleAction,
-    RuleCandidates, RuleIndex, RuntimePolicy, SelectionPolicy, ServiceConfig, Strategy,
-    StrategyConfig, StrategyId, StrategyProfile, StrategyStep, TlsRecordSplitProfile,
-    TlsSplitPosition, VoiceFakeProfile, DEFAULT_FLOW_TTL, DEFAULT_MAX_SWITCHES_PER_HOUR,
-    DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
+    FakeTlsProfile, Ipv4Cidr, PipelineConfig, QuicAction, QuicFakeProfile, QuicMode,
+    QuicPipelineConfig, RuleAction, RuleCandidates, RuleIndex, RuntimePolicy, SelectionPolicy,
+    ServiceConfig, Strategy, StrategyConfig, StrategyId, StrategyProfile, StrategyStep,
+    TlsRecordSplitProfile, TlsSplitPosition, VoiceFakeProfile, DEFAULT_FLOW_TTL,
+    DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,6 +64,7 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // RuntimePolicy field below is the same value for diagnostics and
             // the status snapshot.
             quic: quic.clone(),
+            drop_injected_rst: service.filter.drop_injected_rst,
             ..PipelineConfig::default()
         },
         selection: selection_policy(service),
@@ -133,27 +134,31 @@ pub(super) fn build_strategy_registry(
 
 /// Constructs one strategy from its flat parameters or typed steps.
 pub(super) fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
-    if config.steps.is_some() {
-        return build_composite_strategy(config);
-    }
-    let params = ParameterSet::strategy(config);
-    match config.id.as_str() {
-        // Both ids share one wire transform; the profile reads disorder (and
-        // the rest of the split parameters) from the strategy table.
-        "tls_split" | "tls_multidisorder" => {
-            build_tls_record_split_strategy(&params, config.id.clone())
+    let strategy = if config.steps.is_some() {
+        build_composite_strategy(config)?
+    } else {
+        let params = ParameterSet::strategy(config);
+        match config.id.as_str() {
+            // Both ids share one wire transform; the profile reads disorder (and
+            // the rest of the split parameters) from the strategy table.
+            "tls_split" | "tls_multidisorder" => {
+                build_tls_record_split_strategy(&params, config.id.clone())?
+            }
+            "http_host_split" => {
+                let offset = usize_parameter(&params, "split_offset")?;
+                Strategy::tcp_split(config.id.clone(), offset)
+                    .map_err(|error| profile_error(&params.owner, error))?
+            }
+            "tls_fake_sni" => build_fake_tls_strategy(&params, config.id.clone())?,
+            "direct" => Strategy::direct(),
+            other => {
+                return Err(policy_error(format!(
+                    "strategy {other} is enabled in strategies.toml but this build has no implementation for it"
+                )));
+            }
         }
-        "http_host_split" => {
-            let offset = usize_parameter(&params, "split_offset")?;
-            Strategy::tcp_split(config.id.clone(), offset)
-                .map_err(|error| profile_error(&params.owner, error))
-        }
-        "tls_fake_sni" => build_fake_tls_strategy(&params, config.id.clone()),
-        "direct" => Ok(Strategy::direct()),
-        other => Err(policy_error(format!(
-            "strategy {other} is enabled in strategies.toml but this build has no implementation for it"
-        ))),
-    }
+    };
+    Ok(strategy.with_window_size(config.window_size))
 }
 
 /// Builds a composed profile from its typed steps.
@@ -917,7 +922,13 @@ pub(super) fn build_quic_policy(
     candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
     rule_index: &RuleIndex,
 ) -> Option<QuicPipelineConfig> {
-    let quic_fake = if quic_capture_enabled(service) {
+    let quic_active = quic_capture_enabled(service);
+    let quic_action = match service.quic.mode {
+        QuicMode::Fake => QuicAction::Fake,
+        QuicMode::Drop => QuicAction::Drop,
+        QuicMode::IcmpUnreachable => QuicAction::IcmpUnreachable,
+    };
+    let quic_fake = if quic_active && quic_action == QuicAction::Fake {
         service.quic.fake.as_ref().and_then(|config| {
             let host = DomainName::parse(&config.fake_host).ok()?;
             let ttl = u8::try_from(config.ttl).ok()?;
@@ -936,16 +947,22 @@ pub(super) fn build_quic_policy(
     } else {
         None
     };
-    if quic_fake.is_none() && voice.is_none() {
+    let has_quic_action = quic_active && (quic_action != QuicAction::Fake || quic_fake.is_some());
+    if !has_quic_action && voice.is_none() {
         return None;
     }
     Some(QuicPipelineConfig {
+        action: if has_quic_action {
+            quic_action
+        } else {
+            QuicAction::Fake
+        },
         fake: quic_fake,
         allowlist: RuleCandidates::new(candidates.clone(), rule_index.clone()),
         // Copied as configured: the packet layer validates the position again
         // and keeps the whole datagram when it cannot split, so an unvalidated
         // bundle cannot distort traffic here.
-        fragment_bytes: if service.quic.enabled {
+        fragment_bytes: if service.quic.enabled && quic_action == QuicAction::Fake {
             service.quic.fragment_bytes
         } else {
             0

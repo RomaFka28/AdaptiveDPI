@@ -41,8 +41,23 @@ pub const MAX_HANDSHAKE_CAPACITY: usize = 65_536;
 /// domain allowed by an exact or wildcard rule enables the UDP decoy without a
 /// second configuration language. A missing entry never widens behaviour: the
 /// datagram stays direct.
+/// Runtime action taken when a captured QUIC Initial matches an allowlisted domain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuicAction {
+    /// Inject fake Initial datagrams (and optionally fragment the original).
+    #[default]
+    Fake,
+    /// Silently drop the allowlisted QUIC Initial so browsers fall back to TCP.
+    Drop,
+    /// Drop the allowlisted QUIC Initial and inject an inbound ICMPv4 Port Unreachable.
+    IcmpUnreachable,
+}
+
+/// Runtime QUIC/UDP pipeline configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuicPipelineConfig {
+    /// Runtime action for allowlisted QUIC Initial datagrams.
+    pub action: QuicAction,
     /// Fake Initial parameters: decoy host, TTL and repeat count.
     ///
     /// None keeps UDP/443 direct while the voice branch can still be enabled
@@ -204,6 +219,12 @@ pub struct PipelineConfig {
     /// failure, which is why the knob is opt-in and clamped to `flow_ttl`.
     /// None keeps the previous behaviour.
     pub handshake_outcome_timeout: Option<Duration>,
+    /// Opt-in RST protection: drops inbound TCP RST packets on classified IPv4
+    /// flows when the TTL proves an on-path DPI injector (`RstOrigin::Injector`).
+    ///
+    /// Disabled by default so inbound packets remain strictly observed and
+    /// forwarded unless explicitly enabled.
+    pub drop_injected_rst: bool,
 }
 
 impl Default for PipelineConfig {
@@ -217,6 +238,7 @@ impl Default for PipelineConfig {
             strategies: vec![Strategy::direct()].into(),
             quic: None,
             handshake_outcome_timeout: None,
+            drop_injected_rst: false,
         }
     }
 }
@@ -268,6 +290,8 @@ pub enum PipelineStep {
     /// Вызывающий продолжает цикл: следующий вызов run_next либо отдаст
     /// готовый пакет из внутренней FIFO, либо прочитает источник.
     Held,
+    /// Пакет намеренно отброшен политикой (например, быстрый отбой QUIC для allowlist).
+    Dropped,
     /// Источник штатно завершился или pipeline остановлен.
     Shutdown,
 }
