@@ -10,8 +10,9 @@
 
 use std::net::Ipv4Addr;
 
-use crate::ip::{parse_ipv4, IPPROTO_TCP};
+use crate::ip::{parse_ipv4, IPPROTO_TCP, IPPROTO_UDP};
 use crate::tcp::parse_tcp;
+use crate::udp::parse_udp;
 use crate::view::ParseError;
 
 /// Offset of the checksum field inside an IPv4 header.
@@ -19,6 +20,9 @@ const IPV4_CHECKSUM_OFFSET: usize = 10;
 
 /// Offset of the checksum field inside a TCP header.
 const TCP_CHECKSUM_OFFSET: usize = 16;
+
+/// Offset of the checksum field inside a UDP header.
+const UDP_CHECKSUM_OFFSET: usize = 6;
 
 /// Returns the folded one's complement sum of `data` as defined by RFC 1071.
 #[must_use]
@@ -74,10 +78,13 @@ pub fn tcp_checksum(packet: &[u8]) -> Result<u16, ParseError> {
     }
     parse_tcp(segment)?;
 
-    let mut acc = pseudo_header_sum(header.src, header.dst, IPPROTO_TCP, segment.len())?;
-    acc = add_bytes(acc, &segment[..TCP_CHECKSUM_OFFSET]);
-    acc = add_bytes(acc, &segment[TCP_CHECKSUM_OFFSET + 2..]);
-    Ok(fold_checksum(acc))
+    transport_checksum(
+        header.src,
+        header.dst,
+        IPPROTO_TCP,
+        segment,
+        TCP_CHECKSUM_OFFSET,
+    )
 }
 
 /// Rewrites the TCP checksum in place.
@@ -92,17 +99,48 @@ pub fn fix_tcp_checksum(packet: &mut [u8]) -> Result<(), ParseError> {
         }
         parse_tcp(segment)?;
 
-        let mut acc = pseudo_header_sum(header.src, header.dst, IPPROTO_TCP, segment.len())?;
-        acc = add_bytes(acc, &segment[..TCP_CHECKSUM_OFFSET]);
-        acc = add_bytes(acc, &segment[TCP_CHECKSUM_OFFSET + 2..]);
         (
             usize::from(header.header_len) + TCP_CHECKSUM_OFFSET,
-            fold_checksum(acc),
+            transport_checksum(
+                header.src,
+                header.dst,
+                IPPROTO_TCP,
+                segment,
+                TCP_CHECKSUM_OFFSET,
+            )?,
         )
     };
 
     packet[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
     Ok(())
+}
+
+/// Returns the value the UDP checksum field should hold for an IPv4/UDP segment.
+///
+/// The checksum field itself is treated as zero, and a computed zero is encoded
+/// as `0xFFFF` as required for UDP over IPv4.
+pub(crate) fn ipv4_udp_checksum(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    segment: &[u8],
+) -> Result<u16, ParseError> {
+    parse_udp(segment)?;
+    transport_checksum(src, dst, IPPROTO_UDP, segment, UDP_CHECKSUM_OFFSET)
+}
+
+/// Computes a transport checksum over an IPv4 pseudo header and segment with
+/// its checksum field treated as zero.
+fn transport_checksum(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    protocol: u8,
+    segment: &[u8],
+    checksum_offset: usize,
+) -> Result<u16, ParseError> {
+    let mut acc = pseudo_header_sum(src, dst, protocol, segment.len())?;
+    acc = add_bytes(acc, &segment[..checksum_offset]);
+    acc = add_bytes(acc, &segment[checksum_offset + 2..]);
+    Ok(fold_checksum(acc))
 }
 
 /// Adds the big-endian 16-bit words of `data` to `acc`, folding carries.

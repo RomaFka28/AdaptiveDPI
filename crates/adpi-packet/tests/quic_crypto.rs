@@ -6,8 +6,8 @@
 use adpi_packet::quic::parse_quic_initial;
 use adpi_packet::quic_crypto::{
     aes128_gcm_open, aes128_gcm_seal, aes128_header_protection_mask, hkdf_expand_label,
-    hkdf_sha256_expand, hkdf_sha256_extract, quic_nonce, quic_v1_initial_keys, sha256, Aes128,
-    QUIC_V1_INITIAL_SALT,
+    hkdf_sha256_expand, hkdf_sha256_extract, quic_nonce, quic_v1_client_initial_keys,
+    quic_v1_initial_keys, sha256, Aes128, QUIC_V1_INITIAL_SALT,
 };
 use adpi_packet::tls::{extract_sni_from_handshake, extract_sni_from_partial_handshake};
 
@@ -194,6 +194,7 @@ fn rfc9001_appendix_a1_initial_keys() {
     );
 
     let (client, server) = quic_v1_initial_keys(&dcid);
+    assert_eq!(quic_v1_client_initial_keys(&dcid), client);
     assert_eq!(client.key, fixed::<16>("1f369613dd76d5467730efcbe3b1a22d"));
     assert_eq!(client.iv, fixed::<12>("fa044b2f42a3fd3b46fb255c"));
     assert_eq!(client.hp, fixed::<16>("9f50449e04a0e810283a1e9933adedd2"));
