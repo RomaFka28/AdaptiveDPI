@@ -303,8 +303,12 @@ pub struct RuleIndex {
     suffix_excludes: BTreeSet<String>,
     /// (prefix length, masked network) -> candidates.
     ipv4: BTreeMap<(u8, u32), Vec<StrategyId>>,
+    /// Bitmask of prefix lengths present in `ipv4` (bits 0..=32).
+    ipv4_prefixes: u64,
     /// Excluded IPv4 prefixes, keyed like `ipv4`.
     ipv4_excludes: BTreeSet<(u8, u32)>,
+    /// Bitmask of prefix lengths present in `ipv4_excludes` (bits 0..=32).
+    ipv4_exclude_prefixes: u64,
 }
 
 impl RuleIndex {
@@ -346,8 +350,11 @@ impl RuleIndex {
     /// candidates; overlapping prefixes of different lengths keep both and the
     /// longest prefix wins at lookup.
     pub fn insert_ipv4(&mut self, cidr: Ipv4Cidr, candidates: Vec<StrategyId>) {
-        self.ipv4
-            .insert((cidr.prefix(), cidr.network()), candidates);
+        let prefix = cidr.prefix();
+        if prefix <= 32 {
+            self.ipv4_prefixes |= 1u64 << prefix;
+        }
+        self.ipv4.insert((prefix, cidr.network()), candidates);
     }
 
     /// Adds an IPv4 CIDR exclude rule.
@@ -355,7 +362,11 @@ impl RuleIndex {
     /// An exclude wins over every allow that contains the address, regardless
     /// of prefix length or file order.
     pub fn exclude_ipv4(&mut self, cidr: Ipv4Cidr) {
-        self.ipv4_excludes.insert((cidr.prefix(), cidr.network()));
+        let prefix = cidr.prefix();
+        if prefix <= 32 {
+            self.ipv4_exclude_prefixes |= 1u64 << prefix;
+        }
+        self.ipv4_excludes.insert((prefix, cidr.network()));
     }
 
     /// Returns the number of wildcard allow rules.
@@ -432,8 +443,14 @@ impl RuleIndex {
     /// Returns None when an exclude prefix contains `ip` or nothing matches.
     #[must_use]
     pub fn ipv4_candidates(&self, ip: Ipv4Addr) -> Option<&[StrategyId]> {
+        if self.ipv4_prefixes == 0 {
+            return None;
+        }
         let bits = u32::from(ip);
-        for prefix in 0..=32 {
+        let mut excludes = self.ipv4_exclude_prefixes;
+        while excludes != 0 {
+            let prefix = excludes.trailing_zeros() as u8;
+            excludes &= excludes - 1;
             if self
                 .ipv4_excludes
                 .contains(&(prefix, bits & prefix_mask(prefix)))
@@ -441,7 +458,10 @@ impl RuleIndex {
                 return None;
             }
         }
-        for prefix in (0..=32).rev() {
+        let mut allows = self.ipv4_prefixes;
+        while allows != 0 {
+            let prefix = (63 - allows.leading_zeros()) as u8;
+            allows &= !(1u64 << prefix);
             if let Some(candidates) = self.ipv4.get(&(prefix, bits & prefix_mask(prefix))) {
                 return Some(candidates);
             }

@@ -825,12 +825,16 @@ impl Selector {
         intercepted: bool,
         now: Duration,
     ) {
+        let blocked_after = tcp_failing || intercepted;
         // Сравнивается сохранённое состояние без окна: истёкшая запись уже
         // даёт false по окну, и переход true->expired иначе не детектировался.
         let blocked_before = self
             .ip_states
             .get(&ip)
             .is_some_and(|state| state.tcp_failing || state.intercepted);
+        if !blocked_before && !blocked_after {
+            return;
+        }
         // Очистка не чаще раза в 10 секунд: retain по всей карте на каждом
         // решении рос бы с историей трафика.
         if self
@@ -841,27 +845,32 @@ impl Selector {
                 .retain(|_, state| now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW);
             self.last_ip_prune = Some(now);
         }
-        if !self.ip_states.contains_key(&ip) && self.ip_states.len() >= IP_VERDICT_TABLE_CAPACITY {
-            let victim = self
-                .ip_states
-                .iter()
-                .min_by_key(|(_, state)| state.observed_at)
-                .map(|(ip, _)| *ip);
-            if let Some(ip) = victim {
-                self.ip_states.remove(&ip);
+        if blocked_after {
+            if !self.ip_states.contains_key(&ip)
+                && self.ip_states.len() >= IP_VERDICT_TABLE_CAPACITY
+            {
+                let victim = self
+                    .ip_states
+                    .iter()
+                    .min_by_key(|(_, state)| state.observed_at)
+                    .map(|(ip, _)| *ip);
+                if let Some(ip) = victim {
+                    self.ip_states.remove(&ip);
+                }
             }
+            self.ip_states.insert(
+                ip,
+                IpVerdictState {
+                    tcp_failing,
+                    intercepted,
+                    observed_at: now,
+                },
+            );
+        } else {
+            self.ip_states.remove(&ip);
         }
-        self.ip_states.insert(
-            ip,
-            IpVerdictState {
-                tcp_failing,
-                intercepted,
-                observed_at: now,
-            },
-        );
         // Переход состояния адреса меняет shadow-проекцию и без решения:
         // pipeline может уйти в forward раньше, чем домен решится.
-        let blocked_after = self.ip_blocked(ip, now);
         if blocked_after != blocked_before {
             self.last_now = self.last_now.max(now);
             let changed = self.refresh_domains_on(ip, blocked_after, now);
@@ -3035,5 +3044,29 @@ mod tests {
         traffic.attribute_server(10);
         assert_eq!(traffic.server_bytes_after_hello, u64::MAX);
         assert!(traffic.saturated, "a clamp must be visible");
+    }
+
+    #[test]
+    fn note_ip_state_skips_unblocked_entries() {
+        let mut selector = Selector::new(SelectionPolicy::default());
+        let ip_a = Ipv4Addr::new(198, 51, 100, 40);
+        let ip_b = Ipv4Addr::new(198, 51, 100, 41);
+
+        selector.note_ip_state(ip_a, false, false, Duration::from_secs(1));
+        assert!(
+            selector.ip_states.is_empty(),
+            "healthy (!blocked_before && !blocked_after) must not pollute ip_states"
+        );
+
+        selector.note_ip_state(ip_b, true, false, Duration::from_secs(2));
+        assert_eq!(selector.ip_states.len(), 1);
+        assert!(selector.ip_blocked(ip_b, Duration::from_secs(2)));
+
+        selector.note_ip_state(ip_b, false, false, Duration::from_secs(3));
+        assert!(
+            selector.ip_states.is_empty(),
+            "clearing a blocked IP must remove the entry rather than leaving (false, false)"
+        );
+        assert!(!selector.ip_blocked(ip_b, Duration::from_secs(4)));
     }
 }
