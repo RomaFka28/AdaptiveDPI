@@ -28,8 +28,8 @@ use adpi_ipc::{
 use adpi_model::DomainName;
 use adpi_win::audit::{bound_tail, read_tail, LOG_TAIL_MAX_BYTES};
 use adpi_win::doctor::{
-    ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, SelectionCheck,
-    SelectionDomainCheck, SelectionQuarantinedCheck, ServiceCheck,
+    ConfigCheck, ConflictReport, DoctorReport, DriverCheck, SelectionCheck, SelectionDomainCheck,
+    SelectionQuarantinedCheck, ServiceCheck,
 };
 use adpi_win::metrics::LocalMetrics;
 #[cfg(windows)]
@@ -1499,6 +1499,64 @@ impl ServiceApp {
         *lock(&self.maintenance) = Some(control);
     }
 
+    fn doctor_with_probes(&self, driver: DriverCheck, conflicts: ConflictReport) -> AppResult {
+        let service = match lock(&self.host).state() {
+            ServiceState::Running => ServiceCheck::Running,
+            ServiceState::Paused => ServiceCheck::Paused,
+            ServiceState::Stopped | ServiceState::Stopping => ServiceCheck::Stopped,
+        };
+        let config = if self.config_store.is_some() {
+            ConfigCheck::Valid
+        } else {
+            ConfigCheck::Unknown
+        };
+        let pipeline = self.pipeline_report();
+        let adapter_observed = pipeline.pipeline == "attached";
+        let queue_capacity = self
+            .config_store
+            .as_ref()
+            .map(|store| store.current().service.queue.capacity);
+        let fail_open =
+            adpi_win::doctor::evaluate_fail_open(service, queue_capacity, adapter_observed);
+        let selection = pipeline.selection.map(|view| SelectionCheck {
+            auto_switch: view.auto_switch,
+            total_domains: view.total_domains,
+            truncated: view.truncated,
+            domains: view
+                .domains
+                .into_iter()
+                .map(|domain| SelectionDomainCheck {
+                    domain: domain.domain,
+                    ipv4: domain.ipv4,
+                    active_strategy: domain.active_strategy,
+                    last_switch_reason: domain.last_switch_reason,
+                    switches: domain.switches,
+                    probe_attempts: domain.probe_attempts,
+                    probe_budget_remaining: domain.probe_budget_remaining,
+                    quarantined: domain
+                        .quarantined
+                        .into_iter()
+                        .map(|entry| SelectionQuarantinedCheck {
+                            strategy: entry.strategy,
+                            remaining_seconds: entry.remaining_seconds,
+                        })
+                        .collect(),
+                    last_probe_outcome: domain.last_probe_outcome,
+                })
+                .collect(),
+        });
+        let report = DoctorReport {
+            service,
+            driver,
+            config,
+            conflicts,
+            fail_open,
+            selection,
+        };
+        serde_json::to_value(report)
+            .map_err(|_| error("internal", "doctor report serialization failed"))
+    }
+
     /// Прикрепляет data path вместе с владельцем packet thread.
     ///
     /// Это owner-required production alias: control без owner не может
@@ -2457,56 +2515,10 @@ impl App for ServiceApp {
     }
 
     fn doctor(&self) -> AppResult {
-        // Driver, conflicts and fail-open remain unobserved. A connected
-        // store has already validated its active snapshot, so only the
-        // configuration check can be reported as valid here.
-        let service = match lock(&self.host).state() {
-            ServiceState::Running => ServiceCheck::Running,
-            ServiceState::Paused => ServiceCheck::Paused,
-            ServiceState::Stopped | ServiceState::Stopping => ServiceCheck::Stopped,
-        };
-        let config = if self.config_store.is_some() {
-            ConfigCheck::Valid
-        } else {
-            ConfigCheck::Unknown
-        };
-        let selection = self.pipeline_report().selection.map(|view| SelectionCheck {
-            auto_switch: view.auto_switch,
-            total_domains: view.total_domains,
-            truncated: view.truncated,
-            domains: view
-                .domains
-                .into_iter()
-                .map(|domain| SelectionDomainCheck {
-                    domain: domain.domain,
-                    ipv4: domain.ipv4,
-                    active_strategy: domain.active_strategy,
-                    last_switch_reason: domain.last_switch_reason,
-                    switches: domain.switches,
-                    probe_attempts: domain.probe_attempts,
-                    probe_budget_remaining: domain.probe_budget_remaining,
-                    quarantined: domain
-                        .quarantined
-                        .into_iter()
-                        .map(|entry| SelectionQuarantinedCheck {
-                            strategy: entry.strategy,
-                            remaining_seconds: entry.remaining_seconds,
-                        })
-                        .collect(),
-                    last_probe_outcome: domain.last_probe_outcome,
-                })
-                .collect(),
-        });
-        let report = DoctorReport {
-            service,
-            driver: DriverCheck::Unknown,
-            config,
-            conflicts: ConflictReport::default(),
-            fail_open: FailOpenCheck::Unknown,
-            selection,
-        };
-        serde_json::to_value(report)
-            .map_err(|_| error("internal", "doctor report serialization failed"))
+        self.doctor_with_probes(
+            adpi_win::doctor::probe_installed_driver(),
+            adpi_win::doctor::probe_conflicts(),
+        )
     }
 
     fn config(&self, command: &ConfigCommand) -> AppResult {
@@ -3237,5 +3249,41 @@ strategy_candidates = ["tls_split"]
             "domains frame is {} bytes",
             encoded.len()
         );
+    }
+
+    #[test]
+    fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
+        struct HealthyOwner(Arc<dyn DataPathStatus>);
+        impl DataPathOwner for HealthyOwner {
+            fn status(&self) -> Arc<dyn DataPathStatus> {
+                Arc::clone(&self.0)
+            }
+            fn stop(&mut self) {}
+        }
+
+        let temp = TestConfigDir::new("doctor-healthy");
+        let sources = temp.sources("store", TEST_DOMAINS);
+        let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+        app.attach_data_path(Box::new(HealthyOwner(Arc::new(ManySkippedRules {
+            rules: Vec::new(),
+        }))))
+        .expect("attach data path");
+        lock(&app.host).start().expect("service starts");
+
+        let value = app
+            .doctor_with_probes(
+                DriverCheck::Ready { major: 2, minor: 2 },
+                ConflictReport {
+                    checked: true,
+                    ..ConflictReport::default()
+                },
+            )
+            .expect("doctor succeeds");
+        let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
+        assert_eq!(report.verdict(), adpi_win::doctor::DoctorVerdict::Healthy);
+        assert!(matches!(
+            report.fail_open,
+            adpi_win::doctor::FailOpenCheck::Ready { .. }
+        ));
     }
 }

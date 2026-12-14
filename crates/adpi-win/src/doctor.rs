@@ -256,6 +256,31 @@ fn service_check_from_state(state: u32) -> ServiceCheck {
 /// Локальные пробы не наблюдают адаптер/handle, поэтому evidence нет.
 const LOCAL_ADAPTER_OBSERVED: bool = false;
 
+/// Вычисляет `FailOpenCheck` по состоянию службы, ёмкости очереди и
+/// фактическому наблюдению адаптера.
+#[must_use]
+pub fn evaluate_fail_open(
+    service: ServiceCheck,
+    capacity: Option<u32>,
+    adapter_observed: bool,
+) -> FailOpenCheck {
+    fail_open_check(service, capacity, adapter_observed)
+}
+
+/// Проверяет установленный драйвер `WinDivert64.sys` (рядом с exe, в
+/// `%ProgramFiles%\AdaptiveDPI` или в `System32\drivers`).
+#[must_use]
+pub fn probe_installed_driver() -> DriverCheck {
+    let probes = SystemProbes::discover();
+    probes.driver()
+}
+
+/// Проверяет конфликтующие службы/процессы (`zapret`, `winws`, сторонний `WinDivert`).
+#[must_use]
+pub fn probe_conflicts() -> ConflictReport {
+    SystemProbes::discover().conflicts()
+}
+
 /// Собирает наблюдение fail-open из состояния службы и ёмкости очереди.
 ///
 /// `adapter_observed` должен быть `true` только когда служба через IPC
@@ -828,7 +853,7 @@ impl SystemProbes {
     /// Подбирает пути рядом с бинарником и в системном каталоге драйверов.
     ///
     /// Конфигурация ищется рядом с бинарником, затем в
-    /// `%ProgramData%\AdaptiveDPI\config` (куда её кладёт установщик) и
+    /// `%ProgramData%\AdaptiveDPI` (куда её кладёт установщик) и
     /// только потом в текущем каталоге. Каталоги без документов конфигурации
     /// пропускаются, чтобы пустая распаковка не перекрывала установленную.
     #[must_use]
@@ -842,12 +867,11 @@ impl SystemProbes {
             program_data_config_dir(),
             &current_dir,
         ));
-        let driver_path = exe_dir
-            .as_ref()
-            .map(|directory| directory.join(DRIVER_FILE))
-            .filter(|path| path.is_file())
-            .or_else(system_driver_path)
-            .unwrap_or_else(|| PathBuf::from(DRIVER_FILE));
+        let driver_path = discover_driver_path(
+            exe_dir.as_deref(),
+            program_files_driver_path(),
+            system_driver_path(),
+        );
         Self {
             config_dir,
             driver_path,
@@ -954,11 +978,31 @@ fn is_usable_config_dir(directory: &Path) -> bool {
         .all(|name| directory.join(name).is_file())
 }
 
-/// Каталог конфигурации установщика в ProgramData.
+/// Каталог конфигурации установщика в `%ProgramData%\AdaptiveDPI`.
 fn program_data_config_dir() -> Option<PathBuf> {
     std::env::var_os("ProgramData")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .map(|root| root.join("AdaptiveDPI").join("config"))
+        .map(|root| root.join("AdaptiveDPI"))
+}
+
+fn program_files_driver_path() -> Option<PathBuf> {
+    let root = std::env::var_os("ProgramFiles").filter(|value| !value.is_empty())?;
+    let path = PathBuf::from(root).join("AdaptiveDPI").join(DRIVER_FILE);
+    path.is_file().then_some(path)
+}
+
+fn discover_driver_path(
+    exe_dir: Option<&Path>,
+    program_files_driver: Option<PathBuf>,
+    system_driver: Option<PathBuf>,
+) -> PathBuf {
+    exe_dir
+        .map(|directory| directory.join(DRIVER_FILE))
+        .filter(|path| path.is_file())
+        .or(program_files_driver)
+        .or(system_driver)
+        .unwrap_or_else(|| PathBuf::from(DRIVER_FILE))
 }
 
 fn system_driver_path() -> Option<PathBuf> {
@@ -1796,5 +1840,37 @@ mod tests {
             None
         );
         assert_eq!(parse_fixed_file_version_bytes(&[]), None);
+        let mut bad_sig = unaligned[1..].to_vec();
+        bad_sig[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(parse_fixed_file_version_bytes(&bad_sig), None);
+    }
+
+    #[test]
+    fn program_data_config_dir_points_to_product_root_without_config_subdir() {
+        if let Some(dir) = super::program_data_config_dir() {
+            assert!(dir.ends_with("AdaptiveDPI"), "{}", dir.display());
+            assert!(
+                !dir.ends_with("config"),
+                "must not append legacy config subdir: {}",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn discover_driver_path_prefers_exe_dir_then_program_files_then_system32() {
+        let fallback = super::discover_driver_path(
+            None,
+            Some(PathBuf::from(
+                r"C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            )),
+            Some(PathBuf::from(
+                r"C:\Windows\System32\drivers\WinDivert64.sys",
+            )),
+        );
+        assert_eq!(
+            fallback,
+            PathBuf::from(r"C:\Program Files\AdaptiveDPI\WinDivert64.sys")
+        );
     }
 }
