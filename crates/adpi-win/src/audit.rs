@@ -12,7 +12,7 @@
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -446,25 +446,65 @@ pub struct LogTail {
 /// Файлы читаются как байты, поэтому не-UTF8 и оборванная последняя строка
 /// не ломают весь хвост. Ошибка чтения одного файла увеличивает
 /// [`LogTail::unreadable`]; путь в результат не попадает.
+const READ_TAIL_WINDOW_BYTES: u64 = 128 * 1024;
+const READ_TAIL_MAX_WINDOW_BYTES: u64 = 512 * 1024;
+
+/// Читает последние `lines` строк локального аудита из хвостового окна файлов.
 pub fn read_tail(directory: &Path, lines: u32) -> LogTail {
     let mut tail = LogTail::default();
+    let requested = usize::try_from(lines).unwrap_or(usize::MAX);
     for path in [
         directory.join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}")),
         directory.join(DEFAULT_LOG_FILE),
     ] {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => {
                 tail.unreadable += 1;
                 continue;
             }
         };
-        let file_lines = lines_from_bytes(&bytes);
+        let file_len = match file.metadata() {
+            Ok(meta) => meta.len(),
+            Err(_) => {
+                tail.unreadable += 1;
+                continue;
+            }
+        };
+        if file_len == 0 {
+            continue;
+        }
+        let mut window = READ_TAIL_WINDOW_BYTES;
+        let file_lines = loop {
+            let offset = file_len.saturating_sub(window);
+            if file.seek(io::SeekFrom::Start(offset)).is_err() {
+                tail.unreadable += 1;
+                break Vec::new();
+            }
+            let mut bytes = Vec::with_capacity(usize::try_from(file_len - offset).unwrap_or(0));
+            if file.read_to_end(&mut bytes).is_err() {
+                tail.unreadable += 1;
+                break Vec::new();
+            }
+            // If we started in the middle of a line, discard the partial prefix.
+            let slice = if offset > 0 {
+                match bytes.iter().position(|b| *b == b'\n') {
+                    Some(pos) => &bytes[pos + 1..],
+                    None => &bytes[..],
+                }
+            } else {
+                &bytes[..]
+            };
+            let parsed = lines_from_bytes(slice);
+            if parsed.len() >= requested || offset == 0 || window >= READ_TAIL_MAX_WINDOW_BYTES {
+                break parsed;
+            }
+            window = (window * 2).min(READ_TAIL_MAX_WINDOW_BYTES);
+        };
         tail.available += file_lines.len();
         tail.lines.extend(file_lines);
     }
-    let requested = usize::try_from(lines).unwrap_or(usize::MAX);
     let start = tail.lines.len().saturating_sub(requested);
     tail.lines.drain(..start);
     tail
@@ -1264,6 +1304,30 @@ mod tests {
         assert!(!dir
             .join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}.old.nonce"))
             .exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_seeks_from_end_on_large_log_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-tail-large-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DEFAULT_LOG_FILE);
+        {
+            let mut file = fs::File::create(&path).unwrap();
+            let filler = "line-padding-0123456789abcdef0123456789abcdef0123456789abcdef\n";
+            for _ in 0..12_000 {
+                file.write_all(filler.as_bytes()).unwrap();
+            }
+            file.write_all(b"final-1\nfinal-2\nfinal-3\n").unwrap();
+        }
+
+        let tail = read_tail(&dir, 3);
+        assert_eq!(tail.lines, vec!["final-1", "final-2", "final-3"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

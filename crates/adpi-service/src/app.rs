@@ -510,6 +510,12 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 
 fn canonical_config_directory(path: &str) -> Result<PathBuf, ErrorPayload> {
     let supplied = Path::new(path);
+    adpi_config::schema::validate_local_config_path(supplied).map_err(|_| {
+        error(
+            "invalid_config",
+            "config apply path must be a local directory without UNC or reparse points",
+        )
+    })?;
     let metadata = fs::symlink_metadata(supplied).map_err(|_| {
         error(
             "config_unreadable",
@@ -1305,6 +1311,8 @@ pub struct ServiceApp {
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
     domains: Mutex<BTreeSet<String>>,
     config_store: Option<Arc<FileConfigStore>>,
+    /// Cached directory fingerprint updated on store attach and config apply.
+    cached_fingerprint: Mutex<Option<u64>>,
     /// Capture settings the open adapter was started with, when one is attached.
     opened_capture: Mutex<Option<CaptureFilterSignature>>,
     started_dns_pin: Mutex<Option<DnsPinSignature>>,
@@ -1477,6 +1485,7 @@ impl ServiceApp {
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
             config_store: None,
+            cached_fingerprint: Mutex::new(None),
             opened_capture: Mutex::new(None),
             started_dns_pin: Mutex::new(None),
             dns_pin_status: Mutex::new(None),
@@ -1819,6 +1828,8 @@ impl ServiceApp {
     #[must_use]
     pub fn with_config_store(mut self, store: Arc<FileConfigStore>) -> Self {
         self.replace_domains_from_bundle(&store.current());
+        let fp = crate::learned::fingerprint_for_directory(store.directory());
+        *lock(&self.cached_fingerprint) = Some(fp);
         self.config_store = Some(store);
         self
     }
@@ -2221,12 +2232,13 @@ impl ServiceApp {
         match &self.config_store {
             Some(store) => {
                 let provenance = store.current().service.effective_learning_provenance();
+                let fingerprint = *lock(&self.cached_fingerprint);
                 json!({
                     "passive_failover": provenance.effective_passive_failover(),
                     "source": provenance.source_section,
                     "learning_value": provenance.learning_value,
                     "limits_value": provenance.limits_value,
-                    "fingerprint": crate::learned::fingerprint_for_directory(store.directory()),
+                    "fingerprint": fingerprint,
                 })
             }
             None => json!({
@@ -2571,6 +2583,8 @@ impl App for ServiceApp {
                 let report = store
                     .apply(candidate)
                     .map_err(|failure| config_apply_error(&failure))?;
+                *lock(&self.cached_fingerprint) =
+                    Some(crate::learned::fingerprint_for_directory(store.directory()));
                 let new_version = report.new_version.get();
                 let mut swap_failure: Option<ErrorPayload> = None;
                 #[cfg(windows)]
@@ -3285,5 +3299,16 @@ strategy_candidates = ["tls_split"]
             report.fail_open,
             adpi_win::doctor::FailOpenCheck::Ready { .. }
         ));
+    }
+
+    #[test]
+    fn config_apply_rejects_unc_path() {
+        let temp = TestConfigDir::new("unc-apply");
+        let sources = temp.sources("store", TEST_DOMAINS);
+        let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+        let failure = app
+            .config(&ConfigCommand::Apply(r"\\127.0.0.1\share\cfg".to_owned()))
+            .expect_err("UNC path must be rejected");
+        assert_eq!(failure.code, "invalid_config");
     }
 }

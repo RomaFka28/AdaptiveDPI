@@ -36,9 +36,9 @@ use adpi_ipc::{
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
-    ERROR_FILE_NOT_FOUND, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+    HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
@@ -60,8 +60,9 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
-    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken,
+    OpenThreadToken, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -69,6 +70,8 @@ pub use adpi_ipc::PIPE_NAME_PREFIX as PIPE_PREFIX;
 
 /// Число одновременных экземпляров pipe по умолчанию.
 pub const DEFAULT_MAX_INSTANCES: u32 = 8;
+/// Жёсткий верхний предел одновременно обслуживаемых соединений.
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 
 const CONNECT_RETRY: Duration = Duration::from_millis(5);
 const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -279,15 +282,10 @@ impl From<ProtocolError> for IpcServerError {
     }
 }
 
-/// SID, которым может владеть объект pipe при пользовательском DACL.
+/// Системные SID, которым разрешено владеть объектом pipe при защищённом DACL.
 ///
-/// DACL по-прежнему должен разрешать ровно пользовательский SID и
-/// Administrators; список описывает только поле Owner security descriptor.
-/// LocalSystem (S-1-5-18), LocalService (S-1-5-19) и NetworkService (S-1-5-20)
-/// создают канал со своим owner, а процесс администратора — с owner
-/// Administrators (S-1-5-32-544).
-pub const TRUSTED_PIPE_OBJECT_OWNER_SIDS: [&str; 4] =
-    ["S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"];
+/// Допускаются только LocalSystem (`S-1-5-18`) и Administrators (`S-1-5-32-544`).
+pub const TRUSTED_PIPE_OBJECT_OWNER_SIDS: [&str; 2] = ["S-1-5-18", "S-1-5-32-544"];
 
 /// Возвращает true, если SID может быть объектным владельцем pipe.
 ///
@@ -473,17 +471,58 @@ impl Drop for PipeHandle {
 // moved to the connection thread that serves it.
 unsafe impl Send for PipeHandle {}
 
-/// Разделяемый флаг остановки сервера.
+#[derive(Debug)]
+struct EventHandle(HANDLE);
+
+impl EventHandle {
+    fn new_manual_reset() -> Result<Self, IpcServerError> {
+        // SAFETY: creating an unnamed manual-reset non-signaled event.
+        let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if handle.is_null() {
+            return Err(IpcServerError::win32("CreateEventW"));
+        }
+        Ok(Self(handle))
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    fn signal(&self) {
+        // SAFETY: handle is a valid Win32 event handle owned by EventHandle.
+        unsafe {
+            SetEvent(self.0);
+        }
+    }
+}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle is owned by EventHandle.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+// SAFETY: Win32 event handles can be waited/signaled across threads.
+unsafe impl Send for EventHandle {}
+unsafe impl Sync for EventHandle {}
+
+/// Разделяемый флаг и событие остановки сервера.
 #[derive(Clone, Debug)]
 pub struct PipeStopHandle {
     stop: Arc<AtomicBool>,
+    stop_event: Arc<EventHandle>,
 }
 
 impl PipeStopHandle {
-    /// Запрашивает остановку. Ожидающие overlapped-операции отменяются
-    /// серверным циклом не позднее чем через `poll_interval`.
+    /// Запрашивает остановку и немедленно пробуждает ожидающие overlapped-операции.
     pub fn request(&self) {
         self.stop.store(true, Ordering::Release);
+        self.stop_event.signal();
     }
 }
 
@@ -547,6 +586,7 @@ pub struct PipeServer {
     max_instances: u32,
     limits: PipeLimits,
     stop: Arc<AtomicBool>,
+    stop_event: Arc<EventHandle>,
     stats: Arc<PipeStats>,
     first: Option<PipeHandle>,
 }
@@ -617,12 +657,14 @@ impl PipeServer {
             }
             Err(error) => return Err(error),
         };
+        let stop_event = Arc::new(EventHandle::new_manual_reset()?);
         Ok(Self {
             name: name.to_owned(),
             acl,
             max_instances,
             limits,
             stop: Arc::new(AtomicBool::new(false)),
+            stop_event,
             stats: Arc::new(PipeStats::default()),
             first: Some(first),
         })
@@ -639,6 +681,7 @@ impl PipeServer {
     pub fn stop_handle(&self) -> PipeStopHandle {
         PipeStopHandle {
             stop: Arc::clone(&self.stop),
+            stop_event: Arc::clone(&self.stop_event),
         }
     }
 
@@ -680,6 +723,7 @@ impl PipeServer {
         let handler = Arc::new(handler);
         let should_stop = Arc::new(should_stop);
         let stop = Arc::clone(&self.stop);
+        let stop_event = Arc::clone(&self.stop_event);
         let mut connections: Vec<JoinHandle<()>> = Vec::new();
         let result = self.accept_loop(&handler, &should_stop, &mut connections);
         // An accept failure must wake the connection threads before they are
@@ -687,6 +731,7 @@ impl PipeServer {
         // timeout makes run_until block forever and hides the error.
         if result.is_err() {
             stop.store(true, Ordering::Release);
+            stop_event.signal();
         }
         for connection in connections {
             let _ = connection.join();
@@ -708,8 +753,19 @@ impl PipeServer {
         let mut pending = self.first.take();
         let stats = Arc::clone(&self.stats);
 
+        let max_concurrent = (self.max_instances as usize).clamp(1, MAX_CONCURRENT_CONNECTIONS);
         while !self.stop.load(Ordering::Acquire) {
             reap_finished(connections, &stats);
+            while connections.len() >= max_concurrent && !self.stop.load(Ordering::Acquire) {
+                // SAFETY: stop_event is valid; wait briefly for a slot or stop signal.
+                unsafe {
+                    WaitForSingleObject(self.stop_event.raw(), 5);
+                }
+                reap_finished(connections, &stats);
+            }
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
             let instance = match pending.take() {
                 Some(instance) => instance,
                 None => {
@@ -720,7 +776,12 @@ impl PipeServer {
                 }
             };
 
-            match connect_instance(instance.raw(), &self.stop, self.limits.poll_interval) {
+            match connect_instance(
+                instance.raw(),
+                &self.stop,
+                self.stop_event.raw(),
+                self.limits.poll_interval,
+            ) {
                 Ok(false) => break,
                 Ok(true) => {}
                 Err(error) if error.is_client_gone() => continue,
@@ -734,6 +795,7 @@ impl PipeServer {
             let handler = Arc::clone(handler);
             let should_stop = Arc::clone(should_stop);
             let stop = Arc::clone(&self.stop);
+            let stop_event = Arc::clone(&self.stop_event);
             let acl = self.acl.clone();
             let limits = self.limits;
             let connection_stats = Arc::clone(&stats);
@@ -746,6 +808,7 @@ impl PipeServer {
                         &acl,
                         handler.as_ref(),
                         &stop,
+                        Some(stop_event.raw()),
                         limits,
                         should_stop.as_ref(),
                     );
@@ -934,6 +997,7 @@ fn serve_connection(
     acl: &PipeAcl,
     handler: &(dyn Fn(&[u8], &ClientIdentity) -> Vec<u8> + Send + Sync),
     stop: &AtomicBool,
+    stop_event: Option<HANDLE>,
     limits: PipeLimits,
     should_stop: &(dyn Fn() -> bool + Send + Sync),
 ) {
@@ -956,6 +1020,7 @@ fn serve_connection(
             remaining,
             limits.poll_interval,
             Some(stop),
+            stop_event,
         ) {
             Ok(0) => break,
             Ok(read) => read,
@@ -1002,6 +1067,12 @@ fn serve_connection(
                     frame_deadline = Instant::now() + limits.client_idle_timeout;
                     if should_stop() {
                         stop.store(true, Ordering::Release);
+                        if let Some(evt) = stop_event {
+                            // SAFETY: stop_event is owned by PipeServer for the lifetime of all connection threads.
+                            unsafe {
+                                SetEvent(evt);
+                            }
+                        }
                         return;
                     }
                 }
@@ -1017,16 +1088,29 @@ fn serve_connection(
     }
 }
 
+struct ImpersonationGuard;
+
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        // SAFETY: constructed only after ImpersonateNamedPipeClient succeeds.
+        // SDL requirement: abort process if reverting thread impersonation fails.
+        if unsafe { RevertToSelf() } == 0 {
+            std::process::abort();
+        }
+    }
+}
+
 fn verify_client(handle: HANDLE, acl: &PipeAcl) -> Result<ClientIdentity, IpcServerError> {
     // SAFETY: handle — подключённый pipe, token закрывается guard-ом, а
-    // impersonation всегда снимается RevertToSelf.
+    // impersonation всегда снимается RAII-гардом ImpersonationGuard.
     unsafe {
         if ImpersonateNamedPipeClient(handle) == 0 {
             return Err(IpcServerError::win32("ImpersonateNamedPipeClient"));
         }
+        let _impersonation = ImpersonationGuard;
         let mut token: HANDLE = null_mut();
         let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) != 0;
-        let result = if opened {
+        if opened {
             let _token = HandleGuard(token);
             client_identity(token).and_then(|(sid, is_admin)| {
                 let is_owner = canonicalize_sid(&sid).as_deref() == Some(acl.owner_sid());
@@ -1042,9 +1126,7 @@ fn verify_client(handle: HANDLE, acl: &PipeAcl) -> Result<ClientIdentity, IpcSer
             })
         } else {
             Err(IpcServerError::win32("OpenThreadToken"))
-        };
-        RevertToSelf();
-        result
+        }
     }
 }
 
@@ -1420,9 +1502,14 @@ fn create_with_retry(
 fn connect_instance(
     handle: HANDLE,
     stop: &AtomicBool,
-    poll: Duration,
+    stop_event: HANDLE,
+    _poll: Duration,
 ) -> Result<bool, IpcServerError> {
-    let mut overlapped = OVERLAPPED::default();
+    let op_event = EventHandle::new_manual_reset()?;
+    let mut overlapped = OVERLAPPED {
+        hEvent: op_event.raw(),
+        ..Default::default()
+    };
     // SAFETY: handle — свободный экземпляр pipe, overlapped живёт до завершения
     // операции.
     let connected = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
@@ -1442,9 +1529,10 @@ fn connect_instance(
     match wait_overlapped(
         handle,
         &mut overlapped,
+        op_event.raw(),
         None,
         Some(stop),
-        poll,
+        Some(stop_event),
         "ConnectNamedPipe",
     ) {
         Ok(_) => Ok(true),
@@ -1456,38 +1544,59 @@ fn connect_instance(
 fn wait_overlapped(
     handle: HANDLE,
     overlapped: &mut OVERLAPPED,
+    op_event: HANDLE,
     deadline: Option<Instant>,
     stop: Option<&AtomicBool>,
-    poll: Duration,
+    stop_event: Option<HANDLE>,
     operation: &'static str,
 ) -> Result<u32, IpcServerError> {
-    loop {
+    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        cancel_overlapped(handle, overlapped);
+        return Err(IpcServerError::Cancelled);
+    }
+    let timeout_ms = match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                cancel_overlapped(handle, overlapped);
+                return Err(IpcServerError::Timeout { operation });
+            }
+            u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX - 1)
+        }
+        None => INFINITE,
+    };
+
+    let wait_result = if let Some(stop_evt) = stop_event {
+        let handles = [op_event, stop_evt];
+        // SAFETY: both event handles stay valid for the duration of the wait.
+        unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) }
+    } else {
+        // SAFETY: op_event is valid for the duration of the wait.
+        unsafe { WaitForSingleObject(op_event, timeout_ms) }
+    };
+
+    if wait_result == WAIT_OBJECT_0 {
         let mut transferred = 0u32;
-        // SAFETY: overlapped принадлежит незавершённой операции на handle.
-        let completed = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, 0) };
+        // SAFETY: overlapped completed on op_event; read result.
+        let completed = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, 1) };
         if completed != 0 {
             return Ok(transferred);
         }
         let code = unsafe { GetLastError() };
-        if code != ERROR_IO_INCOMPLETE {
-            if code == ERROR_OPERATION_ABORTED {
-                return Err(IpcServerError::Cancelled);
-            }
-            return Err(IpcServerError::Win32 { operation, code });
+        if code == ERROR_OPERATION_ABORTED {
+            return Err(IpcServerError::Cancelled);
         }
-
-        let stopped = stop.is_some_and(|flag| flag.load(Ordering::Acquire));
-        let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        if stopped || expired {
-            cancel_overlapped(handle, overlapped);
-            return if stopped {
-                Err(IpcServerError::Cancelled)
-            } else {
-                Err(IpcServerError::Timeout { operation })
-            };
-        }
-        thread::sleep(poll);
+        return Err(IpcServerError::Win32 { operation, code });
     }
+
+    cancel_overlapped(handle, overlapped);
+    if wait_result == WAIT_OBJECT_0 + 1 || stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(IpcServerError::Cancelled);
+    }
+    if wait_result == WAIT_TIMEOUT {
+        return Err(IpcServerError::Timeout { operation });
+    }
+    Err(IpcServerError::win32(operation))
 }
 
 fn cancel_overlapped(handle: HANDLE, overlapped: &mut OVERLAPPED) {
@@ -1524,10 +1633,15 @@ fn read_some(
     handle: HANDLE,
     buffer: &mut [u8],
     timeout: Duration,
-    poll: Duration,
+    _poll: Duration,
     stop: Option<&AtomicBool>,
+    stop_event: Option<HANDLE>,
 ) -> Result<usize, IpcServerError> {
-    let mut overlapped = OVERLAPPED::default();
+    let op_event = EventHandle::new_manual_reset()?;
+    let mut overlapped = OVERLAPPED {
+        hEvent: op_event.raw(),
+        ..Default::default()
+    };
     let mut read = 0u32;
     // SAFETY: buffer принадлежит вызывающему потоку и достаточен для read.
     let ok = unsafe {
@@ -1555,9 +1669,10 @@ fn read_some(
     match wait_overlapped(
         handle,
         &mut overlapped,
+        op_event.raw(),
         Some(Instant::now() + timeout),
         stop,
-        poll,
+        stop_event,
         "ReadFile",
     ) {
         Ok(transferred) => Ok(transferred as usize),
@@ -1575,9 +1690,10 @@ fn read_exact_until(
     handle: HANDLE,
     buffer: &mut [u8],
     deadline: Instant,
-    poll: Duration,
+    _poll: Duration,
 ) -> Result<bool, IpcServerError> {
     let mut offset = 0usize;
+    let op_event = EventHandle::new_manual_reset()?;
     while offset < buffer.len() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1585,7 +1701,10 @@ fn read_exact_until(
                 operation: "ReadFile",
             });
         }
-        let mut overlapped = OVERLAPPED::default();
+        let mut overlapped = OVERLAPPED {
+            hEvent: op_event.raw(),
+            ..Default::default()
+        };
         let mut read = 0u32;
         // SAFETY: диапазон buffer[offset..] валиден и имеет точный размер.
         let ok = unsafe {
@@ -1613,9 +1732,10 @@ fn read_exact_until(
             match wait_overlapped(
                 handle,
                 &mut overlapped,
+                op_event.raw(),
                 Some(deadline),
                 None,
-                poll,
+                None,
                 "ReadFile",
             ) {
                 Ok(transferred) => transferred,
@@ -1635,18 +1755,22 @@ fn write_all(
     handle: HANDLE,
     mut bytes: &[u8],
     timeout: Duration,
-    poll: Duration,
+    _poll: Duration,
 ) -> Result<(), IpcServerError> {
     // One absolute budget for the whole frame: a peer that reads a byte at
     // a time must not refresh the timeout on every partial write.
     let deadline = Instant::now() + timeout;
+    let op_event = EventHandle::new_manual_reset()?;
     while !bytes.is_empty() {
         if Instant::now() >= deadline {
             return Err(IpcServerError::Timeout {
                 operation: "WriteFile",
             });
         }
-        let mut overlapped = OVERLAPPED::default();
+        let mut overlapped = OVERLAPPED {
+            hEvent: op_event.raw(),
+            ..Default::default()
+        };
         let mut written = 0u32;
         // SAFETY: bytes указывает на валидный срез; handle — открытый pipe.
         let ok = unsafe {
@@ -1671,9 +1795,10 @@ fn write_all(
             wait_overlapped(
                 handle,
                 &mut overlapped,
+                op_event.raw(),
                 Some(deadline),
                 None,
-                poll,
+                None,
                 "WriteFile",
             )?
         };
@@ -1721,8 +1846,14 @@ mod deadline_tests {
             .name("adpi-ipc-deadline-peer".to_owned())
             .spawn(move || {
                 let stop = AtomicBool::new(false);
-                connect_instance(instance.raw(), &stop, Duration::from_millis(5))
-                    .expect("test client connects");
+                let stop_event = EventHandle::new_manual_reset().expect("stop event");
+                connect_instance(
+                    instance.raw(),
+                    &stop,
+                    stop_event.raw(),
+                    Duration::from_millis(5),
+                )
+                .expect("test client connects");
                 for (delay, chunk) in chunks {
                     thread::sleep(delay);
                     write_all(

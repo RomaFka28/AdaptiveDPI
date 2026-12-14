@@ -188,11 +188,40 @@ pub fn owner_file_acl_is_trusted(
     Ok(())
 }
 
+/// Проверяет, что ни сам `path`, ни один из его существующих предков не
+/// являются reparse point / symlink.
+fn reject_reparse_ancestors(path: &Path) -> Result<(), OwnerFileError> {
+    use std::os::windows::fs::MetadataExt;
+    let mut acc = std::path::PathBuf::new();
+    for component in path.components() {
+        acc.push(component);
+        if matches!(
+            component,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&acc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(OwnerFileError::NotRegularFile);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(OwnerFileError::Io(source.to_string())),
+        }
+    }
+    Ok(())
+}
+
 /// Читает owner.sid через handle после проверки owner/ACL.
 ///
 /// Проверка и чтение выполняются на одном handle, поэтому подмена файла между
-/// ними невозможна; путь с reparse point отклоняется.
+/// ними невозможна; путь с reparse point (включая предков) отклоняется.
 pub fn read_owner_sid(path: &Path, policy: &OwnerFilePolicy) -> Result<String, OwnerFileError> {
+    reject_reparse_ancestors(path)?;
     let wide_path: Vec<u16> = OsStr::new(path.as_os_str())
         .encode_wide()
         .chain(std::iter::once(0))
@@ -366,7 +395,11 @@ mod tests {
 
     use super::*;
 
-    use windows_sys::Win32::Security::SetFileSecurityW;
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_WRITE};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -397,15 +430,57 @@ mod tests {
         };
         assert_ne!(converted, 0, "test SDDL is valid: {sddl}");
 
+        let mut dacl_present = 0i32;
+        let mut dacl: *mut ACL = null_mut();
+        let mut dacl_defaulted = 0i32;
+        // SAFETY: descriptor was allocated by the conversion above.
+        let got_dacl = unsafe {
+            GetSecurityDescriptorDacl(
+                descriptor,
+                &mut dacl_present,
+                &mut dacl,
+                &mut dacl_defaulted,
+            )
+        };
+        assert_ne!(got_dacl, 0);
+
         let path_wide = wide(path.to_string_lossy().as_ref());
-        // SAFETY: the path is NUL-terminated and the descriptor is valid.
-        let applied =
-            unsafe { SetFileSecurityW(path_wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor) };
+        // SAFETY: path_wide is NUL-terminated; handle is closed by HandleGuard.
+        let handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                WRITE_DAC | windows_sys::Win32::Storage::FileSystem::READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        assert_ne!(
+            handle,
+            INVALID_HANDLE_VALUE,
+            "open {} for WRITE_DAC",
+            path.display()
+        );
+        let _guard = HandleGuard(handle);
+        // SAFETY: handle is open with WRITE_DAC and dacl stays valid until LocalFree.
+        let status = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
         // SAFETY: descriptor was allocated by the conversion above.
         unsafe {
             LocalFree(descriptor as HLOCAL);
         }
-        assert_ne!(applied, 0, "test DACL is applied to {}", path.display());
+        assert_eq!(status, 0, "test DACL is applied to {}", path.display());
     }
 
     fn open_for_read(path: &Path) -> HANDLE {

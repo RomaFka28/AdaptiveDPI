@@ -1008,9 +1008,135 @@ fn canonical_error(message: String) -> ConfigError {
     ConfigError::parse_message(DOMAINS_FILE, message)
 }
 
+/// Maximum size of a single TOML configuration file (2 MiB).
+pub const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Rejects UNC paths and any symlink/reparse-point along `path` and its
+/// existing ancestors.
+pub fn validate_local_config_path(path: &Path) -> ConfigResult<()> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        for component in path.components() {
+            if let Component::Prefix(prefix) = component {
+                match prefix.kind() {
+                    Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
+                        return Err(ConfigError::Io {
+                            path: path.to_path_buf(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "UNC and device paths are not permitted for configuration files",
+                            ),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let raw = path.to_string_lossy();
+        if raw.starts_with(r"\\") && !raw.starts_with(r"\\?\") {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "UNC paths are not permitted for configuration files",
+                ),
+            });
+        }
+    }
+
+    let mut acc = std::path::PathBuf::new();
+    for component in path.components() {
+        acc.push(component);
+        if matches!(
+            component,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&acc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ConfigError::Io {
+                        path: acc,
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "configuration path must not traverse symlinks",
+                        ),
+                    });
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        return Err(ConfigError::Io {
+                            path: acc,
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "configuration path must not traverse reparse points",
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(ConfigError::Io { path: acc, source }),
+        }
+    }
+    Ok(())
+}
+
 fn read_document(directory: &Path, name: &'static str) -> ConfigResult<String> {
+    use std::io::Read;
+    validate_local_config_path(directory)?;
     let path = directory.join(name);
-    std::fs::read_to_string(&path).map_err(|source| ConfigError::Io { path, source })
+    validate_local_config_path(&path)?;
+
+    let file = std::fs::File::open(&path).map_err(|source| ConfigError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| ConfigError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(ConfigError::Io {
+            path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "configuration entry is not a regular file",
+            ),
+        });
+    }
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigError::Io {
+            path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("configuration file exceeds {MAX_CONFIG_FILE_BYTES} byte limit"),
+            ),
+        });
+    }
+    let mut limited = file.take(MAX_CONFIG_FILE_BYTES + 1);
+    let mut buf = String::new();
+    limited
+        .read_to_string(&mut buf)
+        .map_err(|source| ConfigError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    if buf.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigError::Io {
+            path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("configuration file exceeds {MAX_CONFIG_FILE_BYTES} byte limit"),
+            ),
+        });
+    }
+    Ok(buf)
 }
 
 /// Rejects an unsupported document version before the typed parse.
@@ -1169,5 +1295,22 @@ catalog = "strict"
             }
             other => panic!("expected a domains parse error, got {other}"),
         }
+    }
+
+    #[test]
+    fn read_document_rejects_unc_and_oversized_files() {
+        let unc = Path::new(r"\\127.0.0.1\share\config");
+        let err = super::read_document(unc, DOMAINS_FILE).expect_err("UNC must be rejected");
+        assert!(matches!(err, ConfigError::Io { .. }), "{err}");
+
+        let dir = std::env::temp_dir().join(format!("adpi-schema-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let oversized = vec![b'#'; (super::MAX_CONFIG_FILE_BYTES as usize) + 1];
+        std::fs::write(dir.join(SERVICE_FILE), oversized).expect("write oversized");
+        let err =
+            super::read_document(&dir, SERVICE_FILE).expect_err("oversized TOML must be rejected");
+        assert!(err.to_string().contains("limit"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

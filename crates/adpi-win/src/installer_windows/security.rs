@@ -10,15 +10,18 @@ use windows_sys::Win32::Foundation::{
     HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
+    GetNamedSecurityInfoW, GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetSecurityDescriptorControl, SetFileSecurityW, ACL, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_WRITE_THROUGH,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
+    WRITE_DAC,
 };
 
 use super::reject_reparse_components;
@@ -135,14 +138,72 @@ pub fn create_secured_directory(path: &Path, sddl: &str) -> Result<(), ServiceCo
 /// Returns [ServiceControlError::Io] when the SDDL is invalid or the DACL
 /// cannot be applied.
 pub fn set_dacl_sddl(path: &Path, sddl: &str) -> Result<(), ServiceControlError> {
+    reject_reparse_components(path)?;
     let descriptor = OwnedSecurityDescriptor::from_sddl(sddl)?;
+    let mut dacl_present = 0i32;
+    let mut dacl: *mut ACL = null_mut();
+    let mut dacl_defaulted = 0i32;
+    // SAFETY: descriptor.0 is a valid security descriptor built from SDDL.
+    if unsafe {
+        GetSecurityDescriptorDacl(
+            descriptor.0,
+            &mut dacl_present,
+            &mut dacl,
+            &mut dacl_defaulted,
+        )
+    } == 0
+    {
+        return Err(win32_error("GetSecurityDescriptorDacl", path));
+    }
+
     let path_wide = wide_path(path);
-    // SAFETY: the path is NUL-terminated and the descriptor is valid for the
-    // duration of the call.
-    let applied =
-        unsafe { SetFileSecurityW(path_wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor.0) };
-    if applied == 0 {
-        return Err(win32_error("SetFileSecurityW", path));
+    // SAFETY: path_wide is NUL-terminated; FILE_FLAG_OPEN_REPARSE_POINT prevents
+    // following a reparse point on the target and FILE_FLAG_BACKUP_SEMANTICS
+    // allows opening directories.
+    let handle = unsafe {
+        CreateFileW(
+            path_wide.as_ptr(),
+            WRITE_DAC | windows_sys::Win32::Storage::FileSystem::READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(win32_error("CreateFileW(WRITE_DAC)", path));
+    }
+    let _guard = FileGuard(handle);
+
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    let info_bits =
+        if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } != 0
+            && (control & SE_DACL_PROTECTED) != 0
+        {
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            DACL_SECURITY_INFORMATION
+        };
+
+    // SAFETY: handle is open with WRITE_DAC and dacl stays valid for the call.
+    let status = unsafe {
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            info_bits,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io_error(format!(
+            "SetSecurityInfo failed on {} (Win32 error {status})",
+            path.display()
+        )));
     }
     Ok(())
 }

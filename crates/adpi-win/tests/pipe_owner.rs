@@ -48,7 +48,7 @@ fn expected_user_owner_is_accepted() {
 
 #[test]
 fn trusted_service_object_owners_are_accepted() {
-    for owner in [SYSTEM, LOCAL_SERVICE, NETWORK_SERVICE, ADMINISTRATORS] {
+    for owner in [SYSTEM, ADMINISTRATORS] {
         assert!(
             is_trusted_pipe_object_owner(owner),
             "{owner} must be a trusted pipe object owner"
@@ -63,6 +63,8 @@ fn trusted_service_object_owners_are_accepted() {
 fn arbitrary_and_group_object_owners_are_rejected() {
     for owner in [
         OTHER_USER,
+        LOCAL_SERVICE,
+        NETWORK_SERVICE,
         "S-1-5-32-545",
         "S-1-5-32-546",
         "S-1-5-11",
