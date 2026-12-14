@@ -243,3 +243,62 @@ fn non_udp_and_unexpected_packets_are_rejected() {
         "a UDP length field that disagrees with the IPv4 payload is rejected"
     );
 }
+
+#[test]
+fn partial_offload_udp_checksum_is_recomputed_before_fragmentation() {
+    let mut original = datagram(1200, 0x1234);
+    let udp_len = (original.len() - 20) as u16;
+    let mut pseudo_only = Vec::with_capacity(12);
+    pseudo_only.extend_from_slice(&SRC);
+    pseudo_only.extend_from_slice(&DST);
+    pseudo_only.push(0);
+    pseudo_only.push(17);
+    pseudo_only.extend_from_slice(&udp_len.to_be_bytes());
+    let partial_offload = sum16(&pseudo_only);
+    assert_ne!(partial_offload, 0, "NDIS partial checksum must be non-zero");
+    assert_ne!(
+        partial_offload.to_be_bytes(),
+        original[26..28],
+        "partial offload checksum differs from full UDP checksum"
+    );
+    original[26..28].copy_from_slice(&partial_offload.to_be_bytes());
+
+    let pair = fragment_udp_datagram(&original, 8).expect("a valid split succeeds");
+    let reassembled_udp = reassemble(&pair.first, &pair.second);
+
+    let mut full_pseudo = Vec::with_capacity(12 + reassembled_udp.len());
+    full_pseudo.extend_from_slice(&SRC);
+    full_pseudo.extend_from_slice(&DST);
+    full_pseudo.push(0);
+    full_pseudo.push(17);
+    full_pseudo.extend_from_slice(&udp_len.to_be_bytes());
+    full_pseudo.extend_from_slice(&reassembled_udp);
+    assert_eq!(
+        sum16(&full_pseudo),
+        u16::MAX,
+        "reassembled UDP datagram must have a valid full UDP checksum"
+    );
+}
+
+#[test]
+fn partial_offload_udp_checksum_is_recomputed_for_odd_payload_length() {
+    let mut original = datagram(1201, 0x5678);
+    original[26..28].copy_from_slice(&0x1234u16.to_be_bytes());
+
+    let pair = fragment_udp_datagram(&original, 8).expect("odd payload length splits");
+    let reassembled_udp = reassemble(&pair.first, &pair.second);
+    let udp_len = (original.len() - 20) as u16;
+
+    let mut full_pseudo = Vec::with_capacity(12 + reassembled_udp.len());
+    full_pseudo.extend_from_slice(&SRC);
+    full_pseudo.extend_from_slice(&DST);
+    full_pseudo.push(0);
+    full_pseudo.push(17);
+    full_pseudo.extend_from_slice(&udp_len.to_be_bytes());
+    full_pseudo.extend_from_slice(&reassembled_udp);
+    assert_eq!(
+        sum16(&full_pseudo),
+        u16::MAX,
+        "reassembled odd-length UDP datagram must have a valid full UDP checksum"
+    );
+}

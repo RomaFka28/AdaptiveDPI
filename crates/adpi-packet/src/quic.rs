@@ -15,8 +15,10 @@
 //! Initial with CRYPTO data that carries no server_name is reported with
 //! an empty sni field, because the packet itself is valid.
 
+use std::borrow::Cow;
+
 use crate::quic_crypto::{
-    aes128_gcm_open, aes128_header_protection_mask, quic_nonce, quic_v1_initial_keys,
+    aes128_gcm_open, aes128_header_protection_mask, quic_nonce, quic_v1_client_initial_keys,
 };
 use crate::tls::{extract_sni_from_handshake, extract_sni_from_partial_handshake};
 
@@ -218,7 +220,7 @@ pub fn parse_quic_initial(datagram: &[u8]) -> Result<QuicInitial, QuicError> {
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or(QuicError::Truncated)?;
 
-    let (keys, _server_keys) = quic_v1_initial_keys(&dcid);
+    let keys = quic_v1_client_initial_keys(&dcid);
     let mask = aes128_header_protection_mask(&keys.hp, &sample);
     let first_unprotected = first ^ (mask[0] & 0x0f);
     if first_unprotected & LONG_HEADER_INITIAL != LONG_HEADER_INITIAL {
@@ -250,9 +252,8 @@ pub fn parse_quic_initial(datagram: &[u8]) -> Result<QuicInitial, QuicError> {
     let plaintext = aes128_gcm_open(&keys.key, &nonce, &header, ciphertext)
         .ok_or(QuicError::DecryptionFailed)?;
 
-    let crypto = reassemble_crypto(&plaintext)?;
-    let fragments = collect_crypto_fragments(&plaintext);
-    let (crypto_len, sni) = match crypto {
+    let fragments = parse_crypto_frames(&plaintext)?;
+    let (crypto_len, sni) = match reassemble_crypto_prefix(&fragments) {
         Some(data) => {
             // The first Initial carries only a prefix of Chrome's ClientHello,
             // so a complete-handshake parse can fail while the SNI is present.
@@ -290,72 +291,15 @@ fn read_varint(data: &[u8], offset: &mut usize) -> Result<u64, QuicError> {
     Ok(value)
 }
 
-/// Collects every complete CRYPTO frame of a decrypted Initial.
-///
-/// Stops at the first frame this parser does not understand or that is cut by
-/// the end of the plaintext: a partial frame is not evidence, and the caller
-/// still has the bytes before it. Total bytes stay under [`MAX_CRYPTO_BYTES`].
-fn collect_crypto_fragments(plaintext: &[u8]) -> Vec<QuicCryptoFragment> {
-    let mut offset = 0usize;
-    let mut fragments = Vec::new();
-    let mut total = 0u64;
-    while offset < plaintext.len() {
-        let Ok(frame_type) = read_varint(plaintext, &mut offset) else {
-            break;
-        };
-        match frame_type {
-            0x00 | 0x01 => {}
-            FRAME_ACK => {
-                if skip_ack(plaintext, &mut offset, false).is_err() {
-                    break;
-                }
-            }
-            FRAME_ACK_ECN => {
-                if skip_ack(plaintext, &mut offset, true).is_err() {
-                    break;
-                }
-            }
-            FRAME_CRYPTO => {
-                let Ok(frame_offset) = read_varint(plaintext, &mut offset) else {
-                    break;
-                };
-                let Ok(len) = read_varint(plaintext, &mut offset) else {
-                    break;
-                };
-                let Ok(len) = usize::try_from(len) else {
-                    break;
-                };
-                let Some(end) = offset.checked_add(len) else {
-                    break;
-                };
-                let Some(data) = plaintext.get(offset..end) else {
-                    break;
-                };
-                total = total.saturating_add(len as u64);
-                if total <= MAX_CRYPTO_BYTES {
-                    fragments.push(QuicCryptoFragment {
-                        offset: frame_offset,
-                        data: data.to_vec(),
-                    });
-                }
-                offset = end;
-            }
-            _ => break,
-        }
-    }
-    fragments
-}
-
-/// Walks the decrypted payload and reassembles CRYPTO data starting at zero.
+/// Walks the decrypted payload once and collects every CRYPTO frame in wire order.
 ///
 /// PADDING and PING frames are skipped, ACK frames are parsed only to find
-/// their end, and an unknown frame type stops the scan conservatively. A gap
-/// between CRYPTO frames means the handshake spans several packets, which this
-/// single-packet parser cannot reassemble, so it reports no crypto data rather
-/// than guessing.
-fn reassemble_crypto(plaintext: &[u8]) -> Result<Option<Vec<u8>>, QuicError> {
-    let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
+/// their end, and an unknown frame type stops the scan conservatively. Total
+/// collected bytes are capped by [`MAX_CRYPTO_BYTES`].
+fn parse_crypto_frames(plaintext: &[u8]) -> Result<Vec<QuicCryptoFragment>, QuicError> {
+    let mut fragments = Vec::new();
     let mut offset = 0usize;
+    let mut total_bytes = 0u64;
 
     while offset < plaintext.len() {
         let frame_type = read_varint(plaintext, &mut offset)?;
@@ -366,39 +310,61 @@ fn reassemble_crypto(plaintext: &[u8]) -> Result<Option<Vec<u8>>, QuicError> {
             FRAME_CRYPTO => {
                 let frame_offset = read_varint(plaintext, &mut offset)?;
                 let len = read_varint(plaintext, &mut offset)?;
-                let len = usize::try_from(len).map_err(|_| QuicError::Malformed)?;
-                let end = offset.checked_add(len).ok_or(QuicError::Malformed)?;
+                let len_usize = usize::try_from(len).map_err(|_| QuicError::Malformed)?;
+                let end = offset.checked_add(len_usize).ok_or(QuicError::Malformed)?;
                 let data = plaintext.get(offset..end).ok_or(QuicError::Truncated)?;
-                let total = frame_offset
-                    .checked_add(u64::try_from(len).map_err(|_| QuicError::Malformed)?)
-                    .ok_or(QuicError::Malformed)?;
-                if total > MAX_CRYPTO_BYTES {
+                let frame_end = frame_offset.checked_add(len).ok_or(QuicError::Malformed)?;
+                if frame_end > MAX_CRYPTO_BYTES {
                     return Err(QuicError::CryptoTooLarge);
                 }
-                frames.push((frame_offset, data.to_vec()));
+                total_bytes = total_bytes.saturating_add(len);
+                if total_bytes <= MAX_CRYPTO_BYTES {
+                    fragments.push(QuicCryptoFragment {
+                        offset: frame_offset,
+                        data: data.to_vec(),
+                    });
+                }
                 offset = end;
             }
             _ => break,
         }
     }
 
-    if frames.is_empty() {
-        return Ok(None);
+    Ok(fragments)
+}
+
+/// Reassembles contiguous CRYPTO data starting at offset zero from parsed frames.
+///
+/// A gap between CRYPTO frames means the handshake spans several packets, which
+/// this single-packet parser cannot reassemble, so it reports no prefix rather
+/// than guessing.
+fn reassemble_crypto_prefix(fragments: &[QuicCryptoFragment]) -> Option<Cow<'_, [u8]>> {
+    if fragments.is_empty() {
+        return None;
     }
-    frames.sort_by_key(|(frame_offset, _)| *frame_offset);
+    if let [only] = fragments {
+        return (only.offset == 0 && !only.data.is_empty())
+            .then_some(Cow::Borrowed(only.data.as_slice()));
+    }
+
+    let mut ordered: Vec<(u64, &[u8])> = fragments
+        .iter()
+        .map(|fragment| (fragment.offset, fragment.data.as_slice()))
+        .collect();
+    ordered.sort_by_key(|(frame_offset, _)| *frame_offset);
 
     let mut assembled = Vec::new();
-    for (frame_offset, data) in frames {
-        let frame_offset = usize::try_from(frame_offset).map_err(|_| QuicError::CryptoTooLarge)?;
+    for (frame_offset, data) in ordered {
+        let frame_offset = usize::try_from(frame_offset).ok()?;
         if frame_offset > assembled.len() {
-            return Ok(None);
+            return None;
         }
         let already = assembled.len() - frame_offset;
         if already < data.len() {
             assembled.extend_from_slice(&data[already..]);
         }
     }
-    Ok((!assembled.is_empty()).then_some(assembled))
+    (!assembled.is_empty()).then_some(Cow::Owned(assembled))
 }
 
 /// Skips the fields of an ACK frame, including its optional ECN counts.
@@ -495,5 +461,27 @@ mod tests {
             parse_quic_initial(&packet),
             Err(QuicError::DecryptionFailed)
         );
+    }
+
+    #[test]
+    fn single_pass_crypto_frames_preserve_wire_order_and_handle_gaps() {
+        // Out-of-order CRYPTO frames with overlap: offsets 5..9 then 0..6.
+        let plaintext = [
+            0x06, 0x05, 0x04, b'w', b'o', b'r', b'l', // offset 5, len 4
+            0x06, 0x00, 0x06, b'h', b'e', b'l', b'l', b'o', b'w', // offset 0, len 6
+        ];
+        let fragments = parse_crypto_frames(&plaintext).expect("valid frames");
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(fragments[0].offset, 5);
+        assert_eq!(fragments[1].offset, 0);
+        let prefix = reassemble_crypto_prefix(&fragments).expect("contiguous prefix");
+        assert_eq!(prefix.as_ref(), b"helloworl");
+
+        // Gap at offset 0: prefix is None, yet fragments are still retained.
+        let gapped = [0x06, 0x0a, 0x03, b'a', b'b', b'c'];
+        let fragments = parse_crypto_frames(&gapped).expect("valid gapped frame");
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(fragments[0].offset, 10);
+        assert!(reassemble_crypto_prefix(&fragments).is_none());
     }
 }

@@ -15,9 +15,9 @@ use adpi_model::DomainName;
 use adpi_packet::{
     checksum16,
     quic_crypto::{
-        aes128_gcm_seal, aes128_header_protection_mask, quic_nonce, quic_v1_initial_keys,
+        aes128_gcm_seal, aes128_header_protection_mask, quic_nonce, quic_v1_client_initial_keys,
     },
-    PacketView, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1, UDP_MIN_HEADER_LEN,
+    sum16, PacketView, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1, UDP_MIN_HEADER_LEN,
 };
 
 use crate::fake_tls::expand_random;
@@ -193,7 +193,7 @@ pub(crate) fn build_initial(dcid: &[u8; QUIC_DCID_LEN], sni: &DomainName) -> Opt
     let pn_offset = packet.len();
     packet.extend_from_slice(&[0u8; QUIC_PN_LEN]);
 
-    let (keys, _server_keys) = quic_v1_initial_keys(dcid);
+    let keys = quic_v1_client_initial_keys(dcid);
     let nonce = quic_nonce(&keys.iv, 0);
     let sealed = aes128_gcm_seal(&keys.key, &nonce, &packet, &plaintext);
     packet.extend_from_slice(&sealed);
@@ -254,19 +254,38 @@ pub(crate) fn wrap_udp_with_id(
     bytes[24..26].copy_from_slice(&udp_len_field.to_be_bytes());
     bytes[28..].copy_from_slice(datagram);
 
-    let mut pseudo = Vec::with_capacity(12 + udp_len);
-    pseudo.extend_from_slice(&ipv4.src.octets());
-    pseudo.extend_from_slice(&ipv4.dst.octets());
-    pseudo.push(0);
-    pseudo.push(17);
-    pseudo.extend_from_slice(&udp_len_field.to_be_bytes());
-    pseudo.extend_from_slice(&bytes[20..]);
-    let checksum = checksum16(&pseudo);
-    // A zero UDP checksum means "not computed" in IPv4; transmit the all-ones
-    // encoding, which verifies identically.
-    let checksum = if checksum == 0 { u16::MAX } else { checksum };
+    let checksum = udp_checksum(
+        ipv4.src.octets(),
+        ipv4.dst.octets(),
+        udp_len_field,
+        &bytes[20..],
+    );
     bytes[26..28].copy_from_slice(&checksum.to_be_bytes());
     Some(bytes)
+}
+
+/// Computes the IPv4/UDP checksum without allocating a pseudo-header buffer.
+///
+/// The UDP checksum field inside `udp_segment_zeroed` must already be zero.
+/// A zero result is encoded as `0xFFFF`, which verifies identically in RFC 768
+/// and avoids the "not computed" encoding.
+fn udp_checksum(src: [u8; 4], dst: [u8; 4], udp_len: u16, udp_segment_zeroed: &[u8]) -> u16 {
+    let mut pseudo = [0u8; 12];
+    pseudo[..4].copy_from_slice(&src);
+    pseudo[4..8].copy_from_slice(&dst);
+    pseudo[9] = 17;
+    pseudo[10..12].copy_from_slice(&udp_len.to_be_bytes());
+
+    let mut acc = u32::from(sum16(&pseudo)) + u32::from(sum16(udp_segment_zeroed));
+    while acc > u32::from(u16::MAX) {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    let checksum = !(acc as u16);
+    if checksum == 0 {
+        u16::MAX
+    } else {
+        checksum
+    }
 }
 
 /// Builds the decoy TLS ClientHello handshake message with a server_name
@@ -374,5 +393,43 @@ fn varint_len(value: u64) -> usize {
         4
     } else {
         8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use adpi_packet::checksum16;
+
+    use super::udp_checksum;
+
+    #[test]
+    fn streaming_udp_checksum_matches_contiguous_pseudo_header() {
+        let src = [192, 0, 2, 10];
+        let dst = [198, 51, 100, 20];
+        for payload_len in [0usize, 1, 7, 8, 1200, 1201] {
+            let udp_len = 8 + payload_len;
+            let mut segment = vec![0u8; udp_len];
+            segment[0..2].copy_from_slice(&51_515u16.to_be_bytes());
+            segment[2..4].copy_from_slice(&443u16.to_be_bytes());
+            segment[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            for (index, byte) in segment[8..].iter_mut().enumerate() {
+                *byte = ((index * 37 + 13) & 0xff) as u8;
+            }
+
+            let mut pseudo = Vec::with_capacity(12 + udp_len);
+            pseudo.extend_from_slice(&src);
+            pseudo.extend_from_slice(&dst);
+            pseudo.push(0);
+            pseudo.push(17);
+            pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+            pseudo.extend_from_slice(&segment);
+            let expected = checksum16(&pseudo);
+
+            assert_eq!(
+                udp_checksum(src, dst, udp_len as u16, &segment),
+                expected,
+                "payload_len {payload_len}"
+            );
+        }
     }
 }

@@ -3,19 +3,20 @@
 //! A stateless DPI analyses every packet on its own and never reassembles IPv4
 //! fragments, so an outbound QUIC Initial can be hidden by sending it as two
 //! fragments. The split keeps the IPv4 and UDP headers in the first fragment,
-//! which still exposes the ports, and copies the UDP checksum unchanged
-//! because it covers the whole reassembled datagram.
+//! which still exposes the ports, and computes the full UDP checksum over the
+//! original datagram because it covers the whole reassembled datagram.
 //!
-//! The checksum is copied, not recomputed: WinDivert does not calculate
-//! checksums for packets with the more-fragments flag or a non-zero fragment
-//! offset, so a captured checksum-offload placeholder (zero) stays zero. That
-//! is legal for IPv4, where a zero UDP checksum means the sender did not
-//! compute one, and the peer still reassembles a valid datagram.
+//! The UDP checksum is recomputed rather than copied: WinDivert and the NIC do
+//! not finalize checksums for packets with the more-fragments flag or a
+//! non-zero fragment offset, and NDIS TX checksum offload can leave a partial
+//! pseudo-header checksum in the captured UDP header. Computing the full
+//! checksum over the original datagram ensures the peer validates the
+//! reassembled UDP datagram cleanly.
 //!
 //! Every rejection returns `None`; the caller then forwards the original
 //! datagram unchanged.
 
-use crate::checksum::checksum16;
+use crate::checksum::{checksum16, ipv4_udp_checksum};
 use crate::ip::{parse_ipv4, IPPROTO_UDP, IPV4_MIN_HEADER_LEN};
 use crate::udp::{parse_udp, UDP_MIN_HEADER_LEN};
 
@@ -77,9 +78,9 @@ pub const fn valid_fragment_bytes(fragment_bytes: usize) -> bool {
 /// identification (the captured value, or a hash of the datagram when the
 /// capture carried zero, so the field is never zero and two Initials to one
 /// server cannot share it), clear the don't-fragment flag and recompute the
-/// IPv4 header checksum. The UDP checksum is copied unchanged because it covers the whole
-/// reassembled datagram while the first fragment carries only part of it; a zero
-/// placeholder left by checksum offload stays zero, which IPv4 permits.
+/// IPv4 header checksum. The full UDP checksum is computed from the original
+/// datagram (covering the pseudo-header, UDP header with checksum zeroed, and
+/// complete payload), replacing any partial NDIS offload checksum.
 ///
 /// Returns `None` when the position is outside `8..=1400` or not a multiple of
 /// eight, when it is at or beyond the payload, when the packet is not an
@@ -104,6 +105,7 @@ pub fn fragment_udp_datagram(packet: &[u8], fragment_bytes: usize) -> Option<Ipv
     }
 
     let identification = fragment_identification(packet, header.identification);
+    let udp_checksum = ipv4_udp_checksum(header.src, header.dst, transport).ok()?;
     let first_len = IPV4_MIN_HEADER_LEN + UDP_MIN_HEADER_LEN + fragment_bytes;
     let second_len = IPV4_MIN_HEADER_LEN + payload.len() - fragment_bytes;
     let first_total = u16::try_from(first_len).ok()?;
@@ -122,6 +124,8 @@ pub fn fragment_udp_datagram(packet: &[u8], fragment_bytes: usize) -> Option<Ipv
     first[6..8].copy_from_slice(&FLAG_MORE_FRAGMENTS.to_be_bytes());
     first[IPV4_CHECKSUM_OFFSET..IPV4_CHECKSUM_OFFSET + 2].copy_from_slice(&[0, 0]);
     first.extend_from_slice(&transport[..UDP_MIN_HEADER_LEN]);
+    first[IPV4_MIN_HEADER_LEN + 6..IPV4_MIN_HEADER_LEN + 8]
+        .copy_from_slice(&udp_checksum.to_be_bytes());
     first.extend_from_slice(&payload[..fragment_bytes]);
     let first_checksum = checksum16(&first[..IPV4_MIN_HEADER_LEN]);
     first[IPV4_CHECKSUM_OFFSET..IPV4_CHECKSUM_OFFSET + 2]

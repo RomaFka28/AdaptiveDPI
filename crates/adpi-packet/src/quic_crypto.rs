@@ -508,6 +508,16 @@ impl QuicPacketKeys {
     }
 }
 
+/// Derives the QUIC v1 client Initial keys from a destination connection ID.
+///
+/// Any connection ID length is accepted; RFC 9001 only requires at least 8
+/// bytes for a real Initial.
+#[must_use]
+pub fn quic_v1_client_initial_keys(destination_connection_id: &[u8]) -> QuicPacketKeys {
+    let initial_secret = hkdf_sha256_extract(&QUIC_V1_INITIAL_SALT, destination_connection_id);
+    derive_initial_keys(&initial_secret, b"client in")
+}
+
 /// Derives the QUIC v1 client and server Initial keys from a destination
 /// connection ID.
 ///
@@ -516,12 +526,15 @@ impl QuicPacketKeys {
 #[must_use]
 pub fn quic_v1_initial_keys(destination_connection_id: &[u8]) -> (QuicPacketKeys, QuicPacketKeys) {
     let initial_secret = hkdf_sha256_extract(&QUIC_V1_INITIAL_SALT, destination_connection_id);
-    let client_secret = fixed::<32>(&hkdf_expand_label(&initial_secret, b"client in", b"", 32));
-    let server_secret = fixed::<32>(&hkdf_expand_label(&initial_secret, b"server in", b"", 32));
     (
-        QuicPacketKeys::from_secret(&client_secret),
-        QuicPacketKeys::from_secret(&server_secret),
+        derive_initial_keys(&initial_secret, b"client in"),
+        derive_initial_keys(&initial_secret, b"server in"),
     )
+}
+
+fn derive_initial_keys(initial_secret: &[u8; 32], label: &[u8]) -> QuicPacketKeys {
+    let secret = fixed::<32>(&hkdf_expand_label(initial_secret, label, b"", 32));
+    QuicPacketKeys::from_secret(&secret)
 }
 
 /// Derives the AES-GCM nonce for a packet number: `iv XOR packet_number`.
