@@ -6,14 +6,19 @@
 //! the WinHTTP transport. Every check stays fail-closed: without a pinned key
 //! the trust anchor refuses the release before any download.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use adpi_ipc::{
+    decode_frame, encode_frame, Command, IpcTransport, RecvFrame, Request, Response,
+    PROTOCOL_VERSION,
+};
 use adpi_service::update::{ReleaseVersion, SelfTestProbe, UpdateError};
 use adpi_service::{ServiceControl, ServiceError, ServiceState};
 use adpi_win::service_manager::{ServiceControl as ScmControl, ServiceState as ScmState};
 use adpi_win::service_manager_windows::WindowsScm;
+use serde_json::Value;
 
-use crate::{CliCommand, ExitCode, RunResult};
+use crate::{owner_transport, CliCommand, ExitCode, RunResult, IPC_RESPONSE_TIMEOUT};
 
 use super::{run_update, P256AttestationTrust, UpdateOptions, WinHttpReleaseTransport};
 use crate::commands::error_output;
@@ -32,6 +37,16 @@ pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
             )
         }
     };
+    if options.data_root.is_none() {
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(
+                json,
+                "update_failed",
+                "ProgramData is not set; refusing production update without a data root",
+            ),
+        );
+    }
     let trust = match P256AttestationTrust::production() {
         Ok(trust) => trust,
         Err(error) => {
@@ -114,7 +129,13 @@ impl ServiceControl for ScmService {
     }
 }
 
-/// Probe that refuses an update whose service does not come back running.
+/// Maximum wait for SCM Running + IPC `pipeline == "attached"` after restart.
+const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Interval between self-test polls during WinDivert attach lag.
+const SELF_TEST_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Probe that refuses an update whose service does not come back running with
+/// an attached bypass pipeline.
 struct RunningProbe;
 
 impl SelfTestProbe for RunningProbe {
@@ -122,16 +143,98 @@ impl SelfTestProbe for RunningProbe {
         let scm = WindowsScm::new().map_err(|error| {
             UpdateError::Host(format!("cannot open the service control manager: {error}"))
         })?;
-        let state = ScmControl::new(&scm).status().map_err(|error| {
-            UpdateError::Host(format!("self-test cannot read service state: {error}"))
-        })?;
-        if state == ScmState::Running {
-            Ok(())
-        } else {
-            Err(UpdateError::Host(format!(
-                "self-test failed: the service is {state:?} instead of Running"
-            )))
+        probe_until_attached(
+            SELF_TEST_TIMEOUT,
+            SELF_TEST_POLL_INTERVAL,
+            || {
+                ScmControl::new(&scm).status().map_err(|error| {
+                    UpdateError::Host(format!("self-test cannot read service state: {error}"))
+                })
+            },
+            query_ipc_status,
+        )
+    }
+}
+
+fn query_ipc_status() -> Result<Value, String> {
+    let mut transport = owner_transport(None, None).map_err(|error| error.to_string())?;
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        command: Command::Status,
+    };
+    let request_json = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+    let frame = encode_frame(request_json.as_bytes()).map_err(|e| e.to_string())?;
+    transport.send_frame(&frame).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + IPC_RESPONSE_TIMEOUT;
+    match transport
+        .recv_frame_until(deadline)
+        .map_err(|e| e.to_string())?
+    {
+        RecvFrame::Frame(raw) => {
+            let payload = decode_frame(&raw).map_err(|e| e.to_string())?;
+            let text = std::str::from_utf8(payload).map_err(|e| e.to_string())?;
+            let response = Response::from_json(text).map_err(|e| e.to_string())?;
+            let response = response
+                .expect_for(request.request_id)
+                .map_err(|e| e.to_string())?;
+            response.result.map_err(|e| e.message)
         }
+        RecvFrame::WouldBlock => Err("IPC status timed out".to_owned()),
+        RecvFrame::Closed => Err("IPC pipe closed".to_owned()),
+    }
+}
+
+fn probe_until_attached<ScmFn, IpcFn>(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut scm_fn: ScmFn,
+    mut ipc_fn: IpcFn,
+) -> Result<(), UpdateError>
+where
+    ScmFn: FnMut() -> Result<ScmState, UpdateError>,
+    IpcFn: FnMut() -> Result<Value, String>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut last_detail;
+    loop {
+        let state = scm_fn()?;
+        match state {
+            ScmState::Running => match ipc_fn() {
+                Ok(status) => {
+                    if status.get("fatal").and_then(Value::as_bool) == Some(true) {
+                        return Err(UpdateError::Host(
+                            "self-test failed: service reported fatal pipeline state".to_owned(),
+                        ));
+                    }
+                    if status.get("pipeline").and_then(Value::as_str) == Some("attached") {
+                        return Ok(());
+                    }
+                    let pipeline = status
+                        .get("pipeline")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    last_detail = format!("service is Running but pipeline is {pipeline:?}");
+                }
+                Err(error) => {
+                    last_detail = format!("service is Running but IPC status failed: {error}");
+                }
+            },
+            ScmState::StartPending | ScmState::ContinuePending => {
+                last_detail = format!("service is still {state:?}");
+            }
+            other => {
+                return Err(UpdateError::Host(format!(
+                    "self-test failed: the service is {other:?} instead of Running"
+                )));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(UpdateError::Host(format!(
+                "self-test failed: {last_detail}"
+            )));
+        }
+        std::thread::sleep(poll_interval);
     }
 }
 
@@ -172,5 +275,54 @@ mod tests {
             matches!(&error, ServiceError::Control(message) if message.contains("install the service first")),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn running_scm_with_detached_pipeline_fails_self_test() {
+        let error = probe_until_attached(
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            || Ok(ScmState::Running),
+            || Ok(serde_json::json!({"state": "running", "pipeline": "detached"})),
+        )
+        .expect_err("detached pipeline must fail self-test");
+        assert!(error.to_string().contains("detached"), "{error}");
+    }
+
+    #[test]
+    fn running_scm_with_attach_lag_succeeds_when_pipeline_attaches() {
+        let mut polls = 0usize;
+        probe_until_attached(
+            Duration::from_millis(100),
+            Duration::from_millis(1),
+            || Ok(ScmState::Running),
+            || {
+                polls += 1;
+                if polls < 3 {
+                    Ok(serde_json::json!({"state": "running", "pipeline": "starting"}))
+                } else {
+                    Ok(serde_json::json!({"state": "running", "pipeline": "attached"}))
+                }
+            },
+        )
+        .expect("attach lag within budget succeeds");
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn running_scm_with_fatal_true_fails_immediately() {
+        let mut polls = 0usize;
+        let error = probe_until_attached(
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            || Ok(ScmState::Running),
+            || {
+                polls += 1;
+                Ok(serde_json::json!({"state": "running", "pipeline": "detached", "fatal": true}))
+            },
+        )
+        .expect_err("fatal flag must fail immediately");
+        assert_eq!(polls, 1);
+        assert!(error.to_string().contains("fatal"), "{error}");
     }
 }

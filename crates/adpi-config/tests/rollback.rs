@@ -635,7 +635,7 @@ fn apply_fails_closed_when_the_cooperative_lock_is_held() {
     let store = open(&dir);
     let before = store.current().as_ref().clone();
     let lock_path = dir.path().join(LOCK_FILE_NAME);
-    fs::write(&lock_path, b"held by another process").expect("create lock file");
+    let held_lock = adpi_config::DirectoryLock::acquire(dir.path()).expect("acquire OS lock");
 
     let error = store
         .apply(changed(&before))
@@ -647,9 +647,9 @@ fn apply_fails_closed_when_the_cooperative_lock_is_held() {
         !dir.path().join(ACTIVE_FILE_NAME).exists(),
         "a locked apply must not write a snapshot"
     );
-    assert!(lock_path.is_file(), "a foreign lock must not be removed");
+    assert!(lock_path.is_file(), "held lock file remains");
 
-    fs::remove_file(&lock_path).expect("release the foreign lock");
+    drop(held_lock);
     let report = store
         .apply(changed(&before))
         .expect("apply succeeds once the lock is free");

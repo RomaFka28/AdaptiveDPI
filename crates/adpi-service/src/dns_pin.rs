@@ -169,7 +169,9 @@ fn apply_at(
                 });
             }
             checked += 1;
-            let keep = existing.iter().any(|pin| pin.host == *host);
+            let keep = existing
+                .iter()
+                .any(|pin| pin.host.eq_ignore_ascii_case(host));
             match resolve(host, keep) {
                 Ok(found) => {
                     if !found.is_empty() {
@@ -1700,5 +1702,41 @@ mod tests {
         let system = [Ipv4Addr::new(188, 186, 154, 79)];
         let doh = [Ipv4Addr::new(74, 125, 131, 198)];
         assert!(!shares_address(&system, &doh));
+    }
+
+    #[test]
+    fn existing_pin_match_ignores_ascii_case() {
+        let uppercase_block = BLOCK.replace("yt3.ggpht.com", "YT3.GGPHT.COM");
+        let (dir, hosts) = temp_hosts("case-pin", &uppercase_block);
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["yt3.ggpht.com".to_owned()],
+            refresh_seconds: 0,
+            verify: false,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
+        };
+        let saw_keep = std::cell::Cell::new(false);
+        let outcome = apply_at(
+            &config,
+            &hosts,
+            &|_host, keep| {
+                saw_keep.set(keep);
+                Ok(vec![HostPin::new(
+                    "yt3.ggpht.com",
+                    Ipv4Addr::new(1, 2, 3, 4),
+                )
+                .unwrap()])
+            },
+            &|_pin| true,
+            &|| false,
+        )
+        .expect("apply_at succeeds");
+        assert!(
+            saw_keep.get(),
+            "existing pin host must match case-insensitively"
+        );
+        assert_eq!(outcome.pinned, 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

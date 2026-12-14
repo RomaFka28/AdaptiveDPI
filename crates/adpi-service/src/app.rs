@@ -2847,7 +2847,7 @@ impl App for ServiceApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use adpi_config::{SystemClock, ACTIVE_FILE_NAME, LOCK_FILE_NAME};
+    use adpi_config::{SystemClock, ACTIVE_FILE_NAME};
 
     #[test]
     fn summary_json_reports_omitted_details_instead_of_truncation() {
@@ -3054,7 +3054,7 @@ strategy_candidates = ["tls_split"]
         let temp = TestConfigDir::new("locked");
         let sources = temp.sources("store", TEST_DOMAINS);
         let app = ServiceApp::new(None).with_config_store(open_store(&sources));
-        fs::write(sources.join(LOCK_FILE_NAME), b"pid 1\n").expect("create lock file");
+        let _held = adpi_config::DirectoryLock::acquire(&sources).expect("acquire OS lock");
 
         let failure = app
             .config(&ConfigCommand::Apply(

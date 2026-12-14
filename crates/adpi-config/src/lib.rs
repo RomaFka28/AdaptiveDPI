@@ -31,7 +31,8 @@ pub use schema::{
     VOICE_FAKE_MAX_TTL,
 };
 pub use store::{
-    ConfigStore, FileConfigStore, ReloadReport, SystemClock, ACTIVE_FILE_NAME, LOCK_FILE_NAME,
+    ConfigStore, DirectoryLock, FileConfigStore, ReloadReport, SystemClock, ACTIVE_FILE_NAME,
+    LOCK_FILE_NAME,
 };
 pub use validate::{
     strategy_step_parameter_names, validate_bundle, ValidationCode, ValidationError,

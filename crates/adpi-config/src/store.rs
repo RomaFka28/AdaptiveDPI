@@ -379,50 +379,115 @@ impl ConfigStore for FileConfigStore {
 static PROCESS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static LOCK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Cooperative lock file serializing writers of one configuration directory.
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+
+/// OS-level cooperative lock file serializing writers of one configuration
+/// directory.
 ///
-/// Acquisition uses create_new, so it is atomic across processes. A lock file
-/// left by a crash is never stolen: every writer fails closed until an operator
-/// removes it. The lock is released by Drop, including on validation errors,
-/// stale-state detection and failed renames.
-struct DirectoryLock {
+/// On Windows acquisition opens the lock file with `share_mode(0)` and keeps
+/// the handle alive until `Drop`, so the kernel releases the lock automatically
+/// if the process crashes. A stale lock file left behind on disk never blocks
+/// subsequent acquisitions.
+pub struct DirectoryLock {
     path: PathBuf,
+    #[cfg(windows)]
+    _file: Option<File>,
+    #[cfg(not(windows))]
     nonce: String,
 }
 
 impl DirectoryLock {
-    fn acquire(directory: &Path) -> ConfigResult<Self> {
+    /// Acquires the directory lock for `directory`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [ConfigError::Locked] if another writer currently holds the OS
+    /// lock, or [ConfigError::Io] on filesystem errors.
+    pub fn acquire(directory: &Path) -> ConfigResult<Self> {
         let path = directory.join(LOCK_FILE_NAME);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let stamp = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_nanos());
-                let nonce = format!(
-                    "{}-{stamp}-{}",
-                    process::id(),
-                    LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-                );
-                if let Err(source) = writeln!(file, "pid {}\nnonce {nonce}", process::id()) {
-                    drop(file);
-                    let _ = fs::remove_file(&path);
-                    return Err(ConfigError::Io { path, source });
+        #[cfg(windows)]
+        {
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            const ERROR_LOCK_VIOLATION: i32 = 33;
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true).share_mode(0);
+            match options.open(&path) {
+                Ok(mut file) => {
+                    let stamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_nanos());
+                    let nonce = format!(
+                        "{}-{stamp}-{}",
+                        process::id(),
+                        LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                    );
+                    let content = format!("pid {}\nnonce {nonce}\n", process::id());
+                    if let Err(source) = file
+                        .set_len(0)
+                        .and_then(|()| file.write_all(content.as_bytes()))
+                    {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(ConfigError::Io { path, source });
+                    }
+                    Ok(Self {
+                        path,
+                        _file: Some(file),
+                    })
                 }
-                Ok(Self { path, nonce })
+                Err(source)
+                    if matches!(
+                        source.raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                    ) =>
+                {
+                    Err(ConfigError::Locked { path })
+                }
+                Err(source) => Err(ConfigError::Io { path, source }),
             }
-            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-                Err(ConfigError::Locked { path })
+        }
+        #[cfg(not(windows))]
+        {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let stamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_nanos());
+                    let nonce = format!(
+                        "{}-{stamp}-{}",
+                        process::id(),
+                        LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                    );
+                    if let Err(source) = writeln!(file, "pid {}\nnonce {nonce}", process::id()) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(ConfigError::Io { path, source });
+                    }
+                    Ok(Self { path, nonce })
+                }
+                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(ConfigError::Locked { path })
+                }
+                Err(source) => Err(ConfigError::Io { path, source }),
             }
-            Err(source) => Err(ConfigError::Io { path, source }),
         }
     }
 }
 
 impl Drop for DirectoryLock {
     fn drop(&mut self) {
-        let expected = format!("pid {}\nnonce {}\n", process::id(), self.nonce);
-        if fs::read_to_string(&self.path).ok().as_deref() == Some(expected.as_str()) {
+        #[cfg(windows)]
+        {
+            drop(self._file.take());
             let _ = fs::remove_file(&self.path);
+        }
+        #[cfg(not(windows))]
+        {
+            let expected = format!("pid {}\nnonce {}\n", process::id(), self.nonce);
+            if fs::read_to_string(&self.path).ok().as_deref() == Some(expected.as_str()) {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
 }
@@ -475,23 +540,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lock_drop_preserves_a_replaced_lock_file() {
+    fn os_lock_excludes_concurrent_acquire_and_recovers_after_stale_file() {
         let directory = std::env::temp_dir().join(format!(
             "adpi-lock-owner-{}-{}",
             process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&directory).expect("create lock test directory");
-        let lock = DirectoryLock::acquire(&directory).expect("acquire lock");
         let path = directory.join(LOCK_FILE_NAME);
-        fs::write(&path, b"replacement owner").expect("replace lock file");
+
+        // Simulate a stale lock file left behind on disk after a crash.
+        fs::write(&path, b"stale pid 99999\n").expect("write stale lock");
+        let lock = DirectoryLock::acquire(&directory).expect("stale lock file recovers");
+
+        let second = DirectoryLock::acquire(&directory);
+        assert!(matches!(second, Err(ConfigError::Locked { .. })));
 
         drop(lock);
-
-        assert_eq!(
-            fs::read(&path).expect("replacement lock remains"),
-            b"replacement owner"
-        );
+        assert!(!path.exists(), "drop cleans up released lock file");
+        let reacquired = DirectoryLock::acquire(&directory).expect("reacquire after drop");
+        drop(reacquired);
         let _ = fs::remove_dir_all(directory);
     }
 }

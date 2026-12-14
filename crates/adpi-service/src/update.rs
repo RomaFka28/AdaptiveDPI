@@ -52,10 +52,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
-    migrate_service_toml, ConfigBundle, DomainsFile, StrategiesFile, SCHEMA_VERSION, SERVICE_FILE,
+    migrate_service_toml, validate_bundle, ConfigBundle, ConfigStore, DirectoryLock, DomainsFile,
+    FileConfigStore, StrategiesFile, SystemClock, ACTIVE_FILE_NAME, DOMAINS_FILE, SCHEMA_VERSION,
+    SERVICE_FILE, STRATEGIES_FILE,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
 use crate::{ServiceControl, ServiceError, ServiceHost, ServiceState};
 
@@ -1707,6 +1711,18 @@ struct InstallBackup {
     previous_state: Option<Vec<u8>>,
     /// Running image that was renamed aside, with the asset name it belongs to.
     self_image_old: Option<(String, PathBuf)>,
+    data_backup: Option<DataRootBackup>,
+}
+
+struct DataRootBackup {
+    data_root: PathBuf,
+    backup_dir: PathBuf,
+    entries: Vec<DataBackupEntry>,
+}
+
+struct DataBackupEntry {
+    name: String,
+    existed: bool,
 }
 
 /// Internal failure injected into the file installer.
@@ -1728,9 +1744,14 @@ pub enum InstallFault {
 
 /// RAII guard of the cross-process update lock.
 ///
-/// Dropping the guard removes the lock file, so every error path releases it.
+/// On Windows, opens the lock file with `share_mode(0)` so the kernel
+/// automatically releases the lock if the updater crashes. Dropping the guard
+/// closes the handle and removes the lock file.
 pub struct UpdateLock {
     path: PathBuf,
+    #[cfg(windows)]
+    _file: Option<fs::File>,
+    #[cfg(not(windows))]
     note: String,
 }
 
@@ -1744,10 +1765,18 @@ impl UpdateLock {
 
 impl Drop for UpdateLock {
     fn drop(&mut self) {
-        // Remove only our own lock, never a lock that a newer updater created.
-        if let Ok(bytes) = fs::read(&self.path) {
-            if String::from_utf8_lossy(&bytes) == self.note {
-                let _ = fs::remove_file(&self.path);
+        #[cfg(windows)]
+        {
+            drop(self._file.take());
+            let _ = fs::remove_file(&self.path);
+        }
+        #[cfg(not(windows))]
+        {
+            // Remove only our own lock, never a lock that a newer updater created.
+            if let Ok(bytes) = fs::read(&self.path) {
+                if String::from_utf8_lossy(&bytes) == self.note {
+                    let _ = fs::remove_file(&self.path);
+                }
             }
         }
     }
@@ -1767,6 +1796,7 @@ impl Drop for UpdateLock {
 /// before any installed file is modified.
 pub struct InstallRoot {
     root: PathBuf,
+    data_root: Option<PathBuf>,
     backup: Option<InstallBackup>,
     lock: Option<UpdateLock>,
     running_image: Option<PathBuf>,
@@ -1779,11 +1809,20 @@ impl InstallRoot {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            data_root: None,
             backup: None,
             lock: None,
             running_image: std::env::current_exe().ok(),
             faults: Vec::new(),
         }
+    }
+
+    /// Configures the data root (`%ProgramData%\AdaptiveDPI`) where release
+    /// configuration documents are delivered while preserving user `service.toml`.
+    #[must_use]
+    pub fn with_data_root(mut self, data_root: impl Into<PathBuf>) -> Self {
+        self.data_root = Some(data_root.into());
+        self
     }
 
     /// Overrides the running image that self-update handling protects.
@@ -1842,28 +1881,66 @@ impl InstallRoot {
         }
         fs::create_dir_all(&self.root).map_err(|source| io_error(&self.root, source))?;
         let path = self.update_lock_path();
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        #[cfg(windows)]
         {
-            Ok(mut file) => {
-                let note = format!("pid={}\n", std::process::id());
-                let written = file
-                    .write_all(note.as_bytes())
-                    .and_then(|()| file.sync_all());
-                drop(file);
-                if let Err(source) = written {
-                    let _ = fs::remove_file(&path);
-                    return Err(io_error(&path, source));
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            const ERROR_LOCK_VIOLATION: i32 = 33;
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(true).create(true).share_mode(0);
+            match options.open(&path) {
+                Ok(mut file) => {
+                    let note = format!("pid={}\n", std::process::id());
+                    if let Err(source) = file
+                        .set_len(0)
+                        .and_then(|()| file.write_all(note.as_bytes()))
+                        .and_then(|()| file.sync_all())
+                    {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(io_error(&path, source));
+                    }
+                    self.lock = Some(UpdateLock {
+                        path,
+                        _file: Some(file),
+                    });
+                    Ok(())
                 }
-                self.lock = Some(UpdateLock { path, note });
-                Ok(())
+                Err(source)
+                    if matches!(
+                        source.raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                    ) =>
+                {
+                    Err(UpdateError::UpdateBusy { path })
+                }
+                Err(source) => Err(io_error(&path, source)),
             }
-            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-                Err(UpdateError::UpdateBusy { path })
+        }
+        #[cfg(not(windows))]
+        {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let note = format!("pid={}\n", std::process::id());
+                    let written = file
+                        .write_all(note.as_bytes())
+                        .and_then(|()| file.sync_all());
+                    drop(file);
+                    if let Err(source) = written {
+                        let _ = fs::remove_file(&path);
+                        return Err(io_error(&path, source));
+                    }
+                    self.lock = Some(UpdateLock { path, note });
+                    Ok(())
+                }
+                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(UpdateError::UpdateBusy { path })
+                }
+                Err(source) => Err(io_error(&path, source)),
             }
-            Err(source) => Err(io_error(&path, source)),
         }
     }
 
@@ -1996,6 +2073,24 @@ impl InstallRoot {
             }
         }
 
+        let mut install_assets: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut config_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (name, body) in verified {
+            if self.data_root.is_some()
+                && matches!(name.as_str(), SERVICE_FILE | DOMAINS_FILE | STRATEGIES_FILE)
+            {
+                config_assets.insert(name, body);
+            } else {
+                install_assets.push((name, body));
+            }
+        }
+
+        let prepared_data = if let Some(data_root) = self.data_root.as_deref() {
+            Some(prepare_data_root_update(data_root, &config_assets)?)
+        } else {
+            None
+        };
+
         fs::create_dir_all(&self.root).map_err(|source| io_error(&self.root, source))?;
         self.prune_old_images();
         let backup_root = self.root.join(UPDATE_BACKUP_DIR);
@@ -2004,7 +2099,7 @@ impl InstallRoot {
         fs::create_dir_all(&backup_dir).map_err(|source| io_error(&backup_dir, source))?;
 
         let mut existed = Vec::new();
-        for (name, _) in &verified {
+        for (name, _) in &install_assets {
             let target = self.root.join(name);
             if target.is_file() {
                 let backup = backup_dir.join(name);
@@ -2017,7 +2112,7 @@ impl InstallRoot {
         // be renamed. Move it aside before the new file is written and fail
         // closed without modifying any installed file if Windows refuses.
         let mut self_image_old = None;
-        for (name, _) in &verified {
+        for (name, _) in &install_assets {
             let target = self.root.join(name);
             if !is_running_image(&target, self.running_image.as_deref()) {
                 continue;
@@ -2042,17 +2137,36 @@ impl InstallRoot {
             }
         }
 
-        let installed: Vec<String> = verified.iter().map(|(name, _)| name.clone()).collect();
+        let data_backup = if let Some(prepared) = prepared_data.as_ref() {
+            match backup_data_root(prepared, &backup_dir.join("data")) {
+                Ok(backup) => Some(backup),
+                Err(error) => {
+                    if let Some((name, old)) = self_image_old.take() {
+                        let _ = fs::rename(&old, self.root.join(name));
+                    }
+                    discard_new_backup_dir(&backup_dir, backup_preexisted);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+
+        let installed: Vec<String> = install_assets
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
         self.backup = Some(InstallBackup {
             directory: backup_dir,
             existed,
             installed,
             previous_state,
             self_image_old,
+            data_backup,
         });
 
         let mut failure = None;
-        for (name, body) in &verified {
+        for (name, body) in &install_assets {
             if self.take_fault(&InstallFault::WriteAsset(name.clone())) {
                 failure = Some(UpdateError::Io {
                     path: self.root.join(name),
@@ -2063,6 +2177,13 @@ impl InstallRoot {
             if let Err(error) = write_atomic(&self.root.join(name), body) {
                 failure = Some(error);
                 break;
+            }
+        }
+        if failure.is_none() {
+            if let Some(prepared) = prepared_data {
+                if let Err(error) = apply_data_root_update(prepared) {
+                    failure = Some(error);
+                }
             }
         }
         if failure.is_none() {
@@ -2169,14 +2290,17 @@ impl InstallRoot {
         }
         let state_path = self.root.join(INSTALL_STATE_FILE);
         match &backup.previous_state {
-            Some(bytes) => write_atomic(&state_path, bytes),
+            Some(bytes) => write_atomic(&state_path, bytes)?,
             None => {
                 if state_path.is_file() {
                     fs::remove_file(&state_path).map_err(|error| io_error(&state_path, error))?;
                 }
-                Ok(())
             }
         }
+        if let Some(data_backup) = &backup.data_backup {
+            restore_data_root(data_backup)?;
+        }
+        Ok(())
     }
 
     /// Consumes one injected fault, if any.
@@ -2925,6 +3049,210 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
     outcome.map_err(|source| io_error(path, source))
 }
 
+struct PreparedDataRootUpdate {
+    data_root: PathBuf,
+    _lock: DirectoryLock,
+    writes: Vec<(String, Vec<u8>)>,
+    sync_active: bool,
+}
+
+fn validate_plain_local_dir(path: &Path) -> Result<(), UpdateError> {
+    if !path.is_absolute() {
+        return Err(UpdateError::Host(format!(
+            "data root {} must be an absolute path",
+            path.display()
+        )));
+    }
+    let mut acc = PathBuf::new();
+    for component in path.components() {
+        acc.push(component);
+        if matches!(
+            component,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&acc).map_err(|e| {
+            UpdateError::Host(format!(
+                "data root component {} is not accessible: {e}",
+                acc.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(UpdateError::Host(format!(
+                "data root component {} must not be a symlink or reparse point",
+                acc.display()
+            )));
+        }
+        #[cfg(windows)]
+        {
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(UpdateError::Host(format!(
+                    "data root component {} must not be a reparse point",
+                    acc.display()
+                )));
+            }
+        }
+    }
+    if !path.is_dir() {
+        return Err(UpdateError::Host(format!(
+            "data root {} must be an existing directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn prepare_data_root_update(
+    data_root: &Path,
+    config_assets: &BTreeMap<String, Vec<u8>>,
+) -> Result<PreparedDataRootUpdate, UpdateError> {
+    validate_plain_local_dir(data_root)?;
+    let lock = DirectoryLock::acquire(data_root).map_err(|error| {
+        UpdateError::Host(format!(
+            "cannot lock data root {}: {error}",
+            data_root.display()
+        ))
+    })?;
+
+    let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
+    let service_path = data_root.join(SERVICE_FILE);
+    let effective_service = if service_path.is_file() {
+        let existing =
+            fs::read_to_string(&service_path).map_err(|source| io_error(&service_path, source))?;
+        let table: toml::Table = toml::from_str(&existing)
+            .map_err(|error| UpdateError::Parse(format!("existing {SERVICE_FILE}: {error}")))?;
+        if table.get("version").is_none() {
+            let (migrated, _) = migrate_service_toml(&existing)
+                .map_err(|error| UpdateError::Parse(error.to_string()))?;
+            let encoded = toml::to_string_pretty(&migrated)
+                .map_err(|error| UpdateError::Parse(error.to_string()))?;
+            writes.push((SERVICE_FILE.to_owned(), encoded.as_bytes().to_vec()));
+            encoded
+        } else {
+            existing
+        }
+    } else if let Some(release_bytes) = config_assets.get(SERVICE_FILE) {
+        let text = document_text(SERVICE_FILE, release_bytes)?.to_owned();
+        writes.push((SERVICE_FILE.to_owned(), release_bytes.clone()));
+        text
+    } else {
+        return Err(UpdateError::Host(format!(
+            "{SERVICE_FILE} missing from both data root and release"
+        )));
+    };
+
+    let effective_domains = if let Some(release_bytes) = config_assets.get(DOMAINS_FILE) {
+        let text = document_text(DOMAINS_FILE, release_bytes)?.to_owned();
+        writes.push((DOMAINS_FILE.to_owned(), release_bytes.clone()));
+        text
+    } else {
+        let path = data_root.join(DOMAINS_FILE);
+        fs::read_to_string(&path).map_err(|source| io_error(&path, source))?
+    };
+
+    let effective_strategies = if let Some(release_bytes) = config_assets.get(STRATEGIES_FILE) {
+        let text = document_text(STRATEGIES_FILE, release_bytes)?.to_owned();
+        writes.push((STRATEGIES_FILE.to_owned(), release_bytes.clone()));
+        text
+    } else {
+        let path = data_root.join(STRATEGIES_FILE);
+        fs::read_to_string(&path).map_err(|source| io_error(&path, source))?
+    };
+
+    let mut bundle = ConfigBundle::from_toml_strs(
+        &effective_service,
+        &effective_domains,
+        &effective_strategies,
+    )
+    .map_err(|error| UpdateError::Parse(format!("pre-validation failed: {error}")))?;
+    bundle.service.resolve_learning();
+    validate_bundle(&bundle)
+        .map_err(|error| UpdateError::Parse(format!("pre-validation failed: {error}")))?;
+
+    let sync_active = data_root.join(ACTIVE_FILE_NAME).is_file();
+    Ok(PreparedDataRootUpdate {
+        data_root: data_root.to_path_buf(),
+        _lock: lock,
+        writes,
+        sync_active,
+    })
+}
+
+fn backup_data_root(
+    prepared: &PreparedDataRootUpdate,
+    backup_dir: &Path,
+) -> Result<DataRootBackup, UpdateError> {
+    fs::create_dir_all(backup_dir).map_err(|source| io_error(backup_dir, source))?;
+    let mut entries = Vec::new();
+    for name in [
+        SERVICE_FILE,
+        DOMAINS_FILE,
+        STRATEGIES_FILE,
+        ACTIVE_FILE_NAME,
+    ] {
+        let source = prepared.data_root.join(name);
+        let existed = source.is_file();
+        if existed {
+            let dest = backup_dir.join(name);
+            fs::copy(&source, &dest).map_err(|source_err| io_error(&source, source_err))?;
+        }
+        entries.push(DataBackupEntry {
+            name: name.to_owned(),
+            existed,
+        });
+    }
+    Ok(DataRootBackup {
+        data_root: prepared.data_root.clone(),
+        backup_dir: backup_dir.to_path_buf(),
+        entries,
+    })
+}
+
+fn apply_data_root_update(prepared: PreparedDataRootUpdate) -> Result<(), UpdateError> {
+    let PreparedDataRootUpdate {
+        data_root,
+        _lock,
+        writes,
+        sync_active,
+    } = prepared;
+    for (name, bytes) in writes {
+        write_atomic(&data_root.join(name), &bytes)?;
+    }
+    // Release our DirectoryLock before FileConfigStore::reload_from_sources()
+    // acquires its own DirectoryLock; UpdateLock still serializes the updater.
+    drop(_lock);
+    if sync_active {
+        let store = FileConfigStore::open(&data_root, Arc::new(SystemClock::new()))
+            .map_err(|error| UpdateError::Host(format!("cannot open config store: {error}")))?;
+        store
+            .reload_from_sources()
+            .map_err(|error| UpdateError::Host(format!("cannot reload active.toml: {error}")))?;
+    }
+    Ok(())
+}
+
+fn restore_data_root(backup: &DataRootBackup) -> Result<(), UpdateError> {
+    let _lock = DirectoryLock::acquire(&backup.data_root).map_err(|error| {
+        UpdateError::Host(format!(
+            "cannot lock data root {} for rollback: {error}",
+            backup.data_root.display()
+        ))
+    })?;
+    for entry in &backup.entries {
+        let target = backup.data_root.join(&entry.name);
+        if entry.existed {
+            let source = backup.backup_dir.join(&entry.name);
+            let bytes = fs::read(&source).map_err(|err| io_error(&source, err))?;
+            write_atomic(&target, &bytes)?;
+        } else if target.is_file() {
+            fs::remove_file(&target).map_err(|err| io_error(&target, err))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3097,5 +3425,121 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn update_lock_recovers_from_stale_file_and_blocks_concurrent_holder() {
+        let root = temp_dir("os-update-lock");
+        let lock_path = root.join(UPDATE_LOCK_FILE);
+        fs::write(&lock_path, b"pid=99999\n").expect("stale lock file");
+
+        let mut first = InstallRoot::new(&root);
+        first
+            .acquire_update_lock()
+            .expect("stale lock file must recover automatically");
+        let mut second = InstallRoot::new(&root);
+        let busy = second
+            .acquire_update_lock()
+            .expect_err("held OS lock must block second updater");
+        assert!(matches!(busy, UpdateError::UpdateBusy { .. }), "{busy:?}");
+
+        drop(first);
+        let mut third = InstallRoot::new(&root);
+        third
+            .acquire_update_lock()
+            .expect("released lock must allow re-acquire");
+        drop(third);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn data_root_update_preserves_user_service_toml_syncs_active_and_rolls_back() {
+        let root = temp_dir("data-root-install");
+        let data = temp_dir("data-root-dir");
+        let staged = temp_dir("data-root-staged");
+
+        let user_service = "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = false\nquic = false\nnarrow_inbound = false\nports = [80, 443]\n";
+        let old_domains =
+            "version = 1\n\n[[rules]]\npattern = \"example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
+        let old_strategies =
+            "version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\nsplit_positions = [\"sni\"]\ndisorder = false\n";
+        fs::write(data.join(SERVICE_FILE), user_service).unwrap();
+        fs::write(data.join(DOMAINS_FILE), old_domains).unwrap();
+        fs::write(data.join(STRATEGIES_FILE), old_strategies).unwrap();
+
+        // Create an existing active.toml so reload_from_sources() must refresh it.
+        let store = FileConfigStore::open(&data, Arc::new(SystemClock::new())).unwrap();
+        let mut initial_bundle = store.current().as_ref().clone();
+        initial_bundle.domains[0].pattern = "old-active.example.com".to_owned();
+        store.apply(initial_bundle).unwrap();
+        assert!(data.join(ACTIVE_FILE_NAME).is_file());
+
+        let release_service = include_str!("../../../config/service.toml").as_bytes();
+        let new_domains =
+            b"version = 1\n\n[[rules]]\npattern = \"new.example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\"]\n";
+        let new_strategies = b"version = 1\n\n[[strategies]]\nid = \"tls_multidisorder\"\nenabled = true\nrisk = \"low\"\ncost = 20\n\n[strategies.parameters]\nsplit_positions = [\"sni\"]\ndisorder = true\n";
+        let assets: [(&str, &[u8]); 5] = [
+            ("adpi-cli.exe", b"new-cli"),
+            ("adpi-service.exe", b"new-svc"),
+            (SERVICE_FILE, release_service),
+            (DOMAINS_FILE, new_domains),
+            (STRATEGIES_FILE, new_strategies),
+        ];
+        let mut verified = BTreeMap::new();
+        for (name, bytes) in assets {
+            fs::write(staged.join(name), bytes).unwrap();
+            verified.insert(name.to_owned(), sha256(bytes));
+        }
+        let plan = UpdatePlan {
+            current: ReleaseVersion::new(0, 1, 0),
+            target: ReleaseVersion::new(0, 2, 0),
+            staged_path: staged.clone(),
+            verified,
+        };
+
+        let mut installer = InstallRoot::new(&root).with_data_root(&data);
+        installer.install(&plan).expect("data_root update succeeds");
+
+        // Binaries in install_root, configs only in data_root.
+        assert_eq!(fs::read(root.join("adpi-cli.exe")).unwrap(), b"new-cli");
+        assert!(!root.join(STRATEGIES_FILE).exists());
+        assert_eq!(
+            fs::read_to_string(data.join(SERVICE_FILE)).unwrap(),
+            user_service
+        );
+        assert_eq!(fs::read(data.join(DOMAINS_FILE)).unwrap(), new_domains);
+        assert_eq!(
+            fs::read(data.join(STRATEGIES_FILE)).unwrap(),
+            new_strategies
+        );
+
+        // active.toml was refreshed with new domains/strategies over user service.toml.
+        let reloaded = FileConfigStore::open(&data, Arc::new(SystemClock::new())).unwrap();
+        assert_eq!(reloaded.current().domains[0].pattern, "new.example.com");
+        assert!(!reloaded.current().service.filter.udp);
+
+        // Rollback restores previous data_root files and active.toml.
+        installer.restore().expect("rollback succeeds");
+        assert_eq!(
+            fs::read_to_string(data.join(SERVICE_FILE)).unwrap(),
+            user_service
+        );
+        assert_eq!(
+            fs::read_to_string(data.join(DOMAINS_FILE)).unwrap(),
+            old_domains
+        );
+        assert_eq!(
+            fs::read_to_string(data.join(STRATEGIES_FILE)).unwrap(),
+            old_strategies
+        );
+        let rolled_back = FileConfigStore::open(&data, Arc::new(SystemClock::new())).unwrap();
+        assert_eq!(
+            rolled_back.current().domains[0].pattern,
+            "old-active.example.com"
+        );
+
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(data);
+        let _ = fs::remove_dir_all(staged);
     }
 }

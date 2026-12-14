@@ -338,7 +338,10 @@ where
         ));
     }
 
-    let installer = InstallRoot::new(&options.install_root);
+    let mut installer = InstallRoot::new(&options.install_root);
+    if let Some(data_root) = &options.data_root {
+        installer = installer.with_data_root(data_root);
+    }
     let installed = match installer.installed_state()? {
         Some(state) => state.version,
         None => installed_version_from_record(options.data_root.as_deref())?,
