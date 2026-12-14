@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo.png" alt="AdaptiveDPI logo" width="128" height="128" />
+
 # AdaptiveDPI
 
 [![CI](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml/badge.svg)](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml)
@@ -30,7 +32,8 @@ DPI-блокировки по SNI на уровне пакетов — без VP
 
 ## Установка
 
-1. Скачайте `AdaptiveDPI-Setup.exe`.
+1. Скачайте [AdaptiveDPI-Setup.exe](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-Setup.exe)
+   (или выберите релиз на [странице релизов](https://github.com/RomaFka28/AdaptiveDPI/releases/latest)).
 2. Запустите его двойным щелчком и в запросе Windows на права администратора
    нажмите «Да».
 3. Если SmartScreen остановит запуск (сборка не подписана), нажмите
@@ -202,3 +205,23 @@ WinDivert распространяется по лицензии LGPL. Увед�
 кода WinDivert лежат в каталоге установки и в репозитории:
 [WinDivert-NOTICE.txt](installer/WinDivert-NOTICE.txt) и
 [WinDivert-SOURCE-OFFER.txt](installer/WinDivert-SOURCE-OFFER.txt).
+
+---
+
+## English Summary
+
+**AdaptiveDPI** is a Windows service written in Rust that intercepts outbound
+traffic via WinDivert and bypasses SNI-based DPI filtering at the packet level —
+without a VPN, proxy, or third-party servers.
+
+- **One-click installer:** download
+  [AdaptiveDPI-Setup.exe](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-Setup.exe),
+  run as Administrator, and manage the service from the desktop menu.
+- **Included rules:** TLS ClientHello strategies (fake ClientHello, split,
+  multidisorder) and Discord voice UDP bypass enabled by default.
+- **Fail-open & signed updates:** any parse/transform error falls back to direct
+  forwarding; GitHub updates verify an ECDSA P-256 signature against a pinned
+  public key with automatic rollback on failure.
+- **License:** MIT ([LICENSE](LICENSE)); bundled unmodified WinDivert 2.2.2 is
+  under LGPLv3 ([WinDivert-NOTICE.txt](installer/WinDivert-NOTICE.txt),
+  [WinDivert-SOURCE-OFFER.txt](installer/WinDivert-SOURCE-OFFER.txt)).

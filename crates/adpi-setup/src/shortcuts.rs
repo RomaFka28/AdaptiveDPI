@@ -456,7 +456,7 @@ mod tests {
 
         let desktop = desktop_shortcut_spec_in(
             Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
-            Path::new(r"C:\Users\Roman’s\Desktop\AdaptiveDPI.lnk"),
+            Path::new(r"C:\Users\TestUser\Desktop\AdaptiveDPI.lnk"),
         );
         assert_eq!(desktop.arguments, "");
         assert_eq!(

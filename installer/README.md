@@ -1,6 +1,7 @@
 # Installer policy
 
-Статус: **PARTIAL**. `adpi-cli.exe` содержит настоящие локальные SCM-команды
+Статус: **1.0.0 (опубликован)**. Актуальное состояние — [docs/status.md](../docs/status.md).
+`adpi-cli.exe` содержит настоящие локальные SCM-команды
 `install`, `start`, `stop` и `uninstall`: они копируют только собственные
 файлы, создают demand-start-службу AdaptiveDPI от LocalSystem и удаляют только
 записанную установку. WinDivert устанавливается опционально из локального ZIP
@@ -8,11 +9,10 @@
 loader self-test и запись `windivert.json` реализованы. Для пользователя релизный путь — `AdaptiveDPI-Setup.exe`: встроенный payload
 содержит официальный WinDivert ZIP, сверенный при сборке с
 `installer/windivert-trust.json`, а установку выполняет тот же embedded
-`adpi-cli install`. Подписи релиза и публикации по-прежнему нет; реальная
-admin-установка выполнялась в живых окнах, включая 2026-12-05.
-`scripts/package-portable.ps1` по-прежнему собирает unsigned development ZIP и
-сам службу не устанавливает. Реальные install/start/stop/uninstall на этой машине выполнены многократно,
-включая 2026-12-05 (пакет из 1f5162a). Открытыми остаются подпись релиза и публикация.
+`adpi-cli install`. `release.json` подписан P-256 ключом владельца; сам бинарник
+`AdaptiveDPI-Setup.exe` не имеет Authenticode-подписи.
+`scripts/package-portable.ps1` собирает unsigned development ZIP и
+сам службу не устанавливает.
 
 ## Область
 
@@ -112,16 +112,14 @@ admin-установка выполнялась в живых окнах, вкл
   списку файлов и хешей из `windivert.json`; `windivert.json` удаляйте
   последним.
 
-## Blocked gates
+## Известные ограничения и открытые пункты
 
-1. Публикация `AdaptiveDPI-Setup.exe` не выполнена (сборка не подписана);
-   ручной путь по-прежнему принимает WinDivert только локальным ZIP.
-2. Реальная admin-установка/удаление и DACL install root выполнялись в живых
-   окнах (2026-12-01, 2026-12-05); cross-user ACL на установленной службе — нет.
-3. Loopback self-test Task 6/9 не реализован; loader self-test реализован.
-4. Release-доставка verifier-скрипта и authored notice/source-offer в protected
-   install root не подтверждена.
-5. Нет подписи релиза и публикации.
+1. `AdaptiveDPI-Setup.exe` не имеет Authenticode-подписи (при первом запуске
+   Windows SmartScreen требует подтверждение); ручной путь `adpi-cli install`
+   принимает WinDivert только локальным ZIP.
+2. Реальная admin-установка/удаление и DACL install root проверены живьём;
+   cross-user ACL на установленной службе отдельно не прогонялся.
+3. Loopback self-test не реализован; loader self-test реализован.
 
 См. [release checklist](../docs/release-checklist.md) и
 [security review](../docs/security-review.md).

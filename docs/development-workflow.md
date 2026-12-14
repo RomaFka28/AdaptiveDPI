@@ -143,12 +143,5 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
 
 ## 10. Current status
 
-See docs/status.md for the canonical snapshot.
-
-- M0-M9 are merged (main = 1f5162a, PR #6). Data path, strategies v2, rules,
-  composition, hold-and-rewrite ClientHello and per-site disorder are in place.
-- Live 2026-12-05: YouTube pages and video, x.com feed and discord.com login/QR
-  load in the browser. GitHub is not filtered and keeps the ordered split.
-- Open: M7 perf (capture less) is a separate task; deferred M8 minors; release
-  remains blocked (unsigned package; signing, downloader and the live gates are
-  still open, while the release key is pinned and update dispatch is wired).
+See [docs/status.md](status.md) for the canonical snapshot (v1.0.0 published and
+signed on 2026-12-13).

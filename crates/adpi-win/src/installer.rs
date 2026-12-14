@@ -2387,7 +2387,7 @@ mod tests {
     #[test]
     fn a_foreign_driver_is_never_touched() {
         let driver = FakeDriver::new(
-            Some(r"C:\Users\Roman\Desktop\zapret\WinDivert64.sys"),
+            Some(r"C:\Users\TestUser\Desktop\zapret\WinDivert64.sys"),
             ServiceState::Running,
         );
         detach_owned_windivert_driver(

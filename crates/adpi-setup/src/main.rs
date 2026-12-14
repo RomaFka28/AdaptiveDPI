@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn downloaded_copy_is_not_the_installed_copy() {
         assert!(!is_installed_copy(
-            Path::new(r"C:\Users\Roman\Desktop\AdaptiveDPI-Setup.exe"),
+            Path::new(r"C:\Users\TestUser\Desktop\AdaptiveDPI-Setup.exe"),
             Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
         ));
     }

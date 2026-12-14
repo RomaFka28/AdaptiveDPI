@@ -61,7 +61,7 @@ const SEND_TIMEOUT_MS: i32 = 30_000;
 /// Receive timeout passed to WinHttpSetTimeouts.
 const RECEIVE_TIMEOUT_MS: i32 = 30_000;
 /// Fixed User-Agent of the updater transport.
-const USER_AGENT: &str = "AdaptiveDPI-Updater/0.1";
+const USER_AGENT: &str = "AdaptiveDPI-Updater/1.0";
 /// Fixed Accept header of the updater transport.
 const ACCEPT_HEADER: &str = "Accept: application/vnd.github+json\r\n";
 /// Pinned release index endpoint; the only api.github.com URL allowed.
