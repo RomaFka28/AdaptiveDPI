@@ -1559,7 +1559,7 @@ fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceCo
                     // Our own claim from an earlier failed uninstall in this
                     // process is not a foreign holder.
                     Some(pid) if pid == std::process::id() => {}
-                    Some(pid) if crate::installer_windows::process_is_alive(pid) => {
+                    Some(pid) if crate::pid::process_is_alive(pid) => {
                         return Err(ServiceControlError::Io(format!(
                             "{} is held by updater pid {pid}; finish or stop the update first",
                             path.display()

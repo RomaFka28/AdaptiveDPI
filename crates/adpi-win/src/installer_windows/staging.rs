@@ -10,8 +10,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
-    GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_WRITE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
@@ -20,7 +20,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     READ_CONTROL,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 use crate::installer::{INSTALL_RECORD_FILE, WINDIVERT_NOTICE_FILE, WINDIVERT_SOURCE_OFFER_FILE};
 use crate::service_manager::ServiceControlError;
@@ -522,26 +521,7 @@ fn stage_creator_is_alive(name: &str) -> bool {
         // A name without a parseable creator pid is uncertain, so preserve.
         return true;
     };
-    if pid == 0 {
-        return true;
-    }
-    process_is_alive(pid)
-}
-
-/// True when a process with this pid exists (or access cannot prove otherwise).
-pub(crate) fn process_is_alive(pid: u32) -> bool {
-    // SAFETY: OpenProcess is called with a documented access mask and pid.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if !handle.is_null() {
-        // SAFETY: the handle was just opened and is owned by this call.
-        let _ = unsafe { CloseHandle(handle) };
-        return true;
-    }
-    // SAFETY: GetLastError takes no arguments.
-    let code = unsafe { GetLastError() };
-    // An invalid parameter means the pid does not exist. Access denied or any
-    // other uncertainty keeps the stage.
-    code != ERROR_INVALID_PARAMETER
+    crate::pid::process_is_alive(pid)
 }
 
 pub(super) type StageIdentity = (u32, u64);
@@ -791,29 +771,14 @@ where
 /// identity are all still the ones validated by the caller.
 fn remove_stage_if_unchanged(stage: &Path, expected: Option<StageIdentity>, name: &str) -> bool {
     let Some(expected) = expected else {
-        eprintln!("REAPDBG {}: no expected identity", stage.display());
         return false;
     };
-    let metadata = match std::fs::symlink_metadata(stage) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            eprintln!("REAPDBG {}: metadata {error}", stage.display());
-            return false;
-        }
+    let Ok(metadata) = std::fs::symlink_metadata(stage) else {
+        return false;
     };
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        eprintln!("REAPDBG {}: not plain dir", stage.display());
         return false;
     }
-    eprintln!(
-        "REAPDBG {}: owned={} active={} marker={} creator_alive={} layout={:?}",
-        stage.display(),
-        stage_is_owned(stage),
-        stage_is_active(stage),
-        stage_marker_is_valid(stage),
-        stage_creator_is_alive(name),
-        validate_stage_layout(stage).map_err(|e| e.to_string())
-    );
     if !stage_is_owned(stage) || stage_is_active(stage) {
         return false;
     }
@@ -833,18 +798,10 @@ fn remove_stage_if_unchanged(stage: &Path, expected: Option<StageIdentity>, name
     {
         return false;
     }
-    eprintln!(
-        "REAPDBG {}: identity_final={:?} expected={:?}",
-        stage.display(),
-        stage_identity(stage),
-        Some(expected)
-    );
     if stage_identity(stage) != Some(expected) {
         return false;
     }
-    let cleaned = cleanup_staging(stage, None, Some(expected));
-    eprintln!("REAPDBG {}: cleanup={cleaned}", stage.display());
-    cleaned
+    cleanup_staging(stage, None, Some(expected))
 }
 
 #[cfg(debug_assertions)]
@@ -873,24 +830,6 @@ fn stage_is_owned_with_policy(stage: &Path, production: bool) -> bool {
     let marker = stage_marker_is_valid(stage);
     let acl = stage_write_acl_is_restricted(stage);
     let trusted_owner = stage_owner_is_trusted(stage);
-    {
-        let sec_dbg = match super::security::read_path_security(stage) {
-            Ok(s) => format!(
-                "owner={} aces={}",
-                s.owner_sid,
-                s.aces
-                    .iter()
-                    .map(|a| format!("{}:mask={:x}:flags={}", a.sid, a.mask, a.flags))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Err(e) => format!("ERR {e}"),
-        };
-        eprintln!(
-            "REAPDBG owned-check {}: marker={marker} acl={acl} trusted={trusted_owner} {sec_dbg}",
-            stage.display()
-        );
-    }
     if marker {
         if acl && trusted_owner {
             return true;
