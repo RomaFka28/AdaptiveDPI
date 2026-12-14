@@ -1,6 +1,6 @@
 # Состояние проекта — релиз 1.0.0
 
-Версия: 1.0.0. Дата: 2026-12-13.
+Версия: 1.0.0. Дата: 2026-12-14.
 
 AdaptiveDPI выпускается как готовый продукт с установкой в один клик:
 пользователь скачивает `AdaptiveDPI-Setup.exe`, запускает его и подтверждает
@@ -39,10 +39,28 @@ AdaptiveDPI выпускается как готовый продукт с ус�
 
 - Переустановка поверх установленной версии (обновление на месте) не обновляет
   поле `product_version` в `install.json`.
-- Обновление с GitHub заменяет конфигурационные файлы релизными. Перед
-  обновлением сохраните копии своих файлов из `%ProgramData%\AdaptiveDPI`.
+- Обновление с GitHub атомарно обновляет `domains.toml` и `strategies.toml` в
+  `%ProgramData%\AdaptiveDPI` (с резервной копией в `.update-backup` и полным
+  откатом при сбое), сохраняя пользовательский `service.toml`.
 - Установленную копию `adpi-setup.exe` обновлятор с GitHub не заменяет;
   обновляется она только повторным запуском нового `AdaptiveDPI-Setup.exe`.
+- Команда `probe <domain>` помечена как `[experimental]` и в сборке 1.0.0
+  возвращает `probe_unavailable`.
+
+## Аудит и оптимизации (T1–T12, 2026-12-14)
+
+- **Безопасность и стабильность:** закрыты все найденные `unsafe` UB в парсерах ACL
+  и `doctor` (`read_unaligned`), `hosts_pin` переведён на `LoadLibraryExW(...,
+  LOAD_LIBRARY_SEARCH_SYSTEM32)`, `adpi-setup` переведён на защищённый
+  ACL-staging вместо `%TEMP%` и безопасный `-EncodedCommand` / `SHGetKnownFolderPath`,
+  IPC-имперсонация защищена RAII-гардом `RevertToSelf` и `CreateEventW` вместо
+  busy-polling, `config apply` и `read_document` отклоняют UNC/reparse-points и
+  файлы >2 МиБ, локи обновлений переведены на OS-level `share_mode(0)`,
+  исправлены `doctor` (онлайн и `--local`) и зомби-handle в `pid.rs`.
+- **Горячий путь и datapath:** zero-rechecksum passthrough + перенос флага
+  `UDP_CHECKSUM`, батчевый `WinDivertRecvEx`, `VecDeque` для O(1) снятия
+  `pending`, неблокирующий фоновый поток аудита/EventLog (`sync_channel(1024)`)
+  с постоянным открытым дескриптором `adaptivedpi.log`, стриминговый `sha2::Sha256`.
 
 ## Что входит в поставку
 

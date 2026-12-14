@@ -1,0 +1,439 @@
+use super::*;
+use adpi_config::{SystemClock, ACTIVE_FILE_NAME};
+
+#[test]
+fn summary_json_reports_omitted_details_instead_of_truncation() {
+    let empty = SelectionView::new(false, Vec::new()).summary_json();
+    assert_eq!(empty["domains"], json!([]));
+    assert_eq!(empty["truncated"], json!(false));
+    assert_eq!(empty["details_omitted"], json!(false));
+
+    let populated = SelectionView::new(
+        true,
+        vec![DomainSelectionView {
+            domain: "example.com".to_owned(),
+            ipv4: None,
+            active_strategy: Some("tls_split".to_owned()),
+            last_switch_reason: None,
+            switches: 0,
+            probe_attempts: 0,
+            probe_budget_remaining: 12,
+            quarantined: Vec::new(),
+            last_probe_outcome: "none".to_owned(),
+            would_switch: None,
+            strategies: Vec::new(),
+            strategies_truncated: false,
+            traffic: None,
+            traffic_losses: Vec::new(),
+        }],
+    )
+    .summary_json();
+    assert_eq!(populated["domains"], json!([]));
+    assert_eq!(populated["total_domains"], json!(1));
+    assert_eq!(
+        populated["truncated"],
+        json!(false),
+        "an intentionally empty confirmation list is not truncation"
+    );
+    assert_eq!(populated["details_omitted"], json!(true));
+}
+
+#[test]
+fn selection_json_includes_per_strategy_counters() {
+    let view = SelectionView::new(
+        false,
+        vec![DomainSelectionView {
+            domain: "example.com".to_owned(),
+            ipv4: None,
+            active_strategy: Some("tls_split".to_owned()),
+            last_switch_reason: None,
+            switches: 0,
+            probe_attempts: 0,
+            probe_budget_remaining: 12,
+            quarantined: Vec::new(),
+            last_probe_outcome: "none".to_owned(),
+            would_switch: Some(super::WouldSwitchView {
+                candidate: "tls_record_split".to_owned(),
+                reason: "verdict".to_owned(),
+                evidence: "tls_failing".to_owned(),
+                budget_remaining: 5,
+                age_seconds: 7,
+            }),
+            strategies: vec![super::StrategySelectionView {
+                strategy: "tls_split".to_owned(),
+                attempts: 4,
+                successes: 3,
+                success_ppm: Some(750_000),
+                ttfb_micros: Some(12_500),
+            }],
+            strategies_truncated: true,
+            traffic: None,
+            traffic_losses: Vec::new(),
+        }],
+    );
+    let value = view.to_json();
+    assert_eq!(value["domains"][0]["strategies_truncated"], json!(true));
+    assert!(
+        value["domains"][0]["traffic"].is_null(),
+        "no traffic is null, not a zero"
+    );
+    let mut measured = view.clone();
+    measured.domains[0].traffic = Some(super::DomainTrafficView {
+        attribution: "attributed".to_owned(),
+        client_packets: 0,
+        client_bytes_after_hello: 0,
+        server_packets: 0,
+        server_bytes_after_hello: 0,
+        saturated: false,
+    });
+    let value = measured.to_json();
+    assert_eq!(
+        value["domains"][0]["traffic"]["attribution"],
+        json!("attributed")
+    );
+    assert_eq!(
+        value["domains"][0]["traffic"]["server_bytes_after_hello"],
+        json!(0),
+        "a measured zero stays a number"
+    );
+    assert_eq!(
+        value["domains"][0]["would_switch"],
+        json!({
+            "candidate": "tls_record_split",
+            "reason": "verdict",
+            "evidence": "tls_failing",
+            "budget_remaining": 5,
+            "age_seconds": 7,
+        })
+    );
+    assert_eq!(
+        value["domains"][0]["strategies"][0],
+        json!({
+            "strategy": "tls_split",
+            "attempts": 4,
+            "successes": 3,
+            "success_ppm": 750_000,
+            "ttfb_micros": 12_500,
+        })
+    );
+}
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(1);
+
+const TEST_SERVICE: &str = "version = 1\n";
+
+const TEST_STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+"#;
+
+const TEST_DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+
+struct TestConfigDir(PathBuf);
+
+impl TestConfigDir {
+    fn new(name: &str) -> Self {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("adpi-app-{name}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create test directory");
+        Self(path)
+    }
+
+    fn sources(&self, name: &str, domains: &str) -> PathBuf {
+        let directory = self.0.join(name);
+        fs::create_dir_all(&directory).expect("create configuration directory");
+        fs::write(directory.join("service.toml"), TEST_SERVICE).expect("write service config");
+        fs::write(directory.join("domains.toml"), domains).expect("write domains config");
+        fs::write(directory.join("strategies.toml"), TEST_STRATEGIES)
+            .expect("write strategies config");
+        directory
+    }
+}
+
+impl Drop for TestConfigDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_store(directory: &Path) -> Arc<FileConfigStore> {
+    Arc::new(
+        FileConfigStore::open(directory, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    )
+}
+
+#[test]
+fn status_json_reports_learning_provenance_and_fingerprint() {
+    let temp = TestConfigDir::new("learning-status");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    fs::write(
+        sources.join("service.toml"),
+        "version = 1\n\n[limits]\nstart_mode = \"demand\"\nauto_switch = false\npassive_failover = true\nmax_switches_per_domain_per_hour = 6\nmin_dwell_seconds = 60\nhandshake_budget_micros = 5000\n\n[limits.updates]\nmode = \"automatic\"\nsource = \"github_releases\"\n\n[learning]\npassive_failover = false\n",
+    )
+    .expect("write learning service config");
+    let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+
+    let status = app.status_json();
+
+    assert_eq!(status["learning"]["passive_failover"], false);
+    assert_eq!(status["learning"]["source"], "learning");
+    assert_eq!(status["learning"]["learning_value"], false);
+    assert_eq!(status["learning"]["limits_value"], true);
+    assert_eq!(
+        status["learning"]["fingerprint"].as_u64(),
+        Some(crate::learned::fingerprint_for_directory(&sources))
+    );
+}
+
+#[test]
+fn config_apply_locked_keeps_its_own_error_code() {
+    let temp = TestConfigDir::new("locked");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+    let _held = adpi_config::DirectoryLock::acquire(&sources).expect("acquire OS lock");
+
+    let failure = app
+        .config(&ConfigCommand::Apply(
+            sources.to_string_lossy().into_owned(),
+        ))
+        .expect_err("a locked store rejects apply");
+
+    assert_eq!(failure.code, "config_locked");
+    assert!(
+        failure.message.contains("locked"),
+        "the lock detail must survive: {}",
+        failure.message
+    );
+}
+
+#[test]
+fn config_apply_stale_snapshot_keeps_its_own_error_code() {
+    let temp = TestConfigDir::new("stale");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+    fs::write(sources.join(ACTIVE_FILE_NAME), b"version = 1\n")
+        .expect("replace the active snapshot");
+
+    let failure = app
+        .config(&ConfigCommand::Apply(
+            sources.to_string_lossy().into_owned(),
+        ))
+        .expect_err("an externally replaced snapshot rejects apply");
+
+    assert_eq!(failure.code, "config_stale");
+    assert!(
+        failure.message.contains("expected version"),
+        "the expected version must survive: {}",
+        failure.message
+    );
+}
+
+#[test]
+fn config_apply_validation_keeps_the_issue_details() {
+    let temp = TestConfigDir::new("validation");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+    let candidate = temp.sources("candidate", "version = 1\n");
+
+    let failure = app
+        .config(&ConfigCommand::Apply(
+            candidate.to_string_lossy().into_owned(),
+        ))
+        .expect_err("an empty allowlist is rejected");
+
+    assert_eq!(failure.code, "invalid_config");
+    assert!(
+        failure.message.contains("at least one allow rule"),
+        "the validation issue must survive: {}",
+        failure.message
+    );
+}
+
+#[test]
+fn bounded_list_keeps_a_near_limit_list_and_marks_an_over_limit_one() {
+    // Nine 10-byte entries cost 14 bytes each with array overhead.
+    let near = BoundedList::new(vec!["a".repeat(10); 9], 16, 14 * 9);
+    assert!(!near.truncated);
+    assert_eq!(near.total, 9);
+    assert_eq!(near.items.len(), 9);
+    assert_eq!(near.marker(), "");
+
+    let over_bytes = BoundedList::new(vec!["a".repeat(10); 10], 16, 14 * 9);
+    assert!(over_bytes.truncated);
+    assert_eq!(over_bytes.total, 10);
+    assert_eq!(over_bytes.items.len(), 9);
+    assert!(over_bytes.marker().contains("9 of 10"));
+
+    let over_entries = BoundedList::new(vec!["x".to_owned(); 3], 2, usize::MAX);
+    assert!(over_entries.truncated);
+    assert_eq!(over_entries.total, 3);
+    assert_eq!(over_entries.items.len(), 2);
+}
+
+struct ManySkippedRules {
+    rules: Vec<String>,
+}
+
+impl DataPathStatus for ManySkippedRules {
+    fn is_failed(&self) -> bool {
+        false
+    }
+
+    fn is_open(&self) -> bool {
+        true
+    }
+
+    fn is_paused(&self) -> bool {
+        false
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        None
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&self) -> CloseOutcome {
+        CloseOutcome::Closed
+    }
+
+    fn skipped_rules(&self) -> Vec<String> {
+        self.rules.clone()
+    }
+}
+
+#[test]
+fn status_with_many_skipped_rules_stays_within_the_frame_limit() {
+    let total = 10_000_usize;
+    let rules = (0..total)
+        .map(|index| {
+            format!(
+                "rule-{index}.example.com: the allowed domain is removed by the rule exclusions; it stays direct"
+            )
+        })
+        .collect();
+    let app = ServiceApp::new(None);
+    app.attach_control_only(Arc::new(ManySkippedRules { rules }))
+        .expect("control-only data path attaches");
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        command: Command::Status,
+    };
+
+    let response = dispatch(&app, &request);
+    let value = response.result.as_ref().expect("status succeeds");
+    assert_eq!(value["skipped_rules_total"], json!(total));
+    assert_eq!(value["skipped_rules_truncated"], json!(true));
+
+    let encoded = response.to_json().expect("response encodes");
+    assert!(
+        encoded.len() <= MAX_FRAME_SIZE,
+        "status frame is {} bytes",
+        encoded.len()
+    );
+}
+
+#[test]
+fn domains_list_with_many_rules_stays_within_the_frame_limit() {
+    let total = 10_000_usize;
+    let app = ServiceApp::new(None);
+    {
+        let mut domains = lock(&app.domains);
+        for index in 0..total {
+            domains.insert(format!("d{index:05}.example.com"));
+        }
+    }
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        request_id: 2,
+        command: Command::Domains(DomainCommand::List),
+    };
+
+    let response = dispatch(&app, &request);
+    let value = response.result.as_ref().expect("domains list succeeds");
+    assert_eq!(value["count"], json!(total));
+    assert_eq!(value["domains_truncated"], json!(true));
+    assert!(
+        value["domains"]
+            .as_array()
+            .is_some_and(|items| items.len() < total),
+        "the domain array must be capped"
+    );
+
+    let encoded = response.to_json().expect("response encodes");
+    assert!(
+        encoded.len() <= MAX_FRAME_SIZE,
+        "domains frame is {} bytes",
+        encoded.len()
+    );
+}
+
+#[test]
+fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
+    struct HealthyOwner(Arc<dyn DataPathStatus>);
+    impl DataPathOwner for HealthyOwner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            Arc::clone(&self.0)
+        }
+        fn stop(&mut self) {}
+    }
+
+    let temp = TestConfigDir::new("doctor-healthy");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+    app.attach_data_path(Box::new(HealthyOwner(Arc::new(ManySkippedRules {
+        rules: Vec::new(),
+    }))))
+    .expect("attach data path");
+    lock(&app.host).start().expect("service starts");
+
+    let value = app
+        .doctor_with_probes(
+            DriverCheck::Ready { major: 2, minor: 2 },
+            ConflictReport {
+                checked: true,
+                ..ConflictReport::default()
+            },
+        )
+        .expect("doctor succeeds");
+    let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
+    assert_eq!(report.verdict(), adpi_win::doctor::DoctorVerdict::Healthy);
+    assert!(matches!(
+        report.fail_open,
+        adpi_win::doctor::FailOpenCheck::Ready { .. }
+    ));
+}
+
+#[test]
+fn config_apply_rejects_unc_path() {
+    let temp = TestConfigDir::new("unc-apply");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+    let failure = app
+        .config(&ConfigCommand::Apply(r"\\127.0.0.1\share\cfg".to_owned()))
+        .expect_err("UNC path must be rejected");
+    assert_eq!(failure.code, "invalid_config");
+}

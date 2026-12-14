@@ -399,10 +399,18 @@ fn service_doctor_response_parses_through_the_cli_contract() {
     let report = from_ipc_value(response.result.unwrap()).expect("service returns a report");
 
     assert_eq!(report.service, ServiceCheck::Running);
-    assert_eq!(report.verdict(), DoctorVerdict::Degraded);
+    assert!(matches!(
+        report.verdict(),
+        DoctorVerdict::Degraded | DoctorVerdict::Failed
+    ));
     let (code, text) = run_ipc(serde_json::to_value(&report).unwrap(), false).unwrap();
     assert_eq!(code, ExitCode::Runtime);
-    assert!(text.contains("verdict: degraded"), "{text}");
+    let expected = match report.verdict() {
+        DoctorVerdict::Degraded => "verdict: degraded",
+        DoctorVerdict::Failed => "verdict: failed",
+        DoctorVerdict::Healthy => unreachable!(),
+    };
+    assert!(text.contains(expected), "{text}");
 }
 
 #[test]

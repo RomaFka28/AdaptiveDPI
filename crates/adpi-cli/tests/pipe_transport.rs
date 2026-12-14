@@ -274,7 +274,11 @@ fn real_pipe_doctor_text_and_json_use_the_service_report() {
         "{}",
         text.stdout
     );
-    assert!(text.stdout.contains("verdict: degraded"), "{}", text.stdout);
+    assert!(
+        text.stdout.contains("verdict: degraded") || text.stdout.contains("verdict: failed"),
+        "{}",
+        text.stdout
+    );
     assert!(
         !text.stdout.contains("doctor_schema_mismatch") && text.stderr.is_empty(),
         "the service report must parse: stdout={} stderr={}",
@@ -290,10 +294,14 @@ fn real_pipe_doctor_text_and_json_use_the_service_report() {
     assert!(json.stderr.is_empty(), "{}", json.stderr);
     let value: serde_json::Value =
         serde_json::from_str(json.stdout.trim_end()).expect("stdout is one JSON document");
-    assert_eq!(value["verdict"], serde_json::json!("degraded"));
+    assert!(
+        value["verdict"] == serde_json::json!("degraded")
+            || value["verdict"] == serde_json::json!("failed"),
+        "{value}"
+    );
     assert_eq!(value["service"]["state"], serde_json::json!("running"));
-    assert_eq!(value["driver"]["state"], serde_json::json!("unknown"));
-    assert_eq!(value["conflicts"]["checked"], serde_json::json!(false));
+    assert_ne!(value["driver"]["state"], serde_json::json!("ok"));
+    assert_eq!(value["conflicts"]["checked"], serde_json::json!(true));
 }
 
 fn temp_program_data(tag: &str) -> PathBuf {

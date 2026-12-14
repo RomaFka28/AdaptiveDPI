@@ -6,16 +6,17 @@ use std::path::Path;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_INVALID_OWNER, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE,
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_OWNER, ERROR_PRIVILEGE_NOT_HELD,
+    ERROR_SUCCESS, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT,
+    GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, SetFileSecurityW,
+    SetKernelObjectSecurity, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
@@ -156,26 +157,6 @@ pub fn set_dacl_sddl(path: &Path, sddl: &str) -> Result<(), ServiceControlError>
         return Err(win32_error("GetSecurityDescriptorDacl", path));
     }
 
-    let path_wide = wide_path(path);
-    // SAFETY: path_wide is NUL-terminated; FILE_FLAG_OPEN_REPARSE_POINT prevents
-    // following a reparse point on the target and FILE_FLAG_BACKUP_SEMANTICS
-    // allows opening directories.
-    let handle = unsafe {
-        CreateFileW(
-            path_wide.as_ptr(),
-            WRITE_DAC | windows_sys::Win32::Storage::FileSystem::READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(win32_error("CreateFileW(WRITE_DAC)", path));
-    }
-    let _guard = FileGuard(handle);
-
     let mut control = 0u16;
     let mut revision = 0u32;
     let info_bits =
@@ -187,23 +168,45 @@ pub fn set_dacl_sddl(path: &Path, sddl: &str) -> Result<(), ServiceControlError>
             DACL_SECURITY_INFORMATION
         };
 
-    // SAFETY: handle is open with WRITE_DAC and dacl stays valid for the call.
-    let status = unsafe {
-        SetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            info_bits,
-            null_mut(),
-            null_mut(),
-            dacl,
+    let path_wide = wide_path(path);
+    // SAFETY: path_wide is NUL-terminated; FILE_FLAG_OPEN_REPARSE_POINT prevents
+    // following a reparse point on the target and FILE_FLAG_BACKUP_SEMANTICS
+    // allows opening directories.
+    let handle = unsafe {
+        CreateFileW(
+            path_wide.as_ptr(),
+            WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             null_mut(),
         )
     };
-    if status != ERROR_SUCCESS {
-        return Err(io_error(format!(
-            "SetSecurityInfo failed on {} (Win32 error {status})",
-            path.display()
-        )));
+    let _ = (dacl_present, dacl, dacl_defaulted);
+    if handle == INVALID_HANDLE_VALUE {
+        // Win32 CreateFileW implicitly adds SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+        // which fails with ERROR_ACCESS_DENIED when an owner-only DACL (e.g.
+        // D:P(SY)(BA)) omits those bits. Fall back to SetFileSecurityW after
+        // reparse-point validation.
+        if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            reject_reparse_components(path)?;
+            let applied = unsafe { SetFileSecurityW(path_wide.as_ptr(), info_bits, descriptor.0) };
+            if applied == 0 {
+                return Err(win32_error("SetFileSecurityW", path));
+            }
+            return Ok(());
+        }
+        return Err(win32_error("CreateFileW(WRITE_DAC)", path));
+    }
+    let _guard = FileGuard(handle);
+
+    // SAFETY: handle is open with WRITE_DAC and descriptor.0 is a valid
+    // security descriptor; SetKernelObjectSecurity applies only to this handle
+    // without propagating to existing child entries.
+    let applied = unsafe { SetKernelObjectSecurity(handle, info_bits, descriptor.0) };
+    if applied == 0 {
+        return Err(win32_error("SetKernelObjectSecurity", path));
     }
     Ok(())
 }

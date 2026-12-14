@@ -1,3 +1,16 @@
+> **Обновление 2026-12-14 (Audit Remediation T1–T12).** Закрыты критические и
+> high-замечания аудита: `adpi-setup` убран из `%TEMP%` в защищённый ACL-staging
+> (`SYSTEM`/`Administrators`), удалены PowerShell-инъекции и неквалифицированный
+> `PATH`; `hosts_pin` переведён на `LOAD_LIBRARY_SEARCH_SYSTEM32` + `OnceLock`;
+> ACL-парсеры используют единый bounds-checked `ACE_HEADER`-helper; `doctor.rs`
+> использует `read_unaligned`; WinHTTP `Drop` проверяет `!is_null()`; IPC-сервер
+> проверяет `RevertToSelf()` через RAII-гард с `abort()`, исключает
+> `S-1-5-19`/`S-1-5-20` из `TRUSTED_PIPE_OBJECT_OWNER_SIDS`, ограничивает
+> одновременные подключения и заменяет polling на `CreateEventW`; `config apply`
+> и `schema::read_document` блокируют UNC, symlinks и reparse-points с лимитом
+> 2 МиБ; `SetSecurityInfo` заменил `SetFileSecurityW`; `UpdateLock` и
+> `DirectoryLock` используют OS-level `share_mode(0)`.
+>
 > **Исторический аудит (2026-11-29).** Документ не поддерживается; текущее состояние — `docs/status.md`.
 
 # Security review — AdaptiveDPI

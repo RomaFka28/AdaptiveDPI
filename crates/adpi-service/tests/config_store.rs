@@ -1907,10 +1907,12 @@ fn config_apply_rejects_a_non_directory_path() {
     let failure = apply(&app, &file).expect_err("file path is rejected");
 
     assert_eq!(failure.code, "invalid_config");
-    assert!(failure
-        .message
-        .to_ascii_lowercase()
-        .contains("regular directory"));
+    let lower = failure.message.to_ascii_lowercase();
+    assert!(
+        lower.contains("reparse point") || lower.contains("regular directory"),
+        "{}",
+        failure.message
+    );
     assert!(!failure
         .message
         .contains(&file.to_string_lossy().to_string()));
@@ -1958,10 +1960,12 @@ fn config_apply_rejects_a_reparse_point_directory() {
     fs::remove_dir(&junction).expect("remove directory junction");
 
     assert_eq!(failure.code, "invalid_config");
-    assert!(failure
-        .message
-        .to_ascii_lowercase()
-        .contains("regular directory"));
+    let lower = failure.message.to_ascii_lowercase();
+    assert!(
+        lower.contains("reparse point") || lower.contains("regular directory"),
+        "{}",
+        failure.message
+    );
     assert!(!failure
         .message
         .contains(&junction.to_string_lossy().to_string()));

@@ -674,7 +674,7 @@ pub fn render_help() -> String {
   resume
   auto-switch enable         explicit admin gate: record handshake outcomes
   auto-switch disable        stop adaptive switching without changing config
-  probe <domain>             IPC; unavailable in this build (probe_unavailable)
+  probe <domain>             [experimental] unavailable in this build (probe_unavailable)
   log-tail [lines]
   shutdown
 

@@ -1,0 +1,1026 @@
+//! Runtime policy and strategy registry builder.
+
+use super::{
+    quic_capture_enabled, voice_capture_enabled, BreakerConfig, CompositeProfile, ConfigBundle,
+    DataPathError, DomainExclusion, DomainName, DomainRule, Duration, FakeTlsOptions,
+    FakeTlsProfile, Ipv4Cidr, PipelineConfig, QuicFakeProfile, QuicPipelineConfig, RuleAction,
+    RuleCandidates, RuleIndex, RuntimePolicy, SelectionPolicy, ServiceConfig, Strategy,
+    StrategyConfig, StrategyId, StrategyProfile, StrategyStep, TlsRecordSplitProfile,
+    TlsSplitPosition, VoiceFakeProfile, DEFAULT_FLOW_TTL, DEFAULT_MAX_SWITCHES_PER_HOUR,
+    DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Builds the runtime policy snapshot from a validated bundle.
+///
+/// Only enabled strategies are constructed. A strategy id this build cannot
+/// implement, a missing parameter or an out-of-range value is a clear
+/// [DataPathError::Policy] error: silently dropping a strategy would change
+/// traffic without telling the operator. Exact domains, leading-wildcard
+/// suffixes and IPv4 CIDR rules are all represented by the selector without
+/// enumerating DNS. Only a rule this build genuinely cannot compile (an
+/// unknown candidate, an excluded allow, a malformed pattern) is recorded in
+/// [RuntimePolicy::skipped_rules] and stays direct, which never widens capture
+/// or transformation.
+///
+/// # Errors
+///
+/// Returns [DataPathError::Policy] when an enabled strategy cannot be built.
+///
+/// service.limits.auto_switch is deliberately not applied here: see
+/// [RuntimePolicy]. The selector always keeps its adaptive policy, but outcome
+/// recording stays behind the explicit admin gate on [DataPathControl].
+pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, DataPathError> {
+    let service = &bundle.service;
+    let strategies = build_strategy_registry(&bundle.strategies)?;
+    let mut skipped_rules = Vec::new();
+    let candidates = build_candidates(&bundle.domains, &strategies, &mut skipped_rules);
+    let rule_index = build_rule_index(&bundle.domains, &strategies, &mut skipped_rules);
+    let quic = build_quic_policy(service, &candidates, &rule_index);
+    Ok(RuntimePolicy {
+        pipeline: PipelineConfig {
+            // The only pipeline fields with an exact configuration
+            // counterpart. Flow capacity and TTL keep their documented
+            // defaults: queue capacity and queue wait are driver-queue limits,
+            // not flow-table limits, and mapping them here would silently
+            // change semantics.
+            handshake_budget: Duration::from_micros(service.limits.handshake_budget_micros),
+            max_data_packets: service.limits.max_data_packets,
+            // The bound is stored with the passive configuration; the
+            // pipeline asks the controller whether the passive path is active
+            // and otherwise keeps flow_ttl, including after a runtime
+            // auto_switch toggle.
+            // The bound is stored whenever passive failover is configured;
+            // the controller decides at read time whether the passive path is
+            // active, so a runtime auto_switch toggle works both ways.
+            handshake_outcome_timeout: effective_passive_failover(service)
+                .then(|| {
+                    Duration::from_secs(u64::from(service.limits.passive_failover_timeout_secs))
+                })
+                .map(|timeout| timeout.min(DEFAULT_FLOW_TTL)),
+            strategies: strategies.into(),
+            // Both the startup pipeline and the hot-reload path consume only
+            // policy.pipeline, so the opt-in settings must live here too. The
+            // RuntimePolicy field below is the same value for diagnostics and
+            // the status snapshot.
+            quic: quic.clone(),
+            ..PipelineConfig::default()
+        },
+        selection: selection_policy(service),
+        candidates,
+        rule_index,
+        skipped_rules,
+        quic,
+    })
+}
+
+/// Resolves the effective passive-failover switch.
+///
+/// The legacy [limits] value, when explicitly present, is authoritative for
+/// backwards compatibility; otherwise the P4 [learning] default applies.
+pub(super) fn effective_passive_failover(service: &ServiceConfig) -> bool {
+    // An explicit legacy false is the kill switch and always wins; otherwise
+    // the P4 [learning] switch decides.
+    if service.limits.passive_failover == Some(false) {
+        return false;
+    }
+    service.learning.passive_failover
+}
+
+/// Maps the validated service limits onto the selector policy.
+pub(super) fn selection_policy(service: &ServiceConfig) -> SelectionPolicy {
+    let safe_cooldown = BreakerConfig::default().cooldown;
+    SelectionPolicy {
+        // Hard safety bounds independent of validation: even a config that
+        // bypassed validate_bundle cannot raise switches above 6/hour, lower
+        // dwell below 60 s or shorten the breaker cooldown below 60 s.
+        min_dwell: Duration::from_secs(service.limits.min_dwell_seconds).max(DEFAULT_MIN_DWELL),
+        max_switches_per_domain_per_hour: service
+            .limits
+            .max_switches_per_domain_per_hour
+            .min(DEFAULT_MAX_SWITCHES_PER_HOUR),
+        max_probes_per_domain_per_hour: service
+            .limits
+            .max_probes_per_domain_per_hour
+            .min(MAX_PROBES_PER_DOMAIN_PER_HOUR),
+        // P4: passive failover is default for allowlist rules. Only an
+        // explicit legacy false wins (kill switch), so an operator who
+        // disabled it before the upgrade is not silently opted in.
+        passive_failover: effective_passive_failover(service),
+        breaker: BreakerConfig {
+            failures: service.breaker.failures,
+            window: Duration::from_secs(service.breaker.window_seconds),
+            cooldown: Duration::from_secs(service.breaker.cooldown_seconds).max(safe_cooldown),
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    }
+}
+
+/// Builds every enabled strategy and keeps the pipeline non-empty.
+pub(super) fn build_strategy_registry(
+    configs: &[StrategyConfig],
+) -> Result<Vec<Strategy>, DataPathError> {
+    let mut strategies = Vec::new();
+    for config in configs.iter().filter(|config| config.enabled) {
+        strategies.push(build_strategy(config)?);
+    }
+    if strategies.is_empty() {
+        strategies.push(Strategy::direct());
+    }
+    Ok(strategies)
+}
+
+/// Constructs one strategy from its flat parameters or typed steps.
+pub(super) fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
+    if config.steps.is_some() {
+        return build_composite_strategy(config);
+    }
+    let params = ParameterSet::strategy(config);
+    match config.id.as_str() {
+        // Both ids share one wire transform; the profile reads disorder (and
+        // the rest of the split parameters) from the strategy table.
+        "tls_split" | "tls_multidisorder" => {
+            build_tls_record_split_strategy(&params, config.id.clone())
+        }
+        "http_host_split" => {
+            let offset = usize_parameter(&params, "split_offset")?;
+            Strategy::tcp_split(config.id.clone(), offset)
+                .map_err(|error| profile_error(&params.owner, error))
+        }
+        "tls_fake_sni" => build_fake_tls_strategy(&params, config.id.clone()),
+        "direct" => Ok(Strategy::direct()),
+        other => Err(policy_error(format!(
+            "strategy {other} is enabled in strategies.toml but this build has no implementation for it"
+        ))),
+    }
+}
+
+/// Builds a composed profile from its typed steps.
+///
+/// This mirrors validation exactly: a steps list cannot be empty, cannot be
+/// combined with legacy parameters, cannot repeat a step kind, and only names
+/// parameters of the step that owns them. The builder runs on its own so a
+/// caller that skipped validation still gets a clear policy error instead of a
+/// silently ignored parameter.
+pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
+    if !config.parameters.is_empty() {
+        return Err(policy_error(format!(
+            "strategy {} mixes typed steps with legacy [strategies.parameters]; keep only one form",
+            config.id
+        )));
+    }
+    let steps = config.steps.as_deref().unwrap_or_default();
+    if steps.is_empty() {
+        return Err(policy_error(format!(
+            "strategy {} declares an empty steps list; add a fake step, a split step or both",
+            config.id
+        )));
+    }
+
+    let mut fake: Option<FakeTlsProfile> = None;
+    let mut split: Option<TlsRecordSplitProfile> = None;
+    for (index, step) in steps.iter().enumerate() {
+        let params = ParameterSet::step(config, step, index);
+        reject_unknown_step_parameters(&params, step.kind.as_str())?;
+        match step.kind.as_str() {
+            "fake" => {
+                if fake.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                fake = Some(build_fake_step(&params)?);
+            }
+            "split" => {
+                if split.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                split = Some(build_split_step(&params)?);
+            }
+            other => {
+                return Err(policy_error(format!(
+                    "{} has unknown step kind {other:?}; expected fake or split",
+                    params.owner
+                )));
+            }
+        }
+    }
+
+    let profile = CompositeProfile::new(fake, split)
+        .map_err(|error| profile_error(&format!("strategy {}", config.id), error))?;
+    Ok(Strategy::new(
+        config.id.clone(),
+        StrategyProfile::Composite(profile),
+    ))
+}
+
+pub(super) fn duplicate_step(params: &ParameterSet<'_>) -> DataPathError {
+    policy_error(format!(
+        "{} repeats a step kind; at most one of each kind is allowed",
+        params.owner
+    ))
+}
+
+/// Rejects a step parameter that belongs to the other step or does not exist.
+///
+/// The allowed names come from the configuration validator, so the builder and
+/// validation reject the same set from one list.
+pub(super) fn reject_unknown_step_parameters(
+    params: &ParameterSet<'_>,
+    kind: &str,
+) -> Result<(), DataPathError> {
+    let Some(allowed) = adpi_config::strategy_step_parameter_names(kind) else {
+        return Err(policy_error(format!(
+            "{} has unknown step kind {kind:?}; expected fake or split",
+            params.owner
+        )));
+    };
+    for name in params.parameters.keys() {
+        if !allowed.contains(&name.as_str()) {
+            return Err(policy_error(format!(
+                "{} parameter {name} is not supported by a {kind} step; expected {}",
+                params.owner,
+                allowed.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Builds the fake step. Split parameters are rejected before this function
+/// runs; the constructed profile therefore has no real split.
+pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfile, DataPathError> {
+    reject_fake_sni_conflicts(params)?;
+    let host = match optional_domain_parameter(params, "sni")? {
+        Some(sni) => sni,
+        None => domain_parameter(params, "fake_host")?,
+    };
+    let repeats = optional_integer_parameter(params, "repeats")?.unwrap_or(1);
+    let repeats = u8::try_from(repeats).map_err(|_| {
+        policy_error(format!(
+            "{} parameter repeats does not fit a byte",
+            params.owner
+        ))
+    })?;
+    let seq_offset = optional_integer_parameter(params, "seq_offset")?.unwrap_or(0);
+    let seq_offset = u32::try_from(seq_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter seq_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let ack_offset = optional_signed_integer_parameter(params, "ack_offset")?.unwrap_or(0);
+    let ack_offset = i32::try_from(ack_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter ack_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    FakeTlsProfile::with_options(FakeTlsOptions {
+        sni: host,
+        ttl: u8_parameter(params, "ttl")?,
+        repeats,
+        seq_offset,
+        split_at: 0,
+        split_positions: Vec::new(),
+        disorder: false,
+        seqovl: 0,
+        rnd: optional_boolean_parameter(params, "rnd")?,
+        dupsid: optional_boolean_parameter(params, "dupsid")?,
+        rndsni: domain_list_parameter(params, "rndsni")?,
+        tcp_md5: optional_boolean_parameter(params, "tcp_md5")?,
+        tcp_ts_up: optional_boolean_parameter(params, "tcp_ts_up")?,
+        ack_offset,
+        ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
+        badsum: optional_boolean_parameter(params, "badsum")?,
+    })
+    .map_err(|error| profile_error(&params.owner, error))
+}
+
+/// Builds the split step, including the M5 disorder/seqovl pair.
+pub(super) fn build_split_step(
+    params: &ParameterSet<'_>,
+) -> Result<TlsRecordSplitProfile, DataPathError> {
+    let split_positions = split_positions_parameter(params, "split_positions")?;
+    let profile = if split_positions.is_empty() {
+        let offset = usize_parameter(params, "split_offset")?;
+        TlsRecordSplitProfile::new(offset)
+    } else {
+        reject_both_split_forms(params)?;
+        TlsRecordSplitProfile::with_positions(split_positions)
+    }
+    .map_err(|error| profile_error(&params.owner, error))?;
+    let randomize = optional_boolean_parameter(params, "randomize_split")?;
+    profile
+        .with_desync(
+            optional_boolean_parameter(params, "disorder")?,
+            seqovl_parameter(params)?,
+        )
+        .and_then(|profile| profile.with_randomize(randomize))
+        .map_err(|error| profile_error(&params.owner, error))
+}
+
+pub(super) fn reject_fake_sni_conflicts(params: &ParameterSet<'_>) -> Result<(), DataPathError> {
+    if params.parameters.contains_key("fake_host") && params.parameters.contains_key("sni") {
+        return Err(policy_error(format!(
+            "{} sets both fake_host and sni; keep exactly one",
+            params.owner
+        )));
+    }
+    if params.parameters.contains_key("sni") && params.parameters.contains_key("rndsni") {
+        return Err(policy_error(format!(
+            "{} sets both sni and rndsni; keep exactly one fake SNI source",
+            params.owner
+        )));
+    }
+    Ok(())
+}
+
+/// Parameter map plus the owner label used in operator-facing errors.
+///
+/// Legacy profiles read [StrategyConfig::parameters]; a composed profile reads
+/// one step's parameters. Both paths share these readers so validation and the
+/// runtime cannot drift apart.
+pub(super) struct ParameterSet<'a> {
+    pub(super) owner: String,
+    pub(super) parameters: &'a adpi_config::StrategyParameters,
+}
+
+impl<'a> ParameterSet<'a> {
+    pub(super) fn strategy(config: &'a StrategyConfig) -> Self {
+        Self {
+            owner: format!("strategy {}", config.id),
+            parameters: &config.parameters,
+        }
+    }
+
+    pub(super) fn step(config: &StrategyConfig, step: &'a StrategyStep, index: usize) -> Self {
+        Self {
+            owner: format!("strategy {} step {index} ({})", config.id, step.kind),
+            parameters: &step.parameters,
+        }
+    }
+}
+
+/// Builds the TLS record split profile, including opt-in desync parameters.
+///
+/// `disorder` and `seqovl` map onto the profile so the builder rejects an
+/// invalid overlap exactly like validation does; defaults keep the emitted
+/// bytes identical to the earlier split.
+pub(super) fn build_tls_record_split_strategy(
+    params: &ParameterSet<'_>,
+    id: StrategyId,
+) -> Result<Strategy, DataPathError> {
+    let profile = build_split_step(params)?;
+    Ok(Strategy::new(id, StrategyProfile::TlsRecordSplit(profile)))
+}
+
+/// Builds the fake TLS profile from every supported parameter.
+///
+/// split_positions and split_offset are mutually exclusive; split_at stays 0
+/// when semantic positions are present. The caller supplies an already
+/// validated bundle, and the mapping below fails closed instead of silently
+/// dropping a parameter this build cannot honour.
+pub(super) fn build_fake_tls_strategy(
+    params: &ParameterSet<'_>,
+    id: StrategyId,
+) -> Result<Strategy, DataPathError> {
+    reject_fake_sni_conflicts(params)?;
+    let host = match optional_domain_parameter(params, "sni")? {
+        Some(sni) => sni,
+        None => domain_parameter(params, "fake_host")?,
+    };
+    let split_positions = split_positions_parameter(params, "split_positions")?;
+    let split_at = if split_positions.is_empty() {
+        match optional_integer_parameter(params, "split_offset")? {
+            Some(0) => {
+                return Err(policy_error(format!(
+                    "{} parameter split_offset must be between 1 and {} when present",
+                    params.owner,
+                    adpi_strategies::TlsRecordSplitProfile::MAX_SPLIT_AT
+                )));
+            }
+            Some(split_at) => usize::try_from(split_at).map_err(|_| {
+                policy_error(format!(
+                    "{} parameter split_offset does not fit the platform size",
+                    params.owner
+                ))
+            })?,
+            None => 0,
+        }
+    } else {
+        reject_both_split_forms(params)?;
+        0
+    };
+    let repeats = optional_integer_parameter(params, "repeats")?.unwrap_or(1);
+    let seq_offset = optional_integer_parameter(params, "seq_offset")?.unwrap_or(0);
+    let repeats = u8::try_from(repeats).map_err(|_| {
+        policy_error(format!(
+            "{} parameter repeats does not fit a byte",
+            params.owner
+        ))
+    })?;
+    let seq_offset = u32::try_from(seq_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter seq_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let ack_offset = optional_signed_integer_parameter(params, "ack_offset")?.unwrap_or(0);
+    let ack_offset = i32::try_from(ack_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter ack_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let seqovl = seqovl_parameter(params)?;
+    if seqovl > 0 && split_at == 0 && split_positions.is_empty() {
+        return Err(policy_error(format!(
+            "{} parameter seqovl requires split_offset or split_positions",
+            params.owner
+        )));
+    }
+
+    let options = FakeTlsOptions {
+        sni: host,
+        ttl: u8_parameter(params, "ttl")?,
+        repeats,
+        seq_offset,
+        split_at,
+        split_positions,
+        disorder: optional_boolean_parameter(params, "disorder")?,
+        seqovl,
+        rnd: optional_boolean_parameter(params, "rnd")?,
+        dupsid: optional_boolean_parameter(params, "dupsid")?,
+        rndsni: domain_list_parameter(params, "rndsni")?,
+        tcp_md5: optional_boolean_parameter(params, "tcp_md5")?,
+        tcp_ts_up: optional_boolean_parameter(params, "tcp_ts_up")?,
+        ack_offset,
+        ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
+        badsum: optional_boolean_parameter(params, "badsum")?,
+    };
+    Strategy::fake_tls_with_options(id, options)
+        .map_err(|error| profile_error(&params.owner, error))
+}
+
+/// Rejects a profile that names both split forms before either is used.
+pub(super) fn reject_both_split_forms(params: &ParameterSet<'_>) -> Result<(), DataPathError> {
+    if params.parameters.contains_key("split_offset")
+        && params.parameters.contains_key("split_positions")
+    {
+        return Err(policy_error(format!(
+            "{} sets both split_offset and split_positions; keep exactly one",
+            params.owner
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn profile_error(owner: &str, error: adpi_strategies::ProfileError) -> DataPathError {
+    policy_error(format!("{owner} is invalid: {error}"))
+}
+
+pub(super) fn policy_error(message: impl Into<String>) -> DataPathError {
+    DataPathError::Policy(message.into())
+}
+
+/// Reads `seqovl` and rejects values the profile cannot represent.
+///
+/// Zero means "no overlap" and is the default; the profile also rejects an
+/// overlap without a real split.
+pub(super) fn seqovl_parameter(params: &ParameterSet<'_>) -> Result<usize, DataPathError> {
+    let seqovl = optional_integer_parameter(params, "seqovl")?.unwrap_or(0);
+    let seqovl = usize::try_from(seqovl).map_err(|_| {
+        policy_error(format!(
+            "{} parameter seqovl must not be negative",
+            params.owner
+        ))
+    })?;
+    if seqovl > TlsRecordSplitProfile::MAX_SEQOVL {
+        return Err(policy_error(format!(
+            "{} parameter seqovl must be between 0 and {}",
+            params.owner,
+            TlsRecordSplitProfile::MAX_SEQOVL
+        )));
+    }
+    Ok(seqovl)
+}
+
+pub(super) fn optional_boolean_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<bool, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(false);
+    };
+    value.as_bool().ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter {name} must be a boolean",
+            params.owner
+        ))
+    })
+}
+
+pub(super) fn optional_signed_integer_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Option<i64>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(None);
+    };
+    value.as_integer().map(Some).ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter {name} must be an integer",
+            params.owner
+        ))
+    })
+}
+
+pub(super) fn optional_domain_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Option<DomainName>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be a domain string",
+            params.owner
+        )));
+    };
+    DomainName::parse(text).map(Some).map_err(|error| {
+        policy_error(format!(
+            "{} parameter {name} is not a valid domain: {error}",
+            params.owner
+        ))
+    })
+}
+
+/// Mirrors the validator's rndsni bound.
+const MAX_RNDSNI_NAMES: usize = 8;
+
+pub(super) fn domain_list_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Vec<DomainName>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be an array of domains",
+            params.owner
+        )));
+    };
+    if items.is_empty() {
+        return Err(policy_error(format!(
+            "{} parameter {name} must contain at least one domain",
+            params.owner
+        )));
+    }
+    if items.len() > MAX_RNDSNI_NAMES {
+        return Err(policy_error(format!(
+            "{} parameter {name} accepts at most {MAX_RNDSNI_NAMES} domains, found {}",
+            params.owner,
+            items.len()
+        )));
+    }
+    let mut domains = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(text) = item.as_str() else {
+            return Err(policy_error(format!(
+                "{} parameter {name}[{index}] must be a domain string",
+                params.owner
+            )));
+        };
+        let domain = DomainName::parse(text).map_err(|error| {
+            policy_error(format!(
+                "{} parameter {name}[{index}] is not a valid domain: {error}",
+                params.owner
+            ))
+        })?;
+        domains.push(domain);
+    }
+    Ok(domains)
+}
+
+pub(super) fn split_positions_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Vec<TlsSplitPosition>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be an array of split position names",
+            params.owner
+        )));
+    };
+    if items.is_empty() {
+        return Err(policy_error(format!(
+            "{} parameter {name} must list at least one split position",
+            params.owner
+        )));
+    }
+    let mut positions = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(text) = item.as_str() else {
+            return Err(policy_error(format!(
+                "{} parameter {name}[{index}] must be a split position string",
+                params.owner
+            )));
+        };
+        let Some(position) = TlsSplitPosition::from_name(text) else {
+            return Err(policy_error(format!(
+                "{} parameter {name}[{index}] has unknown split position {text:?}",
+                params.owner
+            )));
+        };
+        if !seen.insert(text) {
+            return Err(policy_error(format!(
+                "{} parameter {name}[{index}] repeats split position {text}",
+                params.owner
+            )));
+        }
+        positions.push(position);
+    }
+    Ok(positions)
+}
+
+pub(super) fn optional_integer_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Option<u64>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(None);
+    };
+    let Some(number) = value.as_integer() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be an integer",
+            params.owner
+        )));
+    };
+    let number = u64::try_from(number).map_err(|_| {
+        policy_error(format!(
+            "{} parameter {name} must not be negative",
+            params.owner
+        ))
+    })?;
+    Ok(Some(number))
+}
+
+pub(super) fn integer_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<u64, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Err(policy_error(format!(
+            "{} is missing the required parameter {name}",
+            params.owner
+        )));
+    };
+    let Some(number) = value.as_integer() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be an integer",
+            params.owner
+        )));
+    };
+    u64::try_from(number).map_err(|_| {
+        policy_error(format!(
+            "{} parameter {name} must not be negative",
+            params.owner
+        ))
+    })
+}
+
+pub(super) fn usize_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<usize, DataPathError> {
+    let value = integer_parameter(params, name)?;
+    usize::try_from(value).map_err(|_| {
+        policy_error(format!(
+            "{} parameter {name} does not fit the platform size",
+            params.owner
+        ))
+    })
+}
+
+pub(super) fn u8_parameter(params: &ParameterSet<'_>, name: &str) -> Result<u8, DataPathError> {
+    let value = integer_parameter(params, name)?;
+    u8::try_from(value).map_err(|_| {
+        policy_error(format!(
+            "{} parameter {name} is larger than 255",
+            params.owner
+        ))
+    })
+}
+
+pub(super) fn domain_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<DomainName, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Err(policy_error(format!(
+            "{} is missing the required parameter {name}",
+            params.owner
+        )));
+    };
+    let Some(text) = value.as_str() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be a domain string",
+            params.owner
+        )));
+    };
+    DomainName::parse(text).map_err(|error| {
+        policy_error(format!(
+            "{} parameter {name} is not a valid domain: {error}",
+            params.owner
+        ))
+    })
+}
+
+/// Turns exact allow rules into the selector candidate map.
+///
+/// Wildcard and IPv4 CIDR allow patterns are skipped here because they are
+/// compiled into [RuleIndex] without enumerating DNS. Every exact allow rule is
+/// evaluated through [DomainRule::matches], so the rule's own exclusions also
+/// remove its candidate. Global exclude rules are applied to the collected
+/// exact domains as before: an exclusion always wins over an allow.
+pub(super) fn build_candidates(
+    rules: &[DomainRule],
+    strategies: &[Strategy],
+    skipped: &mut Vec<String>,
+) -> BTreeMap<DomainName, Vec<StrategyId>> {
+    let mut candidates = BTreeMap::new();
+    for rule in rules.iter().filter(|rule| rule.action == RuleAction::Allow) {
+        if wildcard_suffix(&rule.pattern).is_some() || rule.pattern.contains('/') {
+            continue;
+        }
+        let Some(domain) = exact_domain(&rule.pattern) else {
+            skipped.push(format!(
+                "{}: rule pattern is not representable by the selector; the affected traffic stays direct",
+                rule.pattern
+            ));
+            continue;
+        };
+        if !rule.matches(&domain) {
+            skipped.push(format!(
+                "{}: the allowed domain is removed by the rule exclusions; it stays direct",
+                rule.pattern
+            ));
+            continue;
+        }
+        let enabled = enabled_candidates(rule, strategies, skipped);
+        if enabled.is_empty() {
+            skipped.push(format!(
+                "{}: allow rule has no enabled strategy candidate; the domain stays direct",
+                rule.pattern
+            ));
+            candidates.remove(&domain);
+        } else {
+            candidates.insert(domain, enabled);
+        }
+    }
+
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Exclude)
+    {
+        // A per-rule exclusion on an exclude rule would carve names back into
+        // the allowlist. Validation rejects it; the builder reports it once in
+        // build_rule_index and does not apply the rule at all, which stays
+        // fail-open.
+        if !rule.exclusions.is_empty() {
+            continue;
+        }
+        candidates.retain(|domain, _| !rule.matches(domain));
+    }
+    candidates
+}
+
+/// Compiles wildcard-suffix, IPv4 CIDR and every exclude rule into [RuleIndex].
+///
+/// A suffix or CIDR allow is represented directly: no DNS name is enumerated
+/// and no rule is expanded into the exact map. The rule's own domain exclusions
+/// stay attached to a suffix rule and are checked only when that rule matches,
+/// so a sibling subdomain keeps its candidate.
+///
+/// Exclude rules of every kind are compiled into the same index. Lookup checks
+/// them before an allow, so an exclude wins independent of file order.
+pub(super) fn build_rule_index(
+    rules: &[DomainRule],
+    strategies: &[Strategy],
+    skipped: &mut Vec<String>,
+) -> RuleIndex {
+    let mut index = RuleIndex::default();
+    for rule in rules.iter().filter(|rule| rule.action == RuleAction::Allow) {
+        if let Some(suffix) = wildcard_suffix(&rule.pattern) {
+            let Ok(apex) = DomainName::parse(suffix) else {
+                skipped.push(format!(
+                    "{}: wildcard suffix is not a valid domain; the affected subdomains stay direct",
+                    rule.pattern
+                ));
+                continue;
+            };
+            let Some(exclusions) = compile_exclusions(rule, skipped) else {
+                continue;
+            };
+            let enabled = enabled_candidates(rule, strategies, skipped);
+            if enabled.is_empty() {
+                skipped.push(format!(
+                    "{}: wildcard allow rule has no enabled strategy candidate; the affected subdomains stay direct",
+                    rule.pattern
+                ));
+                continue;
+            }
+            index.insert_suffix(apex, enabled, exclusions);
+        } else if rule.pattern.contains('/') {
+            if !rule.exclusions.is_empty() {
+                skipped.push(format!(
+                    "{}: an IPv4 CIDR rule cannot list domain exclusions; the affected addresses stay direct",
+                    rule.pattern
+                ));
+                continue;
+            }
+            let Ok(cidr) = Ipv4Cidr::parse(&rule.pattern) else {
+                skipped.push(format!(
+                    "{}: IPv4 CIDR pattern is not canonical; the affected addresses stay direct",
+                    rule.pattern
+                ));
+                continue;
+            };
+            let enabled = enabled_candidates(rule, strategies, skipped);
+            if enabled.is_empty() {
+                skipped.push(format!(
+                    "{}: IPv4 allow rule has no enabled strategy candidate; the affected addresses stay direct",
+                    rule.pattern
+                ));
+                continue;
+            }
+            index.insert_ipv4(cidr, enabled);
+        }
+    }
+
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Exclude)
+    {
+        if !rule.exclusions.is_empty() {
+            skipped.push(format!(
+                "{}: exclude rules cannot list exclusions; the pattern is not represented and stays direct",
+                rule.pattern
+            ));
+            continue;
+        }
+        if let Some(suffix) = wildcard_suffix(&rule.pattern) {
+            match DomainName::parse(suffix) {
+                Ok(apex) => index.exclude_subdomains(apex),
+                Err(_) => skipped.push(format!(
+                    "{}: wildcard exclusion is not a valid domain; it is not represented",
+                    rule.pattern
+                )),
+            }
+        } else if rule.pattern.contains('/') {
+            match Ipv4Cidr::parse(&rule.pattern) {
+                Ok(cidr) => index.exclude_ipv4(cidr),
+                Err(_) => skipped.push(format!(
+                    "{}: IPv4 exclusion is not canonical; it is not represented",
+                    rule.pattern
+                )),
+            }
+        } else {
+            match DomainName::parse(&rule.pattern) {
+                Ok(domain) => index.exclude_exact(domain),
+                Err(_) => skipped.push(format!(
+                    "{}: exclusion pattern is not a valid domain; it is not represented",
+                    rule.pattern
+                )),
+            }
+        }
+    }
+    index
+}
+
+/// Builds the UDP/QUIC and voice pipeline settings from the service sections.
+///
+/// Any inconsistency leaves the affected branch direct instead of failing
+/// startup: capture must be enabled deliberately, the filter switches must
+/// agree with the enabled sections, the QUIC fake host must parse, and
+/// TTL/repeats must fit the profile ranges. Validation rejects the same cases
+/// earlier with a precise diagnostic; this builder is the runtime fail-closed
+/// backstop for a bundle assembled without validation.
+pub(super) fn build_quic_policy(
+    service: &ServiceConfig,
+    candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
+    rule_index: &RuleIndex,
+) -> Option<QuicPipelineConfig> {
+    let quic_fake = if quic_capture_enabled(service) {
+        service.quic.fake.as_ref().and_then(|config| {
+            let host = DomainName::parse(&config.fake_host).ok()?;
+            let ttl = u8::try_from(config.ttl).ok()?;
+            let repeats = u8::try_from(config.repeats).ok()?;
+            QuicFakeProfile::new(host, ttl, repeats).ok()
+        })
+    } else {
+        None
+    };
+    let voice = if voice_capture_enabled(service) {
+        service.voice.fake.as_ref().and_then(|config| {
+            let ttl = u8::try_from(config.ttl).ok()?;
+            let repeats = u8::try_from(config.repeats).ok()?;
+            VoiceFakeProfile::new(ttl, repeats).ok()
+        })
+    } else {
+        None
+    };
+    if quic_fake.is_none() && voice.is_none() {
+        return None;
+    }
+    Some(QuicPipelineConfig {
+        fake: quic_fake,
+        allowlist: RuleCandidates::new(candidates.clone(), rule_index.clone()),
+        // Copied as configured: the packet layer validates the position again
+        // and keeps the whole datagram when it cannot split, so an unvalidated
+        // bundle cannot distort traffic here.
+        fragment_bytes: if service.quic.enabled {
+            service.quic.fragment_bytes
+        } else {
+            0
+        },
+        voice,
+    })
+}
+
+/// Collects the enabled, deduplicated strategy candidates of one allow rule.
+///
+/// A candidate that this build did not construct is recorded in skipped_rules;
+/// silently dropping it would hide that the rule selects fewer strategies.
+pub(super) fn enabled_candidates(
+    rule: &DomainRule,
+    strategies: &[Strategy],
+    skipped: &mut Vec<String>,
+) -> Vec<StrategyId> {
+    let mut enabled = Vec::new();
+    for candidate in &rule.strategy_candidates {
+        if strategies.iter().any(|strategy| strategy.id == *candidate) {
+            if !enabled.contains(candidate) {
+                enabled.push(candidate.clone());
+            }
+        } else {
+            skipped.push(format!(
+                "{}: candidate {} is not an enabled strategy; it is not selectable",
+                rule.pattern, candidate
+            ));
+        }
+    }
+    enabled
+}
+
+/// Compiles one rule's domain exclusions.
+///
+/// Returns None when an exclusion cannot be parsed; the whole rule is then left
+/// out so an unknown exclusion cannot silently widen transformation.
+pub(super) fn compile_exclusions(
+    rule: &DomainRule,
+    skipped: &mut Vec<String>,
+) -> Option<Vec<DomainExclusion>> {
+    let mut compiled = Vec::with_capacity(rule.exclusions.len());
+    for exclusion in &rule.exclusions {
+        if let Some(suffix) = wildcard_suffix(exclusion) {
+            match DomainName::parse(suffix) {
+                Ok(apex) => compiled.push(DomainExclusion::Subdomains(apex)),
+                Err(_) => {
+                    skipped.push(format!(
+                        "{}: exclusion {} is not a valid wildcard suffix; the rule stays direct",
+                        rule.pattern, exclusion
+                    ));
+                    return None;
+                }
+            }
+        } else {
+            match DomainName::parse(exclusion) {
+                Ok(domain) => compiled.push(DomainExclusion::Exact(domain)),
+                Err(_) => {
+                    skipped.push(format!(
+                        "{}: exclusion {} is not a valid domain; the rule stays direct",
+                        rule.pattern, exclusion
+                    ));
+                    return None;
+                }
+            }
+        }
+    }
+    Some(compiled)
+}
+
+/// Returns the suffix apex of a leading-wildcard pattern.
+pub(super) fn wildcard_suffix(pattern: &str) -> Option<&str> {
+    pattern.strip_prefix("*.")
+}
+
+pub(super) fn exact_domain(pattern: &str) -> Option<DomainName> {
+    DomainName::parse(pattern).ok()
+}
