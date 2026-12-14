@@ -8,7 +8,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use adpi_win::installer_windows::system_powershell;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::S_OK;
+#[cfg(windows)]
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+#[cfg(windows)]
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, SHGetKnownFolderPath,
+};
+
 use crate::SetupFailure;
+
+const SHORTCUT_PS_SCRIPT: &str = "\
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:ADPI_LNK_PATH); \
+$s.TargetPath = $env:ADPI_LNK_TARGET; \
+$s.Arguments = $env:ADPI_LNK_ARGS; \
+$s.WorkingDirectory = $env:ADPI_LNK_WORKDIR; \
+$s.Save()";
 
 /// Registry key of the Add/Remove Programs entry.
 pub const UNINSTALL_KEY: &str =
@@ -72,56 +89,122 @@ pub fn registry_delete_args() -> Vec<String> {
         .collect()
 }
 
-/// PowerShell commands that create the Start-menu links.
-///
-/// One command per link; each uses WScript.Shell.CreateShortcut, so Rust never
-/// touches COM itself.
-pub fn shortcut_commands(start_menu_dir: &Path, setup_exe: &Path) -> Vec<String> {
-    let working_directory = setup_exe.parent().unwrap_or_else(|| Path::new(""));
+/// Specification of a Windows `.lnk` shortcut passed via environment variables
+/// to a fixed `-EncodedCommand` PowerShell script (zero string interpolation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutSpec {
+    pub link: PathBuf,
+    pub target: PathBuf,
+    pub arguments: String,
+    pub working_directory: PathBuf,
+}
+
+/// Shortcut specs that create the Start-menu links.
+pub fn shortcut_specs(start_menu_dir: &Path, setup_exe: &Path) -> Vec<ShortcutSpec> {
+    let working_directory = setup_exe
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .to_path_buf();
     [
         (start_menu_dir.join(SHORTCUT_FILES[0]), ""),
         (start_menu_dir.join(SHORTCUT_FILES[1]), "--uninstall"),
     ]
     .into_iter()
-    .map(|(link, arguments)| shortcut_command(&link, setup_exe, arguments, working_directory))
+    .map(|(link, arguments)| ShortcutSpec {
+        link,
+        target: setup_exe.to_path_buf(),
+        arguments: arguments.to_owned(),
+        working_directory: working_directory.clone(),
+    })
     .collect()
 }
 
-fn shortcut_command(
-    link: &Path,
-    target: &Path,
-    arguments: &str,
-    working_directory: &Path,
-) -> String {
-    format!(
-        "$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut({}); \
-         $shortcut.TargetPath = {}; $shortcut.Arguments = {}; \
-         $shortcut.WorkingDirectory = {}; $shortcut.Save()",
-        ps_quote(&link.display().to_string()),
-        ps_quote(&target.display().to_string()),
-        ps_quote(arguments),
-        ps_quote(&working_directory.display().to_string()),
-    )
+/// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand`.
+pub fn encode_powershell_command(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64_encode(&bytes)
 }
 
-/// Single-quotes a value for PowerShell; embedded quotes are doubled.
-fn ps_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
-/// `%ProgramData%\Microsoft\Windows\Start Menu\Programs\AdaptiveDPI`.
+#[cfg(windows)]
+fn known_folder_path(
+    folder_id: &windows_sys::core::GUID,
+    label: &str,
+) -> Result<PathBuf, SetupFailure> {
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: `folder_id` is a valid GUID reference and `raw` receives a
+    // CoTaskMem-allocated null-terminated UTF-16 path freed below.
+    #[allow(unsafe_code)]
+    let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, std::ptr::null_mut(), &mut raw) };
+    if hr != S_OK || raw.is_null() {
+        return Err(SetupFailure::plain(format!(
+            "Не удалось определить системную папку {label} (код 0x{hr:08x})."
+        )));
+    }
+    #[allow(unsafe_code)]
+    let len = unsafe {
+        let mut n = 0usize;
+        while *raw.add(n) != 0 {
+            n += 1;
+        }
+        n
+    };
+    #[allow(unsafe_code)]
+    let slice = unsafe { std::slice::from_raw_parts(raw, len) };
+    let path = PathBuf::from(String::from_utf16_lossy(slice));
+    #[allow(unsafe_code)]
+    unsafe {
+        CoTaskMemFree(raw.cast());
+    }
+    Ok(path)
+}
+
+/// `%ProgramData%\Microsoft\Windows\Start Menu\Programs\AdaptiveDPI` via Known Folders API.
 pub fn start_menu_dir() -> Result<PathBuf, SetupFailure> {
-    let program_data = std::env::var_os("ProgramData")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            SetupFailure::plain("Переменная окружения ProgramData не задана.".to_owned())
-        })?;
-    Ok(PathBuf::from(program_data)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("AdaptiveDPI"))
+    #[cfg(windows)]
+    {
+        Ok(known_folder_path(&FOLDERID_CommonPrograms, "Меню Пуск")?.join("AdaptiveDPI"))
+    }
+    #[cfg(not(windows))]
+    {
+        let program_data = std::env::var_os("ProgramData")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                SetupFailure::plain("Переменная окружения ProgramData не задана.".to_owned())
+            })?;
+        Ok(PathBuf::from(program_data)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("AdaptiveDPI"))
+    }
 }
 
 /// Creates both Start-menu links through PowerShell.
@@ -132,43 +215,50 @@ pub fn create_shortcuts(start_menu_dir: &Path, setup_exe: &Path) -> Result<(), S
             start_menu_dir.display()
         ))
     })?;
-    for command in shortcut_commands(start_menu_dir, setup_exe) {
-        run_powershell(&command)?;
+    for spec in shortcut_specs(start_menu_dir, setup_exe) {
+        run_shortcut_powershell(&spec)?;
     }
     Ok(())
 }
 
-/// Desktop shortcut of the installed copy: `%USERPROFILE%\Desktop\AdaptiveDPI.lnk`.
+/// Desktop shortcut of the installed copy via Known Folders API (`FOLDERID_Desktop`).
 pub fn desktop_shortcut_path() -> Result<PathBuf, SetupFailure> {
-    let profile = std::env::var_os("USERPROFILE")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            SetupFailure::plain("Переменная окружения USERPROFILE не задана.".to_owned())
-        })?;
-    Ok(PathBuf::from(profile)
-        .join("Desktop")
-        .join("AdaptiveDPI.lnk"))
+    #[cfg(windows)]
+    {
+        Ok(known_folder_path(&FOLDERID_Desktop, "Рабочий стол")?.join("AdaptiveDPI.lnk"))
+    }
+    #[cfg(not(windows))]
+    {
+        let profile = std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                SetupFailure::plain("Переменная окружения USERPROFILE не задана.".to_owned())
+            })?;
+        Ok(PathBuf::from(profile)
+            .join("Desktop")
+            .join("AdaptiveDPI.lnk"))
+    }
 }
 
-/// PowerShell command that creates the Desktop shortcut.
-///
-/// The shortcut carries no arguments, so the installed copy opens the main
-/// menu instead of installing or uninstalling anything.
-pub fn desktop_shortcut_command(setup_exe: &Path) -> Result<String, SetupFailure> {
-    let link = desktop_shortcut_path()?;
-    Ok(desktop_shortcut_command_in(setup_exe, &link))
-}
-
-/// Pure part of [desktop_shortcut_command] with the link path given.
-fn desktop_shortcut_command_in(setup_exe: &Path, link: &Path) -> String {
-    let working_directory = setup_exe.parent().unwrap_or_else(|| Path::new(""));
-    shortcut_command(link, setup_exe, "", working_directory)
+/// Pure part of [create_desktop_shortcut] with the link path given.
+pub fn desktop_shortcut_spec_in(setup_exe: &Path, link: &Path) -> ShortcutSpec {
+    let working_directory = setup_exe
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .to_path_buf();
+    ShortcutSpec {
+        link: link.to_path_buf(),
+        target: setup_exe.to_path_buf(),
+        arguments: String::new(),
+        working_directory,
+    }
 }
 
 /// Creates the Desktop shortcut through PowerShell.
 pub fn create_desktop_shortcut(setup_exe: &Path) -> Result<(), SetupFailure> {
-    let command = desktop_shortcut_command(setup_exe)?;
-    run_powershell(&command)
+    let link = desktop_shortcut_path()?;
+    let spec = desktop_shortcut_spec_in(setup_exe, &link);
+    run_shortcut_powershell(&spec)
 }
 
 /// Removes the Desktop shortcut; a missing link is fine.
@@ -240,9 +330,17 @@ pub fn remove_uninstall_registry() -> Result<(), SetupFailure> {
     Ok(())
 }
 
-fn run_powershell(command: &str) -> Result<(), SetupFailure> {
-    let status = Command::new("powershell")
-        .args(["-NoProfile", "-Command", command])
+fn run_shortcut_powershell(spec: &ShortcutSpec) -> Result<(), SetupFailure> {
+    let sys_ps = system_powershell().map_err(|error| {
+        SetupFailure::plain(format!("Не удалось найти системный PowerShell: {error}"))
+    })?;
+    let encoded = encode_powershell_command(SHORTCUT_PS_SCRIPT);
+    let status = Command::new(&sys_ps.powershell)
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .env("ADPI_LNK_PATH", &spec.link)
+        .env("ADPI_LNK_TARGET", &spec.target)
+        .env("ADPI_LNK_ARGS", &spec.arguments)
+        .env("ADPI_LNK_WORKDIR", &spec.working_directory)
         .status()
         .map_err(|error| {
             SetupFailure::plain(format!("Не удалось запустить PowerShell: {error}"))
@@ -256,7 +354,11 @@ fn run_powershell(command: &str) -> Result<(), SetupFailure> {
 }
 
 fn run_reg<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<std::process::Output, SetupFailure> {
-    Command::new("reg.exe")
+    let sys_ps = system_powershell().map_err(|error| {
+        SetupFailure::plain(format!("Не удалось найти системный каталог: {error}"))
+    })?;
+    let reg_exe = sys_ps.system_directory.join("reg.exe");
+    Command::new(&reg_exe)
         .args(args)
         .output()
         .map_err(|error| SetupFailure::plain(format!("Не удалось запустить reg.exe: {error}")))
@@ -275,8 +377,9 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        desktop_shortcut_command_in, ps_quote, registry_delete_args, registry_value_args,
-        shortcut_commands, uninstall_registry_values, UNINSTALL_KEY,
+        desktop_shortcut_path, desktop_shortcut_spec_in, encode_powershell_command,
+        registry_delete_args, registry_value_args, shortcut_specs, uninstall_registry_values,
+        SHORTCUT_PS_SCRIPT, UNINSTALL_KEY,
     };
 
     #[test]
@@ -341,38 +444,36 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_commands_use_wscript_shell_create_shortcut() {
-        let commands = shortcut_commands(
+    fn shortcut_specs_and_encoded_command_avoid_interpolation() {
+        let specs = shortcut_specs(
             Path::new(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\AdaptiveDPI"),
             Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
         );
-        assert_eq!(commands.len(), 2);
-        assert!(commands[0].contains("WScript.Shell"));
-        assert!(commands[0].contains("CreateShortcut('"));
-        assert!(commands[0].contains("AdaptiveDPI.lnk"));
-        assert!(
-            commands[0].contains("TargetPath = 'C:\\Program Files\\AdaptiveDPI\\adpi-setup.exe'")
-        );
-        assert!(commands[0].contains("Arguments = ''"));
-        assert!(!commands[0].contains("--status"));
-        assert!(commands[1].contains("Arguments = '--uninstall'"));
-    }
+        assert_eq!(specs.len(), 2);
+        assert!(specs[0].link.ends_with("AdaptiveDPI.lnk"));
+        assert_eq!(specs[0].arguments, "");
+        assert_eq!(specs[1].arguments, "--uninstall");
 
-    #[test]
-    fn desktop_shortcut_targets_setup_with_no_arguments() {
-        let command = desktop_shortcut_command_in(
+        let desktop = desktop_shortcut_spec_in(
             Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
-            Path::new(r"C:\Users\Roman\Desktop\AdaptiveDPI.lnk"),
+            Path::new(r"C:\Users\Roman’s\Desktop\AdaptiveDPI.lnk"),
         );
-        assert!(command.contains("CreateShortcut('C:\\Users\\Roman\\Desktop\\AdaptiveDPI.lnk')"));
-        assert!(command.contains("TargetPath = 'C:\\Program Files\\AdaptiveDPI\\adpi-setup.exe'"));
-        assert!(command.contains("Arguments = ''"));
-        assert!(command.contains("WorkingDirectory = 'C:\\Program Files\\AdaptiveDPI'"));
+        assert_eq!(desktop.arguments, "");
+        assert_eq!(
+            desktop.working_directory,
+            Path::new(r"C:\Program Files\AdaptiveDPI")
+        );
+
+        let encoded = encode_powershell_command(SHORTCUT_PS_SCRIPT);
+        assert!(!encoded.is_empty());
+        assert!(!SHORTCUT_PS_SCRIPT.contains('\''));
+        assert!(SHORTCUT_PS_SCRIPT.contains("$env:ADPI_LNK_PATH"));
     }
 
     #[test]
-    fn powershell_quoting_doubles_embedded_quotes() {
-        assert_eq!(ps_quote("plain"), "'plain'");
-        assert_eq!(ps_quote(r"C:\it's here"), r"'C:\it''s here'");
+    fn known_folder_desktop_resolves_on_windows() {
+        let path = desktop_shortcut_path().expect("desktop path via SHGetKnownFolderPath");
+        assert!(path.is_absolute());
+        assert!(path.ends_with("AdaptiveDPI.lnk"));
     }
 }

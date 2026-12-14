@@ -81,6 +81,8 @@ dependencies = [
  "adpi-win",
  "serde_json",
  "sha2",
+ "toml",
+ "windows-sys 0.101.0",
  "zip",
 ]
 

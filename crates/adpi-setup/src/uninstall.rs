@@ -8,7 +8,7 @@ use std::process::Command;
 
 use adpi_win::installer_windows::schedule_delete_on_reboot;
 
-use crate::payload::{embedded_payload, extract_and_verify};
+use crate::payload::{create_protected_staging_subdir, embedded_payload, extract_and_verify_in};
 use crate::shortcuts;
 use crate::{install_root, service_dir, SetupFailure, CLI_EXE, SETUP_EXE};
 
@@ -57,16 +57,20 @@ fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, Setup
     if !install_root.exists() {
         return Ok(false);
     }
-    let parking = parking_dir()?;
+    let program_files = install_root.parent().ok_or_else(|| {
+        SetupFailure::plain("Не удалось определить каталог Program Files.".to_owned())
+    })?;
+    let parking = parking_dir(program_files)?;
     let parked_service = parking.join("service");
     let service_parked = match fs::rename(service_dir, &parked_service) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
+            let _ = fs::remove_dir(&parking);
             return Err(SetupFailure::plain(format!(
                 "Не удалось освободить папку службы {}: {error}. Закройте окно AdaptiveDPI и повторите удаление.",
                 service_dir.display()
-            )))
+            )));
         }
     };
     let setup_copy = install_root.join(SETUP_EXE);
@@ -76,11 +80,12 @@ fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, Setup
     let payload = if service_parked && parked_cli.is_file() {
         None
     } else {
-        match extract_and_verify(embedded_payload()) {
+        match extract_and_verify_in(embedded_payload(), program_files) {
             Ok(payload) => Some(payload),
             Err(error) => {
                 restore(&parked_service, service_dir, service_parked);
                 restore_setup(parked_setup.as_deref(), &setup_copy);
+                let _ = fs::remove_dir(&parking);
                 return Err(error.into());
             }
         }
@@ -120,9 +125,7 @@ fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, Setup
         remove_parked_package(&parked_service)?;
     }
     if let Some(parked) = parked_setup {
-        if fs::remove_file(&parked).is_err() {
-            let _ = schedule_delete_on_reboot(&parked);
-        }
+        let _ = fs::remove_file(&parked);
     }
     // Only an empty parking directory is removed; preserved foreign files
     // keep it in place.
@@ -262,25 +265,12 @@ fn run_cli(cli: &Path, args: &[&str], working_directory: &Path) -> Result<(), Se
     Ok(())
 }
 
-/// A fresh scratch directory for files that must leave the install root.
-fn parking_dir() -> Result<PathBuf, SetupFailure> {
-    let base = std::env::temp_dir();
-    for counter in 0..1000 {
-        let candidate = base.join(format!(
-            "AdaptiveDPI-Setup-uninstall-{}-{counter}",
-            std::process::id()
-        ));
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(SetupFailure::plain(format!(
-                    "Не удалось создать временный каталог: {error}"
-                )))
-            }
-        }
-    }
-    Err(SetupFailure::plain(
-        "Не удалось создать временный каталог.".to_owned(),
-    ))
+/// A fresh ACL-protected scratch directory under `program_files` for files
+/// that must leave the install root during uninstall.
+fn parking_dir(program_files: &Path) -> Result<PathBuf, SetupFailure> {
+    create_protected_staging_subdir(program_files, ".adpi-setup-uninstall").map_err(|error| {
+        SetupFailure::plain(format!(
+            "Не удалось создать защищённый временный каталог: {error}"
+        ))
+    })
 }

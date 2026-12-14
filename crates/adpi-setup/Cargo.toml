@@ -11,7 +11,15 @@ publish.workspace = true
 adpi-win = { path = "../adpi-win" }
 serde_json.workspace = true
 sha2 = "0.11.0"
+toml.workspace = true
 zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
 
 [lints]
 workspace = true

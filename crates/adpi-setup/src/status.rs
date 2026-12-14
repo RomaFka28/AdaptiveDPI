@@ -7,10 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use adpi_win::installer_windows::system_powershell;
 use serde_json::Value;
 
-use crate::payload::{embedded_payload, extract_and_verify, SetupError, TempPayload};
-use crate::{service_dir, SetupFailure, CLI_EXE, SERVICE_EXE};
+use crate::payload::{
+    embedded_payload, extract_and_verify, extract_and_verify_in, SetupError, TempPayload,
+};
+use crate::{data_root, install_root, service_dir, SetupFailure, CLI_EXE, SERVICE_EXE};
 
 /// Delay between a menu action and the re-rendered status.
 const MENU_ACTION_DELAY: Duration = Duration::from_millis(500);
@@ -24,7 +27,12 @@ const MENU_ACTION_DELAY: Duration = Duration::from_millis(500);
 /// # Errors
 ///
 /// Returns [SetupError::Io] when `status_json` is not valid JSON.
-pub fn render_status(status_json: &str) -> Result<String, SetupError> {
+/// Renders the machine status document together with optional `service.toml`
+/// contents so `voice.enabled` and selection mode reflect real settings.
+pub fn render_status_with_config(
+    status_json: &str,
+    service_toml: Option<&str>,
+) -> Result<String, SetupError> {
     let value: Value = serde_json::from_str(status_json).map_err(|error| {
         SetupError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -39,6 +47,18 @@ pub fn render_status(status_json: &str) -> Result<String, SetupError> {
         .unwrap_or(false);
     let attached = pipeline == "attached";
 
+    let voice_enabled = value
+        .get("voice")
+        .and_then(|voice| voice.get("enabled"))
+        .and_then(Value::as_bool)
+        .or_else(|| service_toml.and_then(parse_voice_enabled_from_toml));
+
+    let auto_switch = value
+        .get("selection")
+        .and_then(|selection| selection.get("auto_switch"))
+        .and_then(Value::as_bool)
+        .or_else(|| value.get("auto_switch").and_then(Value::as_bool));
+
     let mut lines = vec![format!("Служба: {}", state_text(state))];
     lines.push(format!(
         "Обход: {}",
@@ -48,8 +68,10 @@ pub fn render_status(status_json: &str) -> Result<String, SetupError> {
             "выключен"
         }
     ));
-    if attached {
-        lines.push("Голос Discord: включён".to_owned());
+    match voice_enabled {
+        Some(true) => lines.push("Голос Discord: включён".to_owned()),
+        Some(false) => lines.push("Голос Discord: выключен".to_owned()),
+        None => lines.push("Голос Discord: неизвестно".to_owned()),
     }
     lines.push(format!(
         "Настройки: {}",
@@ -59,8 +81,18 @@ pub fn render_status(status_json: &str) -> Result<String, SetupError> {
             "не применены"
         }
     ));
-    lines.push("Подбор стратегии: автоматический".to_owned());
+    let mode_text = match auto_switch {
+        Some(true) => "автоматический",
+        Some(false) => "ручной",
+        None => "неизвестно",
+    };
+    lines.push(format!("Подбор стратегии: {mode_text}"));
     Ok(lines.join("\n") + "\n")
+}
+
+fn parse_voice_enabled_from_toml(raw: &str) -> Option<bool> {
+    let doc: toml::Value = toml::from_str(raw).ok()?;
+    doc.get("voice")?.get("enabled")?.as_bool()
 }
 
 fn state_text(state: &str) -> &'static str {
@@ -129,10 +161,12 @@ pub fn run_status() -> Result<(), SetupFailure> {
             "1" => {
                 source.run_action("start");
                 std::thread::sleep(MENU_ACTION_DELAY);
+                pause_before_redraw();
             }
             "2" => {
                 source.run_action("stop");
                 std::thread::sleep(MENU_ACTION_DELAY);
+                pause_before_redraw();
             }
             "0" => return Ok(()),
             _ => {}
@@ -171,20 +205,24 @@ pub fn run_menu() -> Result<(), SetupFailure> {
             "1" => {
                 source.run_action("start");
                 std::thread::sleep(MENU_ACTION_DELAY);
+                pause_before_redraw();
             }
             "2" => {
                 source.run_action("stop");
                 std::thread::sleep(MENU_ACTION_DELAY);
+                pause_before_redraw();
             }
             "3" => {
                 source.run_action("stop");
                 std::thread::sleep(MENU_ACTION_DELAY);
                 source.run_action("start");
                 std::thread::sleep(MENU_ACTION_DELAY);
+                pause_before_redraw();
             }
             "4" => {
                 source.run_update();
                 std::thread::sleep(MENU_ACTION_DELAY);
+                pause_before_redraw();
             }
             "5" => return crate::install::run_install(),
             "6" => open_settings_folder(),
@@ -193,6 +231,13 @@ pub fn run_menu() -> Result<(), SetupFailure> {
             _ => {}
         }
     }
+}
+
+fn pause_before_redraw() {
+    println!("Нажмите Enter, чтобы продолжить...");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
 }
 
 /// Opens `%ProgramData%\AdaptiveDPI` in Explorer without waiting for it.
@@ -204,21 +249,46 @@ fn open_settings_folder() {
             return;
         }
     };
-    if let Err(error) = Command::new("explorer.exe").arg(&folder).spawn() {
+    let explorer = match system_powershell() {
+        Ok(sys) => sys.windows_directory.join("explorer.exe"),
+        Err(error) => {
+            println!("Не удалось найти explorer.exe: {error}");
+            return;
+        }
+    };
+    if let Err(error) = Command::new(&explorer).arg(&folder).spawn() {
         println!("Не удалось открыть папку настроек: {error}");
     }
 }
 
+fn read_service_toml() -> Option<String> {
+    let path = data_root().ok()?.join("service.toml");
+    fs::read_to_string(path).ok()
+}
+
 fn render_once(cli: &Path) {
+    let service_toml = read_service_toml();
     match status_document(cli) {
-        Some(document) => match render_status(&document) {
+        Some(document) => match render_status_with_config(&document, service_toml.as_deref()) {
             Ok(text) => print!("{text}"),
             Err(error) => println!("{error}"),
         },
         None => {
             println!("Служба: остановлена (нет ответа)");
             println!("Обход: выключен");
-            println!("Подбор стратегии: автоматический");
+            if let Some(voice) = service_toml
+                .as_deref()
+                .and_then(parse_voice_enabled_from_toml)
+            {
+                println!(
+                    "Голос Discord: {}",
+                    if voice {
+                        "включён"
+                    } else {
+                        "выключен"
+                    }
+                );
+            }
         }
     }
 }
@@ -246,7 +316,13 @@ impl CliSource {
                 _payload: None,
             });
         }
-        let payload = extract_and_verify(embedded_payload())?;
+        let payload = match install_root()
+            .ok()
+            .and_then(|root| root.parent().map(Path::to_path_buf))
+        {
+            Some(base) => extract_and_verify_in(embedded_payload(), &base)?,
+            None => extract_and_verify(embedded_payload())?,
+        };
         let path = payload.dir().join(CLI_EXE);
         if !path.is_file() {
             return Err(SetupFailure::plain(
@@ -329,7 +405,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use super::{render_status, sync_root_binaries};
+    use super::{render_status_with_config, sync_root_binaries};
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
@@ -341,8 +417,9 @@ mod tests {
 
     #[test]
     fn render_status_running_plain_russian_lines() {
-        let json = r#"{"state":"running","pipeline":"attached","applied":true}"#;
-        let text = render_status(json).expect("renders");
+        let json = r#"{"state":"running","pipeline":"attached","applied":true,"selection":{"auto_switch":true,"domains":[]}}"#;
+        let toml = "[voice]\nenabled = true\n";
+        let text = render_status_with_config(json, Some(toml)).expect("renders");
         assert!(text.contains("Служба: работает"));
         assert!(text.contains("Обход: включён"));
         assert!(text.contains("Голос Discord: включён"));
@@ -350,16 +427,34 @@ mod tests {
     }
 
     #[test]
+    fn render_status_reflects_disabled_voice_and_manual_selection() {
+        let json = r#"{"state":"running","pipeline":"attached","applied":true,"selection":{"auto_switch":false,"domains":[]}}"#;
+        let toml = "[voice]\nenabled = false\n";
+        let text = render_status_with_config(json, Some(toml)).expect("renders");
+        assert!(text.contains("Голос Discord: выключен"));
+        assert!(text.contains("Подбор стратегии: ручной"));
+    }
+
+    #[test]
+    fn render_status_without_voice_or_selection_does_not_hardcode_enabled() {
+        let json = r#"{"state":"running","pipeline":"attached","applied":true}"#;
+        let text = render_status_with_config(json, None).expect("renders");
+        assert!(text.contains("Голос Discord: неизвестно"));
+        assert!(text.contains("Подбор стратегии: неизвестно"));
+    }
+
+    #[test]
     fn render_status_stopped_lines() {
         let json = r#"{"state":"stopped","pipeline":"detached","applied":false}"#;
-        let text = render_status(json).expect("renders");
+        let text = render_status_with_config(json, None).expect("renders");
         assert!(text.contains("Служба: остановлена"));
         assert!(text.contains("Обход: выключен"));
     }
 
     #[test]
     fn render_status_refuses_non_json() {
-        let error = render_status("service state: running").expect_err("text is refused");
+        let error =
+            render_status_with_config("service state: running", None).expect_err("text is refused");
         assert!(error.to_string().contains("Некорректный ответ службы"));
     }
 

@@ -20,12 +20,16 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use adpi_win::installer_windows::{
-    create_secured_directory, schedule_delete_on_reboot, set_dacl_sddl, INSTALL_ROOT_SDDL,
+    create_secured_directory, pinned_windivert_trust_anchor, read_windivert_record,
+    schedule_delete_on_reboot, set_dacl_sddl, system_powershell, uninstall_windivert,
+    LoaderWindivertSelfTest, ScriptWindivertVerifier, WindivertInstallOptions, WindivertInstaller,
+    WindivertPackageVerifier, INSTALL_ROOT_SDDL, WINDIVERT_INSTALL_ROOT_FILE_NAMES,
+    WINDIVERT_RECORD_FILE,
 };
 use adpi_win::service_manager_windows::WindowsScm;
 use adpi_win::{Scm, ServiceControlError, ServiceState};
 
-use crate::payload::{embedded_payload, extract_and_verify, TempPayload};
+use crate::payload::{embedded_payload, extract_and_verify_in, TempPayload};
 use crate::shortcuts;
 use crate::status::{pipeline_attached, service_state};
 use crate::{data_root, install_root, service_dir, SetupFailure, CLI_EXE, SERVICE_EXE, SETUP_EXE};
@@ -50,10 +54,13 @@ const STAGING_DIR: &str = ".adpi-setup-staging";
 
 /// Installs or refreshes AdaptiveDPI.
 pub fn run_install() -> Result<(), SetupFailure> {
-    let payload = extract_and_verify(embedded_payload())?;
     let install_root = install_root()?;
     let service_dir = service_dir()?;
     let data_root = data_root()?;
+    let program_files = install_root.parent().ok_or_else(|| {
+        SetupFailure::plain("Не удалось определить каталог Program Files.".to_owned())
+    })?;
+    let payload = extract_and_verify_in(embedded_payload(), program_files)?;
     let running_exe = std::env::current_exe().map_err(|error| {
         SetupFailure::plain(format!("Не удалось определить путь установщика: {error}"))
     })?;
@@ -151,7 +158,9 @@ fn reinstall(
     prepare_directory(install_root)?;
     prepare_directory(service_dir)?;
     copy_package(payload.dir(), service_dir)?;
-    replace_service_binary(payload.dir(), install_root)?;
+    replace_root_binary(payload.dir(), install_root, SERVICE_EXE)?;
+    replace_root_binary(payload.dir(), install_root, CLI_EXE)?;
+    refresh_windivert_on_reinstall(payload.dir(), install_root, data_root)?;
     let setup_exe = stage_setup_copy(running_exe, install_root)?;
     // Existing user configuration is never overwritten; only missing shipped
     // documents are filled in.
@@ -184,19 +193,25 @@ fn ensure_service_stopped(service_dir: &Path, payload_dir: &Path) -> Result<(), 
     let state = capture_status(&probe)
         .and_then(|document| service_state(&document))
         .or_else(scm_state_name);
-    let Some(state) = state else {
-        return Ok(());
-    };
-    if state == "stopped" || state == "not_installed" {
+    ensure_service_stopped_with(state.as_deref(), || {
+        println!("Останавливаю службу AdaptiveDPI...");
+        run_cli(&probe, &["stop"]).map_err(|_| {
+            SetupFailure::plain(
+                "Не удалось остановить службу AdaptiveDPI. Закройте окно AdaptiveDPI и повторите установку."
+                    .to_owned(),
+            )
+        })
+    })
+}
+
+fn ensure_service_stopped_with(
+    state: Option<&str>,
+    stop_fn: impl FnOnce() -> Result<(), SetupFailure>,
+) -> Result<(), SetupFailure> {
+    if matches!(state, Some("stopped" | "not_installed")) {
         return Ok(());
     }
-    println!("Останавливаю службу AdaptiveDPI...");
-    run_cli(&probe, &["stop"]).map_err(|_| {
-        SetupFailure::plain(
-            "Не удалось остановить службу AdaptiveDPI. Закройте окно AdaptiveDPI и повторите установку."
-                .to_owned(),
-        )
-    })
+    stop_fn()
 }
 
 /// SCM state as the same lowercase names the status document uses.
@@ -338,17 +353,21 @@ fn setup_copy_error(path: &Path, error: &std::io::Error) -> SetupFailure {
     }
 }
 
-/// Replaces the installed service binary, keeping the old one until the new
-/// one is in place.
-fn replace_service_binary(payload_dir: &Path, install_root: &Path) -> Result<(), SetupFailure> {
-    let source = payload_dir.join(SERVICE_EXE);
+/// Replaces an installed binary in `install_root`, keeping the old one until
+/// the new one is in place.
+fn replace_root_binary(
+    payload_dir: &Path,
+    install_root: &Path,
+    binary_name: &str,
+) -> Result<(), SetupFailure> {
+    let source = payload_dir.join(binary_name);
     if !source.is_file() {
-        return Err(SetupFailure::plain(format!("В payload нет {SERVICE_EXE}.")));
+        return Err(SetupFailure::plain(format!("В payload нет {binary_name}.")));
     }
-    let destination = install_root.join(SERVICE_EXE);
-    let staging = install_root.join(format!("{SERVICE_EXE}.new"));
+    let destination = install_root.join(binary_name);
+    let staging = install_root.join(format!("{binary_name}.new"));
     fs::copy(&source, &staging).map_err(|error| copy_error(&staging, &error))?;
-    let old = install_root.join(format!("{SERVICE_EXE}.old-{}", std::process::id()));
+    let old = install_root.join(format!("{binary_name}.old-{}", std::process::id()));
     let had_old = match fs::rename(&destination, &old) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -366,9 +385,74 @@ fn replace_service_binary(payload_dir: &Path, install_root: &Path) -> Result<(),
     }
     if had_old && fs::remove_file(&old).is_err() {
         if let Err(error) = schedule_delete_on_reboot(&old) {
-            println!("Старый файл службы останется до перезагрузки: {error}");
+            println!("Старый файл {binary_name} останется до перезагрузки: {error}");
         }
     }
+    Ok(())
+}
+
+/// Refreshes WinDivert in `install_root` during reinstall when the payload
+/// ships the WinDivert archive and verifier, verifying the new archive first.
+fn refresh_windivert_on_reinstall(
+    payload_dir: &Path,
+    install_root: &Path,
+    data_root: &Path,
+) -> Result<(), SetupFailure> {
+    let package = payload_dir.join(WINDIVERT_PACKAGE);
+    let verifier_script = payload_dir.join(WINDIVERT_VERIFIER);
+    if !package.is_file() || !verifier_script.is_file() {
+        return Ok(());
+    }
+    let anchor = pinned_windivert_trust_anchor().map_err(|error| {
+        SetupFailure::plain(format!(
+            "Не удалось загрузить якорь доверия WinDivert: {error}"
+        ))
+    })?;
+    let sys_ps = system_powershell().map_err(|error| {
+        SetupFailure::plain(format!("Не удалось найти системный PowerShell: {error}"))
+    })?;
+    let verifier = ScriptWindivertVerifier::new(
+        sys_ps.powershell,
+        verifier_script,
+        payload_dir.to_path_buf(),
+    )
+    .map_err(|error| {
+        SetupFailure::plain(format!(
+            "Не удалось инициализировать верификатор WinDivert: {error}"
+        ))
+    })?;
+    let verified = verifier.verify(&package, &anchor).map_err(|error| {
+        SetupFailure::plain(format!("Не удалось проверить пакет WinDivert: {error}"))
+    })?;
+
+    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
+    let existing_record = read_windivert_record(&record_path).ok();
+    let all_present = WINDIVERT_INSTALL_ROOT_FILE_NAMES
+        .iter()
+        .all(|name| install_root.join(name).is_file());
+    if all_present
+        && existing_record
+            .as_ref()
+            .and_then(|rec| rec.package_sha256.as_deref())
+            .zip(verified.package_sha256.as_deref())
+            .is_some_and(|(old, new)| old.eq_ignore_ascii_case(new))
+    {
+        return Ok(());
+    }
+
+    if record_path.exists() {
+        uninstall_windivert(install_root, data_root).map_err(|error| {
+            SetupFailure::plain(format!("Не удалось удалить старый WinDivert: {error}"))
+        })?;
+    }
+    let options = WindivertInstallOptions {
+        package,
+        install_root: install_root.to_path_buf(),
+        data_root: data_root.to_path_buf(),
+    };
+    WindivertInstaller::new(&verifier, &LoaderWindivertSelfTest, anchor)
+        .install_verified(&options, verified)
+        .map_err(|error| SetupFailure::plain(format!("Не удалось обновить WinDivert: {error}")))?;
     Ok(())
 }
 
@@ -483,8 +567,11 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use super::{fill_missing_configs, stage_setup_copy, CONFIG_FILES};
-    use crate::SETUP_EXE;
+    use super::{
+        ensure_service_stopped_with, fill_missing_configs, replace_root_binary, stage_setup_copy,
+        CONFIG_FILES,
+    };
+    use crate::{SetupFailure, CLI_EXE, SETUP_EXE};
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
@@ -539,6 +626,39 @@ mod tests {
         stage_setup_copy(&source, &root).expect("replaces");
         assert_eq!(fs::read(&staged).expect("read"), b"newer setup bytes");
         let _ = fs::remove_dir_all(&source_dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_service_stopped_does_not_treat_unknown_state_as_stopped() {
+        let called = std::cell::Cell::new(false);
+        let err = ensure_service_stopped_with(None, || {
+            called.set(true);
+            Err(SetupFailure::plain("stop failed"))
+        })
+        .expect_err("unknown state must attempt stop and propagate failure");
+        assert!(called.get());
+        assert!(err.to_string().contains("stop failed"));
+
+        ensure_service_stopped_with(Some("stopped"), || {
+            panic!("stopped must not invoke stop_fn");
+        })
+        .expect("stopped is ok");
+        ensure_service_stopped_with(Some("not_installed"), || {
+            panic!("not_installed must not invoke stop_fn");
+        })
+        .expect("not_installed is ok");
+    }
+
+    #[test]
+    fn replace_root_binary_updates_cli_and_service() {
+        let payload = scratch("replace-payload");
+        let root = scratch("replace-root");
+        fs::write(payload.join(CLI_EXE), b"new-cli").expect("payload cli");
+        fs::write(root.join(CLI_EXE), b"old-cli").expect("old cli");
+        replace_root_binary(&payload, &root, CLI_EXE).expect("replaces cli");
+        assert_eq!(fs::read(root.join(CLI_EXE)).expect("read"), b"new-cli");
+        let _ = fs::remove_dir_all(&payload);
         let _ = fs::remove_dir_all(&root);
     }
 }

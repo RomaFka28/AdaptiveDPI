@@ -6,6 +6,9 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use adpi_win::installer_windows::{
+    create_secured_directory, validate_ancestor_path, INSTALL_ROOT_SDDL,
+};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
@@ -84,34 +87,72 @@ pub struct TempPayload {
 
 impl TempPayload {
     fn new() -> Result<Self, SetupError> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir();
-        let mut last_error: Option<std::io::Error> = None;
-        for _ in 0..10_000 {
-            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!(
-                "AdaptiveDPI-Setup-{}-{counter}",
-                std::process::id()
-            ));
+        let dir = create_unique_dir(&base, "AdaptiveDPI-Setup", false)?;
+        Ok(TempPayload { dir })
+    }
+
+    fn new_secured_in(base: &Path) -> Result<Self, SetupError> {
+        let dir = create_protected_staging_subdir(base, ".adpi-setup-payload")?;
+        Ok(TempPayload { dir })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// Creates a unique ACL-protected directory (SYSTEM/Administrators only, no
+/// reparse-points along ancestors) under `base`.
+pub(crate) fn create_protected_staging_subdir(
+    base: &Path,
+    prefix: &str,
+) -> Result<PathBuf, SetupError> {
+    validate_ancestor_path(base)
+        .map_err(|error| SetupError::Io(std::io::Error::other(error.to_string())))?;
+    create_unique_dir(base, prefix, true)
+}
+
+fn create_unique_dir(base: &Path, prefix: &str, secured: bool) -> Result<PathBuf, SetupError> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_error: Option<std::io::Error> = None;
+    for _ in 0..10_000 {
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("{prefix}-{}-{counter}", std::process::id()));
+        if secured {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(_) => {
+                    last_error = Some(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "staging directory already exists",
+                    ));
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(SetupError::Io(error)),
+            }
+            match create_secured_directory(&dir, INSTALL_ROOT_SDDL) {
+                Ok(()) => return Ok(dir),
+                Err(error) => {
+                    return Err(SetupError::Io(std::io::Error::other(error.to_string())));
+                }
+            }
+        } else {
             match std::fs::create_dir(&dir) {
-                Ok(()) => return Ok(TempPayload { dir }),
+                Ok(()) => return Ok(dir),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     last_error = Some(error);
                 }
                 Err(error) => return Err(SetupError::Io(error)),
             }
         }
-        Err(SetupError::Io(last_error.unwrap_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "не удалось создать временный каталог payload",
-            )
-        })))
     }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
+    Err(SetupError::Io(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "не удалось создать временный каталог payload",
+        )
+    })))
 }
 
 impl Drop for TempPayload {
@@ -130,6 +171,18 @@ pub fn extract_and_verify(archive: &[u8]) -> Result<TempPayload, SetupError> {
         return Err(SetupError::Placeholder);
     }
     let payload = TempPayload::new()?;
+    extract_into(archive, payload.dir())?;
+    verify_payload(payload.dir())?;
+    Ok(payload)
+}
+
+/// Extracts and verifies the archive into a fresh ACL-protected staging
+/// directory under `base` (never `%TEMP%`).
+pub fn extract_and_verify_in(archive: &[u8], base: &Path) -> Result<TempPayload, SetupError> {
+    if archive.is_empty() {
+        return Err(SetupError::Placeholder);
+    }
+    let payload = TempPayload::new_secured_in(base)?;
     extract_into(archive, payload.dir())?;
     verify_payload(payload.dir())?;
     Ok(payload)
@@ -376,5 +429,13 @@ mod tests {
         ]);
         let error = extract_and_verify(&zip).expect_err("empty sums is refused");
         assert!(matches!(error, SetupError::MissingSums));
+    }
+
+    #[test]
+    fn extract_and_verify_in_rejects_relative_base() {
+        let zip = synthetic_payload_zip();
+        let error = extract_and_verify_in(&zip, Path::new("relative-staging"))
+            .expect_err("relative staging base must fail ancestor validation");
+        assert!(matches!(error, SetupError::Io(_)));
     }
 }

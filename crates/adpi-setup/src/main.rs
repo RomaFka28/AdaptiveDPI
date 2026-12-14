@@ -78,12 +78,82 @@ impl fmt::Display for SetupFailure {
 }
 
 /// What the command line asked for.
+#[derive(Debug, PartialEq, Eq)]
 enum Mode {
+    Help,
     Install,
     /// Main menu of the installed copy.
     Menu,
     Status,
     Uninstall,
+    ExtractOnly(Option<PathBuf>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedArgs {
+    mode: Mode,
+    no_pause: bool,
+}
+
+fn parse_cli_args(args: &[String], installed_copy: bool) -> Result<ParsedArgs, String> {
+    let mut no_pause = false;
+    let mut help = false;
+    let mut status = false;
+    let mut uninstall = false;
+    let mut extract_only = false;
+    let mut extract_target: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--help" | "-h" => help = true,
+            "--no-pause" => no_pause = true,
+            "--status" => status = true,
+            "--uninstall" => uninstall = true,
+            "--extract-only" => {
+                extract_only = true;
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') {
+                        extract_target = Some(PathBuf::from(next));
+                        i += 1;
+                    }
+                }
+            }
+            unknown => {
+                return Err(format!(
+                    "Неизвестный параметр: {unknown}. Запустите с --help для справки."
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    if help {
+        return Ok(ParsedArgs {
+            mode: Mode::Help,
+            no_pause,
+        });
+    }
+
+    let mode_count = usize::from(status) + usize::from(uninstall) + usize::from(extract_only);
+    if mode_count > 1 {
+        return Err("Нельзя совмещать --status, --uninstall и --extract-only.".to_owned());
+    }
+
+    let mode = if extract_only {
+        Mode::ExtractOnly(extract_target)
+    } else if status {
+        Mode::Status
+    } else if uninstall {
+        Mode::Uninstall
+    } else if installed_copy {
+        Mode::Menu
+    } else {
+        Mode::Install
+    };
+
+    Ok(ParsedArgs { mode, no_pause })
 }
 
 fn main() -> ExitCode {
@@ -92,18 +162,24 @@ fn main() -> ExitCode {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
 
-    if args.iter().any(|arg| arg == "--help") {
-        print!("{HELP_TEXT}");
-        return ExitCode::SUCCESS;
-    }
-    let no_pause = args.iter().any(|arg| arg == "--no-pause");
+    let parsed = match parse_cli_args(&args, installed_copy_is_running()) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
+    let no_pause = parsed.no_pause;
 
-    if let Some(position) = args.iter().position(|arg| arg == "--extract-only") {
-        let target = args
-            .get(position + 1)
-            .filter(|arg| !arg.starts_with("--"))
-            .map(PathBuf::from);
-        return run_extract_only(target.as_deref());
+    match parsed.mode {
+        Mode::Help => {
+            print!("{HELP_TEXT}");
+            return ExitCode::SUCCESS;
+        }
+        Mode::ExtractOnly(target) => {
+            return run_extract_only(target.as_deref());
+        }
+        _ => {}
     }
 
     // A Start-menu shortcut sets the install root as the working directory.
@@ -112,15 +188,7 @@ fn main() -> ExitCode {
     // the elevated child inherits the released directory.
     let _ = std::env::set_current_dir(std::env::temp_dir());
 
-    let mode = if args.iter().any(|arg| arg == "--status") {
-        Mode::Status
-    } else if args.iter().any(|arg| arg == "--uninstall") {
-        Mode::Uninstall
-    } else if installed_copy_is_running() {
-        Mode::Menu
-    } else {
-        Mode::Install
-    };
+    let mode = parsed.mode;
 
     match is_elevated() {
         Ok(true) => {}
@@ -137,6 +205,7 @@ fn main() -> ExitCode {
         Mode::Menu => status::run_menu(),
         Mode::Status => status::run_status(),
         Mode::Uninstall => uninstall::run_uninstall(),
+        Mode::Help | Mode::ExtractOnly(_) => unreachable!(),
     };
     let code = match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -334,9 +403,9 @@ fn print_file_list(root: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    use super::is_installed_copy;
+    use super::{is_installed_copy, parse_cli_args, Mode};
 
     #[test]
     fn installed_copy_matches_ignoring_case() {
@@ -352,5 +421,32 @@ mod tests {
             Path::new(r"C:\Users\Roman\Desktop\AdaptiveDPI-Setup.exe"),
             Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
         ));
+    }
+
+    #[test]
+    fn parse_cli_args_rejects_unknown_and_conflicting_flags() {
+        let err =
+            parse_cli_args(&["--unknown".to_owned()], false).expect_err("unknown flag must fail");
+        assert!(err.contains("--unknown"));
+
+        let err = parse_cli_args(&["extra".to_owned()], false)
+            .expect_err("unexpected positional argument must fail");
+        assert!(err.contains("extra"));
+
+        let err = parse_cli_args(&["--status".to_owned(), "--uninstall".to_owned()], false)
+            .expect_err("conflicting modes must fail");
+        assert!(err.contains("Нельзя совмещать"));
+
+        let parsed = parse_cli_args(
+            &[
+                "--extract-only".to_owned(),
+                "out".to_owned(),
+                "--no-pause".to_owned(),
+            ],
+            false,
+        )
+        .expect("extract-only with target parses");
+        assert_eq!(parsed.mode, Mode::ExtractOnly(Some(PathBuf::from("out"))));
+        assert!(parsed.no_pause);
     }
 }
