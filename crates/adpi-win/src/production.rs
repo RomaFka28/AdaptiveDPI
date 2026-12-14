@@ -1504,20 +1504,20 @@ where
             // and one append stay bounded; a queue would trade that for silent
             // drops and a join contract the data path does not need to carry.
             let log = RollingFileLog::new(log_dir, DEFAULT_MAX_LOG_BYTES);
-            let events = if audit_event_log {
-                match WindowsEventLog::open() {
-                    Ok(events) => ProductionEventLog::Windows(events),
-                    Err(_) => ProductionEventLog::Discard,
-                }
-            } else {
-                ProductionEventLog::Discard
-            };
             let audit_metrics = metrics.clone();
-            let controller = AuditController::new(controller, log, events).with_failure_hook(
-                Box::new(move |_total| {
-                    audit_metrics.increment(crate::audit::AUDIT_FAILURE_METRIC, 1);
-                }),
-            );
+            let controller = AuditController::new_async_with(controller, log, move || {
+                if audit_event_log {
+                    match WindowsEventLog::open() {
+                        Ok(events) => ProductionEventLog::Windows(events),
+                        Err(_) => ProductionEventLog::Discard,
+                    }
+                } else {
+                    ProductionEventLog::Discard
+                }
+            })
+            .with_failure_hook(Box::new(move |_total| {
+                audit_metrics.increment(crate::audit::AUDIT_FAILURE_METRIC, 1);
+            }));
             // The pipeline resolves through SharedDnsCache: no DNS query is
             // made here and the cache starts empty. Only an explicit
             // `DataPathControl::observe_dns` source publishes TTL-bounded

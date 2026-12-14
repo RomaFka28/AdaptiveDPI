@@ -11,12 +11,14 @@
 //! запись решения. Тесты не регистрируют источник в системе.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use adpi_core::traits::{Controller, FlowProbeOwnership, HandshakeOutcome};
@@ -48,6 +50,8 @@ const TRUNCATED_MARKER: &str = "…[truncated]";
 /// Счётчик увеличивает `AuditController`, когда событие не удалось записать ни
 /// в один канал; значение доступно через его метод без обращения к сети.
 pub const AUDIT_FAILURE_METRIC: &str = "audit.failures";
+/// Ёмкость ограниченной очереди асинхронного аудита.
+pub const ASYNC_AUDIT_CAPACITY: usize = 1024;
 
 /// Запись аудита: событие жизненного цикла.
 pub const AUDIT_SERVICE_EVENT_ID: u32 = 2_000;
@@ -202,11 +206,32 @@ pub trait LogSink {
 /// Ротация сериализуется межпроцессным lock-файлом
 /// [`ROTATION_LOCK_FILE`], а rename выполняется best effort: если lock занят
 /// или rename не удался, запись дописывается в текущий файл и не теряется.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RollingFileLog {
     directory: PathBuf,
     max_bytes: u64,
+    file: Option<File>,
+    current_len: u64,
+    dir_ready: bool,
 }
+
+impl fmt::Debug for RollingFileLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RollingFileLog")
+            .field("directory", &self.directory)
+            .field("max_bytes", &self.max_bytes)
+            .field("open", &self.file.is_some())
+            .field("current_len", &self.current_len)
+            .finish()
+    }
+}
+
+impl PartialEq for RollingFileLog {
+    fn eq(&self, other: &Self) -> bool {
+        self.directory == other.directory && self.max_bytes == other.max_bytes
+    }
+}
+
+impl Eq for RollingFileLog {}
 
 impl RollingFileLog {
     /// Создаёт писатель для каталога с ограничением размера в байтах.
@@ -215,7 +240,22 @@ impl RollingFileLog {
         Self {
             directory: directory.into(),
             max_bytes: max_bytes.max(1),
+            file: None,
+            current_len: 0,
+            dir_ready: false,
         }
+    }
+
+    fn ensure_open(&mut self) -> io::Result<&mut File> {
+        if self.file.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.path())?;
+            self.current_len = file.metadata().map_or(0, |m| m.len());
+            self.file = Some(file);
+        }
+        Ok(self.file.as_mut().expect("opened above"))
     }
 
     /// Возвращает путь текущего файла.
@@ -240,25 +280,42 @@ impl RollingFileLog {
 
 impl LogSink for RollingFileLog {
     fn write_line(&mut self, line: &str) -> io::Result<()> {
-        fs::create_dir_all(&self.directory)?;
+        if !self.dir_ready {
+            fs::create_dir_all(&self.directory)?;
+            self.dir_ready = true;
+        }
 
         let mut record = String::with_capacity(line.len() + 1);
         record.push_str(line.trim_end_matches('\n').trim_end_matches('\r'));
         record.push('\n');
 
-        let path = self.path();
-        let current_len = fs::metadata(&path).map_or(0, |metadata| metadata.len());
-        let projected = current_len.saturating_add(u64::try_from(record.len()).unwrap_or(u64::MAX));
-        if current_len > 0 && projected > self.max_bytes {
+        self.ensure_open()?;
+        let rec_len = u64::try_from(record.len()).unwrap_or(u64::MAX);
+        let projected = self.current_len.saturating_add(rec_len);
+        if self.current_len > 0 && projected > self.max_bytes {
             // Ротация best effort: при занятом lock или неудачном rename
             // запись всё равно дописывается в текущий файл.
             if let Some(lock) = RotationLock::acquire(&self.directory) {
+                // Закрываем открытый дескриптор перед переименованием на Windows.
+                self.file.take();
                 self.rotate_locked(&record, lock.nonce());
             }
         }
 
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        file.write_all(record.as_bytes())
+        let file = match self.ensure_open() {
+            Ok(file) => file,
+            Err(err) => {
+                self.dir_ready = false;
+                return Err(err);
+            }
+        };
+        if let Err(err) = file.write_all(record.as_bytes()) {
+            self.file.take();
+            self.dir_ready = false;
+            return Err(err);
+        }
+        self.current_len = self.current_len.saturating_add(rec_len);
+        Ok(())
     }
 }
 
@@ -726,13 +783,40 @@ impl<L: LogSink, E: EventLogSink> AuditLogger<L, E> {
 /// вводится: без backpressure и join-контракта при завершении она может
 /// молча терять записи. Вместо неё отказы считает
 /// [`AUDIT_FAILURE_METRIC`] и доступны через [`AuditController::audit_failures`].
+enum AuditBackend<L: LogSink, E: EventLogSink> {
+    Sync(Mutex<AuditLogger<L, E>>),
+    Async {
+        tx: Option<SyncSender<AuditEvent>>,
+        worker: Option<JoinHandle<()>>,
+    },
+}
+
+type FailureHook = Box<dyn Fn(u64) + Send + Sync>;
+
+/// Адаптер [`Controller`], который дублирует события аудита в локальный лог.
+///
+/// Поддерживает синхронный режим ([`AuditController::new`]) для тестов и
+/// неблокирующий фоновый поток записи ([`AuditController::new_async`] /
+/// [`AuditController::new_async_with`]) для горячего пути пакетов.
 pub struct AuditController<C, L: LogSink, E: EventLogSink> {
     inner: C,
-    logger: Mutex<AuditLogger<L, E>>,
-    failures: AtomicU64,
+    backend: AuditBackend<L, E>,
+    failures: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
     /// Called after every failed write with the running failure count, so the
     /// production composition can publish [`AUDIT_FAILURE_METRIC`].
-    on_failure: Option<Box<dyn Fn(u64) + Send + Sync>>,
+    on_failure: Arc<OnceLock<FailureHook>>,
+}
+
+impl<C, L: LogSink, E: EventLogSink> Drop for AuditController<C, L, E> {
+    fn drop(&mut self) {
+        if let AuditBackend::Async { tx, worker } = &mut self.backend {
+            drop(tx.take());
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
@@ -750,9 +834,98 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
     pub fn with_policy(inner: C, log: L, events: E, policy: PrivacyPolicy) -> Self {
         Self {
             inner,
-            logger: Mutex::new(AuditLogger::new(log, events, policy)),
-            failures: AtomicU64::new(0),
-            on_failure: None,
+            backend: AuditBackend::Sync(Mutex::new(AuditLogger::new(log, events, policy))),
+            failures: Arc::new(AtomicU64::new(0)),
+            dropped: Arc::new(AtomicU64::new(0)),
+            on_failure: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Создаёт неблокирующий адаптер с фоновым потоком записи и ограниченной
+    /// очередью [`ASYNC_AUDIT_CAPACITY`].
+    pub fn new_async(inner: C, log: L, events: E) -> Self
+    where
+        L: Send + 'static,
+        E: Send + 'static,
+    {
+        Self::new_async_with(inner, log, move || events)
+    }
+
+    /// Создаёт неблокирующий адаптер, конструируя `E` внутри фонового потока
+    /// (полезно для `!Send` Win32 HANDLE-обёрток вроде `WindowsEventLog`).
+    pub fn new_async_with<F>(inner: C, log: L, make_events: F) -> Self
+    where
+        L: Send + 'static,
+        F: FnOnce() -> E + Send + 'static,
+        E: 'static,
+    {
+        Self::with_async_capacity_from(
+            inner,
+            log,
+            make_events,
+            PrivacyPolicy::redacted(),
+            ASYNC_AUDIT_CAPACITY,
+        )
+    }
+
+    /// Создаёт неблокирующий адаптер с заданной ёмкостью очереди.
+    pub fn with_async_capacity(
+        inner: C,
+        log: L,
+        events: E,
+        policy: PrivacyPolicy,
+        capacity: usize,
+    ) -> Self
+    where
+        L: Send + 'static,
+        E: Send + 'static,
+    {
+        Self::with_async_capacity_from(inner, log, move || events, policy, capacity)
+    }
+
+    fn with_async_capacity_from<F>(
+        inner: C,
+        log: L,
+        make_events: F,
+        policy: PrivacyPolicy,
+        capacity: usize,
+    ) -> Self
+    where
+        L: Send + 'static,
+        F: FnOnce() -> E + Send + 'static,
+        E: 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel::<AuditEvent>(capacity.max(1));
+        let failures = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let on_failure: Arc<OnceLock<FailureHook>> = Arc::new(OnceLock::new());
+
+        let worker_failures = Arc::clone(&failures);
+        let worker_hook = Arc::clone(&on_failure);
+        let worker = thread::Builder::new()
+            .name("adpi-audit-writer".to_owned())
+            .spawn(move || {
+                let mut logger = AuditLogger::new(log, make_events(), policy);
+                while let Ok(event) = rx.recv() {
+                    if logger.record(&event).is_err() {
+                        let total = worker_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(hook) = worker_hook.get() {
+                            hook(total);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            inner,
+            backend: AuditBackend::Async {
+                tx: Some(tx),
+                worker,
+            },
+            failures,
+            dropped,
+            on_failure,
         }
     }
 
@@ -760,14 +933,59 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
     ///
     /// # Errors
     ///
-    /// Ошибка сериализации, локального файла или Event Log.
+    /// Ошибка сериализации, локального файла, Event Log или переполнения очереди.
     pub fn record(&self, event: &AuditEvent) -> Result<(), AuditError> {
-        self.lock().record(event)
+        match &self.backend {
+            AuditBackend::Sync(logger) => logger
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record(event),
+            AuditBackend::Async { tx, .. } => {
+                let Some(tx) = tx.as_ref() else {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    return Err(AuditError::Log(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "async audit channel closed",
+                    )));
+                };
+                match tx.try_send(event.clone()) {
+                    Ok(()) => Ok(()),
+                    Err(TrySendError::Full(_)) => {
+                        self.dropped.fetch_add(1, Ordering::Relaxed);
+                        Err(AuditError::Log(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "async audit queue full",
+                        )))
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        self.dropped.fetch_add(1, Ordering::Relaxed);
+                        Err(AuditError::Log(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "async audit channel disconnected",
+                        )))
+                    }
+                }
+            }
+        }
     }
 
-    /// Возвращает значение из Event Log sink под блокировкой.
+    /// Возвращает значение из Event Log sink под блокировкой (только для sync-режима).
+    ///
+    /// # Panics
+    ///
+    /// Паникует, если вызвано в async-режиме, где sink принадлежит фоновому потоку.
     pub fn with_events<T>(&self, read: impl FnOnce(&E) -> T) -> T {
-        read(self.lock().events())
+        match &self.backend {
+            AuditBackend::Sync(logger) => read(
+                logger
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .events(),
+            ),
+            AuditBackend::Async { .. } => {
+                panic!("with_events is only supported on synchronous AuditController")
+            }
+        }
     }
 
     /// Возвращает вложенный controller для чтения состояния селектора.
@@ -792,19 +1010,21 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
         self.failures.load(Ordering::Relaxed)
     }
 
+    /// Возвращает число событий, отброшенных при переполнении асинхронной очереди.
+    #[must_use]
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
     /// Publishes every failed write to `hook` with the running count.
     ///
     /// The composition root uses it to increment [`AUDIT_FAILURE_METRIC`]; a
     /// failing log directory or Event Log must be visible in `status`, not
     /// only inside a thread that owns the controller.
     #[must_use]
-    pub fn with_failure_hook(mut self, hook: Box<dyn Fn(u64) + Send + Sync>) -> Self {
-        self.on_failure = Some(hook);
+    pub fn with_failure_hook(self, hook: FailureHook) -> Self {
+        let _ = self.on_failure.set(hook);
         self
-    }
-
-    fn lock(&self) -> MutexGuard<'_, AuditLogger<L, E>> {
-        self.logger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -844,7 +1064,7 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
         // учитывается счётчиком, а не проглатывается молча.
         if self.record(event).is_err() {
             let total = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
-            if let Some(hook) = self.on_failure.as_ref() {
+            if let Some(hook) = self.on_failure.get() {
                 hook(total);
             }
         }
@@ -1352,6 +1572,71 @@ mod tests {
         assert!(!dir
             .join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}.old.nonce"))
             .exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_audit_controller_drops_without_blocking_when_channel_is_full() {
+        struct BlockingLog {
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl LogSink for BlockingLog {
+            fn write_line(&mut self, _line: &str) -> io::Result<()> {
+                let (lock, cvar) = &*self.gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cvar.wait(open).unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let controller = AuditController::with_async_capacity(
+            (),
+            BlockingLog {
+                gate: Arc::clone(&gate),
+            },
+            MemoryEventLog::default(),
+            PrivacyPolicy::redacted(),
+            2,
+        );
+        let event = AuditEvent::new(1, AuditCategory::Decision);
+
+        for _ in 0..20 {
+            let _ = controller.record(&event);
+        }
+        assert!(controller.dropped_events() > 0);
+
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+
+    #[test]
+    fn async_audit_controller_flushes_queued_events_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-async-flush-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let log = RollingFileLog::new(&dir, 64 * 1024);
+        let path = log.path();
+
+        {
+            let controller = AuditController::new_async((), log, MemoryEventLog::default());
+            for i in 0..5 {
+                let event = AuditEvent::new(i, AuditCategory::Decision);
+                controller.record(&event).unwrap();
+            }
+            // Drop joins worker and flushes all 5 queued events.
+        }
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 5);
         let _ = fs::remove_dir_all(&dir);
     }
 
