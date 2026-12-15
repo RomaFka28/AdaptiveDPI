@@ -545,7 +545,9 @@ unsafe fn resolve_binding(module: HMODULE) -> Result<WinDivertBinding, LoaderErr
                 // SAFETY: every WinDivert export has the C signature declared
                 // in binding.rs. FARPROC and this function pointer have the
                 // same size on x64, and the Some case guarantees non-null.
-                Some(proc) => mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(proc),
+                Some(proc) => unsafe {
+                    mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(proc)
+                },
                 None => return Err(LoaderError::MissingExport($name)),
             }
         }};

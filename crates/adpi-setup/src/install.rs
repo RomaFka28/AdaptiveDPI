@@ -49,7 +49,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SHARING_VIOLATION: i32 = 32;
 const LOCK_VIOLATION: i32 = 33;
 /// Fixed sibling staging directory below `%ProgramFiles%`.
-const STAGING_DIR: &str = ".adpi-setup-staging";
+pub(crate) const STAGING_DIR: &str = ".adpi-setup-staging";
 
 /// Installs or refreshes AdaptiveDPI.
 pub fn run_install() -> Result<(), SetupFailure> {
@@ -151,6 +151,9 @@ fn reinstall(
     service_dir: &Path,
     data_root: &Path,
 ) -> Result<(), SetupFailure> {
+    if let Some(program_files) = install_root.parent() {
+        cleanup_leftover_staging(program_files);
+    }
     // The service must be down before any file is replaced; a failed stop is a
     // plain error, not a silent replacement under a running image.
     ensure_service_stopped(service_dir, payload.dir())?;
@@ -313,16 +316,54 @@ fn is_sharing_violation(error: &std::io::Error) -> bool {
     )
 }
 
+/// Best-effort removal of a leftover staging directory from a crashed run.
+///
+/// Only removes the entry if it exists, is a directory, and is neither a symlink
+/// nor a Windows reparse point.
+pub(crate) fn cleanup_leftover_staging(program_files: &Path) {
+    let staging = program_files.join(STAGING_DIR);
+    let Ok(metadata) = fs::symlink_metadata(&staging) else {
+        return;
+    };
+    if !metadata.is_dir() || is_reparse_point(&metadata) {
+        return;
+    }
+    let _ = fs::remove_dir_all(&staging);
+}
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Copies the running setup next to the service with rename-on-replace.
 ///
 /// A running `adpi-setup.exe` (the installed copy or an open status window)
 /// cannot be overwritten, but it can be renamed; the new copy then takes the
 /// old name and the renamed file is deleted on the next reboot.
 fn stage_setup_copy(source: &Path, install_root: &Path) -> Result<PathBuf, SetupFailure> {
+    stage_setup_copy_with(source, install_root, |from, to| fs::rename(from, to))
+}
+
+fn stage_setup_copy_with(
+    source: &Path,
+    install_root: &Path,
+    mut rename_fn: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf, SetupFailure> {
     let destination = install_root.join(SETUP_EXE);
     let staging = install_root.join(format!("{SETUP_EXE}.new"));
     fs::copy(source, &staging).map_err(|error| setup_copy_error(&destination, &error))?;
-    match fs::rename(&staging, &destination) {
+    match rename_fn(&staging, &destination) {
         Ok(()) => Ok(destination),
         Err(rename_error) => {
             if !destination.exists() {
@@ -330,12 +371,12 @@ fn stage_setup_copy(source: &Path, install_root: &Path) -> Result<PathBuf, Setup
                 return Err(setup_copy_error(&destination, &rename_error));
             }
             let old = install_root.join(format!("{SETUP_EXE}.old-{}", std::process::id()));
-            fs::rename(&destination, &old).map_err(|error| {
+            rename_fn(&destination, &old).map_err(|error| {
                 let _ = fs::remove_file(&staging);
                 setup_copy_error(&destination, &error)
             })?;
-            if let Err(error) = fs::rename(&staging, &destination) {
-                let _ = fs::rename(&old, &destination);
+            if let Err(error) = rename_fn(&staging, &destination) {
+                let _ = rename_fn(&old, &destination);
                 let _ = fs::remove_file(&staging);
                 return Err(setup_copy_error(&destination, &error));
             }
@@ -572,8 +613,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        ensure_service_stopped_with, fill_missing_configs, replace_root_binary, stage_setup_copy,
-        CONFIG_FILES,
+        cleanup_leftover_staging, ensure_service_stopped_with, fill_missing_configs,
+        replace_root_binary, stage_setup_copy, stage_setup_copy_with, CONFIG_FILES, STAGING_DIR,
     };
     use crate::{SetupFailure, CLI_EXE, SETUP_EXE};
 
@@ -664,5 +705,90 @@ mod tests {
         assert_eq!(fs::read(root.join(CLI_EXE)).expect("read"), b"new-cli");
         let _ = fs::remove_dir_all(&payload);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_copy_falls_back_to_old_rename_aside_when_direct_replace_fails() {
+        let source_dir = scratch("setup-rename-aside-source");
+        let root = scratch("setup-rename-aside-root");
+        let source = source_dir.join("downloaded-setup.exe");
+        let destination = root.join(SETUP_EXE);
+        fs::write(&destination, b"old setup bytes").expect("existing destination");
+        fs::write(&source, b"new setup bytes").expect("new source");
+
+        let mut calls = Vec::new();
+        let mut simulated_first_failure = false;
+        let staged = stage_setup_copy_with(&source, &root, |from, to| {
+            calls.push((from.to_path_buf(), to.to_path_buf()));
+            if !simulated_first_failure {
+                simulated_first_failure = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated locked executable",
+                ));
+            }
+            fs::rename(from, to)
+        })
+        .expect("rename-aside fallback succeeds");
+
+        let expected_staging = root.join(format!("{SETUP_EXE}.new"));
+        let expected_old = root.join(format!("{SETUP_EXE}.old-{}", std::process::id()));
+        assert_eq!(staged, destination);
+        assert_eq!(fs::read(&destination).expect("read"), b"new setup bytes");
+        assert_eq!(
+            calls,
+            vec![
+                (expected_staging.clone(), destination.clone()),
+                (destination.clone(), expected_old.clone()),
+                (expected_staging.clone(), destination),
+            ]
+        );
+        assert!(!expected_staging.exists());
+        assert!(!expected_old.exists());
+
+        let _ = fs::remove_dir_all(&source_dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_leftover_staging_removes_dir_and_skips_non_dir_or_reparse() {
+        let program_files = scratch("cleanup-staging-dir");
+        let staging = program_files.join(STAGING_DIR);
+        fs::create_dir_all(&staging).expect("staging dir");
+        fs::write(staging.join("stale.txt"), b"stale").expect("stale file");
+        cleanup_leftover_staging(&program_files);
+        assert!(!staging.exists(), "regular staging directory is removed");
+
+        fs::write(&staging, b"not a directory").expect("regular file");
+        cleanup_leftover_staging(&program_files);
+        assert!(staging.is_file(), "regular file is not removed");
+        fs::remove_file(&staging).expect("remove file");
+
+        #[cfg(windows)]
+        {
+            let target = scratch("cleanup-staging-target");
+            fs::write(target.join("keep.txt"), b"keep").expect("target file");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&staging)
+                .arg(&target)
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "junction created");
+
+            cleanup_leftover_staging(&program_files);
+            assert!(
+                fs::symlink_metadata(&staging).is_ok(),
+                "junction must not be removed"
+            );
+            assert_eq!(
+                fs::read(target.join("keep.txt")).expect("target intact"),
+                b"keep"
+            );
+            let _ = fs::remove_dir(&staging);
+            let _ = fs::remove_dir_all(&target);
+        }
+
+        let _ = fs::remove_dir_all(&program_files);
     }
 }

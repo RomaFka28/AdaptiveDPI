@@ -1,8 +1,52 @@
-# Release notes — 1.0.0
+# Release notes — 1.0.4
 
-Версия: 1.0.0. Дата: 2026-12-13.
+Версия: 1.0.4. Дата: 2026-12-15.
 
-## Новое
+## 1.0.4 (2026-12-15)
+
+- **Полная поддержка Roblox:**
+  - В `[dns_pin]` добавлен `tr.rbxcdn.com` (обход DNS-блокировки CDN-картинок и миниатюр через DoH).
+  - В `domains.toml` добавлены 6 allow-правил: `roblox.com`, `*.roblox.com`, `*.rbxcdn.com`, `rbx.com`, `*.rbx.com`, `roblox-api.arkoselabs.com` (`tls_fake_sni`, запасная `tls_multidisorder`).
+  - Расширен высокий UDP-диапазон `voice_fake` / WinDivert-фильтра до `49152-65535` и добавлено распознавание оффлайн-рукопожатий RakNet (`OpenConnectionRequest1/2` `0x05`/`0x07` и `UnconnectedPing` `0x01`/`0x02` по `RAKNET_OFFLINE_MAGIC`) без изменения обычных игровых пакетов.
+- **Качество кода и безопасность (`unsafe_op_in_unsafe_fn`):** в `Cargo.toml` включён workspace-линт `unsafe_op_in_unsafe_fn = "warn"` и закрыты все 8 мест в `adpi-win` (`windivert_loader::resolve_binding`).
+- **Надёжность `adpi-core` и `adpi-setup`:** убрана избыточная проверка `self.config.quic` в `pipeline::quic_outcome`; в `adpi-setup` добавлена очистка остаточного `.adpi-setup-staging`, исправлена утечка parking-каталога при сбое `park_setup_copy` и добавлены тесты на `rename-aside` и откат.
+- **Документация и поиск:** обновлены `README.md` (двуязычное оформление, таблицы «Что работает из коробки» и сравнения, перенесённый вверх `English Summary`), `docs/spec.md`, `docs/status.md` и заметки релизов.
+
+### English Summary
+
+- **Full Roblox support:** added `tr.rbxcdn.com` to `[dns_pin]`, 6 Roblox/CDN/Arkose domain rules in `domains.toml`, widened UDP decoy capture to `49152-65535`, and added RakNet offline handshake recognition (`0x05`/`0x07`/`0x01`/`0x02`) while keeping gameplay packets untouched.
+- **Code & safety:** enabled `unsafe_op_in_unsafe_fn = "warn"` across the workspace and wrapped all `adpi-win` sites in explicit `unsafe` blocks.
+- **Core & setup fixes:** simplified `adpi-core::pipeline::quic_outcome`, cleaned leftover `.adpi-setup-staging`, fixed `park_setup_copy` parking directory cleanup on error, and added `rename-aside` and restore tests.
+- **Docs:** upgraded bilingual `README.md` (moved `English Summary` to the top, added worked-out-of-the-box and comparison tables) and synced `docs/spec.md` and `docs/status.md`.
+
+## 1.0.3 (2026-12-14)
+
+- **`adpi-cli diagnose <domain>`** — read-only диагностика DPI без изменения состояния системы или конвейера: сравнение системного DNS с DoH (таймаут 5 с), TCP-подключение на порт 443 (таймаут 3 с) и TLS/SNI-проба (таймаут 5 с). Классифицирует вердикты `ok`, `nxdomain`, `dns_blocked`, `ip_blocked`, `sni_blocked`, `inconclusive` (поддерживает `--json`).
+- **QUIC fast-reject (`[quic] mode`)** — в `service.toml` добавлены opt-in режимы обработки allowlisted QUIC Initial: `drop` (тихий сброс для быстрого фолбэка браузера на TCP) и `icmp_unreachable` (сброс с инъекцией входящего ICMPv4 Port Unreachable) в дополнение к `fake` (по умолчанию); счётчик `pipeline.udp.rejected`.
+- **Opt-in защита от инжектируемых TCP RST (`[filter] drop_injected_rst`)** — по умолчанию выключена (`false`). При включении отбрасывает входящие TCP RST на портах `80`/`443` для классифицированного IPv4-потока (после `ClientHello`), если TTL доказывает промежуточный инжектор (`RstOrigin::Injector`, минимум на 5 хопов ближе сервера по TTL `SYN-ACK` и не локальный); счётчик `pipeline.tcp.rst_dropped`.
+- **TCP Window Size clamping (`wssize`)** — опциональное поле `window_size` (`1..=65535`) в профиле стратегии (`strategies.toml`) ограничивает поле TCP Window Size на реальных исходящих IPv4 TCP-пакетах стратегии с пересчётом TCP-контрольной суммы (`impostor`-пакеты и пакеты с `preserve_tcp_checksum` не изменяются; `0` отклоняется валидацией).
+- **Исправления `adpi-setup`** — при переустановке обновляется поле `product_version` в `install.json`; путь к встроенному скрипту-верификатору передаётся через `ADPI_WINDIVERT_VERIFIER` для корректной проверки WinDivert.
+
+### English Summary
+
+- **`adpi-cli diagnose <domain>`** — read-only DPI diagnostics without modifying system or pipeline state: compares system DNS against DoH (5 s timeout), tests TCP/443 connect (3 s timeout), and runs a TLS/SNI probe (5 s timeout). Reports `ok`, `nxdomain`, `dns_blocked`, `ip_blocked`, `sni_blocked`, or `inconclusive` (supports `--json`).
+- **QUIC fast-reject (`[quic] mode`)** — added opt-in `service.toml` modes for allowlisted QUIC Initial packets: `drop` (silent drop for fast browser fallback to TCP) and `icmp_unreachable` (drop plus inbound ICMPv4 Port Unreachable injection), alongside default `fake`; tracked via `pipeline.udp.rejected`.
+- **Opt-in injected TCP RST protection (`[filter] drop_injected_rst`)** — disabled by default (`false`). When enabled, drops inbound TCP RST on ports `80`/`443` for a classified IPv4 flow (after `ClientHello`) when TTL indicates an intermediate injector (`RstOrigin::Injector`, at least 5 hops closer than the server's `SYN-ACK` TTL and non-local); tracked via `pipeline.tcp.rst_dropped`.
+- **TCP Window Size clamping (`wssize`)** — optional `window_size` (`1..=65535`) in a `strategies.toml` profile clamps the TCP Window Size on real outbound IPv4 TCP strategy packets with TCP checksum recalculation (`impostor` and `preserve_tcp_checksum` packets are left untouched; `0` is rejected by validation).
+- **`adpi-setup` fixes** — reinstall updates `product_version` in `install.json`; the embedded verifier script path is passed via `ADPI_WINDIVERT_VERIFIER` for WinDivert verification.
+
+## 1.0.2
+
+- **Версии в меню `adpi-setup`** — в статусе главного меню отображаются запущенная версия службы и установленная версия из `install.json` (`product_version`).
+- **Исправление IPC** — исправлена обработка `WAIT_TIMEOUT` в серверной петле именованного канала (`adpi-win`).
+
+## 1.0.1
+
+- **Аудит безопасности и производительности (T1–T12):** закрыты найденные `unsafe` UB в парсерах ACL и `doctor` (`read_unaligned`), `hosts_pin` переведён на `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`, `adpi-setup` переведён на защищённый ACL-staging вместо `%TEMP%`, в IPC добавлены RAII-гард `RevertToSelf` и `CreateEventW` вместо busy-polling, `config apply` и `read_document` отклоняют UNC/reparse-points и файлы >2 МиБ, локи обновлений переведены на OS-level `share_mode(0)`, ускорен горячий путь (zero-rechecksum passthrough, батчевый `WinDivertRecvEx`, неблокирующий фоновый поток аудита/EventLog, стриминговый `sha2::Sha256`).
+- **Документация кода** — исправления rustdoc (`missing_docs`).
+- **Автоматизированная публикация релизов** — в `.github/workflows/release.yml` добавлены сборка, криптографическая подпись P-256 (`ADPI_RELEASE_SIGNING_KEY`) и публикация GitHub Release по тегам `v*.*.*`.
+
+## 1.0.0 (2026-12-13)
 
 - **Установщик в один клик** — `AdaptiveDPI-Setup.exe` со встроенным
   проверенным payload (официальный WinDivert сверяется при сборке с

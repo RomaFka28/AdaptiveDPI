@@ -8,7 +8,11 @@ use std::process::Command;
 
 use adpi_win::installer_windows::schedule_delete_on_reboot;
 
-use crate::payload::{create_protected_staging_subdir, embedded_payload, extract_and_verify_in};
+use crate::install::cleanup_leftover_staging;
+use crate::payload::{
+    create_protected_staging_subdir, embedded_payload, extract_and_verify_in, SetupError,
+    TempPayload,
+};
 use crate::shortcuts;
 use crate::{install_root, service_dir, SetupFailure, CLI_EXE, SETUP_EXE};
 
@@ -54,13 +58,32 @@ pub fn run_uninstall() -> Result<(), SetupFailure> {
 /// aside first; a failed uninstall puts them back so the state stays
 /// diagnosable and retryable.
 fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, SetupFailure> {
+    remove_service_with(
+        install_root,
+        service_dir,
+        parking_dir,
+        |program_files| extract_and_verify_in(embedded_payload(), program_files),
+        run_cli,
+    )
+}
+
+fn remove_service_with(
+    install_root: &Path,
+    service_dir: &Path,
+    parking_fn: impl FnOnce(&Path) -> Result<PathBuf, SetupFailure>,
+    extract_fn: impl FnOnce(&Path) -> Result<TempPayload, SetupError>,
+    run_cli_fn: impl FnOnce(&Path, &[&str], &Path) -> Result<(), SetupFailure>,
+) -> Result<bool, SetupFailure> {
+    if let Some(program_files) = install_root.parent() {
+        cleanup_leftover_staging(program_files);
+    }
     if !install_root.exists() {
         return Ok(false);
     }
     let program_files = install_root.parent().ok_or_else(|| {
         SetupFailure::plain("Не удалось определить каталог Program Files.".to_owned())
     })?;
-    let parking = parking_dir(program_files)?;
+    let parking = parking_fn(program_files)?;
     let parked_service = parking.join("service");
     let service_parked = match fs::rename(service_dir, &parked_service) {
         Ok(()) => true,
@@ -74,18 +97,34 @@ fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, Setup
         }
     };
     let setup_copy = install_root.join(SETUP_EXE);
-    let parked_setup = park_setup_copy(&setup_copy, &parking)?;
+    let parked_setup = match park_setup_copy(&setup_copy, &parking) {
+        Ok(parked) => parked,
+        Err(error) => {
+            restore_and_cleanup_parking(
+                &parking,
+                service_parked.then_some(parked_service.as_path()),
+                service_dir,
+                None,
+                &setup_copy,
+            );
+            return Err(error);
+        }
+    };
 
     let parked_cli = parked_service.join(CLI_EXE);
     let payload = if service_parked && parked_cli.is_file() {
         None
     } else {
-        match extract_and_verify_in(embedded_payload(), program_files) {
+        match extract_fn(program_files) {
             Ok(payload) => Some(payload),
             Err(error) => {
-                restore(&parked_service, service_dir, service_parked);
-                restore_setup(parked_setup.as_deref(), &setup_copy);
-                let _ = fs::remove_dir(&parking);
+                restore_and_cleanup_parking(
+                    &parking,
+                    service_parked.then_some(parked_service.as_path()),
+                    service_dir,
+                    parked_setup.as_deref(),
+                    &setup_copy,
+                );
                 return Err(error.into());
             }
         }
@@ -95,9 +134,13 @@ fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, Setup
     } else if let Some(payload) = &payload {
         let cli = payload.dir().join(CLI_EXE);
         if !cli.is_file() {
-            restore(&parked_service, service_dir, service_parked);
-            restore_setup(parked_setup.as_deref(), &setup_copy);
-            let _ = fs::remove_dir(&parking);
+            restore_and_cleanup_parking(
+                &parking,
+                service_parked.then_some(parked_service.as_path()),
+                service_dir,
+                parked_setup.as_deref(),
+                &setup_copy,
+            );
             return Err(SetupFailure::plain(
                 "Не найден adpi-cli.exe: удаление невозможно. Переустановите AdaptiveDPI."
                     .to_owned(),
@@ -105,19 +148,27 @@ fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, Setup
         }
         cli
     } else {
-        restore(&parked_service, service_dir, service_parked);
-        restore_setup(parked_setup.as_deref(), &setup_copy);
-        let _ = fs::remove_dir(&parking);
+        restore_and_cleanup_parking(
+            &parking,
+            service_parked.then_some(parked_service.as_path()),
+            service_dir,
+            parked_setup.as_deref(),
+            &setup_copy,
+        );
         return Err(SetupFailure::plain(
             "Не найден adpi-cli.exe: удаление невозможно. Переустановите AdaptiveDPI.".to_owned(),
         ));
     };
 
     println!("Удаляю службу AdaptiveDPI...");
-    if let Err(error) = run_cli(&cli, &["uninstall"], &parking) {
-        restore(&parked_service, service_dir, service_parked);
-        restore_setup(parked_setup.as_deref(), &setup_copy);
-        let _ = fs::remove_dir(&parking);
+    if let Err(error) = run_cli_fn(&cli, &["uninstall"], &parking) {
+        restore_and_cleanup_parking(
+            &parking,
+            service_parked.then_some(parked_service.as_path()),
+            service_dir,
+            parked_setup.as_deref(),
+            &setup_copy,
+        );
         return Err(error);
     }
 
@@ -131,6 +182,21 @@ fn remove_service(install_root: &Path, service_dir: &Path) -> Result<bool, Setup
     // keep it in place.
     let _ = fs::remove_dir(&parking);
     Ok(true)
+}
+
+fn restore_and_cleanup_parking(
+    parking: &Path,
+    parked_service: Option<&Path>,
+    service_dir: &Path,
+    parked_setup: Option<&Path>,
+    setup_copy: &Path,
+) {
+    if let Some(parked) = parked_service {
+        restore(parked, service_dir, true);
+    }
+    restore_setup(parked_setup, setup_copy);
+    // Only remove empty parking; leftovers are preserved intentionally.
+    let _ = fs::remove_dir(parking);
 }
 
 fn restore(parked_service: &Path, service_dir: &Path, service_parked: bool) {
@@ -273,4 +339,136 @@ fn parking_dir(program_files: &Path) -> Result<PathBuf, SetupFailure> {
             "Не удалось создать защищённый временный каталог: {error}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::remove_service_with;
+    use crate::install::STAGING_DIR;
+    use crate::payload::SetupError;
+    use crate::{PRODUCT_DIR, SERVICE_SUBDIR};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("adpi-uninstall-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn extract_failure_restores_service_and_removes_empty_parking_and_staging() {
+        let program_files = scratch("extract-fail-restore");
+        let install_root = program_files.join(PRODUCT_DIR);
+        let service_dir = install_root.join(SERVICE_SUBDIR);
+        fs::create_dir_all(&service_dir).expect("service dir");
+        fs::write(service_dir.join("foreign.txt"), b"keep me").expect("foreign file");
+
+        let leftover_staging = program_files.join(STAGING_DIR);
+        fs::create_dir_all(&leftover_staging).expect("leftover staging");
+        fs::write(leftover_staging.join("stale.txt"), b"stale").expect("stale file");
+
+        let parking_created = RefCell::new(None);
+        let err = remove_service_with(
+            &install_root,
+            &service_dir,
+            |base| {
+                let dir = base.join(".adpi-setup-uninstall-test");
+                fs::create_dir(&dir).expect("parking dir");
+                *parking_created.borrow_mut() = Some(dir.clone());
+                Ok(dir)
+            },
+            |_| Err(SetupError::Placeholder),
+            |_, _, _| panic!("run_cli must not be called when extract fails"),
+        )
+        .expect_err("extract failure must propagate");
+
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            fs::read(service_dir.join("foreign.txt")).expect("service dir restored"),
+            b"keep me"
+        );
+        let parking_path = parking_created.into_inner().expect("parking was created");
+        assert!(
+            !parking_path.exists(),
+            "empty parking directory must be removed after restore"
+        );
+        assert!(
+            !leftover_staging.exists(),
+            "leftover staging directory must be cleaned during uninstall"
+        );
+
+        let _ = fs::remove_dir_all(&program_files);
+    }
+
+    #[test]
+    fn restore_preserves_parking_directory_when_leftovers_remain() {
+        let program_files = scratch("extract-fail-leftovers");
+        let install_root = program_files.join(PRODUCT_DIR);
+        let service_dir = install_root.join(SERVICE_SUBDIR);
+        fs::create_dir_all(&service_dir).expect("service dir");
+        fs::write(service_dir.join("foreign.txt"), b"keep me").expect("foreign file");
+
+        let parking_created = RefCell::new(None);
+        let err = remove_service_with(
+            &install_root,
+            &service_dir,
+            |base| {
+                let dir = base.join(".adpi-setup-uninstall-leftovers");
+                fs::create_dir(&dir).expect("parking dir");
+                *parking_created.borrow_mut() = Some(dir.clone());
+                Ok(dir)
+            },
+            |_| {
+                // Simulate a conflicting non-empty directory recreated before restore runs.
+                fs::create_dir_all(&service_dir).expect("conflicting service dir");
+                fs::write(service_dir.join("conflict.txt"), b"busy").expect("conflict file");
+                Err(SetupError::Placeholder)
+            },
+            |_, _, _| panic!("run_cli must not be called"),
+        )
+        .expect_err("extract failure must propagate");
+
+        assert!(!err.to_string().is_empty());
+        let parking_path = parking_created.into_inner().expect("parking was created");
+        assert!(
+            parking_path.exists(),
+            "non-empty parking directory must be kept when restore leaves files behind"
+        );
+        assert_eq!(
+            fs::read(parking_path.join("service").join("foreign.txt"))
+                .expect("parked file preserved"),
+            b"keep me"
+        );
+
+        let _ = fs::remove_dir_all(&program_files);
+    }
+
+    #[test]
+    fn uninstall_cleans_leftover_staging_when_install_root_is_absent() {
+        let program_files = scratch("absent-root-staging");
+        let install_root = program_files.join(PRODUCT_DIR);
+        let service_dir = install_root.join(SERVICE_SUBDIR);
+        let leftover_staging = program_files.join(STAGING_DIR);
+        fs::create_dir_all(&leftover_staging).expect("leftover staging");
+        fs::write(leftover_staging.join("stale.txt"), b"stale").expect("stale file");
+
+        let removed = remove_service_with(
+            &install_root,
+            &service_dir,
+            |_| panic!("parking must not be created when install root is absent"),
+            |_| panic!("extract must not be called"),
+            |_, _, _| panic!("run_cli must not be called"),
+        )
+        .expect("missing install root is ok");
+
+        assert!(!removed);
+        assert!(!leftover_staging.exists());
+
+        let _ = fs::remove_dir_all(&program_files);
+    }
 }

@@ -174,3 +174,35 @@ strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 pattern = "*.discord.media"
 action = "allow"
 strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+# Roblox: сайт, API, ассеты (rbxcdn/rbx) и Arkose captcha.
+# Первым идёт tls_fake_sni: фильтр режет SNI-хендшейки, как у X и Discord.
+[[rules]]
+pattern = "roblox.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.roblox.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.rbxcdn.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "rbx.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.rbx.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "roblox-api.arkoselabs.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]

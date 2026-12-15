@@ -6,10 +6,12 @@
 
 [![CI](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml/badge.svg)](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/RomaFka28/AdaptiveDPI)](https://github.com/RomaFka28/AdaptiveDPI/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/RomaFka28/AdaptiveDPI/total)](https://github.com/RomaFka28/AdaptiveDPI/releases)
 [![License: MIT](https://img.shields.io/github/license/RomaFka28/AdaptiveDPI)](LICENSE)
 
-Служба Windows, которая перехватывает исходящий трафик через WinDivert и обходит
-DPI-блокировки по SNI на уровне пакетов — без VPN, прокси и сторонних серверов.
+[English ↓](#english-summary)
+
+DPI bypass for Windows — alternative to zapret / GoodbyeDPI. Обход блокировок YouTube, Discord, X и Roblox на уровне пакетов через WinDivert, без VPN и прокси.
 
 </div>
 
@@ -17,18 +19,62 @@ DPI-блокировки по SNI на уровне пакетов — без VP
 > DPI и может перестать работать после его изменения. Используйте инструмент только
 > там, где это законно и разрешено правилами провайдера или организации.
 
+## English Summary
+
+**AdaptiveDPI** is a Windows service written in Rust that intercepts outbound
+traffic via WinDivert and bypasses SNI-based DPI filtering at the packet level —
+without a VPN, proxy, or third-party servers.
+
+- **Works out of the box:** preconfigured rules for **YouTube** (`yt3.ggpht.com`
+  DNS pin + `tls_multidisorder` / `tls_split`), **Discord** (TLS + voice UDP
+  `19294-19344`, `49152-65535`), **X (Twitter)**, **Roblox** (`tr.rbxcdn.com`
+  DNS pin + RakNet UDP `49152-65535`), and **GitHub**.
+- **One-click installer:** download
+  [AdaptiveDPI-Setup.exe](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-Setup.exe),
+  run as Administrator, and manage the service from the desktop menu.
+- **Diagnostics:** `adpi-cli diagnose <domain>` performs read-only DPI checks
+  (system DNS vs DoH, TCP/443, and TLS/SNI probing).
+- **Fail-open & signed updates:** any parse/transform error falls back to direct
+  forwarding; GitHub updates verify an ECDSA P-256 signature against a pinned
+  public key with automatic rollback on failure.
+- **License:** MIT ([LICENSE](LICENSE)); bundled unmodified WinDivert 2.2.2 is
+  under LGPLv3 ([WinDivert-NOTICE.txt](installer/WinDivert-NOTICE.txt),
+  [WinDivert-SOURCE-OFFER.txt](installer/WinDivert-SOURCE-OFFER.txt)).
+
+## Что работает из коробки
+
+| Сервис | Домены и контуры | Применяемые механизмы |
+|--------|------------------|-----------------------|
+| **YouTube** | `youtube.com`, `*.googlevideo.com`, `i.ytimg.com`, `yt3.ggpht.com` | `yt3.ggpht.com` DNS pin + `tls_multidisorder` / `tls_split` |
+| **Discord** | `discord.com`, `*.discord.gg`, `*.discordapp.com` | `tls_fake_sni`, голосовой UDP `19294-19344`, `49152-65535` |
+| **X (Twitter)** | `x.com`, `t.co`, `pbs.twimg.com`, `*.twimg.com` | `tls_fake_sni` |
+| **Roblox** | `roblox.com`, `*.roblox.com`, `*.rbxcdn.com`, `rbx.com`, `roblox-api.arkoselabs.com` | `tr.rbxcdn.com` DNS pin, `tls_fake_sni`, игровой UDP RakNet `49152-65535` |
+| **GitHub** | `github.com`, `objects.githubusercontent.com` | `tls_split` |
+
 ## Что умеет
 
 - Обход DPI по SNI для сайтов с фильтрацией по TLS ClientHello: в поставку входят
-  стратегии для YouTube, X, Discord и GitHub-подобных хостов (fake ClientHello,
+  стратегии для YouTube, Discord, X, Roblox и GitHub-подобных хостов (fake ClientHello,
   split и multidisorder).
-- Голосовой контур Discord включён по умолчанию: обход UDP-трафика перед
-  discovery/STUN, включая порты `19294-19344` и `50000-65535`.
+- Голосовой и игровой UDP-контур включён по умолчанию: обход UDP-трафика перед
+  Discord discovery/STUN и RakNet-хендшейками Roblox на портах `19294-19344` и
+  `49152-65535`.
 - Автоматический переход на запасную стратегию домена при отказе основной
   (пассивный failover включён по умолчанию). Активный подбор стратегий
   (`auto_switch`) — только при явном включении в конфиге.
 - Подписанные обновления с GitHub: проверка подписи, откат при ошибке установки,
   отказ от понижения версии.
+
+## Сравнение с zapret / GoodbyeDPI / ByeDPI
+
+| Критерий | AdaptiveDPI | zapret (`winws`) | GoodbyeDPI | ByeDPI |
+|----------|-------------|------------------|------------|--------|
+| **Движок / язык** | Rust + WinDivert 2.2.2 (служба Windows) | C + WinDivert | C + WinDivert | C (локальный SOCKS-прокси, без драйвера) |
+| **Установка** | Один установщик `AdaptiveDPI-Setup.exe` со встроенным проверенным WinDivert | Архив с бинарниками и скриптами / ручной подбор флагов | Архив с бинарниками и cmd-скриптами | Бинарник/приложение с настройкой прокси в системе или клиенте |
+| **Управление на Windows** | Служба Windows + консольное меню из ярлыка, `adpi-cli` (`diagnose`, `status`, `config apply`) | CLI / bat-скрипты (установка службы скриптом) | CLI / cmd-скрипты (установка службы скриптом) | Процесс прокси или GUI-обёртки; нужна настройка прокси в приложениях |
+| **Голосовой и игровой UDP** | Из коробки (`19294-19344`, `49152-65535`: Discord + Roblox RakNet) | Поддерживается при ручной настройке UDP-фильтров и стратегий | Фокус на TCP (HTTP/TLS); без отдельного игрового UDP-контура | Через прокси-сокеты (TCP / UDP-ассоциации SOCKS5, зависит от приложения) |
+| **Автообновление** | Встроенное с GitHub (подпись ECDSA P-256 + автоматический откат) | Вручную | Вручную | Вручную |
+| **Fail-open** | Встроен: при ошибке разбора или преобразования пакет уходит напрямую | Пакеты вне фильтра идут напрямую; поведение зависит от флагов | Пакеты вне фильтра идут напрямую | При сбое или остановке прокси-процесса трафик через прокси обрывается |
 
 ## Установка
 
@@ -60,8 +106,10 @@ DPI-блокировки по SNI на уровне пакетов — без VP
 Обновление выполняется пунктом `[4]` «Обновить с GitHub» в главном меню или
 повторным запуском нового `AdaptiveDPI-Setup.exe`.
 
-Обновлятор заменяет конфигурационные файлы релизными. Если вы меняли настройки
-вручную, сохраните копию каталога `%ProgramData%\AdaptiveDPI` перед обновлением.
+Обновлятор атомарно обновляет `domains.toml` и `strategies.toml` в
+`%ProgramData%\AdaptiveDPI` (с резервной копией в `.update-backup` и полным
+откатом при сбое), сохраняя пользовательский `service.toml`. Если вы меняли
+`domains.toml` или `strategies.toml` вручную, сохраните их копию перед обновлением.
 При ошибке установки выполняется откат к предыдущей версии, понижение версии не
 выполняется. Учтите: установленную копию `adpi-setup.exe` обновлятор с GitHub
 не заменяет — для её обновления запустите новый `AdaptiveDPI-Setup.exe`.
@@ -143,10 +191,11 @@ WinDivert в репозиторий не входит. Нужен официал
 | `config validate <dir>` | проверка конфигурации из каталога |
 | `config apply <dir>` | проверка и применение конфигурации через службу |
 | `dns check <domain>` | сравнение системного резолвера с DoH |
+| `diagnose <domain>` | read-only диагностика DPI: DNS vs DoH, TCP/443, TLS/SNI |
 | `domains list` | список доменов; `--selection [--offset N] [--limit N]` — экспорт выборки с трафиком постранично |
 | `pause` / `resume` | приостановка и возобновление обработки |
 | `auto-switch enable` / `auto-switch disable` | явное включение и выключение активного подбора стратегий |
-| `probe <domain>` | `[experimental]` проба домена (в сборке 1.0.2 недоступна) |
+| `probe <domain>` | `[experimental]` проба домена (недоступна в текущей сборке — `probe_unavailable`; для диагностики используйте `diagnose`) |
 | `log-tail [lines]` | хвост журнала службы |
 | `shutdown` | запрос выключения службы |
 | `install` / `start` / `stop` / `uninstall` | управление установкой (ручной путь, см. выше) |
@@ -205,23 +254,3 @@ WinDivert распространяется по лицензии LGPL. Увед�
 кода WinDivert лежат в каталоге установки и в репозитории:
 [WinDivert-NOTICE.txt](installer/WinDivert-NOTICE.txt) и
 [WinDivert-SOURCE-OFFER.txt](installer/WinDivert-SOURCE-OFFER.txt).
-
----
-
-## English Summary
-
-**AdaptiveDPI** is a Windows service written in Rust that intercepts outbound
-traffic via WinDivert and bypasses SNI-based DPI filtering at the packet level —
-without a VPN, proxy, or third-party servers.
-
-- **One-click installer:** download
-  [AdaptiveDPI-Setup.exe](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-Setup.exe),
-  run as Administrator, and manage the service from the desktop menu.
-- **Included rules:** TLS ClientHello strategies (fake ClientHello, split,
-  multidisorder) and Discord voice UDP bypass enabled by default.
-- **Fail-open & signed updates:** any parse/transform error falls back to direct
-  forwarding; GitHub updates verify an ECDSA P-256 signature against a pinned
-  public key with automatic rollback on failure.
-- **License:** MIT ([LICENSE](LICENSE)); bundled unmodified WinDivert 2.2.2 is
-  under LGPLv3 ([WinDivert-NOTICE.txt](installer/WinDivert-NOTICE.txt),
-  [WinDivert-SOURCE-OFFER.txt](installer/WinDivert-SOURCE-OFFER.txt)).

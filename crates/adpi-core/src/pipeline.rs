@@ -2286,7 +2286,13 @@ where
             if packet.addr.direction == PacketDirection::Outbound {
                 if let Some(config) = self.config.quic.as_ref() {
                     if datagram.header.dst_port == QUIC_PORT {
-                        let outcome = self.quic_outcome(&view, datagram.payload, started);
+                        let outcome = Self::quic_outcome(
+                            config,
+                            &mut self.quic_flows,
+                            &view,
+                            datagram.payload,
+                            started,
+                        );
                         return self.process_quic(packet, outcome);
                     }
                     // Discord voice branch: fakes are separate impostor
@@ -3381,7 +3387,8 @@ where
     /// call mutates the bounded reassembly map. The captured datagram itself is
     /// never modified.
     fn quic_outcome(
-        &mut self,
+        config: &crate::decision::QuicPipelineConfig,
+        quic_flows: &mut HashMap<FlowKey, QuicReassembly>,
         view: &PacketView<'_>,
         payload: &[u8],
         now: Duration,
@@ -3395,21 +3402,18 @@ where
         let Ok(initial) = parse_quic_initial(payload) else {
             return QuicOutcome::simple(QuicKind::NotInitial);
         };
-        let Some(config) = self.config.quic.as_ref() else {
-            return QuicOutcome::simple(QuicKind::NotInitial);
-        };
         let key = view.flow_key();
         if let Some(sni) = initial.sni.as_deref() {
             // A full reassembly map must not cost the fake: without an entry
             // the flow simply cannot deduplicate its retransmissions.
-            let retransmission = Self::quic_flow(&mut self.quic_flows, key, now)
+            let retransmission = Self::quic_flow(quic_flows, key, now)
                 .is_some_and(|flow| flow.last_faked_pn == Some(initial.packet_number));
             if retransmission {
                 return QuicOutcome::simple(QuicKind::Faked);
             }
             let outcome = Self::quic_decision(config, view, sni);
             if matches!(outcome.kind, QuicKind::Fakes(_)) {
-                if let Some(flow) = self.quic_flows.get_mut(&key) {
+                if let Some(flow) = quic_flows.get_mut(&key) {
                     flow.last_faked_pn = Some(initial.packet_number);
                 }
             }
@@ -3418,7 +3422,7 @@ where
         // Chrome splits its ClientHello over several Initials, so the SNI is
         // often in a fragment that does not start at offset zero. Buffer the
         // fragments per flow and retry the name on every datagram.
-        let Some(entry) = Self::quic_flow(&mut self.quic_flows, key, now) else {
+        let Some(entry) = Self::quic_flow(quic_flows, key, now) else {
             return QuicOutcome::simple(QuicKind::NoSni);
         };
         for fragment in &initial.crypto {
@@ -3439,7 +3443,7 @@ where
         // or the fake builder decide next.
         outcome.reassembled = true;
         if matches!(outcome.kind, QuicKind::Fakes(_)) {
-            if let Some(flow) = self.quic_flows.get_mut(&key) {
+            if let Some(flow) = quic_flows.get_mut(&key) {
                 flow.last_faked_pn = Some(initial.packet_number);
             }
         }

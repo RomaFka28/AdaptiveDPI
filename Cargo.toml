@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/adpi-model", "crates/adpi-core", "crates/adpi-packet", "crates/adpi-config", "crates/adpi-win", "crates/adpi-strategies", "crates/adpi-ipc", "crates/adpi-service", "crates/adpi-cli", "crates/adpi-window", "crates/adpi-setup"]
 
 [workspace.package]
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -25,13 +25,14 @@ toml = "1.2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "warn"
 missing_docs = "warn"
 # BeautifulRust lints, stage 1: only lints with zero hits on the 2026-12-10
 # measurement (cargo clippy --workspace --all-targets --locked, JSON diagnostics
 # counted by lint code; test targets inflate counts). Deferred until targeted
 # fixes: as_conversions (805), cast_possible_truncation (394), missing_errors_doc
 # (382), unreachable_pub (313), exhaustive_enums (223), fn_params_excessive_bools
-# (213), redundant_clone (145), unsafe_op_in_unsafe_fn (E0133, 8 sites in adpi-win).
+# (213), redundant_clone (145).
 # clippy::pedantic is not enabled yet.
 rust_2018_idioms = { level = "warn", priority = -1 }
 

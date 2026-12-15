@@ -3309,6 +3309,15 @@ fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
         "*.discord.media",
     ];
 
+    const FAKE_ROBLOX: [&str; 6] = [
+        "roblox.com",
+        "*.roblox.com",
+        "*.rbxcdn.com",
+        "rbx.com",
+        "*.rbx.com",
+        "roblox-api.arkoselabs.com",
+    ];
+
     let config_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
     let bundle = ConfigBundle::load(&config_dir).expect("the shipped config loads");
     validate_bundle(&bundle).expect("the shipped config validates");
@@ -3377,7 +3386,7 @@ fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
         );
     }
 
-    for pattern in FAKE_SUBDOMAINS {
+    for pattern in FAKE_SUBDOMAINS.iter().chain(FAKE_ROBLOX.iter()).copied() {
         let rule = bundle
             .domains
             .iter()
@@ -3440,6 +3449,7 @@ fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
         .iter()
         .chain(FAKE_X_DISCORD.iter())
         .chain(FAKE_SUBDOMAINS.iter())
+        .chain(FAKE_ROBLOX.iter())
         .chain(["*.c.youtube.com"].iter())
         .copied()
         .collect();
@@ -3478,7 +3488,7 @@ fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
     // added here together with its expected profile.
     assert_eq!(
         bundle.domains.len(),
-        30,
+        36,
         "config/domains.toml must keep exactly the pinned set of rules, got {}",
         bundle.domains.len()
     );

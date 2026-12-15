@@ -6,8 +6,13 @@
 
 ## Текущий статус
 
-Релиз **1.0.0** подписан и опубликован (2026-12-13); актуальный снимок состояния
+Релиз **1.0.4** готовится к подписанию и публикации (2026-12-15); актуальный снимок состояния
 проекта и известных ограничений ведётся в [docs/status.md](status.md).
+
+Сборка релизов, P-256 подпись (`ADPI_RELEASE_SIGNING_KEY`) и публикация
+GitHub Release автоматизированы в `.github/workflows/release.yml` по тегам
+`v*.*.*` (и `workflow_dispatch`), тогда как локальный флаг `-Publish` в
+`scripts/release.ps1` остаётся выключенным.
 
 Ниже приведены исторические заметки по прохождению release gates и чеклист для
 подготовки следующих выпусков.
@@ -81,9 +86,11 @@ fail-closed.
    `vX.Y.Z` → приложить файлы из `dist/X.Y.Z` (включая `AdaptiveDPI-Setup.exe`,
    `release.json`, `checksums.txt` — без локального `release-blocked.txt`) → Publish.
 
-`-Publish` в `scripts/release.ps1` остаётся выключенным: публикация — ручное
-действие владельца. Подпись снимает блокер «release key», но не остальные
-пункты чеклиста (downloader, admin/live/loopback, soak).
+`-Publish` в `scripts/release.ps1` остаётся выключенным; автоматизированная
+сборка, P-256 подпись (`ADPI_RELEASE_SIGNING_KEY`) и публикация GitHub Release по
+тегам `v*.*.*` выполняются в `.github/workflows/release.yml`. Подпись снимает
+блокер «release key», но не остальные пункты чеклиста (downloader,
+admin/live/loopback, soak).
 
 ## Code / CI
 

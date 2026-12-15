@@ -1136,7 +1136,10 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
         service.dns_pin.enabled,
         "the shipped document pins the hijacked name"
     );
-    assert_eq!(service.dns_pin.hosts, vec!["yt3.ggpht.com".to_owned()]);
+    assert_eq!(
+        service.dns_pin.hosts,
+        vec!["yt3.ggpht.com".to_owned(), "tr.rbxcdn.com".to_owned()]
+    );
     assert_eq!(
         service.dns_pin.refresh_seconds, 600,
         "the shipped document re-checks the pin"
@@ -1168,7 +1171,15 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
         .filter(|rule| rule.action == RuleAction::Allow)
         .map(|rule| rule.pattern.as_str())
         .collect();
-    for expected in ["discord.com", "youtube.com", "x.com", "github.com"] {
+    for expected in [
+        "discord.com",
+        "youtube.com",
+        "x.com",
+        "github.com",
+        "roblox.com",
+        "*.rbxcdn.com",
+        "roblox-api.arkoselabs.com",
+    ] {
         assert!(
             allow.contains(&expected),
             "missing allow rule for {expected}"

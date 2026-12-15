@@ -1482,7 +1482,7 @@ fn voice_branch_sends_fakes_then_the_original_once() {
 
 #[test]
 fn a_udp_port_outside_the_voice_ranges_stays_direct() {
-    let packet = udp_packet(49_999, &voice_discovery());
+    let packet = udp_packet(49_151, &voice_discovery());
     let original = packet.clone();
     let config = PipelineConfig {
         quic: Some(QuicPipelineConfig {
@@ -1701,4 +1701,60 @@ fn quic_icmp_unreachable_mode_injects_inbound_icmp_and_drops_allowlisted_initial
     assert_eq!(sent.bytes[9], adpi_packet::IPPROTO_ICMP);
     assert_eq!(sent.bytes[20], adpi_packet::ICMP_TYPE_DEST_UNREACHABLE);
     assert_eq!(sent.bytes[21], adpi_packet::ICMP_CODE_PORT_UNREACHABLE);
+}
+
+#[test]
+fn raknet_handshake_on_port_49152_triggers_fakes_while_game_data_passes_direct() {
+    const RAKNET_OFFLINE_MAGIC: [u8; 16] = [
+        0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56,
+        0x78,
+    ];
+    let mut handshake_payload = vec![0u8; 64];
+    handshake_payload[0] = 0x05;
+    handshake_payload[1..17].copy_from_slice(&RAKNET_OFFLINE_MAGIC);
+    handshake_payload[17] = 11;
+
+    let handshake = udp_packet(49_152, &handshake_payload);
+    let game_data = udp_packet(49_152, &[0x84u8; 100]);
+
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        voice_config(),
+        vec![handshake.clone(), game_data.clone()],
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("RakNet handshake is processed"),
+        PipelineStep::Forwarded(handshake.clone())
+    );
+    assert_eq!(
+        pipeline.run_next().expect("RakNet game data is processed"),
+        PipelineStep::Forwarded(game_data.clone())
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(
+        sent.len(),
+        8,
+        "six fakes + original handshake + direct game data"
+    );
+    for fake in &sent[..6] {
+        assert!(fake.addr.impostor, "fakes are impostor packets");
+        let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
+        assert_eq!(view.ipv4().ttl, 3);
+        let udp = view.udp().expect("fake is UDP");
+        assert_eq!(udp.header.dst_port, 49_152);
+        assert_eq!(udp.payload.len(), 1200);
+        assert_eq!(udp.payload[0] & 0xc0, 0xc0, "QUIC long header");
+        assert_eq!(udp.payload[1..5], [0, 0, 0, 1], "QUIC v1 version");
+    }
+    assert_eq!(sent[6], handshake, "handshake original follows the fakes");
+    assert!(!sent[6].addr.impostor);
+    assert_eq!(sent[7], game_data, "game data passes direct unchanged");
+    assert!(!sent[7].addr.impostor);
+
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 6);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 2);
 }

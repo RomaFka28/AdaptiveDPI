@@ -1,11 +1,12 @@
-//! Fake QUIC-looking datagrams for the Discord voice bypass.
+//! Fake QUIC-looking datagrams for the Discord voice and Roblox RakNet bypass.
 //!
-//! Discord voice media is plain UDP on a fixed set of high ports. On some
+//! Discord voice media (`19294..=19344`, `50000..=65535`) and Roblox RakNet
+//! game traffic (`49152..=65535`) use plain UDP on high ports. On some
 //! networks the provider drops those flows unless the flow is first seen as
 //! something harmless, so the strategy sends a burst of QUIC v1 Initial
-//! datagrams before the discovery packet. The real datagram is never modified:
-//! the fakes are separate impostor packets and the original is delivered
-//! exactly once after them.
+//! datagrams before the discovery or handshake packet. The real datagram is
+//! never modified: the fakes are separate impostor packets and the original is
+//! delivered exactly once after them.
 //!
 //! The payload is built locally: a 1200-byte Initial with a per-flow connection
 //! ID and a decoy ClientHello. No third-party blob is shipped.
@@ -17,14 +18,20 @@ use crate::plan::{self, OutPacket};
 use crate::quic_fake::wrap_udp_with_id;
 use crate::ProfileError;
 
-/// Discord voice port ranges used by the client for discovery and media.
+/// UDP port ranges used by Discord voice and Roblox RakNet discovery/media.
 ///
-/// The second range spans the whole high range: voice servers assign the
-/// media port anywhere in 50000..=65535, so the historical narrow
-/// 50000..=50100 range missed half the servers and the client hung on
-/// "Connecting to RTC" with no discovery reply ever decoyed. Only
-/// discovery/STUN datagrams are faked; media keeps the direct path.
-pub const VOICE_PORT_RANGES: [(u16, u16); 2] = [(19_294, 19_344), (50_000, u16::MAX)];
+/// The second range spans the IANA dynamic/ephemeral range `49152..=65535`,
+/// covering both Roblox RakNet (`49152..=65535`) and Discord voice
+/// (`50000..=65535`, where the historical narrow `50000..=50100` range missed
+/// half the servers and hung on "Connecting to RTC"). Only discovery, STUN,
+/// and RakNet offline handshake datagrams are faked; media and in-game data
+/// keep the direct path.
+pub const VOICE_PORT_RANGES: [(u16, u16); 2] = [(19_294, 19_344), (49_152, u16::MAX)];
+
+/// RakNet offline message magic bytes (`00 ff ff 00 fe fe fe fe fd fd fd fd 12 34 56 78`).
+const RAKNET_OFFLINE_MAGIC: [u8; 16] = [
+    0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78,
+];
 
 /// Checked parameters of the Discord voice fake strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +74,7 @@ impl VoiceFakeProfile {
     }
 }
 
-/// Returns true for a destination port of the Discord voice ranges.
+/// Returns true for a destination port in the Discord voice or Roblox RakNet ranges.
 #[must_use]
 pub fn is_voice_port(port: u16) -> bool {
     VOICE_PORT_RANGES
@@ -75,11 +82,16 @@ pub fn is_voice_port(port: u16) -> bool {
         .any(|(first, last)| (*first..=*last).contains(&port))
 }
 
-/// Returns true for a Discord IP-discovery or STUN datagram.
+/// Returns true for a Discord IP-discovery, STUN, or RakNet offline handshake datagram.
 ///
-/// Discord discovery is a 74-byte message with type 1 and length 0x46 and no
-/// magic cookie; STUN carries the 0x2112a442 cookie at offset 4. Only these
-/// datagrams announce the flow, so only they need a decoy prefix.
+/// - Discord discovery: 74-byte message with type 1, length `0x46`, and no magic cookie.
+/// - STUN: at least 20 bytes with the `0x2112a442` magic cookie at offset 4.
+/// - RakNet offline handshake: `ID_OPEN_CONNECTION_REQUEST_1` (`0x05`) or
+///   `ID_OPEN_CONNECTION_REQUEST_2` (`0x07`) with `RAKNET_OFFLINE_MAGIC` at `[1..17]`,
+///   or `ID_UNCONNECTED_PING` (`0x01` / `0x02`) with `RAKNET_OFFLINE_MAGIC` at `[9..25]`.
+///
+/// Only these datagrams announce the flow, so only they need a decoy prefix;
+/// voice media and regular RakNet in-game data packets pass untouched.
 #[must_use]
 pub fn is_discovery_payload(payload: &[u8]) -> bool {
     if payload.len() >= 74
@@ -90,8 +102,24 @@ pub fn is_discovery_payload(payload: &[u8]) -> bool {
     {
         return true;
     }
-    if payload.len() >= 20 && payload[0] & 0xc0 == 0 && payload[1] != 0 {
-        return payload[4..8] == [0x21, 0x12, 0xa4, 0x42];
+    if payload.len() >= 20
+        && payload[0] & 0xc0 == 0
+        && payload[1] != 0
+        && payload[4..8] == [0x21, 0x12, 0xa4, 0x42]
+    {
+        return true;
+    }
+    if payload.len() >= 18
+        && matches!(payload[0], 0x05 | 0x07)
+        && payload[1..17] == RAKNET_OFFLINE_MAGIC
+    {
+        return true;
+    }
+    if payload.len() >= 25
+        && matches!(payload[0], 0x01 | 0x02)
+        && payload[9..25] == RAKNET_OFFLINE_MAGIC
+    {
+        return true;
     }
     false
 }
@@ -109,9 +137,10 @@ pub fn fake_datagrams(packet: &PacketView<'_>, profile: VoiceFakeProfile) -> Vec
     if !is_voice_port(udp.header.dst_port) {
         return Vec::new();
     }
-    // Zapret gates the burst by L7: only Discord IP discovery and STUN
-    // datagrams are faked, ordinary media packets pass untouched. A fake burst
-    // in front of every media packet makes the on-path filter reset the flow.
+    // Zapret gates the burst by L7: only Discord IP discovery, STUN, and RakNet
+    // offline handshake datagrams are faked; ordinary media and in-game data
+    // packets pass untouched. A fake burst in front of every media packet makes
+    // the on-path filter reset the flow.
     if !is_discovery_payload(udp.payload) {
         return Vec::new();
     }
@@ -176,7 +205,7 @@ fn decoy_initial_datagram(packet: &PacketView<'_>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_discovery_payload;
+    use super::{is_discovery_payload, RAKNET_OFFLINE_MAGIC};
 
     fn discovery() -> Vec<u8> {
         let mut payload = vec![0u8; 74];
@@ -192,16 +221,34 @@ mod tests {
         payload
     }
 
+    fn raknet_open_request(id: u8) -> Vec<u8> {
+        let mut payload = vec![0u8; 18];
+        payload[0] = id;
+        payload[1..17].copy_from_slice(&RAKNET_OFFLINE_MAGIC);
+        payload[17] = 11;
+        payload
+    }
+
+    fn raknet_unconnected_ping(id: u8) -> Vec<u8> {
+        let mut payload = vec![0u8; 25];
+        payload[0] = id;
+        payload[1..9].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+        payload[9..25].copy_from_slice(&RAKNET_OFFLINE_MAGIC);
+        payload
+    }
+
     #[test]
     fn voice_port_range_covers_the_whole_high_range() {
-        // Voice servers are assigned ports across the whole high range, not
-        // only 50000..=50100: a narrow range misses half the servers and the
-        // client hangs on "Connecting to RTC" (zapret2 voice profile).
+        // High range starts at 49152 (covering Roblox RakNet 49152..=65535 and
+        // Discord voice 50000..=65535; the historical 50000..=50100 range
+        // missed half the servers and hung on "Connecting to RTC").
+        assert!(super::is_voice_port(49_152));
+        assert!(!super::is_voice_port(49_151));
         assert!(super::is_voice_port(50_000));
         assert!(super::is_voice_port(50_101));
         assert!(super::is_voice_port(54_321));
         assert!(super::is_voice_port(65_535));
-        assert!(!super::is_voice_port(49_999));
+        assert!(super::is_voice_port(19_294));
         assert!(!super::is_voice_port(19_345));
     }
 
@@ -232,5 +279,59 @@ mod tests {
         let mut payload = stun();
         payload[4..8].copy_from_slice(&[0, 0, 0, 0]);
         assert!(!is_discovery_payload(&payload));
+    }
+
+    #[test]
+    fn accepts_raknet_open_connection_requests() {
+        assert!(is_discovery_payload(&raknet_open_request(0x05)));
+        assert!(is_discovery_payload(&raknet_open_request(0x07)));
+    }
+
+    #[test]
+    fn accepts_raknet_unconnected_ping() {
+        assert!(is_discovery_payload(&raknet_unconnected_ping(0x01)));
+        assert!(is_discovery_payload(&raknet_unconnected_ping(0x02)));
+    }
+
+    #[test]
+    fn rejects_raknet_with_bad_magic_truncated_or_game_data() {
+        let mut bad_open = raknet_open_request(0x05);
+        bad_open[16] ^= 0xff;
+        assert!(!is_discovery_payload(&bad_open), "bad magic on 0x05");
+
+        let mut bad_open2 = raknet_open_request(0x07);
+        bad_open2[1] ^= 0xff;
+        assert!(!is_discovery_payload(&bad_open2), "bad magic on 0x07");
+
+        let mut bad_ping = raknet_unconnected_ping(0x01);
+        bad_ping[9] ^= 0xff;
+        assert!(!is_discovery_payload(&bad_ping), "bad magic on 0x01");
+
+        let mut bad_ping2 = raknet_unconnected_ping(0x02);
+        bad_ping2[24] ^= 0xff;
+        assert!(!is_discovery_payload(&bad_ping2), "bad magic on 0x02");
+
+        let mut short_open = raknet_open_request(0x05);
+        short_open.truncate(17);
+        assert!(!is_discovery_payload(&short_open), "17-byte 0x05");
+
+        let mut short_open2 = raknet_open_request(0x07);
+        short_open2.truncate(17);
+        assert!(!is_discovery_payload(&short_open2), "17-byte 0x07");
+
+        let mut short_ping = raknet_unconnected_ping(0x01);
+        short_ping.truncate(24);
+        assert!(!is_discovery_payload(&short_ping), "24-byte 0x01");
+
+        let mut short_ping2 = raknet_unconnected_ping(0x02);
+        short_ping2.truncate(24);
+        assert!(!is_discovery_payload(&short_ping2), "24-byte 0x02");
+
+        let mut game_data = vec![0x84u8; 64];
+        game_data[1] = 0x01;
+        assert!(
+            !is_discovery_payload(&game_data),
+            "regular RakNet in-game data packet"
+        );
     }
 }
