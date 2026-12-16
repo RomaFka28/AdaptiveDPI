@@ -285,3 +285,278 @@ fn data_root_update_preserves_user_service_toml_syncs_active_and_rolls_back() {
     let _ = fs::remove_dir_all(data);
     let _ = fs::remove_dir_all(staged);
 }
+
+#[test]
+fn data_root_update_merges_release_dns_pin_hosts_and_rolls_back() {
+    let root = temp_dir("dns-pin-merge-install");
+    let data = temp_dir("dns-pin-merge-data");
+    let staged = temp_dir("dns-pin-merge-staged");
+
+    let user_service = "\
+# user comment preserved when unmodified, replaced on merge
+version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = false
+quic = false
+narrow_inbound = false
+ports = [80, 443]
+
+[dns_pin]
+enabled = true
+hosts = [\"yt3.ggpht.com\"]
+refresh_seconds = 120
+";
+    let old_domains =
+        "version = 1\n\n[[rules]]\npattern = \"example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
+    let old_strategies =
+        "version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\nsplit_positions = [\"sni\"]\ndisorder = false\n";
+    fs::write(data.join(SERVICE_FILE), user_service).unwrap();
+    fs::write(data.join(DOMAINS_FILE), old_domains).unwrap();
+    fs::write(data.join(STRATEGIES_FILE), old_strategies).unwrap();
+
+    let store = FileConfigStore::open(&data, Arc::new(SystemClock::new())).unwrap();
+    let mut initial_bundle = store.current().as_ref().clone();
+    initial_bundle.domains[0].pattern = "old-active.example.com".to_owned();
+    store.apply(initial_bundle).unwrap();
+    assert!(data.join(ACTIVE_FILE_NAME).is_file());
+
+    let release_service = b"\
+version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = true
+quic = false
+narrow_inbound = false
+ports = [80, 443]
+
+[dns_pin]
+enabled = true
+hosts = [\"yt3.ggpht.com\", \"tr.rbxcdn.com\"]
+refresh_seconds = 600
+";
+    let new_domains =
+        b"version = 1\n\n[[rules]]\npattern = \"new.example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\"]\n";
+    let new_strategies = b"version = 1\n\n[[strategies]]\nid = \"tls_multidisorder\"\nenabled = true\nrisk = \"low\"\ncost = 20\n\n[strategies.parameters]\nsplit_positions = [\"sni\"]\ndisorder = true\n";
+    let assets: [(&str, &[u8]); 5] = [
+        ("adpi-cli.exe", b"new-cli"),
+        ("adpi-service.exe", b"new-svc"),
+        (SERVICE_FILE, release_service),
+        (DOMAINS_FILE, new_domains),
+        (STRATEGIES_FILE, new_strategies),
+    ];
+    let mut verified = BTreeMap::new();
+    for (name, bytes) in assets {
+        fs::write(staged.join(name), bytes).unwrap();
+        verified.insert(name.to_owned(), sha256(bytes));
+    }
+    let plan = UpdatePlan {
+        current: ReleaseVersion::new(0, 1, 0),
+        target: ReleaseVersion::new(0, 2, 0),
+        staged_path: staged.clone(),
+        verified,
+    };
+
+    let mut installer = InstallRoot::new(&root).with_data_root(&data);
+    installer.install(&plan).expect("data_root update succeeds");
+
+    let reloaded = FileConfigStore::open(&data, Arc::new(SystemClock::new())).unwrap();
+    assert_eq!(
+        reloaded.current().service.dns_pin.hosts,
+        vec!["yt3.ggpht.com".to_owned(), "tr.rbxcdn.com".to_owned()]
+    );
+    assert!(!reloaded.current().service.filter.udp);
+    assert_eq!(reloaded.current().service.dns_pin.refresh_seconds, 120);
+
+    let updated_service = fs::read_to_string(data.join(SERVICE_FILE)).unwrap();
+    let parsed_updated: adpi_config::ServiceConfig = toml::from_str(&updated_service).unwrap();
+    assert_eq!(
+        parsed_updated.dns_pin.hosts,
+        vec!["yt3.ggpht.com".to_owned(), "tr.rbxcdn.com".to_owned()]
+    );
+    assert!(!parsed_updated.filter.udp);
+    assert_eq!(parsed_updated.dns_pin.refresh_seconds, 120);
+
+    installer.restore().expect("rollback succeeds");
+    assert_eq!(
+        fs::read_to_string(data.join(SERVICE_FILE)).unwrap(),
+        user_service
+    );
+    let rolled_back = FileConfigStore::open(&data, Arc::new(SystemClock::new())).unwrap();
+    assert_eq!(
+        rolled_back.current().service.dns_pin.hosts,
+        vec!["yt3.ggpht.com".to_owned()]
+    );
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(data);
+    let _ = fs::remove_dir_all(staged);
+}
+
+#[test]
+fn data_root_update_keeps_service_toml_byte_identical_when_dns_pin_disabled() {
+    let root = temp_dir("dns-pin-disabled-install");
+    let data = temp_dir("dns-pin-disabled-data");
+    let staged = temp_dir("dns-pin-disabled-staged");
+
+    let user_service = "\
+# preserve exact bytes and comments
+version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = false
+quic = false
+narrow_inbound = false
+ports = [80, 443]
+
+[dns_pin]
+enabled = false
+hosts = [\"yt3.ggpht.com\"]
+refresh_seconds = 120
+";
+    let old_domains =
+        "version = 1\n\n[[rules]]\npattern = \"example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
+    let old_strategies =
+        "version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\nsplit_positions = [\"sni\"]\ndisorder = false\n";
+    fs::write(data.join(SERVICE_FILE), user_service).unwrap();
+    fs::write(data.join(DOMAINS_FILE), old_domains).unwrap();
+    fs::write(data.join(STRATEGIES_FILE), old_strategies).unwrap();
+
+    let release_service = b"\
+version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = true
+quic = false
+narrow_inbound = false
+ports = [80, 443]
+
+[dns_pin]
+enabled = true
+hosts = [\"yt3.ggpht.com\", \"tr.rbxcdn.com\"]
+refresh_seconds = 600
+";
+    let new_domains =
+        b"version = 1\n\n[[rules]]\npattern = \"new.example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\"]\n";
+    let new_strategies = b"version = 1\n\n[[strategies]]\nid = \"tls_multidisorder\"\nenabled = true\nrisk = \"low\"\ncost = 20\n\n[strategies.parameters]\nsplit_positions = [\"sni\"]\ndisorder = true\n";
+    let assets: [(&str, &[u8]); 5] = [
+        ("adpi-cli.exe", b"new-cli"),
+        ("adpi-service.exe", b"new-svc"),
+        (SERVICE_FILE, release_service),
+        (DOMAINS_FILE, new_domains),
+        (STRATEGIES_FILE, new_strategies),
+    ];
+    let mut verified = BTreeMap::new();
+    for (name, bytes) in assets {
+        fs::write(staged.join(name), bytes).unwrap();
+        verified.insert(name.to_owned(), sha256(bytes));
+    }
+    let plan = UpdatePlan {
+        current: ReleaseVersion::new(0, 1, 0),
+        target: ReleaseVersion::new(0, 2, 0),
+        staged_path: staged.clone(),
+        verified,
+    };
+
+    let mut installer = InstallRoot::new(&root).with_data_root(&data);
+    installer.install(&plan).expect("data_root update succeeds");
+
+    assert_eq!(
+        fs::read_to_string(data.join(SERVICE_FILE)).unwrap(),
+        user_service
+    );
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(data);
+    let _ = fs::remove_dir_all(staged);
+}
+
+#[test]
+fn merge_release_dns_pin_hosts_skips_static_hosts_and_respects_max_cap() {
+    let existing_with_static = "\
+version = 1
+
+[dns_pin]
+enabled = true
+hosts = [\"yt3.ggpht.com\"]
+static_hosts = { \"tr.rbxcdn.com\" = \"1.2.3.4\" }
+";
+    let release_same_and_static = "\
+version = 1
+
+[dns_pin]
+enabled = true
+hosts = [\"YT3.GGPHT.COM\", \"TR.RBXCDN.COM\"]
+";
+    assert_eq!(
+        merge_release_dns_pin_hosts(existing_with_static, release_same_and_static).unwrap(),
+        None
+    );
+
+    let existing_at_cap = "\
+version = 1
+
+[dns_pin]
+enabled = true
+hosts = [\"a.example.com\", \"b.example.com\", \"c.example.com\", \"d.example.com\", \"e.example.com\", \"f.example.com\"]
+static_hosts = { \"g.example.com\" = \"1.2.3.4\", \"h.example.com\" = \"1.2.3.5\" }
+";
+    let release_extra = "\
+version = 1
+
+[dns_pin]
+enabled = true
+hosts = [\"tr.rbxcdn.com\", \"yt3.ggpht.com\"]
+";
+    assert_eq!(
+        merge_release_dns_pin_hosts(existing_at_cap, release_extra).unwrap(),
+        None
+    );
+
+    let existing_one_below_cap = "\
+version = 1
+
+[dns_pin]
+enabled = true
+hosts = [\"a.example.com\", \"b.example.com\", \"c.example.com\", \"d.example.com\", \"e.example.com\"]
+static_hosts = { \"g.example.com\" = \"1.2.3.4\", \"h.example.com\" = \"1.2.3.5\" }
+";
+    let release_two_new = "\
+version = 1
+
+[dns_pin]
+enabled = true
+hosts = [\"g.example.com\", \"new1.example.com\", \"NEW1.EXAMPLE.COM\", \"new2.example.com\"]
+";
+    let merged = merge_release_dns_pin_hosts(existing_one_below_cap, release_two_new)
+        .unwrap()
+        .expect("one remaining slot should merge one new host");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&merged).unwrap();
+    assert_eq!(
+        parsed.dns_pin.hosts.len() + parsed.dns_pin.static_hosts.len(),
+        adpi_config::DNS_PIN_MAX_HOSTS
+    );
+    assert_eq!(
+        parsed.dns_pin.hosts,
+        vec![
+            "a.example.com",
+            "b.example.com",
+            "c.example.com",
+            "d.example.com",
+            "e.example.com",
+            "new1.example.com",
+        ]
+    );
+}

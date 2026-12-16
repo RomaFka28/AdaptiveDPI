@@ -1,8 +1,10 @@
 //! Bounded DNS-over-HTTPS A-record lookup through WinHTTP.
 //!
 //! The opt-in resolver needs current addresses for a small allowlist when the
-//! system resolver is poisoned. This module performs exactly one GET against
-//! `dns.google` with a fixed JSON accept header: no redirects, no cookies, no
+//! system resolver is poisoned. This module performs a GET against `dns.google`
+//! (with `edns_client_subnet=0.0.0.0/0`) and falls back to `cloudflare-dns.com`
+//! when the primary lookup fails or returns no A records (outside NXDOMAIN),
+//! using a fixed JSON accept header: no redirects, no cookies, no
 //! authentication and a hard body cap. Every failure is a `DohError`; the
 //! caller must then fail open with the original DNS query.
 
@@ -29,6 +31,10 @@ use windows_sys::Win32::Networking::WinHttp::{
 pub const DOH_HOST: &str = "dns.google";
 /// Pinned DoH JSON path prefix.
 pub const DOH_PATH: &str = "/resolve";
+/// Fallback DoH endpoint host.
+pub const DOH_FALLBACK_HOST: &str = "cloudflare-dns.com";
+/// Fallback DoH JSON path prefix.
+pub const DOH_FALLBACK_PATH: &str = "/dns-query";
 /// Maximum JSON body accepted from one response.
 pub const DOH_MAX_BODY_BYTES: usize = 64 * 1024;
 /// Default per-phase WinHTTP timeout.
@@ -90,20 +96,51 @@ pub struct DohAnswer {
     pub min_ttl: Option<u32>,
 }
 
-/// Resolves an IPv4 address list through `dns.google`.
+/// Resolves an IPv4 address list through `dns.google`, falling back to
+/// `cloudflare-dns.com` when the primary lookup fails or returns no A records
+/// (excluding `NXDOMAIN`).
 ///
 /// # Errors
 ///
-/// Returns `DohError` for an invalid name, a WinHTTP failure, a non-200
-/// status, an oversized body or malformed JSON.
+/// Returns `DohError` for an invalid name, zero timeout, WinHTTP failure,
+/// non-200 status, oversized body or malformed JSON when both endpoints fail.
 pub fn query_a(name: &str, timeout: Duration) -> Result<DohAnswer, DohError> {
+    query_a_with(name, timeout, https_get)
+}
+
+fn google_query_path(name: &str) -> String {
+    format!("{DOH_PATH}?name={name}&type=A&edns_client_subnet=0.0.0.0/0")
+}
+
+fn cloudflare_query_path(name: &str) -> String {
+    format!("{DOH_FALLBACK_PATH}?name={name}&type=A")
+}
+
+fn query_a_with(
+    name: &str,
+    timeout: Duration,
+    fetch: impl Fn(&str, &str, Duration) -> Result<Vec<u8>, DohError>,
+) -> Result<DohAnswer, DohError> {
     let name = normalize_name(name)?;
     if timeout.is_zero() {
         return Err(DohError::InvalidTimeout);
     }
-    let path = format!("{DOH_PATH}?name={name}&type=A");
-    let body = https_get(DOH_HOST, &path, timeout)?;
-    parse_json(&body)
+
+    let primary =
+        fetch(DOH_HOST, &google_query_path(&name), timeout).and_then(|body| parse_json(&body));
+    if matches!(&primary, Ok(answer) if !answer.addresses.is_empty() || answer.status == 3) {
+        return primary;
+    }
+
+    let fallback = fetch(DOH_FALLBACK_HOST, &cloudflare_query_path(&name), timeout)
+        .and_then(|body| parse_json(&body));
+    match (primary, fallback) {
+        (Ok(_), Ok(fb_answer)) if !fb_answer.addresses.is_empty() => Ok(fb_answer),
+        (Ok(primary_answer), _) => Ok(primary_answer),
+        (Err(_), Ok(fb_answer)) => Ok(fb_answer),
+        // Surface the primary error when both endpoints fail.
+        (Err(primary_err), Err(_)) => Err(primary_err),
+    }
 }
 
 /// Parses the DoH JSON body.
@@ -514,5 +551,162 @@ mod tests {
         unsafe { SetLastError(SENTINEL) };
         drop(Request(null_mut()));
         assert_eq!(unsafe { GetLastError() }, SENTINEL);
+    }
+
+    #[test]
+    fn google_query_path_disables_ecs() {
+        assert_eq!(
+            google_query_path("example.com"),
+            "/resolve?name=example.com&type=A&edns_client_subnet=0.0.0.0/0"
+        );
+        assert_eq!(
+            cloudflare_query_path("example.com"),
+            "/dns-query?name=example.com&type=A"
+        );
+    }
+
+    #[test]
+    fn primary_a_records_do_not_call_fallback() {
+        use std::cell::RefCell;
+
+        let calls = RefCell::new(Vec::new());
+        let answer = query_a_with("Example.COM.", Duration::from_secs(2), |host, path, _| {
+            calls.borrow_mut().push((host.to_owned(), path.to_owned()));
+            Ok(br#"{"Status":0,"Answer":[{"type":1,"TTL":60,"data":"192.0.2.10"}]}"#.to_vec())
+        })
+        .expect("primary A record answer");
+
+        assert_eq!(answer.addresses, vec![Ipv4Addr::new(192, 0, 2, 10)]);
+        assert_eq!(
+            calls.into_inner(),
+            vec![(
+                DOH_HOST.to_owned(),
+                "/resolve?name=example.com&type=A&edns_client_subnet=0.0.0.0/0".to_owned(),
+            )]
+        );
+    }
+
+    #[test]
+    fn primary_nxdomain_does_not_call_fallback() {
+        use std::cell::RefCell;
+
+        let calls = RefCell::new(Vec::new());
+        let answer = query_a_with(
+            "missing.example",
+            Duration::from_secs(2),
+            |host, path, _| {
+                calls.borrow_mut().push((host.to_owned(), path.to_owned()));
+                Ok(br#"{"Status":3}"#.to_vec())
+            },
+        )
+        .expect("primary NXDOMAIN answer");
+
+        assert_eq!(answer.status, 3);
+        assert!(answer.addresses.is_empty());
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(calls.borrow()[0].0, DOH_HOST);
+    }
+
+    #[test]
+    fn primary_cname_only_falls_back_to_cloudflare() {
+        use std::cell::RefCell;
+
+        let calls = RefCell::new(Vec::new());
+        let answer = query_a_with(
+            "cdn.example.com",
+            Duration::from_secs(2),
+            |host, path, _| {
+                calls.borrow_mut().push((host.to_owned(), path.to_owned()));
+                match host {
+                DOH_HOST => {
+                    Ok(br#"{"Status":0,"Answer":[{"type":5,"TTL":60,"data":"edge.example.net."}]}"#
+                        .to_vec())
+                }
+                DOH_FALLBACK_HOST => {
+                    Ok(br#"{"Status":0,"Answer":[{"type":1,"TTL":45,"data":"198.51.100.2"}]}"#
+                        .to_vec())
+                }
+                _ => panic!("unexpected host {host}"),
+            }
+            },
+        )
+        .expect("fallback A record answer");
+
+        assert_eq!(answer.addresses, vec![Ipv4Addr::new(198, 51, 100, 2)]);
+        assert_eq!(answer.min_ttl, Some(45));
+        assert_eq!(
+            calls.into_inner(),
+            vec![
+                (
+                    DOH_HOST.to_owned(),
+                    "/resolve?name=cdn.example.com&type=A&edns_client_subnet=0.0.0.0/0".to_owned(),
+                ),
+                (
+                    DOH_FALLBACK_HOST.to_owned(),
+                    "/dns-query?name=cdn.example.com&type=A".to_owned(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn primary_transport_error_falls_back_to_cloudflare() {
+        use std::cell::RefCell;
+
+        let calls = RefCell::new(Vec::new());
+        let answer = query_a_with("example.org", Duration::from_secs(2), |host, path, _| {
+            calls.borrow_mut().push((host.to_owned(), path.to_owned()));
+            match host {
+                DOH_HOST => Err(DohError::Timeout),
+                DOH_FALLBACK_HOST => Ok(
+                    br#"{"Status":0,"Answer":[{"type":1,"TTL":30,"data":"203.0.113.5"}]}"#.to_vec(),
+                ),
+                _ => panic!("unexpected host {host}"),
+            }
+        })
+        .expect("fallback answer after primary error");
+
+        assert_eq!(answer.addresses, vec![Ipv4Addr::new(203, 0, 113, 5)]);
+        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(calls.borrow()[0].0, DOH_HOST);
+        assert_eq!(calls.borrow()[1].0, DOH_FALLBACK_HOST);
+    }
+
+    #[test]
+    fn primary_empty_and_fallback_error_returns_primary_empty() {
+        let answer = query_a_with(
+            "nodata.example",
+            Duration::from_secs(2),
+            |host, _, _| match host {
+                DOH_HOST => Ok(br#"{"Status":0,"Answer":[]}"#.to_vec()),
+                DOH_FALLBACK_HOST => Err(DohError::Status(503)),
+                _ => panic!("unexpected host {host}"),
+            },
+        )
+        .expect("primary empty answer when fallback fails");
+
+        assert_eq!(answer.status, 0);
+        assert!(answer.addresses.is_empty());
+        assert_eq!(answer.min_ttl, None);
+    }
+
+    #[test]
+    fn validation_runs_before_fetch() {
+        let called = std::cell::Cell::new(false);
+        assert_eq!(
+            query_a_with("bad name", Duration::from_secs(1), |_, _, _| {
+                called.set(true);
+                unreachable!("fetch must not run for invalid name");
+            }),
+            Err(DohError::InvalidName)
+        );
+        assert_eq!(
+            query_a_with("example.com", Duration::ZERO, |_, _, _| {
+                called.set(true);
+                unreachable!("fetch must not run for zero timeout");
+            }),
+            Err(DohError::InvalidTimeout)
+        );
+        assert!(!called.get());
     }
 }

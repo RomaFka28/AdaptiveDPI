@@ -1,6 +1,18 @@
-# Release notes — 1.0.4
+# Release notes — 1.0.5
 
-Версия: 1.0.4. Дата: 2026-12-15.
+Версия: 1.0.5. Дата: 2026-12-16.
+
+## 1.0.5 (2026-12-16)
+
+- **Исправлена загрузка аватарок и профиля Roblox (`tr.rbxcdn.com`):**
+  - В DoH-резолвере (`adpi-win::doh`) к запросам `dns.google` добавлен параметр `edns_client_subnet=0.0.0.0/0` (без утечки клиентской подсети, из-за которой GeoDNS Roblox возвращал `CNAME` без A-записей) и автоматический fallback на `cloudflare-dns.com` (`/dns-query`) при ошибке транспорта или пустом `Status: 0` ответе.
+- **Подмешивание новых дефолтных `[dns_pin] hosts` при обновлении:**
+  - В обновляторе (`adpi-service::update`) при обновлении со старых версий новые домены по умолчанию из `[dns_pin].hosts` релиза (например, `tr.rbxcdn.com`) аккуратно добавляются в существующий `service.toml` при включённом `dns_pin.enabled = true`, сохраняя пользовательские настройки и поддерживая откат. При `dns_pin.enabled = false` или при достижении лимита `service.toml` не изменяется.
+
+### English Summary
+
+- **Fixed Roblox thumbnails & profile loading (`tr.rbxcdn.com`):** added `&edns_client_subnet=0.0.0.0/0` to `dns.google` DoH lookups (preventing GeoDNS from returning a `CNAME` with zero A records) plus an automatic fallback to `cloudflare-dns.com` (`/dns-query`) on transport errors or empty `Status: 0` answers.
+- **Updater `[dns_pin].hosts` merge:** upgrades now safely append new release default `dns_pin.hosts` (such as `tr.rbxcdn.com`) into an existing `service.toml` when `dns_pin.enabled = true` while preserving user settings and full rollback support.
 
 ## 1.0.4 (2026-12-15)
 

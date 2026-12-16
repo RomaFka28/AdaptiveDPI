@@ -2958,6 +2958,71 @@ fn validate_plain_local_dir(path: &Path) -> Result<(), UpdateError> {
     Ok(())
 }
 
+fn merge_release_dns_pin_hosts(
+    existing_text: &str,
+    release_text: &str,
+) -> Result<Option<String>, UpdateError> {
+    let existing_cfg = toml::from_str::<adpi_config::ServiceConfig>(existing_text)
+        .map_err(|error| UpdateError::Parse(format!("existing {SERVICE_FILE}: {error}")))?;
+    let release_cfg = toml::from_str::<adpi_config::ServiceConfig>(release_text)
+        .map_err(|error| UpdateError::Parse(format!("release {SERVICE_FILE}: {error}")))?;
+
+    if !existing_cfg.dns_pin.enabled || release_cfg.dns_pin.hosts.is_empty() {
+        return Ok(None);
+    }
+
+    let existing_total = existing_cfg.dns_pin.hosts.len() + existing_cfg.dns_pin.static_hosts.len();
+    let mut added: Vec<String> = Vec::new();
+    for host in release_cfg.dns_pin.hosts {
+        if existing_total + added.len() >= adpi_config::DNS_PIN_MAX_HOSTS {
+            break;
+        }
+        let in_hosts = existing_cfg
+            .dns_pin
+            .hosts
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&host));
+        let in_static = existing_cfg
+            .dns_pin
+            .static_hosts
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(&host));
+        let in_added = added
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&host));
+        if !in_hosts && !in_static && !in_added {
+            added.push(host);
+        }
+    }
+
+    if added.is_empty() {
+        return Ok(None);
+    }
+
+    let mut table: toml::Table = toml::from_str(existing_text)
+        .map_err(|error| UpdateError::Parse(format!("existing {SERVICE_FILE}: {error}")))?;
+    let merged_hosts = existing_cfg
+        .dns_pin
+        .hosts
+        .into_iter()
+        .chain(added)
+        .map(toml::Value::String)
+        .collect();
+    match table.get_mut("dns_pin").and_then(toml::Value::as_table_mut) {
+        Some(dns_pin_table) => {
+            dns_pin_table.insert("hosts".to_owned(), toml::Value::Array(merged_hosts));
+        }
+        None => {
+            let mut dns_pin_table = toml::Table::new();
+            dns_pin_table.insert("hosts".to_owned(), toml::Value::Array(merged_hosts));
+            table.insert("dns_pin".to_owned(), toml::Value::Table(dns_pin_table));
+        }
+    }
+    let encoded =
+        toml::to_string_pretty(&table).map_err(|error| UpdateError::Parse(error.to_string()))?;
+    Ok(Some(encoded))
+}
+
 fn prepare_data_root_update(
     data_root: &Path,
     config_assets: &BTreeMap<String, Vec<u8>>,
@@ -2972,7 +3037,7 @@ fn prepare_data_root_update(
 
     let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
     let service_path = data_root.join(SERVICE_FILE);
-    let effective_service = if service_path.is_file() {
+    let mut effective_service = if service_path.is_file() {
         let existing =
             fs::read_to_string(&service_path).map_err(|source| io_error(&service_path, source))?;
         let table: toml::Table = toml::from_str(&existing)
@@ -2996,6 +3061,20 @@ fn prepare_data_root_update(
             "{SERVICE_FILE} missing from both data root and release"
         )));
     };
+
+    if service_path.is_file() {
+        if let Some(release_bytes) = config_assets.get(SERVICE_FILE) {
+            let release_text = document_text(SERVICE_FILE, release_bytes)?;
+            if let Some(merged) = merge_release_dns_pin_hosts(&effective_service, release_text)? {
+                if let Some(entry) = writes.iter_mut().find(|(name, _)| name == SERVICE_FILE) {
+                    entry.1 = merged.as_bytes().to_vec();
+                } else {
+                    writes.push((SERVICE_FILE.to_owned(), merged.as_bytes().to_vec()));
+                }
+                effective_service = merged;
+            }
+        }
+    }
 
     let effective_domains = if let Some(release_bytes) = config_assets.get(DOMAINS_FILE) {
         let text = document_text(DOMAINS_FILE, release_bytes)?.to_owned();
