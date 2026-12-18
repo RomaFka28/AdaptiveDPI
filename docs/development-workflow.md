@@ -143,6 +143,6 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
 
 ## 10. Current status
 
-See [docs/status.md](status.md) for the canonical snapshot (v1.1.0, 2026-12-18). `.github/workflows/release.yml` automates build, P-256
+See [docs/status.md](status.md) for the canonical release snapshot. `.github/workflows/release.yml` automates build, P-256
 signing (`ADPI_RELEASE_SIGNING_KEY`), and GitHub Release publication on
 `v*.*.*` tags (while local `scripts/release.ps1 -Publish` stays disabled).
