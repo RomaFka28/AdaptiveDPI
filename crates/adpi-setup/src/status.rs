@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use adpi_win::installer_windows::system_powershell;
@@ -184,6 +184,72 @@ pub fn run_status() -> Result<(), SetupFailure> {
     }
 }
 
+/// Selection parsed from the main interactive menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuChoice {
+    Start,
+    Stop,
+    Restart,
+    Update,
+    Reinstall,
+    OpenSettings,
+    Uninstall,
+    DiagnoseSuite,
+    Calibrate,
+    Exit,
+}
+
+/// Returns the rendered `[1]..[9]` and `[0]` lines for the main menu.
+fn render_main_menu_items() -> &'static str {
+    concat!(
+        "[1] Включить службу\n",
+        "[2] Выключить службу\n",
+        "[3] Перезапустить службу\n",
+        "[4] Обновить с GitHub\n",
+        "[5] Переустановить (из встроенного)\n",
+        "[6] Открыть папку настроек\n",
+        "[7] Удалить AdaptiveDPI\n",
+        "[8] Диагностика сервисов\n",
+        "[9] Подобрать стратегии (калибровка)\n",
+        "[0] Закрыть\n",
+    )
+}
+
+/// Parses a main-menu input line into the corresponding [MenuChoice].
+fn parse_menu_choice(input: &str) -> Option<MenuChoice> {
+    match input.trim() {
+        "1" => Some(MenuChoice::Start),
+        "2" => Some(MenuChoice::Stop),
+        "3" => Some(MenuChoice::Restart),
+        "4" => Some(MenuChoice::Update),
+        "5" => Some(MenuChoice::Reinstall),
+        "6" => Some(MenuChoice::OpenSettings),
+        "7" => Some(MenuChoice::Uninstall),
+        "8" => Some(MenuChoice::DiagnoseSuite),
+        "9" => Some(MenuChoice::Calibrate),
+        "0" => Some(MenuChoice::Exit),
+        _ => None,
+    }
+}
+
+/// Returns true when a `[y/N]` confirmation answer means "yes" (`y`/`yes`/`д`/`да`).
+fn is_apply_confirmed(input: &str) -> bool {
+    matches!(
+        input.trim().to_lowercase().as_str(),
+        "y" | "yes" | "д" | "да"
+    )
+}
+
+fn confirm_apply_with_io<R: std::io::BufRead, W: Write>(reader: &mut R, writer: &mut W) -> bool {
+    let _ = write!(writer, "Применить найденные стратегии? [y/N]: ");
+    let _ = writer.flush();
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => is_apply_confirmed(&line),
+    }
+}
+
 /// Runs the main menu of the installed copy: status plus the usual actions.
 ///
 /// The menu is the interactive session itself, so it exits on `[0]` without the
@@ -196,14 +262,7 @@ pub fn run_menu() -> Result<(), SetupFailure> {
         println!();
         render_once(source.path());
         println!();
-        println!("[1] Включить службу");
-        println!("[2] Выключить службу");
-        println!("[3] Перезапустить службу");
-        println!("[4] Обновить с GitHub");
-        println!("[5] Переустановить (из встроенного)");
-        println!("[6] Открыть папку настроек");
-        println!("[7] Удалить AdaptiveDPI");
-        println!("[0] Закрыть");
+        print!("{}", render_main_menu_items());
         print!("Выбор: ");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
@@ -211,34 +270,42 @@ pub fn run_menu() -> Result<(), SetupFailure> {
             Ok(0) | Err(_) => return Ok(()),
             Ok(_) => {}
         }
-        match line.trim() {
-            "1" => {
+        match parse_menu_choice(&line) {
+            Some(MenuChoice::Start) => {
                 source.run_action("start");
                 std::thread::sleep(MENU_ACTION_DELAY);
                 pause_before_redraw();
             }
-            "2" => {
+            Some(MenuChoice::Stop) => {
                 source.run_action("stop");
                 std::thread::sleep(MENU_ACTION_DELAY);
                 pause_before_redraw();
             }
-            "3" => {
+            Some(MenuChoice::Restart) => {
                 source.run_action("stop");
                 std::thread::sleep(MENU_ACTION_DELAY);
                 source.run_action("start");
                 std::thread::sleep(MENU_ACTION_DELAY);
                 pause_before_redraw();
             }
-            "4" => {
+            Some(MenuChoice::Update) => {
                 source.run_update();
                 std::thread::sleep(MENU_ACTION_DELAY);
                 pause_before_redraw();
             }
-            "5" => return crate::install::run_install(),
-            "6" => open_settings_folder(),
-            "7" => return crate::uninstall::run_uninstall(),
-            "0" => return Ok(()),
-            _ => {}
+            Some(MenuChoice::Reinstall) => return crate::install::run_install(),
+            Some(MenuChoice::OpenSettings) => open_settings_folder(),
+            Some(MenuChoice::Uninstall) => return crate::uninstall::run_uninstall(),
+            Some(MenuChoice::DiagnoseSuite) => {
+                source.run_diagnose_suite();
+                pause_before_redraw();
+            }
+            Some(MenuChoice::Calibrate) => {
+                source.run_calibrate_interactive();
+                pause_before_redraw();
+            }
+            Some(MenuChoice::Exit) => return Ok(()),
+            None => {}
         }
     }
 }
@@ -381,6 +448,44 @@ impl CliSource {
         }
     }
 
+    /// Runs `adpi-cli.exe` with inherited stdout/stderr so live progress stays visible.
+    fn run_inherited(&self, args: &[&str], label: &str) -> bool {
+        match Command::new(&self.path)
+            .args(args)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+        {
+            Ok(status) if status.success() => true,
+            Ok(status) => {
+                println!("Не удалось выполнить {label}: служба или CLI вернул ошибку ({status}).");
+                false
+            }
+            Err(error) => {
+                println!("Не удалось запустить {label}: {error}");
+                false
+            }
+        }
+    }
+
+    fn run_diagnose_suite(&self) {
+        let _ = self.run_inherited(&["diagnose", "--suite"], "диагностику сервисов");
+    }
+
+    fn run_calibrate_interactive(&self) {
+        if !self.run_inherited(&["calibrate"], "калибровку") {
+            return;
+        }
+        let confirmed = {
+            let mut stdin = std::io::stdin().lock();
+            let mut stdout = std::io::stdout();
+            confirm_apply_with_io(&mut stdin, &mut stdout)
+        };
+        if confirmed {
+            let _ = self.run_inherited(&["calibrate", "--apply"], "применение стратегий");
+        }
+    }
+
     /// Runs the signed GitHub updater with the install root it needs.
     ///
     /// Output is inherited so the updater's own progress stays visible;
@@ -441,9 +546,13 @@ fn sync_root_binaries(install_root: &Path) -> Result<(), SetupFailure> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Cursor;
     use std::path::PathBuf;
 
-    use super::{render_status_with_config, sync_root_binaries};
+    use super::{
+        confirm_apply_with_io, is_apply_confirmed, parse_menu_choice, render_main_menu_items,
+        render_status_with_config, sync_root_binaries, MenuChoice,
+    };
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
@@ -576,5 +685,98 @@ mod tests {
             Some("1.0.2")
         );
         assert_eq!(super::read_installed_version_from_json("{}"), None);
+    }
+
+    #[test]
+    fn main_menu_renders_new_items_and_preserves_existing_entries() {
+        let menu = render_main_menu_items();
+        let expected_lines = [
+            "[1] Включить службу",
+            "[2] Выключить службу",
+            "[3] Перезапустить службу",
+            "[4] Обновить с GitHub",
+            "[5] Переустановить (из встроенного)",
+            "[6] Открыть папку настроек",
+            "[7] Удалить AdaptiveDPI",
+            "[8] Диагностика сервисов",
+            "[9] Подобрать стратегии (калибровка)",
+            "[0] Закрыть",
+        ];
+        let actual_lines: Vec<&str> = menu.lines().collect();
+        assert_eq!(actual_lines, expected_lines);
+    }
+
+    #[test]
+    fn parse_menu_choice_handles_diagnose_calibrate_and_invalid_inputs() {
+        assert_eq!(parse_menu_choice("1"), Some(MenuChoice::Start));
+        assert_eq!(parse_menu_choice("2"), Some(MenuChoice::Stop));
+        assert_eq!(parse_menu_choice("3"), Some(MenuChoice::Restart));
+        assert_eq!(parse_menu_choice("4"), Some(MenuChoice::Update));
+        assert_eq!(parse_menu_choice("5"), Some(MenuChoice::Reinstall));
+        assert_eq!(parse_menu_choice("6"), Some(MenuChoice::OpenSettings));
+        assert_eq!(parse_menu_choice("7"), Some(MenuChoice::Uninstall));
+        assert_eq!(parse_menu_choice("8"), Some(MenuChoice::DiagnoseSuite));
+        assert_eq!(
+            parse_menu_choice(" 8 \r\n"),
+            Some(MenuChoice::DiagnoseSuite)
+        );
+        assert_eq!(parse_menu_choice("9"), Some(MenuChoice::Calibrate));
+        assert_eq!(parse_menu_choice(" 9\n"), Some(MenuChoice::Calibrate));
+        assert_eq!(parse_menu_choice("0"), Some(MenuChoice::Exit));
+
+        assert_eq!(parse_menu_choice(""), None);
+        assert_eq!(parse_menu_choice("10"), None);
+        assert_eq!(parse_menu_choice("-1"), None);
+        assert_eq!(parse_menu_choice("diagnose"), None);
+    }
+
+    #[test]
+    fn is_apply_confirmed_accepts_latin_and_russian_yes_and_rejects_others() {
+        for accepted in [
+            "y",
+            "Y",
+            "yes",
+            "YES",
+            " Yes \r\n",
+            "д",
+            "Д",
+            "да",
+            "ДА",
+            "Да",
+        ] {
+            assert!(
+                is_apply_confirmed(accepted),
+                "expected {accepted:?} to be confirmed"
+            );
+        }
+        for rejected in ["", "   \n", "n", "N", "no", "NO", "н", "нет", "maybe", "1"] {
+            assert!(
+                !is_apply_confirmed(rejected),
+                "expected {rejected:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_apply_with_io_prints_prompt_and_reads_without_blocking() {
+        let mut out_yes = Vec::new();
+        let mut in_yes = Cursor::new(b"y\n".as_slice());
+        assert!(confirm_apply_with_io(&mut in_yes, &mut out_yes));
+        assert_eq!(
+            String::from_utf8(out_yes).expect("utf8 prompt"),
+            "Применить найденные стратегии? [y/N]: "
+        );
+
+        let mut out_ru = Vec::new();
+        let mut in_ru = Cursor::new("Д\r\n".as_bytes());
+        assert!(confirm_apply_with_io(&mut in_ru, &mut out_ru));
+
+        let mut out_empty = Vec::new();
+        let mut in_empty = Cursor::new(b"\n".as_slice());
+        assert!(!confirm_apply_with_io(&mut in_empty, &mut out_empty));
+
+        let mut out_eof = Vec::new();
+        let mut in_eof = Cursor::new(b"".as_slice());
+        assert!(!confirm_apply_with_io(&mut in_eof, &mut out_eof));
     }
 }
