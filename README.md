@@ -35,11 +35,13 @@ without a VPN, proxy, or third-party servers.
 - **Diagnostics & calibration:** `adpi-cli diagnose <domain>` and
   `adpi-cli diagnose --suite` perform read-only DPI checks (system DNS vs DoH,
   TCP/443, and TLS/SNI probing across control and key services);
-  `adpi-cli calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply]`
+  `adpi-cli calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply]`
   probes orthogonal profiles (`tls_fake_badsum`, `tls_fake_md5`,
-  `tls_split_wssize`, etc.) using isolated `TestOverride` and safely updates
-  `domains.toml` when `--apply` is specified. Also available from the setup
-  menu (`[8]` and `[9]`).
+  `tls_split_wssize`, etc.) using isolated `TestOverride`, selects a winner
+  only after confirmation on a second verification probe, and safely updates
+  `domains.toml` (preserving comments, including multiline comments inside
+  `strategy_candidates`) on `--apply` or interactive `--ask-apply`. Also
+  available from the setup menu (`[8]` and single-pass `[9]`).
 - **Fail-open & signed updates:** any parse/transform error falls back to direct
   forwarding; GitHub updates verify an ECDSA P-256 signature against a pinned
   public key with automatic rollback on failure.
@@ -69,10 +71,14 @@ without a VPN, proxy, or third-party servers.
   (пассивный failover включён по умолчанию). Активный подбор стратегий
   (`auto_switch`) — только при явном включении в конфиге.
 - Пакетная read-only диагностика (`adpi-cli diagnose --suite`, пункт меню `[8]`)
-  и активная калибровка стратегий (`adpi-cli calibrate [--apply]`, пункт меню
-  `[9]`): изолированный перебор профилей (включая `tls_fake_badsum`,
-  `tls_fake_md5` и `tls_split_wssize`) через `SetTestOverride` без загрязнения
-  накопленного состояния и с безопасным обновлением `domains.toml` при `--apply`.
+  и активная калибровка стратегий (`adpi-cli calibrate [--apply|--ask-apply]`,
+  пункт меню `[9]`): изолированный перебор профилей (включая
+  `tls_fake_badsum`, `tls_fake_md5` и `tls_split_wssize`) через `SetTestOverride`
+  без загрязнения накопленного состояния; победителем выбирается только
+  стратегия, подтвердившаяся на повторной перепроверке, а `--apply` (или
+  однопроходный интерактивный `--ask-apply` в `[9]`) безопасно обновляет
+  `domains.toml`, сохраняя комментарии (включая многострочные комментарии
+  внутри `strategy_candidates`).
 - Подписанные обновления с GitHub: проверка подписи, откат при ошибке установки,
   отказ от понижения версии.
 
@@ -111,7 +117,7 @@ without a VPN, proxy, or third-party servers.
 | `[6]` Открыть папку настроек | каталог `%ProgramData%\AdaptiveDPI` в проводнике |
 | `[7]` Удалить AdaptiveDPI | удаление программы и её настроек |
 | `[8]` Диагностика сервисов | read-only проверка `example.com` и ключевых сервисов (`adpi-cli diagnose --suite`) |
-| `[9]` Подобрать стратегии (калибровка) | активная калибровка стратегий (`adpi-cli calibrate`) с запросом `[y/N]` на `--apply` |
+| `[9]` Подобрать стратегии (калибровка) | однопроходная активная калибровка (`adpi-cli calibrate --ask-apply`): один прогон, запрос `[y/N]` и применение тех же найденных результатов без повторного сканирования |
 | `[0]` Закрыть | выход из меню |
 
 ## Обновление
@@ -209,7 +215,7 @@ WinDivert в репозиторий не входит. Нужен официал
 | `dns check <domain>` | сравнение системного резолвера с DoH |
 | `diagnose <domain>` | read-only диагностика DPI: DNS vs DoH, TCP/443, TLS/SNI |
 | `diagnose --suite` | read-only пакетная диагностика контрольного `example.com` и ключевых сервисов (`youtube.com`, `discord.com`, `roblox.com`, `x.com`) + best-effort статус службы |
-| `calibrate [--service youtube\|discord\|roblox\|x\|all] [--domain <host>] [--apply]` | активная калибровка стратегий через изолированный `SetTestOverride` (требует Administrator и запущенной службы); `--apply` безопасно обновляет `domains.toml` |
+| `calibrate [--service youtube\|discord\|roblox\|x\|all] [--domain <host>] [--apply\|--ask-apply]` | активная калибровка стратегий через изолированный `SetTestOverride` (требует Administrator и запущенной службы); победителем выбирается только стратегия, подтвердившаяся на повторной перепроверке; `--apply` и однопроходный интерактивный `--ask-apply` безопасно обновляют `domains.toml`, сохраняя многострочные комментарии внутри `strategy_candidates` |
 | `domains list` | список доменов; `--selection [--offset N] [--limit N]` — экспорт выборки с трафиком постранично |
 | `pause` / `resume` | приостановка и возобновление обработки |
 | `auto-switch enable` / `auto-switch disable` | явное включение и выключение активного подбора стратегий |

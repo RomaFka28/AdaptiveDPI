@@ -54,7 +54,7 @@ AdaptiveDPI выпускается как готовый продукт с ус�
 - Команда `probe <domain>` помечена как `[experimental]` и возвращает
   `probe_unavailable`; для read-only диагностики DPI используется
   `adpi-cli diagnose <domain>` или `adpi-cli diagnose --suite`, а для активного
-  подбора стратегий — `adpi-cli calibrate [--apply]`.
+  подбора стратегий — `adpi-cli calibrate [--apply|--ask-apply]`.
 
 ## Новое в 1.1.0 (этап финализации ветки `feat/v1.1.0`)
 
@@ -62,8 +62,8 @@ AdaptiveDPI выпускается как готовый продукт с ус�
 
 - **Ортогональные профили и задел `auto_ttl`:** в `config/strategies.toml` добавлены `tls_fake_badsum`, `tls_fake_md5` и `tls_split_wssize` строго на схеме `v1.0.6`; логика `auto_ttl` реализована в `adpi-strategies`/`adpi-config`/`adpi-core`/`adpi-win`, а профиль `tls_fake_autottl` закомментирован до `v1.1.1+`; приоритеты `#1`/`#2` в `config/domains.toml` сохранены.
 - **Пакетная диагностика (`adpi-cli diagnose --suite`):** read-only проверка контрольного `example.com` и ключевых сервисов (`youtube.com`, `discord.com`, `roblox.com`, `x.com`) с best-effort IPC-статусом и текущей стратегией по доменам (`--json` поддерживается).
-- **Активная калибровка (`adpi-cli calibrate`):** перебор стратегий через изолированный `Command::SetTestOverride` (`1..=15` с, только Administrator) и RAII-сброс `Command::ClearTestOverride` без загрязнения `DomainState`, глобального breaker, `ConnectionVerdicts` и `learned-state.json`; в `status` добавлено `"enabled_strategies"`; `--apply` выполняет точечное обновление `domains.toml` с `validate_bundle`, атомарной записью и откатом при сбое `ConfigCommand::Apply`.
-- **Обновлятор и меню `adpi-setup`:** `adpi-service::update` сохраняет пользовательский `strategy_candidates[0]` из `active.toml` / `domains.toml` при обновлении `domains.toml`; главное меню дополнено пунктами `[8] Диагностика сервисов` и `[9] Подобрать стратегии (калибровка)`.
+- **Активная калибровка (`adpi-cli calibrate`):** перебор стратегий через изолированный `Command::SetTestOverride` (`1..=15` с, только Administrator) и RAII-сброс `Command::ClearTestOverride` без загрязнения `DomainState`, глобального breaker, `ConnectionVerdicts` и `learned-state.json`; в `status` добавлено `"enabled_strategies"`; победителем выбирается только стратегия, подтвердившаяся на повторной перепроверке; `--apply` и однопроходный интерактивный `--ask-apply` выполняют точечное обновление `domains.toml` (с сохранением многострочных комментариев внутри `strategy_candidates`), `validate_bundle`, атомарную запись и откат при сбое `ConfigCommand::Apply`.
+- **Обновлятор и меню `adpi-setup`:** `adpi-service::update` сохраняет пользовательский `strategy_candidates[0]` из `active.toml` / `domains.toml` при обновлении `domains.toml`; главное меню дополнено пунктами `[8] Диагностика сервисов` (`diagnose --suite`) и `[9] Подобрать стратегии (калибровка)` (однопроходный `calibrate --ask-apply` с запросом `[y/N]` и применением тех же найденных результатов без повторного сканирования).
 
 ## Аудит и оптимизации (T1–T12, 2026-12-14)
 

@@ -215,8 +215,8 @@ pub enum CliCommand {
         service: Option<String>,
         /// Конкретный точный домен, если задан `--domain`.
         domain: Option<String>,
-        /// Применить найденную стратегию в `domains.toml` и перезагрузить конфиг.
-        apply: bool,
+        /// Режим применения найденной стратегии к `domains.toml`.
+        apply_mode: CalibrateApplyMode,
     },
     /// Применить конфигурацию через сервис.
     ConfigApply(String),
@@ -261,6 +261,17 @@ pub enum CliCommand {
         /// Только проверить релиз, ничего не устанавливать.
         check: bool,
     },
+}
+
+/// Режим применения результатов автокалибровки (`adpi calibrate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrateApplyMode {
+    /// Только диагностика и рекомендация без изменения `domains.toml`.
+    DryRun,
+    /// Обновить `domains.toml` и применить конфигурацию по IPC.
+    Apply,
+    /// Показать отчёт и запросить подтверждение перед обновлением `domains.toml`.
+    Ask,
 }
 
 /// Разобранная команда CLI.
@@ -440,6 +451,19 @@ where
             "--local is only valid for the doctor command".to_owned(),
         ));
     }
+    if json
+        && matches!(
+            command,
+            CliCommand::Calibrate {
+                apply_mode: CalibrateApplyMode::Ask,
+                ..
+            }
+        )
+    {
+        return Err(CliError::Usage(
+            "--ask-apply cannot be combined with --json".to_owned(),
+        ));
+    }
     Ok(Cli {
         command,
         json,
@@ -450,7 +474,7 @@ where
 fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
     let mut service: Option<String> = None;
     let mut domain: Option<String> = None;
-    let mut apply = false;
+    let mut apply_mode: Option<CalibrateApplyMode> = None;
     let mut index = 0_usize;
 
     while index < rest.len() {
@@ -489,13 +513,34 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
                 domain = Some(validate_exact_domain(&rest[index + 1])?);
                 index += 2;
             }
-            "--apply" => {
-                if apply {
+            "--apply" => match apply_mode {
+                Some(CalibrateApplyMode::Apply) => {
                     return Err(CliError::Usage("duplicate --apply flag".to_owned()));
                 }
-                apply = true;
-                index += 1;
-            }
+                Some(CalibrateApplyMode::Ask) => {
+                    return Err(CliError::Usage(
+                        "--apply and --ask-apply cannot be combined".to_owned(),
+                    ));
+                }
+                Some(CalibrateApplyMode::DryRun) | None => {
+                    apply_mode = Some(CalibrateApplyMode::Apply);
+                    index += 1;
+                }
+            },
+            "--ask-apply" => match apply_mode {
+                Some(CalibrateApplyMode::Ask) => {
+                    return Err(CliError::Usage("duplicate --ask-apply flag".to_owned()));
+                }
+                Some(CalibrateApplyMode::Apply) => {
+                    return Err(CliError::Usage(
+                        "--apply and --ask-apply cannot be combined".to_owned(),
+                    ));
+                }
+                Some(CalibrateApplyMode::DryRun) | None => {
+                    apply_mode = Some(CalibrateApplyMode::Ask);
+                    index += 1;
+                }
+            },
             other => {
                 return Err(CliError::Usage(format!(
                     "unexpected calibrate argument: {other}"
@@ -513,7 +558,7 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
     Ok(CliCommand::Calibrate {
         service,
         domain,
-        apply,
+        apply_mode: apply_mode.unwrap_or(CalibrateApplyMode::DryRun),
     })
 }
 
@@ -769,8 +814,9 @@ pub fn render_help() -> String {
                              not necessarily a block
   diagnose <domain>          read-only DPI detector (DNS vs DoH, TCP/443, TLS/SNI)
   diagnose --suite           read-only DPI suite across control and key services
-  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply]
-                             active strategy calibration via SetTestOverride; --apply updates domains.toml
+  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply]
+                             active strategy calibration via SetTestOverride; --apply updates domains.toml,
+                             --ask-apply prompts before applying discovered strategies
 
   domains list
   domains list --selection [--offset N] [--limit N]
@@ -961,9 +1007,19 @@ pub fn run_with_streams_timeout(
     if let CliCommand::Calibrate {
         service,
         domain,
-        apply,
+        apply_mode,
     } = &cli.command
     {
+        if cli.json && *apply_mode == CalibrateApplyMode::Ask {
+            return RunResult::failed(
+                ExitCode::Usage,
+                error_output(
+                    cli.json,
+                    "usage",
+                    "--ask-apply cannot be combined with --json",
+                ),
+            );
+        }
         let target = match (service.as_deref(), domain.as_deref()) {
             (Some(name), None) => {
                 let svc = calibrate::CalibrateService::parse_arg(name)
@@ -988,10 +1044,10 @@ pub fn run_with_streams_timeout(
         } else {
             diagnose::OutputFormat::Text
         };
-        let apply_mode = if *apply {
-            calibrate::ApplyMode::Apply
-        } else {
-            calibrate::ApplyMode::DryRun
+        let apply_mode = match apply_mode {
+            CalibrateApplyMode::DryRun => calibrate::ApplyMode::DryRun,
+            CalibrateApplyMode::Apply => calibrate::ApplyMode::Apply,
+            CalibrateApplyMode::Ask => calibrate::ApplyMode::Ask,
         };
         return calibrate::run(&target, apply_mode, format, transport, budget);
     }

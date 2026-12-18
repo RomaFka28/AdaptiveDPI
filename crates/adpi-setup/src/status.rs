@@ -232,22 +232,14 @@ fn parse_menu_choice(input: &str) -> Option<MenuChoice> {
     }
 }
 
-/// Returns true when a `[y/N]` confirmation answer means "yes" (`y`/`yes`/`д`/`да`).
-fn is_apply_confirmed(input: &str) -> bool {
-    matches!(
-        input.trim().to_lowercase().as_str(),
-        "y" | "yes" | "д" | "да"
-    )
+/// Returns the `adpi-cli` arguments for menu item `[8]` (`diagnose --suite`).
+fn diagnose_suite_menu_args() -> &'static [&'static str] {
+    &["diagnose", "--suite"]
 }
 
-fn confirm_apply_with_io<R: std::io::BufRead, W: Write>(reader: &mut R, writer: &mut W) -> bool {
-    let _ = write!(writer, "Применить найденные стратегии? [y/N]: ");
-    let _ = writer.flush();
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => false,
-        Ok(_) => is_apply_confirmed(&line),
-    }
+/// Returns the `adpi-cli` arguments for menu item `[9]` (`calibrate --ask-apply`).
+fn calibrate_menu_args() -> &'static [&'static str] {
+    &["calibrate", "--ask-apply"]
 }
 
 /// Runs the main menu of the installed copy: status plus the usual actions.
@@ -448,10 +440,12 @@ impl CliSource {
         }
     }
 
-    /// Runs `adpi-cli.exe` with inherited stdout/stderr so live progress stays visible.
+    /// Runs `adpi-cli.exe` with inherited stdin/stdout/stderr so live progress
+    /// and interactive prompts stay visible.
     fn run_inherited(&self, args: &[&str], label: &str) -> bool {
         match Command::new(&self.path)
             .args(args)
+            .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
@@ -469,21 +463,11 @@ impl CliSource {
     }
 
     fn run_diagnose_suite(&self) {
-        let _ = self.run_inherited(&["diagnose", "--suite"], "диагностику сервисов");
+        let _ = self.run_inherited(diagnose_suite_menu_args(), "диагностику сервисов");
     }
 
     fn run_calibrate_interactive(&self) {
-        if !self.run_inherited(&["calibrate"], "калибровку") {
-            return;
-        }
-        let confirmed = {
-            let mut stdin = std::io::stdin().lock();
-            let mut stdout = std::io::stdout();
-            confirm_apply_with_io(&mut stdin, &mut stdout)
-        };
-        if confirmed {
-            let _ = self.run_inherited(&["calibrate", "--apply"], "применение стратегий");
-        }
+        let _ = self.run_inherited(calibrate_menu_args(), "калибровку");
     }
 
     /// Runs the signed GitHub updater with the install root it needs.
@@ -546,11 +530,10 @@ fn sync_root_binaries(install_root: &Path) -> Result<(), SetupFailure> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::Cursor;
     use std::path::PathBuf;
 
     use super::{
-        confirm_apply_with_io, is_apply_confirmed, parse_menu_choice, render_main_menu_items,
+        calibrate_menu_args, diagnose_suite_menu_args, parse_menu_choice, render_main_menu_items,
         render_status_with_config, sync_root_binaries, MenuChoice,
     };
 
@@ -731,52 +714,12 @@ mod tests {
     }
 
     #[test]
-    fn is_apply_confirmed_accepts_latin_and_russian_yes_and_rejects_others() {
-        for accepted in [
-            "y",
-            "Y",
-            "yes",
-            "YES",
-            " Yes \r\n",
-            "д",
-            "Д",
-            "да",
-            "ДА",
-            "Да",
-        ] {
-            assert!(
-                is_apply_confirmed(accepted),
-                "expected {accepted:?} to be confirmed"
-            );
-        }
-        for rejected in ["", "   \n", "n", "N", "no", "NO", "н", "нет", "maybe", "1"] {
-            assert!(
-                !is_apply_confirmed(rejected),
-                "expected {rejected:?} to be rejected"
-            );
-        }
+    fn diagnose_suite_menu_args_uses_diagnose_suite() {
+        assert_eq!(diagnose_suite_menu_args(), &["diagnose", "--suite"]);
     }
 
     #[test]
-    fn confirm_apply_with_io_prints_prompt_and_reads_without_blocking() {
-        let mut out_yes = Vec::new();
-        let mut in_yes = Cursor::new(b"y\n".as_slice());
-        assert!(confirm_apply_with_io(&mut in_yes, &mut out_yes));
-        assert_eq!(
-            String::from_utf8(out_yes).expect("utf8 prompt"),
-            "Применить найденные стратегии? [y/N]: "
-        );
-
-        let mut out_ru = Vec::new();
-        let mut in_ru = Cursor::new("Д\r\n".as_bytes());
-        assert!(confirm_apply_with_io(&mut in_ru, &mut out_ru));
-
-        let mut out_empty = Vec::new();
-        let mut in_empty = Cursor::new(b"\n".as_slice());
-        assert!(!confirm_apply_with_io(&mut in_empty, &mut out_empty));
-
-        let mut out_eof = Vec::new();
-        let mut in_eof = Cursor::new(b"".as_slice());
-        assert!(!confirm_apply_with_io(&mut in_eof, &mut out_eof));
+    fn calibrate_menu_args_uses_single_pass_ask_apply() {
+        assert_eq!(calibrate_menu_args(), &["calibrate", "--ask-apply"]);
     }
 }

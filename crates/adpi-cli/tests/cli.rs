@@ -314,14 +314,18 @@ fn diagnose_suite_parsing_accepts_json_in_any_order_and_rejects_domain() {
 #[test]
 fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
     let default_cmd = parse(["adpi", "calibrate"]).expect("default calibrate parses");
-    assert_eq!(
-        default_cmd.command,
-        CliCommand::Calibrate {
-            service: None,
-            domain: None,
-            apply: false,
-        }
-    );
+    let CliCommand::Calibrate {
+        service: None,
+        domain: None,
+        apply_mode: dry_mode,
+    } = default_cmd.command
+    else {
+        panic!(
+            "unexpected default calibrate command: {:?}",
+            default_cmd.command
+        );
+    };
+    assert_eq!(format!("{dry_mode:?}"), "DryRun");
     assert!(!default_cmd.json);
     assert!(default_cmd.to_request().is_err());
 
@@ -335,26 +339,51 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
     ])
     .expect("service calibrate parses");
     assert!(service_apply_json.json);
-    assert_eq!(
-        service_apply_json.command,
-        CliCommand::Calibrate {
-            service: Some("youtube".to_owned()),
-            domain: None,
-            apply: true,
-        }
-    );
+    let CliCommand::Calibrate {
+        service: Some(ref svc),
+        domain: None,
+        apply_mode: apply_only,
+    } = service_apply_json.command
+    else {
+        panic!(
+            "unexpected service calibrate command: {:?}",
+            service_apply_json.command
+        );
+    };
+    assert_eq!(svc, "youtube");
+    assert_eq!(format!("{apply_only:?}"), "Apply");
+    assert_ne!(apply_only, dry_mode);
+
+    let ask_cmd = parse(["adpi", "calibrate", "--ask-apply"]).expect("ask-apply parses");
+    assert!(!ask_cmd.json);
+    let CliCommand::Calibrate {
+        service: None,
+        domain: None,
+        apply_mode: ask_mode,
+    } = ask_cmd.command
+    else {
+        panic!("unexpected ask calibrate command: {:?}", ask_cmd.command);
+    };
+    assert_eq!(format!("{ask_mode:?}"), "Ask");
+    assert_ne!(ask_mode, dry_mode);
+    assert_ne!(ask_mode, apply_only);
 
     let domain_cmd =
         parse(["adpi", "calibrate", "--json", "--domain", "Example.COM."]).expect("domain parses");
     assert!(domain_cmd.json);
-    assert_eq!(
-        domain_cmd.command,
-        CliCommand::Calibrate {
-            service: None,
-            domain: Some("example.com".to_owned()),
-            apply: false,
-        }
-    );
+    let CliCommand::Calibrate {
+        service: None,
+        domain: Some(ref host),
+        apply_mode: domain_mode,
+    } = domain_cmd.command
+    else {
+        panic!(
+            "unexpected domain calibrate command: {:?}",
+            domain_cmd.command
+        );
+    };
+    assert_eq!(host, "example.com");
+    assert_eq!(domain_mode, dry_mode);
 
     for bad in [
         vec![
@@ -387,13 +416,34 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
             "b.com",
         ],
         vec!["adpi", "calibrate", "--apply", "--apply"],
+        vec!["adpi", "calibrate", "--ask-apply", "--ask-apply"],
+        vec!["adpi", "calibrate", "--apply", "--ask-apply"],
+        vec!["adpi", "calibrate", "--ask-apply", "--apply"],
+        vec!["adpi", "calibrate", "--json", "--ask-apply"],
+        vec!["adpi", "calibrate", "--ask-apply", "--json"],
         vec!["adpi", "calibrate", "--local"],
         vec!["adpi", "calibrate", "youtube.com"],
     ] {
         assert!(parse(bad.clone()).is_err(), "{bad:?} must fail parsing");
     }
 
+    let apply_ask_err = parse(["adpi", "calibrate", "--apply", "--ask-apply"]).unwrap_err();
+    assert!(
+        apply_ask_err
+            .to_string()
+            .contains("--apply and --ask-apply cannot be combined"),
+        "{apply_ask_err}"
+    );
+    let ask_json_err = parse(["adpi", "calibrate", "--json", "--ask-apply"]).unwrap_err();
+    assert!(
+        ask_json_err
+            .to_string()
+            .contains("--ask-apply cannot be combined with --json"),
+        "{ask_json_err}"
+    );
+
     let help = render_help();
     assert!(help.contains("calibrate"), "{help}");
+    assert!(help.contains("--ask-apply"), "{help}");
     assert!(help.contains("probe_unavailable"), "{help}");
 }

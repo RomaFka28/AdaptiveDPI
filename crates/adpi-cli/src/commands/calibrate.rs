@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -190,6 +190,8 @@ pub(crate) enum ApplyMode {
     DryRun,
     /// Обновить `domains.toml` и применить конфигурацию по IPC.
     Apply,
+    /// Показать отчёт и запросить подтверждение пользователя перед применением.
+    Ask,
 }
 
 /// Результат одной попытки TCP+TLS подключения.
@@ -254,7 +256,7 @@ impl StrategyTrial {
             0
         } else if self.recheck_attempts > 0 && self.recheck_successes > 0 {
             1
-        } else if self.initial_successes > 0 {
+        } else if self.recheck_attempts == 0 && self.initial_successes > 0 {
             2
         } else {
             3
@@ -468,6 +470,21 @@ pub(crate) fn run(
     let mut ipc = TransportIpc::new(transport, budget);
     let mut prober = SystemProber;
     let data_root = default_data_root();
+    if apply_mode == ApplyMode::Ask {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut writer = std::io::stdout();
+        return run_with_interactive_deps(
+            target,
+            apply_mode,
+            format,
+            data_root.as_deref(),
+            &mut ipc,
+            &mut prober,
+            &mut reader,
+            &mut writer,
+        );
+    }
     run_with_deps(
         target,
         apply_mode,
@@ -495,6 +512,47 @@ pub(crate) fn run_with_deps(
     ipc: &mut dyn CalibrateIpc,
     prober: &mut dyn CalibrateProber,
 ) -> RunResult {
+    if apply_mode == ApplyMode::Ask {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut writer = std::io::stdout();
+        return run_with_interactive_deps(
+            target,
+            apply_mode,
+            format,
+            data_root,
+            ipc,
+            prober,
+            &mut reader,
+            &mut writer,
+        );
+    }
+    let mut empty = std::io::empty();
+    let mut sink = std::io::sink();
+    run_with_interactive_deps(
+        target, apply_mode, format, data_root, ipc, prober, &mut empty, &mut sink,
+    )
+}
+
+/// Выполняет полный цикл калибровки с инъектируемыми интерактивными потоками ввода-вывода.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_interactive_deps(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    format: OutputFormat,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> RunResult {
+    if apply_mode == ApplyMode::Ask && format == OutputFormat::Json {
+        return RunResult::failed(
+            ExitCode::Usage,
+            super::error_output(true, "usage", "--ask-apply cannot be combined with --json"),
+        );
+    }
+
     let status_json = match ipc.status() {
         Ok(value) => value,
         Err(failure) => {
@@ -564,6 +622,84 @@ pub(crate) fn run_with_deps(
         }
     }
 
+    if apply_mode == ApplyMode::Ask {
+        let preview_report = CalibrationReport {
+            control,
+            enabled_strategies: candidate_strategies,
+            targets: target_results,
+            apply: ApplySummary {
+                requested: false,
+                applied: false,
+                config_dir: None,
+                updated_patterns: Vec::new(),
+                added_patterns: Vec::new(),
+                notes: Vec::new(),
+                error: None,
+            },
+        };
+        let rendered = render_report(&preview_report, OutputFormat::Text);
+        if let Err(error) = write_and_flush(writer, &rendered) {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                super::error_output(false, "interactive_io_failed", &error.to_string()),
+            );
+        }
+        if !has_applicable_winners(&preview_report.targets) {
+            if let Err(error) = write_and_flush(
+                writer,
+                "Нет новых стратегий для применения — domains.toml не изменён.\n",
+            ) {
+                return RunResult::failed(
+                    ExitCode::Runtime,
+                    super::error_output(false, "interactive_io_failed", &error.to_string()),
+                );
+            }
+            return RunResult::ok(ExitCode::Ok, String::new());
+        }
+        if let Err(error) = write_and_flush(writer, "Применить найденные стратегии? [y/N]: ")
+        {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                super::error_output(false, "interactive_io_failed", &error.to_string()),
+            );
+        }
+        let mut answer = String::new();
+        if let Err(error) = reader.read_line(&mut answer) {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                super::error_output(false, "interactive_io_failed", &error.to_string()),
+            );
+        }
+        if !is_apply_confirmed(&answer) {
+            if let Err(error) = write_and_flush(writer, "Изменения не применены.\n")
+            {
+                return RunResult::failed(
+                    ExitCode::Runtime,
+                    super::error_output(false, "interactive_io_failed", &error.to_string()),
+                );
+            }
+            return RunResult::ok(ExitCode::Ok, String::new());
+        }
+
+        let apply = apply_calibration_results(target, &preview_report.targets, data_root, ipc);
+        let mut summary_text = String::new();
+        append_apply_summary(&mut summary_text, &apply);
+        if let Err(error) = write_and_flush(writer, &summary_text) {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                super::error_output(false, "interactive_io_failed", &error.to_string()),
+            );
+        }
+        if let Some(err) = apply.error {
+            return RunResult {
+                code: ExitCode::Runtime,
+                stdout: String::new(),
+                stderr: super::error_output(false, "apply_failed", &err),
+            };
+        }
+        return RunResult::ok(ExitCode::Ok, String::new());
+    }
+
     let apply = match apply_mode {
         ApplyMode::DryRun => ApplySummary {
             requested: false,
@@ -575,6 +711,7 @@ pub(crate) fn run_with_deps(
             error: None,
         },
         ApplyMode::Apply => apply_calibration_results(target, &target_results, data_root, ipc),
+        ApplyMode::Ask => unreachable!("ApplyMode::Ask handled above"),
     };
 
     let apply_error = apply.error.clone();
@@ -595,6 +732,26 @@ pub(crate) fn run_with_deps(
     }
 
     RunResult::ok(ExitCode::Ok, rendered)
+}
+
+fn write_and_flush(writer: &mut dyn Write, text: &str) -> std::io::Result<()> {
+    writer.write_all(text.as_bytes())?;
+    writer.flush()
+}
+
+#[must_use]
+fn has_applicable_winners(results: &[TargetCalibration]) -> bool {
+    results
+        .iter()
+        .any(|item| !item.direct_accessible && item.winner.is_some())
+}
+
+#[must_use]
+fn is_apply_confirmed(input: &str) -> bool {
+    matches!(
+        input.trim().to_lowercase().as_str(),
+        "y" | "yes" | "д" | "да"
+    )
 }
 
 fn ensure_service_ready_for_calibration(status_json: &Value) -> Result<(), CliFailure> {
@@ -854,9 +1011,9 @@ fn calibrate_one_domain(
     // 4. Финальное ранжирование по надёжности (первичный + перепроверка) и медианной задержке.
     rank_trials(&mut trials);
 
-    let winner_trial = trials.iter().find(|trial| {
-        trial.total_successes() > 0 && (trial.recheck_attempts == 0 || trial.recheck_successes > 0)
-    });
+    let winner_trial = trials
+        .iter()
+        .find(|trial| trial.recheck_attempts > 0 && trial.recheck_successes > 0);
 
     let (winner, winner_median_ms, note) = match winner_trial {
         Some(best) => (
@@ -1250,6 +1407,22 @@ fn reorder_candidates(winner: &str, existing: &[String]) -> Vec<String> {
     result
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CandidateItemMeta {
+    value: String,
+    preceding_comments: Vec<String>,
+    inline_comment: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ArrayCommentsMeta {
+    opening_comment: Option<String>,
+    leading_comments: Vec<String>,
+    items: Vec<CandidateItemMeta>,
+    trailing_comments: Vec<String>,
+    item_indent: String,
+}
+
 #[derive(Clone, Debug)]
 struct CandidatesSpan {
     bracket_start: usize,
@@ -1257,6 +1430,7 @@ struct CandidatesSpan {
     existing: Vec<String>,
     is_multiline: bool,
     indent: String,
+    meta: ArrayCommentsMeta,
 }
 
 #[derive(Clone, Debug)]
@@ -1355,6 +1529,7 @@ pub(crate) fn patch_domains_toml(
                                 span_style,
                                 &span.indent,
                                 line_ending,
+                                Some(&span.meta),
                             ),
                         });
                         updated_patterns.push(pattern.to_owned());
@@ -1411,6 +1586,7 @@ pub(crate) fn patch_domains_toml(
                                         span_style,
                                         &span.indent,
                                         line_ending,
+                                        Some(&span.meta),
                                     ),
                                 });
                                 updated_patterns.push(target_norm);
@@ -1429,8 +1605,8 @@ pub(crate) fn patch_domains_toml(
                         let mut new_candidates = vec![winner.to_owned()];
                         for trial in &item.strategy_trials {
                             if trial.strategy != winner
-                                && trial.total_successes() > 0
-                                && (trial.recheck_attempts == 0 || trial.recheck_successes > 0)
+                                && trial.recheck_attempts > 0
+                                && trial.recheck_successes > 0
                                 && !new_candidates.iter().any(|c| c == &trial.strategy)
                             {
                                 new_candidates.push(trial.strategy.clone());
@@ -1441,6 +1617,7 @@ pub(crate) fn patch_domains_toml(
                             ArrayStyle::Inline,
                             "",
                             line_ending,
+                            None,
                         );
                         additions.push(format!(
                             "[[rules]]{line_ending}pattern = \"{domain}\"{line_ending}action = \"allow\"{line_ending}strategy_candidates = {formatted}"
@@ -1499,6 +1676,7 @@ fn format_candidates_array(
     style: ArrayStyle,
     indent: &str,
     line_ending: &str,
+    meta: Option<&ArrayCommentsMeta>,
 ) -> String {
     if style == ArrayStyle::Inline {
         let joined = items
@@ -1508,15 +1686,44 @@ fn format_candidates_array(
             .join(", ");
         return format!("[{joined}]");
     }
-    let item_indent = format!("{indent}  ");
+    let fallback_indent = format!("{indent}  ");
+    let item_indent = meta
+        .map(|m| m.item_indent.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&fallback_indent);
     let mut out = String::from("[");
+    if let Some(opening) = meta.and_then(|m| m.opening_comment.as_deref()) {
+        out.push_str(opening);
+    }
     out.push_str(line_ending);
+    if let Some(meta) = meta {
+        for line in &meta.leading_comments {
+            out.push_str(line);
+            out.push_str(line_ending);
+        }
+    }
     for item in items {
-        out.push_str(&item_indent);
+        let existing_meta = meta.and_then(|m| m.items.iter().find(|entry| entry.value == *item));
+        if let Some(entry) = existing_meta {
+            for comment_line in &entry.preceding_comments {
+                out.push_str(comment_line);
+                out.push_str(line_ending);
+            }
+        }
+        out.push_str(item_indent);
         out.push('"');
         out.push_str(&escape_toml_basic(item));
         out.push_str("\",");
+        if let Some(inline) = existing_meta.and_then(|entry| entry.inline_comment.as_deref()) {
+            out.push_str(inline);
+        }
         out.push_str(line_ending);
+    }
+    if let Some(meta) = meta {
+        for line in &meta.trailing_comments {
+            out.push_str(line);
+            out.push_str(line_ending);
+        }
     }
     out.push_str(indent);
     out.push(']');
@@ -1641,24 +1848,39 @@ fn scan_rule_spans(content: &str) -> Result<Vec<RuleSpan>, String> {
                         let eq_pos = raw_line
                             .find('=')
                             .ok_or_else(|| "malformed strategy_candidates assignment".to_owned())?;
-                        let after_eq = line_start + eq_pos + 1;
-                        let bracket_rel = content[after_eq..]
+                        let rhs_code = strip_line_comment(&raw_line[eq_pos + 1..]);
+                        let bracket_rel = rhs_code
                             .find('[')
                             .ok_or_else(|| "strategy_candidates must be a TOML array".to_owned())?;
-                        let bracket_start = after_eq + bracket_rel;
-                        let (bracket_end, existing) =
+                        let bracket_start = line_start + eq_pos + 1 + bracket_rel;
+                        let (bracket_end, parsed_items) =
                             parse_toml_array_span(content, bracket_start)?;
                         let indent: String = raw_line
                             .chars()
                             .take_while(|ch| *ch == ' ' || *ch == '\t')
                             .collect();
                         let is_multiline = content[bracket_start..=bracket_end].contains('\n');
+                        let span_style = if is_multiline {
+                            ArrayStyle::Multiline
+                        } else {
+                            ArrayStyle::Inline
+                        };
+                        let meta = extract_array_comments_meta(
+                            content,
+                            bracket_start,
+                            bracket_end,
+                            &parsed_items,
+                            &indent,
+                            span_style,
+                        );
+                        let existing = parsed_items.into_iter().map(|item| item.value).collect();
                         rule.candidates = Some(CandidatesSpan {
                             bracket_start,
                             bracket_end,
                             existing,
                             is_multiline,
                             indent,
+                            meta,
                         });
                         // Прыгаем на строку после закрывающей скобки `]`.
                         let after_bracket = bracket_end + 1;
@@ -1680,10 +1902,170 @@ fn scan_rule_spans(content: &str) -> Result<Vec<RuleSpan>, String> {
     Ok(rules)
 }
 
+struct ParsedArrayItem {
+    value: String,
+    start: usize,
+    end: usize,
+}
+
+fn extract_comment_or_blank_lines(slice: &str) -> Vec<String> {
+    if slice.is_empty() {
+        return Vec::new();
+    }
+    slice
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            trimmed.is_empty() || trimmed.starts_with('#')
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn extract_array_comments_meta(
+    content: &str,
+    bracket_start: usize,
+    bracket_end: usize,
+    items: &[ParsedArrayItem],
+    indent: &str,
+    style: ArrayStyle,
+) -> ArrayCommentsMeta {
+    let default_indent = format!("{indent}  ");
+    if style == ArrayStyle::Inline {
+        return ArrayCommentsMeta {
+            opening_comment: None,
+            leading_comments: Vec::new(),
+            items: items
+                .iter()
+                .map(|item| CandidateItemMeta {
+                    value: item.value.clone(),
+                    preceding_comments: Vec::new(),
+                    inline_comment: None,
+                })
+                .collect(),
+            trailing_comments: Vec::new(),
+            item_indent: default_indent,
+        };
+    }
+
+    let first_nl = content[bracket_start..=bracket_end]
+        .find('\n')
+        .map_or(bracket_end, |rel| bracket_start + rel);
+    let last_nl = content[bracket_start..=bracket_end]
+        .rfind('\n')
+        .map_or(bracket_start, |rel| bracket_start + rel);
+    let first_item_on_open_line = items.first().is_some_and(|first| first.start < first_nl);
+
+    let opening_comment = if first_item_on_open_line {
+        None
+    } else {
+        let after_open = content[bracket_start + 1..first_nl].trim_end_matches('\r');
+        after_open.find('#').map(|_| after_open.to_owned())
+    };
+
+    let mut detected_indent = None;
+    for item in items {
+        let item_line_start = content[..item.start].rfind('\n').map_or(0, |pos| pos + 1);
+        if item_line_start > bracket_start {
+            let prefix = &content[item_line_start..item.start];
+            if prefix.chars().all(|ch| ch == ' ' || ch == '\t') {
+                detected_indent = Some(prefix.to_owned());
+                break;
+            }
+        }
+    }
+    let item_indent = detected_indent.unwrap_or(default_indent);
+
+    let leading_comments = if items.is_empty() {
+        if first_nl < last_nl {
+            extract_comment_or_blank_lines(&content[first_nl + 1..=last_nl])
+        } else {
+            Vec::new()
+        }
+    } else if !first_item_on_open_line {
+        let first_item_line_start = content[..items[0].start]
+            .rfind('\n')
+            .map_or(0, |pos| pos + 1);
+        if first_nl + 1 < first_item_line_start {
+            extract_comment_or_blank_lines(&content[first_nl + 1..first_item_line_start])
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut item_metas = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let item_line_start = content[..item.start].rfind('\n').map_or(0, |pos| pos + 1);
+        let item_line_end = content[item.end..]
+            .find('\n')
+            .map_or(content.len(), |rel| item.end + rel);
+        let preceding_comments = if idx == 0 {
+            Vec::new()
+        } else {
+            let prev_end = items[idx - 1].end;
+            let prev_line_end = content[prev_end..]
+                .find('\n')
+                .map_or(content.len(), |rel| prev_end + rel);
+            if prev_line_end < item_line_start {
+                extract_comment_or_blank_lines(&content[prev_line_end + 1..item_line_start])
+            } else {
+                Vec::new()
+            }
+        };
+
+        let line_limit = item_line_end.min(bracket_end);
+        let next_same_line = items
+            .get(idx + 1)
+            .is_some_and(|next| next.start < line_limit);
+        let inline_comment = if next_same_line {
+            None
+        } else {
+            let tail = content[item.end..line_limit].trim_end_matches('\r');
+            tail.find('#').map(|hash_rel| {
+                let before_hash = &tail[..hash_rel];
+                let ws_before_hash = match before_hash.find(',') {
+                    Some(comma_rel) => &before_hash[comma_rel + 1..],
+                    None => before_hash,
+                };
+                format!("{ws_before_hash}{}", &tail[hash_rel..])
+            })
+        };
+
+        item_metas.push(CandidateItemMeta {
+            value: item.value.clone(),
+            preceding_comments,
+            inline_comment,
+        });
+    }
+
+    let trailing_comments = if let Some(last) = items.last() {
+        let last_line_end = content[last.end..]
+            .find('\n')
+            .map_or(content.len(), |rel| last.end + rel);
+        if last_line_end < last_nl {
+            extract_comment_or_blank_lines(&content[last_line_end + 1..=last_nl])
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    ArrayCommentsMeta {
+        opening_comment,
+        leading_comments,
+        items: item_metas,
+        trailing_comments,
+        item_indent,
+    }
+}
+
 fn parse_toml_array_span(
     content: &str,
     bracket_start: usize,
-) -> Result<(usize, Vec<String>), String> {
+) -> Result<(usize, Vec<ParsedArrayItem>), String> {
     let bytes = content.as_bytes();
     let mut idx = bracket_start;
     let mut depth = 0_usize;
@@ -1740,7 +2122,11 @@ fn parse_toml_array_span(
                         parse_toml_string_literal(&content[start..idx]).ok_or_else(|| {
                             "invalid string literal in strategy_candidates".to_owned()
                         })?;
-                    items.push(parsed);
+                    items.push(ParsedArrayItem {
+                        value: parsed,
+                        start,
+                        end: idx,
+                    });
                 }
             }
             b'\'' => {
@@ -1763,7 +2149,11 @@ fn parse_toml_array_span(
                         parse_toml_string_literal(&content[start..idx]).ok_or_else(|| {
                             "invalid literal string in strategy_candidates".to_owned()
                         })?;
-                    items.push(parsed);
+                    items.push(ParsedArrayItem {
+                        value: parsed,
+                        start,
+                        end: idx,
+                    });
                 }
             }
             _ => {
@@ -1781,10 +2171,7 @@ fn apply_calibration_results(
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
 ) -> ApplySummary {
-    let has_actionable_winner = results
-        .iter()
-        .any(|item| !item.direct_accessible && item.winner.is_some());
-    if !has_actionable_winner {
+    if !has_applicable_winners(results) {
         let notes = results
             .iter()
             .map(|item| {
@@ -2153,40 +2540,45 @@ pub(crate) fn render_report(report: &CalibrationReport, format: OutputFormat) ->
         out.push_str(&format!("  Вывод: {}\n\n", target.note));
     }
 
-    if report.apply.requested {
-        out.push_str("Применение (--apply):\n");
-        if let Some(dir) = &report.apply.config_dir {
-            out.push_str(&format!("  Каталог: {dir}\n"));
-        }
-        out.push_str(&format!(
-            "  Статус: {}\n",
-            if report.apply.applied {
-                "domains.toml обновлён и применён через ConfigCommand::Apply"
-            } else {
-                "domains.toml не изменён"
-            }
-        ));
-        if !report.apply.updated_patterns.is_empty() {
-            out.push_str(&format!(
-                "  Обновлены правила: {}\n",
-                report.apply.updated_patterns.join(", ")
-            ));
-        }
-        if !report.apply.added_patterns.is_empty() {
-            out.push_str(&format!(
-                "  Добавлены правила: {}\n",
-                report.apply.added_patterns.join(", ")
-            ));
-        }
-        for note in &report.apply.notes {
-            out.push_str(&format!("  Примечание: {note}\n"));
-        }
-        if let Some(err) = &report.apply.error {
-            out.push_str(&format!("  Ошибка: {err}\n"));
-        }
-    }
+    append_apply_summary(&mut out, &report.apply);
 
     out
+}
+
+fn append_apply_summary(out: &mut String, apply: &ApplySummary) {
+    if !apply.requested {
+        return;
+    }
+    out.push_str("Применение (--apply):\n");
+    if let Some(dir) = &apply.config_dir {
+        out.push_str(&format!("  Каталог: {dir}\n"));
+    }
+    out.push_str(&format!(
+        "  Статус: {}\n",
+        if apply.applied {
+            "domains.toml обновлён и применён через ConfigCommand::Apply"
+        } else {
+            "domains.toml не изменён"
+        }
+    ));
+    if !apply.updated_patterns.is_empty() {
+        out.push_str(&format!(
+            "  Обновлены правила: {}\n",
+            apply.updated_patterns.join(", ")
+        ));
+    }
+    if !apply.added_patterns.is_empty() {
+        out.push_str(&format!(
+            "  Добавлены правила: {}\n",
+            apply.added_patterns.join(", ")
+        ));
+    }
+    for note in &apply.notes {
+        out.push_str(&format!("  Примечание: {note}\n"));
+    }
+    if let Some(err) = &apply.error {
+        out.push_str(&format!("  Ошибка: {err}\n"));
+    }
 }
 
 fn render_json(report: &CalibrationReport) -> String {
@@ -3083,5 +3475,503 @@ action = \"exclude\"
         assert_eq!(seen[2], Command::ClearTestOverride);
         assert!(matches!(seen[3], Command::Config(ConfigCommand::Apply(_))));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
+        use std::io::Cursor;
+
+        for answer in ["y\n", "Да\n"] {
+            let dir = temp_config_dir("ask-confirm");
+            let domains_original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\", \"tls_fake_sni\"]\n";
+            fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+            fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+            fs::write(dir.join(DOMAINS_FILE), domains_original).unwrap();
+
+            let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+            let mut prober = MockProber::new().with_control_ok();
+            prober.set_domain_ip("youtube.com", Ipv4Addr::new(142, 250, 74, 14));
+            prober.push_outcomes(
+                "youtube.com:direct",
+                vec![
+                    TlsAttemptOutcome::Failed {
+                        latency_ms: Some(1000),
+                        reason: "timeout".to_owned(),
+                    },
+                    TlsAttemptOutcome::Failed {
+                        latency_ms: Some(1000),
+                        reason: "timeout".to_owned(),
+                    },
+                ],
+            );
+            prober.push_outcomes(
+                "youtube.com",
+                vec![
+                    // tls_multidisorder initial: 0/2
+                    TlsAttemptOutcome::Failed {
+                        latency_ms: Some(500),
+                        reason: "reset".to_owned(),
+                    },
+                    TlsAttemptOutcome::Failed {
+                        latency_ms: Some(500),
+                        reason: "reset".to_owned(),
+                    },
+                    // tls_fake_sni initial: 2/2
+                    TlsAttemptOutcome::Success { latency_ms: 40 },
+                    TlsAttemptOutcome::Success { latency_ms: 60 },
+                    // tls_fake_sni recheck: 2/2
+                    TlsAttemptOutcome::Success { latency_ms: 45 },
+                    TlsAttemptOutcome::Success { latency_ms: 55 },
+                ],
+            );
+
+            let mut reader = Cursor::new(answer.as_bytes());
+            let mut writer = Vec::new();
+            let result = run_with_interactive_deps(
+                &CalibrateTarget::Domain("youtube.com".to_owned()),
+                ApplyMode::Ask,
+                OutputFormat::Text,
+                Some(&dir),
+                &mut ipc,
+                &mut prober,
+                &mut reader,
+                &mut writer,
+            );
+
+            assert_eq!(result.code, ExitCode::Ok);
+            assert!(result.stdout.is_empty(), "{}", result.stdout);
+            assert!(result.stderr.is_empty(), "{}", result.stderr);
+            assert_eq!(ipc.apply_calls, 1);
+
+            let set_calls = ipc
+                .events
+                .iter()
+                .filter(|ev| ev.starts_with("set:"))
+                .count();
+            assert_eq!(
+                set_calls, 4,
+                "calibration must run once (direct + 2 initial + 1 recheck): {:?}",
+                ipc.events
+            );
+            assert!(
+                ipc.events.last().is_some_and(|ev| ev.starts_with("apply:")),
+                "{:?}",
+                ipc.events
+            );
+
+            let out = String::from_utf8(writer).expect("utf-8 output");
+            assert_eq!(
+                out.matches("Автокалибровка стратегий AdaptiveDPI (calibrate)")
+                    .count(),
+                1,
+                "table must not be duplicated: {out}"
+            );
+            assert!(out.contains("Применить найденные стратегии? [y/N]: "));
+            assert!(out.contains("Обновлены правила: youtube.com"));
+            assert!(out.contains("domains.toml обновлён и применён через ConfigCommand::Apply"));
+
+            let updated_domains = fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap();
+            assert!(updated_domains.contains("[\"tls_fake_sni\", \"tls_multidisorder\"]"));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ask_apply_declined_with_n_or_empty_leaves_domains_toml_untouched() {
+        use std::io::Cursor;
+
+        for answer in ["n\n", "\n", ""] {
+            let dir = temp_config_dir("ask-decline");
+            let domains_original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\", \"tls_fake_sni\"]\n";
+            fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+            fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+            fs::write(dir.join(DOMAINS_FILE), domains_original).unwrap();
+
+            let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+            let mut prober = MockProber::new().with_control_ok();
+            prober.set_domain_ip("youtube.com", Ipv4Addr::new(142, 250, 74, 14));
+            prober.push_outcomes(
+                "youtube.com:direct",
+                vec![
+                    TlsAttemptOutcome::Failed {
+                        latency_ms: Some(1000),
+                        reason: "timeout".to_owned(),
+                    },
+                    TlsAttemptOutcome::Failed {
+                        latency_ms: Some(1000),
+                        reason: "timeout".to_owned(),
+                    },
+                ],
+            );
+            prober.push_outcomes(
+                "youtube.com",
+                vec![
+                    TlsAttemptOutcome::Failed {
+                        latency_ms: Some(500),
+                        reason: "reset".to_owned(),
+                    },
+                    TlsAttemptOutcome::Failed {
+                        latency_ms: Some(500),
+                        reason: "reset".to_owned(),
+                    },
+                    TlsAttemptOutcome::Success { latency_ms: 40 },
+                    TlsAttemptOutcome::Success { latency_ms: 60 },
+                    TlsAttemptOutcome::Success { latency_ms: 45 },
+                    TlsAttemptOutcome::Success { latency_ms: 55 },
+                ],
+            );
+
+            let mut reader = Cursor::new(answer.as_bytes());
+            let mut writer = Vec::new();
+            let result = run_with_interactive_deps(
+                &CalibrateTarget::Domain("youtube.com".to_owned()),
+                ApplyMode::Ask,
+                OutputFormat::Text,
+                Some(&dir),
+                &mut ipc,
+                &mut prober,
+                &mut reader,
+                &mut writer,
+            );
+
+            assert_eq!(result.code, ExitCode::Ok);
+            assert!(result.stdout.is_empty());
+            assert_eq!(ipc.apply_calls, 0);
+            assert_eq!(
+                fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+                domains_original
+            );
+            let out = String::from_utf8(writer).expect("utf-8 output");
+            assert!(out.contains("Применить найденные стратегии? [y/N]: "));
+            assert!(out.contains("Изменения не применены.\n"));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ask_apply_skips_prompt_when_no_applicable_winners() {
+        use std::io::Cursor;
+
+        // 1. Все стратегии провалились.
+        let dir = temp_config_dir("ask-no-winner");
+        let domains_original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(dir.join(DOMAINS_FILE), domains_original).unwrap();
+
+        let mut ipc = MockIpc::new(Some(vec!["tls_fake_sni"]));
+        let mut prober = MockProber::new().with_control_ok();
+        let mut reader = Cursor::new(b"y\n".as_slice());
+        let mut writer = Vec::new();
+        let result = run_with_interactive_deps(
+            &CalibrateTarget::Domain("youtube.com".to_owned()),
+            ApplyMode::Ask,
+            OutputFormat::Text,
+            Some(&dir),
+            &mut ipc,
+            &mut prober,
+            &mut reader,
+            &mut writer,
+        );
+        assert_eq!(result.code, ExitCode::Ok);
+        assert!(result.stdout.is_empty());
+        assert_eq!(ipc.apply_calls, 0);
+        let out = String::from_utf8(writer).expect("utf-8");
+        assert!(out.contains("Нет новых стратегий для применения — domains.toml не изменён.\n"));
+        assert!(!out.contains("Применить найденные стратегии? [y/N]: "));
+        assert_eq!(
+            fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+            domains_original
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Доступен напрямую (direct 2/2).
+        let mut ipc_direct = MockIpc::new(Some(vec!["tls_fake_sni"]));
+        let mut prober_direct = MockProber::new().with_control_ok();
+        prober_direct.set_domain_ip("youtube.com", Ipv4Addr::new(142, 250, 74, 14));
+        prober_direct.push_outcomes(
+            "youtube.com:direct",
+            vec![
+                TlsAttemptOutcome::Success { latency_ms: 20 },
+                TlsAttemptOutcome::Success { latency_ms: 30 },
+            ],
+        );
+        let mut reader_direct = Cursor::new(b"y\n".as_slice());
+        let mut writer_direct = Vec::new();
+        let res_direct = run_with_interactive_deps(
+            &CalibrateTarget::Domain("youtube.com".to_owned()),
+            ApplyMode::Ask,
+            OutputFormat::Text,
+            None,
+            &mut ipc_direct,
+            &mut prober_direct,
+            &mut reader_direct,
+            &mut writer_direct,
+        );
+        assert_eq!(res_direct.code, ExitCode::Ok);
+        assert_eq!(ipc_direct.apply_calls, 0);
+        let out_direct = String::from_utf8(writer_direct).expect("utf-8");
+        assert!(
+            out_direct.contains("Нет новых стратегий для применения — domains.toml не изменён.\n")
+        );
+        assert!(!out_direct.contains("Применить найденные стратегии? [y/N]: "));
+    }
+
+    #[test]
+    fn ask_apply_returns_runtime_error_and_rolls_back_when_apply_config_fails() {
+        use std::io::Cursor;
+
+        let dir = temp_config_dir("ask-apply-fail");
+        let domains_original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\", \"tls_fake_sni\"]\n";
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(dir.join(DOMAINS_FILE), domains_original).unwrap();
+
+        let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        ipc.apply_error = Some(CliFailure::new(
+            ExitCode::Runtime,
+            "ipc_failed",
+            "simulated apply failure",
+        ));
+        let mut prober = MockProber::new().with_control_ok();
+        prober.set_domain_ip("youtube.com", Ipv4Addr::new(142, 250, 74, 14));
+        prober.push_outcomes(
+            "youtube.com:direct",
+            vec![
+                TlsAttemptOutcome::Failed {
+                    latency_ms: Some(1000),
+                    reason: "timeout".to_owned(),
+                },
+                TlsAttemptOutcome::Failed {
+                    latency_ms: Some(1000),
+                    reason: "timeout".to_owned(),
+                },
+            ],
+        );
+        prober.push_outcomes(
+            "youtube.com",
+            vec![
+                TlsAttemptOutcome::Failed {
+                    latency_ms: Some(500),
+                    reason: "reset".to_owned(),
+                },
+                TlsAttemptOutcome::Failed {
+                    latency_ms: Some(500),
+                    reason: "reset".to_owned(),
+                },
+                TlsAttemptOutcome::Success { latency_ms: 40 },
+                TlsAttemptOutcome::Success { latency_ms: 60 },
+                TlsAttemptOutcome::Success { latency_ms: 45 },
+                TlsAttemptOutcome::Success { latency_ms: 55 },
+            ],
+        );
+
+        let mut reader = Cursor::new(b"yes\n".as_slice());
+        let mut writer = Vec::new();
+        let result = run_with_interactive_deps(
+            &CalibrateTarget::Domain("youtube.com".to_owned()),
+            ApplyMode::Ask,
+            OutputFormat::Text,
+            Some(&dir),
+            &mut ipc,
+            &mut prober,
+            &mut reader,
+            &mut writer,
+        );
+
+        assert_eq!(result.code, ExitCode::Runtime);
+        assert!(result.stdout.is_empty());
+        assert!(!result.stderr.is_empty());
+        assert!(
+            result.stderr.contains("simulated apply failure"),
+            "{}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains("откачен к резервной копии"),
+            "{}",
+            result.stderr
+        );
+        let out = String::from_utf8(writer).expect("utf-8 output");
+        assert!(out.contains("Ошибка:"), "{out}");
+        assert!(out.contains("simulated apply failure"), "{out}");
+        assert_eq!(
+            fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+            domains_original
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn both_top_leaders_failing_recheck_yields_no_winner_even_with_third_initial_success() {
+        let dir = temp_config_dir("top2-recheck-fail");
+        let domains_original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\", \"tls_fake_sni\", \"tls_fake_badsum\"]\n";
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(dir.join(DOMAINS_FILE), domains_original).unwrap();
+
+        let mut ipc = MockIpc::new(Some(vec![
+            "tls_multidisorder",
+            "tls_fake_sni",
+            "tls_fake_badsum",
+        ]));
+        let mut prober = MockProber::new().with_control_ok();
+        prober.set_domain_ip("youtube.com", Ipv4Addr::new(142, 250, 74, 14));
+        prober.push_outcomes(
+            "youtube.com:direct",
+            vec![
+                TlsAttemptOutcome::Failed {
+                    latency_ms: Some(4000),
+                    reason: "timeout".to_owned(),
+                },
+                TlsAttemptOutcome::Failed {
+                    latency_ms: Some(4000),
+                    reason: "timeout".to_owned(),
+                },
+            ],
+        );
+        prober.push_outcomes(
+            "youtube.com",
+            vec![
+                // #1 tls_multidisorder initial: 2/2 (50, 60 -> 55ms)
+                TlsAttemptOutcome::Success { latency_ms: 50 },
+                TlsAttemptOutcome::Success { latency_ms: 60 },
+                // #2 tls_fake_sni initial: 2/2 (80, 90 -> 85ms)
+                TlsAttemptOutcome::Success { latency_ms: 80 },
+                TlsAttemptOutcome::Success { latency_ms: 90 },
+                // #3 tls_fake_badsum initial: 2/2 (200, 220 -> 210ms) -> не попадает в топ-2 перепроверки
+                TlsAttemptOutcome::Success { latency_ms: 200 },
+                TlsAttemptOutcome::Success { latency_ms: 220 },
+                // recheck #1 (tls_multidisorder) -> 0/2
+                TlsAttemptOutcome::Failed {
+                    latency_ms: Some(500),
+                    reason: "reset".to_owned(),
+                },
+                TlsAttemptOutcome::Failed {
+                    latency_ms: Some(500),
+                    reason: "reset".to_owned(),
+                },
+                // recheck #2 (tls_fake_sni) -> 0/2
+                TlsAttemptOutcome::Failed {
+                    latency_ms: Some(500),
+                    reason: "reset".to_owned(),
+                },
+                TlsAttemptOutcome::Failed {
+                    latency_ms: Some(500),
+                    reason: "reset".to_owned(),
+                },
+            ],
+        );
+
+        let result = run_with_deps(
+            &CalibrateTarget::Domain("youtube.com".to_owned()),
+            ApplyMode::Apply,
+            OutputFormat::Json,
+            Some(&dir),
+            &mut ipc,
+            &mut prober,
+        );
+        assert_eq!(result.code, ExitCode::Ok);
+        let doc: Value = serde_json::from_str(&result.stdout).expect("valid json");
+        assert!(
+            doc["targets"][0]["winner"].is_null(),
+            "un-rechecked #3 must not win: {}",
+            result.stdout
+        );
+        assert_eq!(doc["apply"]["applied"], false);
+        assert_eq!(ipc.apply_calls, 0);
+        assert_eq!(
+            fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+            domains_original
+        );
+        // Не-перепроверенная с initial > 0 (tier 2) ранжируется выше проваливших перепроверку (tier 3).
+        assert_eq!(
+            doc["targets"][0]["trials"][0]["strategy"],
+            "tls_fake_badsum"
+        );
+        assert_eq!(doc["targets"][0]["trials"][0]["recheck_attempts"], 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiline_candidates_patch_preserves_inner_leading_preceding_inline_and_trailing_comments() {
+        let original = "\
+version = 1
+
+[[rules]]
+pattern = \"youtube.com\"
+action = \"allow\"
+strategy_candidates = [
+  # header comment
+  \"tls_multidisorder\", # keep primary comment
+  # keep secondary comment
+  \"tls_fake_sni\", # promote me
+  # trailing comment
+]
+";
+        let target_res = TargetCalibration {
+            service: None,
+            resolution: TargetResolution {
+                domain: "youtube.com".to_owned(),
+                dns_status: "match",
+                system_addresses: vec!["142.250.74.14".to_owned()],
+                system_sinkhole: false,
+                system_error: None,
+                doh_addresses: vec!["142.250.74.14".to_owned()],
+                doh_error: None,
+                target_ip: Some(Ipv4Addr::new(142, 250, 74, 14)),
+            },
+            direct_trial: None,
+            direct_accessible: false,
+            strategy_trials: Vec::new(),
+            winner: Some("tls_fake_sni".to_owned()),
+            winner_median_ms: Some(45),
+            note: "ok".to_owned(),
+        };
+
+        let patched = patch_domains_toml(
+            original,
+            &CalibrateTarget::Domain("youtube.com".to_owned()),
+            &[target_res],
+        )
+        .expect("patch succeeds");
+
+        let expected = "\
+version = 1
+
+[[rules]]
+pattern = \"youtube.com\"
+action = \"allow\"
+strategy_candidates = [
+  # header comment
+  # keep secondary comment
+  \"tls_fake_sni\", # promote me
+  \"tls_multidisorder\", # keep primary comment
+  # trailing comment
+]
+";
+        assert_eq!(patched.content, expected);
+        assert_eq!(patched.updated_patterns, vec!["youtube.com"]);
+
+        let bundle = ConfigBundle::from_toml_strs(
+            SAMPLE_SERVICE_TOML,
+            &patched.content,
+            SAMPLE_STRATEGIES_TOML,
+        )
+        .expect("patched bundle parses");
+        validate_bundle(&bundle).expect("patched bundle validates");
+
+        let malformed_comment_bracket = "\
+version = 1
+
+[[rules]]
+pattern = \"youtube.com\"
+action = \"allow\"
+strategy_candidates = # [fake comment bracket]
+[
+  \"tls_fake_sni\",
+]
+";
+        assert!(scan_rule_spans(malformed_comment_bracket).is_err());
     }
 }
