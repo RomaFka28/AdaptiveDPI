@@ -714,17 +714,10 @@ pub struct SniEvidence {
     pub server_hello: bool,
 }
 
-#[derive(Debug)]
-struct TrackedSniEvidence {
-    first_seen: Duration,
-    server_hello: bool,
-    last_certificate_failure: Option<Duration>,
-}
-
 /// Свидетельства хостов по адресам.
 #[derive(Debug)]
 pub struct SniTable {
-    hosts: HashMap<Ipv4Addr, BTreeMap<DomainName, TrackedSniEvidence>>,
+    hosts: HashMap<Ipv4Addr, BTreeMap<DomainName, SniEvidence>>,
     last_healthy: HashMap<Ipv4Addr, Duration>,
     per_ip_capacity: usize,
     capacity: usize,
@@ -803,10 +796,9 @@ impl SniTable {
         }
         let hosts = self.hosts.entry(ip).or_default();
         let vacant = !hosts.contains_key(&host);
-        let entry = hosts.entry(host).or_insert(TrackedSniEvidence {
+        let entry = hosts.entry(host).or_insert(SniEvidence {
             first_seen: now,
-            server_hello: false,
-            last_certificate_failure: None,
+            ..SniEvidence::default()
         });
         if vacant {
             self.total = self.total.saturating_add(1);
@@ -815,11 +807,13 @@ impl SniTable {
             entry.server_hello = true;
         }
         if certificate_failure {
-            entry.last_certificate_failure = Some(now);
+            entry.certificate_failure = true;
         }
     }
 
     /// Возвращает true, если на адресе ≥4 хоста с injector-признаком.
+    /// Окно для каждого SNI начинается с первого наблюдения имени.
+    /// Последующие события, включая ошибки сертификата, его не продлевают.
     #[must_use]
     pub fn intercepted(&self, ip: Ipv4Addr, now: Duration) -> bool {
         let healthy_recent = self
@@ -833,9 +827,8 @@ impl SniTable {
             hosts
                 .values()
                 .filter(|evidence| {
-                    evidence
-                        .last_certificate_failure
-                        .is_some_and(|at| now.saturating_sub(at) < DEFAULT_VERDICT_WINDOW)
+                    evidence.certificate_failure
+                        && now.saturating_sub(evidence.first_seen) < DEFAULT_VERDICT_WINDOW
                 })
                 .count()
                 >= 4
@@ -846,12 +839,7 @@ impl SniTable {
     pub fn prune(&mut self, now: Duration) {
         let window = DEFAULT_VERDICT_WINDOW;
         self.hosts.retain(|_, hosts| {
-            hosts.retain(|_, tracked| {
-                let latest = tracked
-                    .last_certificate_failure
-                    .unwrap_or(tracked.first_seen);
-                now.saturating_sub(latest) < window
-            });
+            hosts.retain(|_, evidence| now.saturating_sub(evidence.first_seen) < window);
             !hosts.is_empty()
         });
         self.last_healthy
@@ -863,7 +851,7 @@ impl SniTable {
         if let Some(hosts) = self.hosts.get_mut(&ip) {
             let oldest = hosts
                 .iter()
-                .min_by_key(|(_, tracked)| tracked.first_seen)
+                .min_by_key(|(_, evidence)| evidence.first_seen)
                 .map(|(host, _)| host.clone());
             if let Some(host) = oldest {
                 hosts.remove(&host);
@@ -880,7 +868,7 @@ impl SniTable {
             .flat_map(|(ip, hosts)| {
                 hosts
                     .iter()
-                    .map(move |(host, tracked)| (*ip, host.clone(), tracked.first_seen))
+                    .map(move |(host, evidence)| (*ip, host.clone(), evidence.first_seen))
             })
             .min_by_key(|(_, _, first_seen)| *first_seen)
             .map(|(ip, host, _)| (ip, host));
@@ -2005,25 +1993,19 @@ mod tests {
     }
 
     #[test]
-    fn interception_window_starts_at_the_last_certificate_failure() {
+    fn interception_window_starts_at_the_first_sni_observation() {
         let mut table = SniTable::default();
         let ip = Ipv4Addr::new(198, 51, 100, 30);
-        let domains = ["a.example", "b.example", "c.example", "d.example"];
-        for domain in domains {
+        let last_inside = Duration::from_secs(599);
+        for domain in ["a.example", "b.example", "c.example", "d.example"] {
             table.note(ip, host(domain), true, false, Duration::ZERO);
-            table.note(ip, host(domain), false, true, Duration::from_secs(599));
+            table.note(ip, host(domain), false, true, last_inside);
         }
+        assert!(table.intercepted(ip, last_inside));
+        assert!(!table.intercepted(ip, DEFAULT_VERDICT_WINDOW));
         let now = Duration::from_secs(601);
         table.prune(now);
-        assert!(table.intercepted(ip, now));
-
-        for domain in domains {
-            table.note(ip, host(domain), true, false, Duration::from_secs(900));
-        }
-        assert!(table.intercepted(ip, Duration::from_secs(1198)));
-        let expiry = Duration::from_secs(1199);
-        assert!(!table.intercepted(ip, expiry));
-        table.prune(expiry);
+        assert!(!table.intercepted(ip, now));
         assert_eq!(table.total, 0);
     }
 
