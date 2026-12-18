@@ -56,9 +56,9 @@ AdaptiveDPI выпускается как готовый продукт с ус�
   `adpi-cli diagnose <domain>` или `adpi-cli diagnose --suite`, а для активного
   подбора стратегий — `adpi-cli calibrate [--apply|--ask-apply]`.
 
-## Новое в 1.1.0 (этап финализации ветки `feat/v1.1.0`)
+## Новое в 1.1.0
 
-Реализация функциональности `1.1.0` завершается перед итоговыми workspace-проверками и финальным директорским гейтом Carbon (живое WinDivert-окно для `v1.1.0` отдельно не выполнялось):
+Релиз 1.1.0 прошёл итоговые проверки (cargo fmt --all -- --check, cargo clippy --workspace --all-targets --locked -- -D warnings, полный нативный cargo test --workspace --locked) и финальный директорский гейт Carbon Checkpoint 2 (APPROVED); отдельное живое WinDivert-окно для v1.1.0 не выполнялось:
 
 - **Ортогональные профили и задел `auto_ttl`:** в `config/strategies.toml` добавлены `tls_fake_badsum`, `tls_fake_md5` и `tls_split_wssize` строго на схеме `v1.0.6`; логика `auto_ttl` реализована в `adpi-strategies`/`adpi-config`/`adpi-core`/`adpi-win`, а профиль `tls_fake_autottl` закомментирован до `v1.1.1+`; приоритеты `#1`/`#2` в `config/domains.toml` сохранены.
 - **Пакетная диагностика (`adpi-cli diagnose --suite`):** read-only проверка контрольного `example.com` и ключевых сервисов (`youtube.com`, `discord.com`, `roblox.com`, `x.com`) с best-effort IPC-статусом и текущей стратегией по доменам (`--json` поддерживается).

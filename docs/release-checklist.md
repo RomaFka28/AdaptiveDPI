@@ -6,7 +6,7 @@
 
 ## Текущий статус
 
-Релиз **1.1.0** готовится к финальной проверке и публикации (2026-12-18); актуальный снимок состояния
+Релиз **1.1.0** подготовлен к публикации (2026-12-18); актуальный снимок состояния
 проекта и известных ограничений ведётся в [docs/status.md](status.md).
 
 Сборка релизов, P-256 подпись (`ADPI_RELEASE_SIGNING_KEY`) и публикация
@@ -99,7 +99,7 @@ admin/live/loopback, soak).
 - [ ] PowerShell-скрипты проверены: self-test валидатора, temp-repo тест
       provenance, fake-root тест rollback и static-тест release-blocked.txt.
 - [ ] Нет неизвестных Critical/Important findings (включая финальный гейт Carbon по ветке `feat/v1.1.0`).
-- [ ] README, docs/spec, CLI help и меню `adpi-setup` (`[8]`/`[9]`) соответствуют реализации (`diagnose --suite`, `calibrate [--apply]`, ортогональные профили `strategies.toml`, задел `auto_ttl`).
+- [ ] README, docs/spec, CLI help и меню `adpi-setup` (`[8]`/`[9]`) соответствуют реализации (`diagnose --suite`, `calibrate [--apply|--ask-apply]`, ортогональные профили `strategies.toml`, задел `auto_ttl`).
 - [ ] Совместимость апгрейда `v1.0.6 -> v1.1.0`: `SCHEMA_VERSION = 1` и `PROTOCOL_VERSION = 2` сохранены, `tls_fake_autottl` закомментирован в `config/strategies.toml`, `adpi-service::update` сохраняет `strategy_candidates[0]` без ослабления `validate_config_assets`.
 
     cargo fmt --all -- --check
