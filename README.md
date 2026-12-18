@@ -32,8 +32,14 @@ without a VPN, proxy, or third-party servers.
 - **One-click installer:** download
   [AdaptiveDPI-Setup.exe](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-Setup.exe),
   run as Administrator, and manage the service from the desktop menu.
-- **Diagnostics:** `adpi-cli diagnose <domain>` performs read-only DPI checks
-  (system DNS vs DoH, TCP/443, and TLS/SNI probing).
+- **Diagnostics & calibration:** `adpi-cli diagnose <domain>` and
+  `adpi-cli diagnose --suite` perform read-only DPI checks (system DNS vs DoH,
+  TCP/443, and TLS/SNI probing across control and key services);
+  `adpi-cli calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply]`
+  probes orthogonal profiles (`tls_fake_badsum`, `tls_fake_md5`,
+  `tls_split_wssize`, etc.) using isolated `TestOverride` and safely updates
+  `domains.toml` when `--apply` is specified. Also available from the setup
+  menu (`[8]` and `[9]`).
 - **Fail-open & signed updates:** any parse/transform error falls back to direct
   forwarding; GitHub updates verify an ECDSA P-256 signature against a pinned
   public key with automatic rollback on failure.
@@ -62,6 +68,11 @@ without a VPN, proxy, or third-party servers.
 - Автоматический переход на запасную стратегию домена при отказе основной
   (пассивный failover включён по умолчанию). Активный подбор стратегий
   (`auto_switch`) — только при явном включении в конфиге.
+- Пакетная read-only диагностика (`adpi-cli diagnose --suite`, пункт меню `[8]`)
+  и активная калибровка стратегий (`adpi-cli calibrate [--apply]`, пункт меню
+  `[9]`): изолированный перебор профилей (включая `tls_fake_badsum`,
+  `tls_fake_md5` и `tls_split_wssize`) через `SetTestOverride` без загрязнения
+  накопленного состояния и с безопасным обновлением `domains.toml` при `--apply`.
 - Подписанные обновления с GitHub: проверка подписи, откат при ошибке установки,
   отказ от понижения версии.
 
@@ -71,7 +82,7 @@ without a VPN, proxy, or third-party servers.
 |----------|-------------|------------------|------------|--------|
 | **Движок / язык** | Rust + WinDivert 2.2.2 (служба Windows) | C + WinDivert | C + WinDivert | C (локальный SOCKS-прокси, без драйвера) |
 | **Установка** | Один установщик `AdaptiveDPI-Setup.exe` со встроенным проверенным WinDivert | Архив с бинарниками и скриптами / ручной подбор флагов | Архив с бинарниками и cmd-скриптами | Бинарник/приложение с настройкой прокси в системе или клиенте |
-| **Управление на Windows** | Служба Windows + консольное меню из ярлыка, `adpi-cli` (`diagnose`, `status`, `config apply`) | CLI / bat-скрипты (установка службы скриптом) | CLI / cmd-скрипты (установка службы скриптом) | Процесс прокси или GUI-обёртки; нужна настройка прокси в приложениях |
+| **Управление на Windows** | Служба Windows + консольное меню из ярлыка, `adpi-cli` (`diagnose`, `calibrate`, `status`, `config apply`) | CLI / bat-скрипты (установка службы скриптом) | CLI / cmd-скрипты (установка службы скриптом) | Процесс прокси или GUI-обёртки; нужна настройка прокси в приложениях |
 | **Голосовой и игровой UDP** | Из коробки (`19294-19344`, `49152-65535`: Discord + Roblox RakNet) | Поддерживается при ручной настройке UDP-фильтров и стратегий | Фокус на TCP (HTTP/TLS); без отдельного игрового UDP-контура | Через прокси-сокеты (TCP / UDP-ассоциации SOCKS5, зависит от приложения) |
 | **Автообновление** | Встроенное с GitHub (подпись ECDSA P-256 + автоматический откат) | Вручную | Вручную | Вручную |
 | **Fail-open** | Встроен: при ошибке разбора или преобразования пакет уходит напрямую | Пакеты вне фильтра идут напрямую; поведение зависит от флагов | Пакеты вне фильтра идут напрямую | При сбое или остановке прокси-процесса трафик через прокси обрывается |
@@ -99,6 +110,8 @@ without a VPN, proxy, or third-party servers.
 | `[5]` Переустановить (из встроенного) | переустановка из встроенного в установщик пакета, без сети |
 | `[6]` Открыть папку настроек | каталог `%ProgramData%\AdaptiveDPI` в проводнике |
 | `[7]` Удалить AdaptiveDPI | удаление программы и её настроек |
+| `[8]` Диагностика сервисов | read-only проверка `example.com` и ключевых сервисов (`adpi-cli diagnose --suite`) |
+| `[9]` Подобрать стратегии (калибровка) | активная калибровка стратегий (`adpi-cli calibrate`) с запросом `[y/N]` на `--apply` |
 | `[0]` Закрыть | выход из меню |
 
 ## Обновление
@@ -108,8 +121,11 @@ without a VPN, proxy, or third-party servers.
 
 Обновлятор атомарно обновляет `domains.toml` и `strategies.toml` в
 `%ProgramData%\AdaptiveDPI` (с резервной копией в `.update-backup` и полным
-откатом при сбое), сохраняя пользовательский `service.toml`. Если вы меняли
-`domains.toml` или `strategies.toml` вручную, сохраните их копию перед обновлением.
+откатом при сбое), сохраняя пользовательский `service.toml` и приоритет
+выбранной стратегии (`strategy_candidates[0]`) для совпадающих allow-правил из
+`active.toml` / `domains.toml` (если стратегия включена в релизе). Если вы
+вносили иные ручные правки в `domains.toml` или `strategies.toml`, сохраните их
+копию перед обновлением.
 При ошибке установки выполняется откат к предыдущей версии, понижение версии не
 выполняется. Учтите: установленную копию `adpi-setup.exe` обновлятор с GitHub
 не заменяет — для её обновления запустите новый `AdaptiveDPI-Setup.exe`.
@@ -192,6 +208,8 @@ WinDivert в репозиторий не входит. Нужен официал
 | `config apply <dir>` | проверка и применение конфигурации через службу |
 | `dns check <domain>` | сравнение системного резолвера с DoH |
 | `diagnose <domain>` | read-only диагностика DPI: DNS vs DoH, TCP/443, TLS/SNI |
+| `diagnose --suite` | read-only пакетная диагностика контрольного `example.com` и ключевых сервисов (`youtube.com`, `discord.com`, `roblox.com`, `x.com`) + best-effort статус службы |
+| `calibrate [--service youtube\|discord\|roblox\|x\|all] [--domain <host>] [--apply]` | активная калибровка стратегий через изолированный `SetTestOverride` (требует Administrator и запущенной службы); `--apply` безопасно обновляет `domains.toml` |
 | `domains list` | список доменов; `--selection [--offset N] [--limit N]` — экспорт выборки с трафиком постранично |
 | `pause` / `resume` | приостановка и возобновление обработки |
 | `auto-switch enable` / `auto-switch disable` | явное включение и выключение активного подбора стратегий |

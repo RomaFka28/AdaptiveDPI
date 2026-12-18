@@ -2,7 +2,7 @@
 
 ## Поддерживаемые версии
 
-AdaptiveDPI находится на стадии релиза 1.0.6: поддерживается текущая версия 1.0.6. Installer и WinDivert trust anchor реализованы и проверены живьём; pinned release key и P-256 verifier подключены. Текущее состояние — docs/status.md.
+AdaptiveDPI находится на стадии релиза 1.1.0: поддерживается текущая версия 1.1.0. Installer и WinDivert trust anchor реализованы и проверены живьём; pinned release key и P-256 verifier подключены. Текущее состояние — docs/status.md.
 
 ## Сообщение об уязвимости
 
@@ -27,4 +27,4 @@ WinDivert и реальные packet-тесты разрешены только 
 
 ## Release status
 
-Текущий релиз — 1.0.6. Pinned release key задан, криптографический P-256 verifier и production update dispatch подключены; обновления с GitHub подписываются и проверяются перед установкой. Установщик `AdaptiveDPI-Setup.exe` не подписан.
+Текущий релиз — 1.1.0. Pinned release key задан, криптографический P-256 verifier и production update dispatch подключены; обновления с GitHub подписываются и проверяются перед установкой. Установщик `AdaptiveDPI-Setup.exe` не подписан.

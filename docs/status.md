@@ -1,6 +1,6 @@
-# Состояние проекта — релиз 1.0.6
+# Состояние проекта — релиз 1.1.0
 
-Версия: 1.0.6. Дата: 2026-12-18.
+Версия: 1.1.0. Дата: 2026-12-18.
 
 AdaptiveDPI выпускается как готовый продукт с установкой в один клик:
 пользователь скачивает `AdaptiveDPI-Setup.exe`, запускает его и подтверждает
@@ -40,14 +40,30 @@ AdaptiveDPI выпускается как готовый продукт с ус�
   `%ProgramData%\AdaptiveDPI` (с резервной копией в `.update-backup` и полным
   откатом при сбое), сохраняя пользовательский `service.toml` (при включённом
   `[dns_pin]` безопасно добавляя только новые хосты по умолчанию из релиза в
-  пределах лимита).
+  пределах лимита) и пользовательский приоритет `strategy_candidates[0]` из
+  `active.toml` / `domains.toml` для совпадающих allow-правил.
+- Профиль `tls_fake_autottl` (адаптивный расчёт TTL) поставляется
+  закомментированным в `config/strategies.toml`: код `auto_ttl` уже реализован и
+  покрыт unit/integration-тестами, а включение профиля по умолчанию запланировано
+  в `v1.1.1+` ради сохранения схемы `v1.0.6` (`SCHEMA_VERSION = 1`) при
+  обновлении.
 - Установленную копию `adpi-setup.exe` обновлятор с GitHub не заменяет;
   обновляется она только повторным запуском нового `AdaptiveDPI-Setup.exe`
   (при переустановке поле `product_version` в `install.json` теперь также
   актуализируется).
 - Команда `probe <domain>` помечена как `[experimental]` и возвращает
   `probe_unavailable`; для read-only диагностики DPI используется
-  `adpi-cli diagnose <domain>`.
+  `adpi-cli diagnose <domain>` или `adpi-cli diagnose --suite`, а для активного
+  подбора стратегий — `adpi-cli calibrate [--apply]`.
+
+## Новое в 1.1.0 (этап финализации ветки `feat/v1.1.0`)
+
+Реализация функциональности `1.1.0` завершается перед итоговыми workspace-проверками и финальным директорским гейтом Carbon (живое WinDivert-окно для `v1.1.0` отдельно не выполнялось):
+
+- **Ортогональные профили и задел `auto_ttl`:** в `config/strategies.toml` добавлены `tls_fake_badsum`, `tls_fake_md5` и `tls_split_wssize` строго на схеме `v1.0.6`; логика `auto_ttl` реализована в `adpi-strategies`/`adpi-config`/`adpi-core`/`adpi-win`, а профиль `tls_fake_autottl` закомментирован до `v1.1.1+`; приоритеты `#1`/`#2` в `config/domains.toml` сохранены.
+- **Пакетная диагностика (`adpi-cli diagnose --suite`):** read-only проверка контрольного `example.com` и ключевых сервисов (`youtube.com`, `discord.com`, `roblox.com`, `x.com`) с best-effort IPC-статусом и текущей стратегией по доменам (`--json` поддерживается).
+- **Активная калибровка (`adpi-cli calibrate`):** перебор стратегий через изолированный `Command::SetTestOverride` (`1..=15` с, только Administrator) и RAII-сброс `Command::ClearTestOverride` без загрязнения `DomainState`, глобального breaker, `ConnectionVerdicts` и `learned-state.json`; в `status` добавлено `"enabled_strategies"`; `--apply` выполняет точечное обновление `domains.toml` с `validate_bundle`, атомарной записью и откатом при сбое `ConfigCommand::Apply`.
+- **Обновлятор и меню `adpi-setup`:** `adpi-service::update` сохраняет пользовательский `strategy_candidates[0]` из `active.toml` / `domains.toml` при обновлении `domains.toml`; главное меню дополнено пунктами `[8] Диагностика сервисов` и `[9] Подобрать стратегии (калибровка)`.
 
 ## Аудит и оптимизации (T1–T12, 2026-12-14)
 
