@@ -236,6 +236,27 @@ impl FileConfigStore {
         &self.directory
     }
 
+    /// Prepares and activates a candidate while holding the store directory lock.
+    ///
+    /// The preparation may read the store's source files while cooperating writers
+    /// are excluded. Its metadata is returned alongside the activation report.
+    pub fn apply_prepared<T, E>(
+        &self,
+        prepare: impl FnOnce() -> Result<(ConfigBundle, T), E>,
+        map_storage_error: impl Fn(&ConfigError) -> E,
+    ) -> Result<(ReloadReport, T), E> {
+        let _process_lock = PROCESS_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _lock =
+            DirectoryLock::acquire(&self.directory).map_err(|error| map_storage_error(&error))?;
+        let (candidate, metadata) = prepare()?;
+        let report = self
+            .activate(candidate, Vec::new())
+            .map_err(|error| map_storage_error(&error))?;
+        Ok((report, metadata))
+    }
+
     /// Validates and persists a candidate while the caller holds the lock.
     fn activate(
         &self,

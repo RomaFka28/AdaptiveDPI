@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use adpi_config::{FileConfigStore, SystemClock};
+use adpi_config::{DirectoryLock, FileConfigStore, SystemClock, DOMAINS_FILE};
 use adpi_ipc::{Command, ConfigCommand, DomainCommand, Request, PROTOCOL_VERSION};
 use adpi_service::app::{dispatch, SelectionView};
 use adpi_service::{App, DataPathOwner, DataPathStatus, ServiceApp};
@@ -1895,6 +1895,33 @@ fn maintenance_mode_reports_applied_false() {
         json!(false),
         "the skipped rule still keeps the snapshot partial after resume"
     );
+}
+
+#[test]
+fn config_apply_locks_store_before_reading_sources() {
+    let directory = TestDir::new("apply-lock-before-read");
+    let store = directory.store("active", INITIAL_DOMAINS);
+    let source = store.directory().to_path_buf();
+    let app = ServiceApp::new(None).with_config_store(store);
+    let writer = DirectoryLock::acquire(&source).expect("acquire source lock");
+    fs::write(source.join(DOMAINS_FILE), "invalid TOML[").unwrap();
+    let failure = apply(&app, &source).expect_err("store lock must prevent source reads");
+    assert_eq!(failure.code, "config_locked");
+
+    fs::write(source.join(DOMAINS_FILE), APPLIED_DOMAINS).unwrap();
+    drop(writer);
+    let response = apply(&app, &source).expect("apply succeeds after writer releases the lock");
+    assert_eq!(response["store_version"], json!(2));
+}
+
+#[test]
+fn config_apply_uses_external_sources_without_locking_them() {
+    let directory = TestDir::new("apply-external-sources");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let source = directory.sources("candidate", APPLIED_DOMAINS);
+    let _source_lock = DirectoryLock::acquire(&source).expect("acquire external source lock");
+    let response = apply(&app, &source).expect("only the store directory needs a write lock");
+    assert_eq!(response["store_version"], json!(2));
 }
 
 #[test]

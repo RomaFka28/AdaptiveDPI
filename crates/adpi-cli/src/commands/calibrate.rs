@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use adpi_config::{
-    validate_bundle, ConfigBundle, ConfigError, DirectoryLock, DOMAINS_FILE, SERVICE_FILE,
-    STRATEGIES_FILE,
+    validate_bundle, ConfigBundle, ConfigError, DirectoryLock, ACTIVE_FILE_NAME, DOMAINS_FILE,
+    SERVICE_FILE, STRATEGIES_FILE,
 };
 use adpi_ipc::proto::MAX_TEST_OVERRIDE_TTL_SECS;
 use adpi_ipc::{Command, ConfigCommand, IpcTransport, Request, PROTOCOL_VERSION};
@@ -2196,6 +2196,7 @@ struct RollbackContext<'a> {
     backup_path: &'a Path,
     expected_patched: &'a str,
     old_domains: &'a str,
+    baseline_active: &'a Option<Vec<u8>>,
 }
 
 fn is_pre_persist_apply_error(code: &str) -> bool {
@@ -2220,12 +2221,20 @@ fn is_pre_persist_apply_error(code: &str) -> bool {
     )
 }
 
+fn read_active_snapshot(dir: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match fs::read(dir.join(ACTIVE_FILE_NAME)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn rollback_domains_if_unchanged(
-    dir: &Path,
-    domains_path: &Path,
-    expected_patched: &str,
-    old_domains: &str,
+    ctx: &RollbackContext<'_>,
+    require_unchanged_active: bool,
 ) -> CasRollbackOutcome {
+    let dir = ctx.dir;
+    let domains_path = ctx.domains_path;
     let lock = match DirectoryLock::acquire(dir) {
         Ok(lock) => lock,
         Err(ConfigError::Locked { .. }) => {
@@ -2240,6 +2249,22 @@ fn rollback_domains_if_unchanged(
         }
     };
 
+    if require_unchanged_active {
+        match read_active_snapshot(dir) {
+            Ok(active) if &active == ctx.baseline_active => {}
+            Ok(_) => {
+                return CasRollbackOutcome::Conflict(
+                    "active.toml изменился после записи domains.toml".to_owned(),
+                )
+            }
+            Err(error) => {
+                return CasRollbackOutcome::Failed(format!(
+                    "не удалось перечитать active.toml: {error}"
+                ))
+            }
+        }
+    }
+
     let current = match fs::read(domains_path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -2250,14 +2275,14 @@ fn rollback_domains_if_unchanged(
         }
     };
 
-    if current.as_slice() != expected_patched.as_bytes() {
+    if current.as_slice() != ctx.expected_patched.as_bytes() {
         return CasRollbackOutcome::Conflict(
             "domains.toml был изменён другим процессом после записи; чужие правки не перезаписаны"
                 .to_owned(),
         );
     }
 
-    let result = match atomic_replace_file(dir, domains_path, old_domains.as_bytes()) {
+    let result = match atomic_replace_file(dir, domains_path, ctx.old_domains.as_bytes()) {
         Ok(()) => CasRollbackOutcome::Restored,
         Err(error) => CasRollbackOutcome::Failed(format!(
             "не удалось атомарно восстановить {}: {error}",
@@ -2302,22 +2327,12 @@ fn handle_apply_failure(
     );
 
     if is_pre_persist_apply_error(code) {
-        let outcome = rollback_domains_if_unchanged(
-            ctx.dir,
-            ctx.domains_path,
-            ctx.expected_patched,
-            ctx.old_domains,
-        );
+        let outcome = rollback_domains_if_unchanged(ctx, true);
         return format_cas_failure_detail(&base, outcome, ctx.backup_path);
     }
 
     if code == "policy_apply_failed" {
-        return match rollback_domains_if_unchanged(
-            ctx.dir,
-            ctx.domains_path,
-            ctx.expected_patched,
-            ctx.old_domains,
-        ) {
+        return match rollback_domains_if_unchanged(ctx, false) {
             CasRollbackOutcome::Restored => match ipc.apply_config(ctx.dir) {
                 Ok(_) => {
                     let _ = fs::remove_file(ctx.backup_path);
@@ -2360,12 +2375,7 @@ fn handle_apply_failure(
 
     if let (Some(baseline), Some(after)) = (baseline_store_version, after_store_version) {
         if after == baseline {
-            let outcome = rollback_domains_if_unchanged(
-                ctx.dir,
-                ctx.domains_path,
-                ctx.expected_patched,
-                ctx.old_domains,
-            );
+            let outcome = rollback_domains_if_unchanged(ctx, true);
             return format_cas_failure_detail(
                 &format!("{base} (версия store {baseline} не изменилась)"),
                 outcome,
@@ -2587,6 +2597,21 @@ fn apply_calibration_results(
         };
     }
 
+    let baseline_active = match read_active_snapshot(dir) {
+        Ok(active) => active,
+        Err(error) => {
+            return ApplySummary {
+                requested: true,
+                applied: false,
+                config_dir: Some(dir_display),
+                updated_patterns: Vec::new(),
+                added_patterns: Vec::new(),
+                notes: patched.notes,
+                error: Some(format!("не удалось прочитать active.toml: {error}")),
+            };
+        }
+    };
+
     // Создаём резервную копию в том же каталоге (имя соответствует allowed temporaries установщика).
     let backup_path = match write_unique_temp_file(dir, old_domains.as_bytes()) {
         Ok(path) => path,
@@ -2654,6 +2679,7 @@ fn apply_calibration_results(
                 backup_path: &backup_path,
                 expected_patched: &patched.content,
                 old_domains: &old_domains,
+                baseline_active: &baseline_active,
             };
             let err_msg = handle_apply_failure(&failure, &ctx, ipc, baseline_store_version);
             ApplySummary {
@@ -3012,11 +3038,13 @@ split_positions = ["sni", "midsld"]
         None,
         HoldDirectoryLock,
         OverwriteDomains(String),
+        PersistActiveSnapshot,
     }
 
     struct MockIpc {
         status_payload: Value,
         status_outcomes: VecDeque<Result<Value, CliFailure>>,
+        status_action: Option<Box<dyn FnOnce()>>,
         events: Vec<String>,
         active_override: Option<String>,
         fail_set_override: bool,
@@ -3043,6 +3071,7 @@ split_positions = ["sni", "midsld"]
             Self {
                 status_payload: status,
                 status_outcomes: VecDeque::new(),
+                status_action: None,
                 events: Vec::new(),
                 active_override: None,
                 fail_set_override: false,
@@ -3059,6 +3088,9 @@ split_positions = ["sni", "midsld"]
     impl CalibrateIpc for MockIpc {
         fn status(&mut self) -> Result<Value, CliFailure> {
             self.events.push("status".to_owned());
+            if let Some(action) = self.status_action.take() {
+                action();
+            }
             if let Some(outcome) = self.status_outcomes.pop_front() {
                 return outcome;
             }
@@ -3107,6 +3139,9 @@ split_positions = ["sni", "midsld"]
                         "apply_calibration_results must release DirectoryLock before ipc.apply_config",
                     );
                     self.held_lock = Some(lock);
+                }
+                MockApplyAction::PersistActiveSnapshot => {
+                    persist_concurrent_snapshot(config_dir);
                 }
                 MockApplyAction::OverwriteDomains(content) => {
                     fs::write(config_dir.join(DOMAINS_FILE), content)
@@ -4429,6 +4464,58 @@ strategy_candidates = # [fake comment bracket]
 
         drop(ipc_locked);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn persist_concurrent_snapshot(dir: &Path) {
+        let _lock = DirectoryLock::acquire(dir).unwrap();
+        fs::write(dir.join(ACTIVE_FILE_NAME), b"concurrent activation").unwrap();
+    }
+
+    #[test]
+    fn apply_rollback_keeps_patch_when_another_apply_persists_it() {
+        for error_code in ["invalid_config", "ipc_transport_error"] {
+            let dir = temp_config_dir(error_code);
+            let original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
+            fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+            fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+            fs::write(dir.join(DOMAINS_FILE), original).unwrap();
+
+            let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+            ipc.apply_outcomes.push_back(Err(CliFailure::new(
+                ExitCode::Runtime,
+                error_code,
+                "simulated apply failure",
+            )));
+            if error_code == "invalid_config" {
+                ipc.apply_actions
+                    .push_back(MockApplyAction::PersistActiveSnapshot);
+            } else {
+                fs::write(dir.join(ACTIVE_FILE_NAME), b"initial snapshot").unwrap();
+                ipc.status_payload["config"]["version"] = json!(1);
+                let concurrent_dir = dir.clone();
+                ipc.status_action = Some(Box::new(move || {
+                    persist_concurrent_snapshot(&concurrent_dir)
+                }));
+            }
+
+            let target = CalibrateTarget::Domain("youtube.com".to_owned());
+            let results = [sample_winning_target("youtube.com", "tls_multidisorder")];
+            let summary =
+                apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+            let error = summary.error.expect("active snapshot conflict expected");
+            assert!(error.contains("active.toml изменился"), "{error}");
+            assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
+                .unwrap()
+                .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
+            assert_eq!(
+                fs::read(dir.join(ACTIVE_FILE_NAME)).unwrap(),
+                b"concurrent activation"
+            );
+            let backups = list_domain_backups(&dir);
+            assert_eq!(backups.len(), 1);
+            assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

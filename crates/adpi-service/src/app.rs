@@ -2279,38 +2279,54 @@ impl App for ServiceApp {
                     )
                 })?;
                 let directory = canonical_config_directory(path)?;
-                let mut candidate =
-                    ConfigBundle::load(&directory).map_err(|failure| match failure {
-                        ConfigError::Io { .. } => {
-                            error("config_unreadable", "configuration files could not be read")
-                        }
-                        _ => error("invalid_config", "configuration candidate is invalid"),
-                    })?;
-                // [learning] is input-only. Normalizing encodes an explicit
-                // off into the legacy key, so a rollback to a build without
-                // the section parses and keeps the feature disabled; the
-                // enabled default needs no key at all.
-                candidate.service.resolve_learning();
-                // Build the runtime policy before touching the store: a
-                // candidate with an unimplemented enabled strategy must leave
-                // the old policy, version and status untouched.
-                #[cfg(windows)]
-                let runtime_policy = adpi_win::build_runtime_policy(&candidate)
-                    .map_err(|failure| error("invalid_config", failure.to_string()))?;
-                // Capture is rebuilt only when the data path opens. The store
-                // still advances, but the operator must know that UDP/QUIC,
-                // voice or port changes stay dormant until the service restarts.
-                let candidate_capture = CaptureFilterSignature::of(&candidate.service);
-                let restart_required = lock(&self.opened_capture)
-                    .as_ref()
-                    .is_some_and(|opened| *opened != candidate_capture);
-                let candidate_dns_pin = DnsPinSignature::of(&candidate);
-                let dns_pin_restart_required = lock(&self.started_dns_pin)
-                    .as_ref()
-                    .is_some_and(|started| *started != candidate_dns_pin);
-                let report = store
-                    .apply(candidate)
-                    .map_err(|failure| config_apply_error(&failure))?;
+                let (report, (runtime_policy, restart_required, dns_pin_restart_required)) = store
+                    .apply_prepared(
+                        || {
+                            let mut candidate = ConfigBundle::load(&directory).map_err(
+                                |failure| match failure {
+                                    ConfigError::Io { .. } => error(
+                                        "config_unreadable",
+                                        "configuration files could not be read",
+                                    ),
+                                    _ => error(
+                                        "invalid_config",
+                                        "configuration candidate is invalid",
+                                    ),
+                                },
+                            )?;
+                            // [learning] is input-only. Normalizing encodes an explicit
+                            // off into the legacy key, so a rollback to a build without
+                            // the section parses and keeps the feature disabled; the
+                            // enabled default needs no key at all.
+                            candidate.service.resolve_learning();
+                            // Build the runtime policy before touching the store: a
+                            // candidate with an unimplemented enabled strategy must leave
+                            // the old policy, version and status untouched.
+                            #[cfg(not(windows))]
+                            let runtime_policy = ();
+                            #[cfg(windows)]
+                            let runtime_policy = adpi_win::build_runtime_policy(&candidate)
+                                .map_err(|failure| error("invalid_config", failure.to_string()))?;
+                            // Capture is rebuilt only when the data path opens. The store
+                            // still advances, but the operator must know that UDP/QUIC,
+                            // voice or port changes stay dormant until the service restarts.
+                            let candidate_capture = CaptureFilterSignature::of(&candidate.service);
+                            let restart_required = lock(&self.opened_capture)
+                                .as_ref()
+                                .is_some_and(|opened| *opened != candidate_capture);
+                            let candidate_dns_pin = DnsPinSignature::of(&candidate);
+                            let dns_pin_restart_required = lock(&self.started_dns_pin)
+                                .as_ref()
+                                .is_some_and(|started| *started != candidate_dns_pin);
+                            Ok((
+                                candidate,
+                                (runtime_policy, restart_required, dns_pin_restart_required),
+                            ))
+                        },
+                        config_apply_error,
+                    )?;
+                #[cfg(not(windows))]
+                let () = runtime_policy;
                 *lock(&self.cached_fingerprint) =
                     Some(crate::learned::fingerprint_for_directory(store.directory()));
                 let new_version = report.new_version.get();
