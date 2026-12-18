@@ -2672,3 +2672,97 @@ fn filter_drop_injected_rst_and_strategy_window_size_validate() {
         "strategies[0].window_size",
     );
 }
+
+#[test]
+fn auto_ttl_parameters_validate_in_flat_and_typed_fake_profiles() {
+    for valid_extra in [
+        "auto_ttl_delta = 2\n",
+        "auto_ttl_delta = 2\nauto_ttl_min = 3\nauto_ttl_max = 12\n",
+        "auto_ttl_delta = 1\nauto_ttl_min = 16\n",
+        "auto_ttl_delta = 16\nauto_ttl_max = 32\n",
+        "auto_ttl_delta = 2\nauto_ttl_min = 1\nauto_ttl_max = 1\n",
+    ] {
+        let flat = single_strategy(
+            "tls_fake_sni",
+            &format!("fake_host = \"example.org\"\nttl = 3\n{valid_extra}"),
+        );
+        let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains_for("tls_fake_sni"), &flat)
+            .expect("flat auto_ttl fixture parses");
+        validate_bundle(&bundle).expect("valid flat auto_ttl parameters must validate");
+
+        let typed = COMPOSITE_FIXTURE.replace(
+            "seq_offset = 1000\n",
+            &format!("seq_offset = 1000\n{valid_extra}"),
+        );
+        let bundle =
+            ConfigBundle::from_toml_strs(SERVICE, &domains_for("composite_shipped"), &typed)
+                .expect("typed auto_ttl fixture parses");
+        validate_bundle(&bundle).expect("valid typed auto_ttl parameters must validate");
+    }
+
+    for (invalid_extra, code, field) in [
+        (
+            "auto_ttl_min = 2\n",
+            ValidationCode::MissingStrategyParameter,
+            "auto_ttl_delta",
+        ),
+        (
+            "auto_ttl_max = 16\n",
+            ValidationCode::MissingStrategyParameter,
+            "auto_ttl_delta",
+        ),
+        (
+            "auto_ttl_delta = 2\nauto_ttl_min = 10\nauto_ttl_max = 5\n",
+            ValidationCode::InvalidStrategyParameter,
+            "auto_ttl_min",
+        ),
+        (
+            "auto_ttl_delta = 2\nauto_ttl_max = 1\n",
+            ValidationCode::InvalidStrategyParameter,
+            "auto_ttl_max",
+        ),
+        (
+            "auto_ttl_delta = 0\n",
+            ValidationCode::InvalidStrategyParameter,
+            "auto_ttl_delta",
+        ),
+        (
+            "auto_ttl_delta = 17\n",
+            ValidationCode::InvalidStrategyParameter,
+            "auto_ttl_delta",
+        ),
+        (
+            "auto_ttl_delta = 2\nauto_ttl_min = 0\n",
+            ValidationCode::InvalidStrategyParameter,
+            "auto_ttl_min",
+        ),
+        (
+            "auto_ttl_delta = 2\nauto_ttl_min = 17\n",
+            ValidationCode::InvalidStrategyParameter,
+            "auto_ttl_min",
+        ),
+        (
+            "auto_ttl_delta = 2\nauto_ttl_max = 0\n",
+            ValidationCode::InvalidStrategyParameter,
+            "auto_ttl_max",
+        ),
+        (
+            "auto_ttl_delta = 2\nauto_ttl_max = 33\n",
+            ValidationCode::InvalidStrategyParameter,
+            "auto_ttl_max",
+        ),
+    ] {
+        let error = validate_strategy(
+            "tls_fake_sni",
+            &format!("fake_host = \"example.org\"\nttl = 3\n{invalid_extra}"),
+        );
+        assert_issue(&error, code, field);
+
+        let typed = COMPOSITE_FIXTURE.replace(
+            "seq_offset = 1000\n",
+            &format!("seq_offset = 1000\n{invalid_extra}"),
+        );
+        let error = composite_error(&typed);
+        assert_issue(&error, code, field);
+    }
+}

@@ -9,6 +9,7 @@ use super::{
     TlsRecordSplitProfile, TlsSplitPosition, VoiceFakeProfile, DEFAULT_FLOW_TTL,
     DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
+use adpi_strategies::AutoTtl;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Builds the runtime policy snapshot from a validated bundle.
@@ -297,7 +298,7 @@ pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfil
         ack_offset,
         ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
         badsum: optional_boolean_parameter(params, "badsum")?,
-        auto_ttl: None,
+        auto_ttl: auto_ttl_parameter(params)?,
     })
     .map_err(|error| profile_error(&params.owner, error))
 }
@@ -463,7 +464,7 @@ pub(super) fn build_fake_tls_strategy(
         ack_offset,
         ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
         badsum: optional_boolean_parameter(params, "badsum")?,
-        auto_ttl: None,
+        auto_ttl: auto_ttl_parameter(params)?,
     };
     Strategy::fake_tls_with_options(id, options)
         .map_err(|error| profile_error(&params.owner, error))
@@ -540,6 +541,65 @@ pub(super) fn optional_signed_integer_parameter(
             params.owner
         ))
     })
+}
+
+const DEFAULT_AUTO_TTL_MIN: u8 = 2;
+const DEFAULT_AUTO_TTL_MAX: u8 = 16;
+const MAX_AUTO_TTL_MIN: u8 = 16;
+
+fn optional_u8_range_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+    min: u8,
+    max: u8,
+) -> Result<Option<u8>, DataPathError> {
+    let Some(raw) = optional_integer_parameter(params, name)? else {
+        return Ok(None);
+    };
+    let Ok(value) = u8::try_from(raw) else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be between {min} and {max}, found {raw}",
+            params.owner
+        )));
+    };
+    if !(min..=max).contains(&value) {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be between {min} and {max}, found {value}",
+            params.owner
+        )));
+    }
+    Ok(Some(value))
+}
+
+pub(super) fn auto_ttl_parameter(
+    params: &ParameterSet<'_>,
+) -> Result<Option<AutoTtl>, DataPathError> {
+    let delta = optional_u8_range_parameter(
+        params,
+        "auto_ttl_delta",
+        1,
+        FakeTlsProfile::MAX_AUTO_TTL_DELTA,
+    )?;
+    let min = optional_u8_range_parameter(params, "auto_ttl_min", 1, MAX_AUTO_TTL_MIN)?;
+    let max = optional_u8_range_parameter(params, "auto_ttl_max", 1, FakeTlsProfile::MAX_AUTO_TTL)?;
+    let Some(delta) = delta else {
+        if min.is_some() || max.is_some() {
+            return Err(policy_error(format!(
+                "{} sets auto_ttl_min or auto_ttl_max without auto_ttl_delta",
+                params.owner
+            )));
+        }
+        return Ok(None);
+    };
+    let min = min.unwrap_or(DEFAULT_AUTO_TTL_MIN);
+    let max = max.unwrap_or(DEFAULT_AUTO_TTL_MAX);
+    if min > max {
+        return Err(policy_error(format!(
+            "{} has auto_ttl_min ({min}) > auto_ttl_max ({max})",
+            params.owner
+        )));
+    }
+    Ok(Some(AutoTtl { delta, min, max }))
 }
 
 pub(super) fn optional_domain_parameter(
@@ -1042,4 +1102,143 @@ pub(super) fn wildcard_suffix(pattern: &str) -> Option<&str> {
 
 pub(super) fn exact_domain(pattern: &str) -> Option<DomainName> {
     DomainName::parse(pattern).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adpi_strategies::AutoTtl;
+
+    const MIN_SERVICE: &str = r#"version = 1
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = false
+quic = false
+ports = [443]
+[queue]
+capacity = 1024
+batch_size = 32
+max_wait_micros = 2000
+[limits]
+start_mode = "demand"
+auto_switch = false
+max_switches_per_domain_per_hour = 6
+max_probes_per_domain_per_hour = 12
+min_dwell_seconds = 60
+handshake_budget_micros = 5000
+max_data_packets = 0
+[limits.updates]
+mode = "automatic"
+source = "github_releases"
+[breaker]
+failures = 3
+window_seconds = 60
+cooldown_seconds = 60
+"#;
+
+    const MIN_DOMAINS: &str = "version = 1\n";
+
+    fn parse_strategy(strategies_toml: &str) -> StrategyConfig {
+        ConfigBundle::from_toml_strs(MIN_SERVICE, MIN_DOMAINS, strategies_toml)
+            .expect("test strategy config parses")
+            .strategies
+            .into_iter()
+            .next()
+            .expect("one strategy")
+    }
+
+    fn flat_fake(extra: &str) -> StrategyConfig {
+        parse_strategy(&format!(
+            "version = 1\n[[strategies]]\nid = \"tls_fake_sni\"\nenabled = true\nrisk = \"medium\"\ncost = 20\n[strategies.parameters]\nfake_host = \"cover.example\"\nttl = 3\n{extra}"
+        ))
+    }
+
+    fn step_fake(extra: &str) -> StrategyConfig {
+        parse_strategy(&format!(
+            "version = 1\n[[strategies]]\nid = \"comp\"\nenabled = true\nrisk = \"medium\"\ncost = 20\n[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"cover.example\"\nttl = 3\n{extra}"
+        ))
+    }
+
+    fn extract_auto_ttl(strategy: &Strategy) -> Option<AutoTtl> {
+        match &strategy.profile {
+            StrategyProfile::FakeTls(profile) => profile.auto_ttl(),
+            StrategyProfile::Composite(profile) => profile.fake().and_then(|f| f.auto_ttl()),
+            other => panic!("unexpected profile {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_ttl_defaults_and_bounds_apply_to_flat_and_step_fake_profiles() {
+        for (extra, expected) in [
+            ("", None),
+            (
+                "auto_ttl_delta = 2\n",
+                Some(AutoTtl {
+                    delta: 2,
+                    min: 2,
+                    max: 16,
+                }),
+            ),
+            (
+                "auto_ttl_delta = 3\nauto_ttl_min = 16\n",
+                Some(AutoTtl {
+                    delta: 3,
+                    min: 16,
+                    max: 16,
+                }),
+            ),
+            (
+                "auto_ttl_delta = 4\nauto_ttl_min = 1\nauto_ttl_max = 1\n",
+                Some(AutoTtl {
+                    delta: 4,
+                    min: 1,
+                    max: 1,
+                }),
+            ),
+            (
+                "auto_ttl_delta = 16\nauto_ttl_max = 32\n",
+                Some(AutoTtl {
+                    delta: 16,
+                    min: 2,
+                    max: 32,
+                }),
+            ),
+        ] {
+            let flat = build_strategy(&flat_fake(extra)).expect("flat strategy builds");
+            assert_eq!(extract_auto_ttl(&flat), expected);
+            let step = build_strategy(&step_fake(extra)).expect("step strategy builds");
+            assert_eq!(extract_auto_ttl(&step), expected);
+        }
+    }
+
+    #[test]
+    fn auto_ttl_invalid_combinations_and_bounds_fail_with_policy_error() {
+        for invalid in [
+            "auto_ttl_min = 2\n",
+            "auto_ttl_max = 16\n",
+            "auto_ttl_delta = 2\nauto_ttl_min = 10\nauto_ttl_max = 5\n",
+            "auto_ttl_delta = 2\nauto_ttl_max = 1\n",
+            "auto_ttl_delta = 2\nauto_ttl_min = 17\n",
+            "auto_ttl_delta = 0\n",
+            "auto_ttl_delta = 17\n",
+            "auto_ttl_delta = 2\nauto_ttl_max = 33\n",
+        ] {
+            assert!(
+                matches!(
+                    build_strategy(&flat_fake(invalid)),
+                    Err(DataPathError::Policy(_))
+                ),
+                "flat fake must reject {invalid:?}"
+            );
+            assert!(
+                matches!(
+                    build_strategy(&step_fake(invalid)),
+                    Err(DataPathError::Policy(_))
+                ),
+                "step fake must reject {invalid:?}"
+            );
+        }
+    }
 }

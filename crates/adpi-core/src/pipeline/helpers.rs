@@ -1,12 +1,12 @@
 //! Packet inspection and held-fragment release helpers for the pipeline.
 
 use super::{
-    catch_unwind, fix_ipv4_checksum, fix_tcp_checksum, AssertUnwindSafe, HeldClientHello,
-    HeldRelease, InboundEvidence, OutPacket, OutPacketKind, PacketAddr, PacketRecord, PacketView,
-    Strategy, TlsRecordSplitProfile, TransformPlan, HANDSHAKE_SERVER_HELLO,
-    MAX_HELD_RELEASE_PIECES, SERVER_HELLO_PREFIX_LEN, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
-    TCP_FLAG_SYN, TCP_MIN_HEADER_LEN, TLS_CONTENT_TYPE_ALERT, TLS_CONTENT_TYPE_HANDSHAKE,
-    TLS_RECORD_HEADER_LEN,
+    catch_unwind, fix_ipv4_checksum, fix_tcp_checksum, ApplyContext, AssertUnwindSafe,
+    HeldClientHello, HeldRelease, InboundEvidence, OutPacket, OutPacketKind, PacketAddr,
+    PacketRecord, PacketView, Strategy, TlsRecordSplitProfile, TransformPlan,
+    HANDSHAKE_SERVER_HELLO, MAX_HELD_RELEASE_PIECES, SERVER_HELLO_PREFIX_LEN, TCP_FLAG_FIN,
+    TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN, TLS_CONTENT_TYPE_ALERT,
+    TLS_CONTENT_TYPE_HANDSHAKE, TLS_RECORD_HEADER_LEN,
 };
 
 /// Извлекает bounded handshake-свидетельство из входящего TCP-пакета.
@@ -309,10 +309,11 @@ pub(super) fn held_fake_packets(
     held: &HeldClientHello,
     origin: u32,
     expected_len: usize,
+    ctx: ApplyContext,
 ) -> Option<Vec<OutPacket>> {
     let packet = synthetic_held_packet(held, origin, expected_len)?;
     let view = PacketView::parse(&packet.bytes, &packet.addr).ok()?;
-    let plan = catch_unwind(AssertUnwindSafe(|| strategy.apply(&view))).ok()?;
+    let plan = catch_unwind(AssertUnwindSafe(|| strategy.apply_with_context(&view, ctx))).ok()?;
     if plan.fake_packets.is_empty() {
         return None;
     }

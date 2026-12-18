@@ -580,6 +580,30 @@ impl HealthLedger {
         self.endpoints.get(&(key.clone(), ip))
     }
 
+    /// Возвращает оценку числа хопов до сервера для потока или конечной точки.
+    ///
+    /// Сначала проверяет `synack_ttl` из подсказки потока, чтобы первый поток
+    /// получил оценку до `TcpObservation::Hello`, а затем обращается к
+    /// накопленной оценке конечной точки.
+    #[must_use]
+    pub fn server_hops_for(&self, flow: &FlowKey, key: &RuleKey, ip: Ipv4Addr) -> Option<u8> {
+        self.hints
+            .get(flow)
+            .and_then(|hint| hint.synack_ttl)
+            .and_then(hops_from_ttl)
+            .or_else(|| {
+                self.endpoint(key, ip)
+                    .and_then(|health| health.ttl.server_hops)
+            })
+    }
+
+    /// Возвращает оценку числа хопов до инжектора/DPI для конечной точки.
+    #[must_use]
+    pub fn injector_hops_for(&self, _flow: &FlowKey, key: &RuleKey, ip: Ipv4Addr) -> Option<u8> {
+        self.endpoint(key, ip)
+            .and_then(|health| health.ttl.injector_hops)
+    }
+
     /// Возвращает число записей в ledger.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1568,5 +1592,66 @@ mod tests {
         );
         assert_eq!(hint_ledger.domain_counts.get(&a).copied(), Some(2));
         assert_eq!(hint_ledger.domain_counts.get(&b).copied(), Some(1));
+    }
+
+    #[test]
+    fn server_hops_for_reads_synack_hint_before_hello_and_falls_back_to_endpoint() {
+        let mut ledger = HealthLedger::new();
+        let ip = Ipv4Addr::new(203, 0, 113, 91);
+        let first_flow = flow(6_001, ip);
+        let second_flow = flow(6_002, ip);
+        let third_flow = flow(6_003, ip);
+        let key = domain_key("cold.example");
+
+        assert_eq!(ledger.server_hops_for(&first_flow, &key, ip), None);
+        assert_eq!(ledger.injector_hops_for(&first_flow, &key, ip), None);
+
+        // Cold flow: SYN-ACK arrives before TcpObservation::Hello.
+        ledger.observe(
+            TcpObservation::Syn {
+                flow: first_flow,
+                seq: 10,
+            },
+            Duration::ZERO,
+        );
+        ledger.observe(
+            TcpObservation::SynAck {
+                flow: first_flow,
+                ttl: 54,
+            },
+            Duration::from_millis(5),
+        );
+        assert_eq!(ledger.server_hops_for(&first_flow, &key, ip), Some(10));
+        assert!(ledger.endpoint(&key, ip).is_none());
+
+        // Hello promotes the hint to endpoint health.
+        hello(
+            &mut ledger,
+            first_flow,
+            key.clone(),
+            Duration::from_millis(10),
+        );
+        ledger.observe(
+            TcpObservation::Reset {
+                flow: first_flow,
+                ttl: 60,
+            },
+            Duration::from_millis(20),
+        );
+        assert_eq!(ledger.injector_hops_for(&first_flow, &key, ip), Some(4));
+
+        // Second flow has no SYN-ACK hint yet, so it falls back to endpoint server_hops.
+        assert_eq!(ledger.server_hops_for(&second_flow, &key, ip), Some(10));
+        assert_eq!(ledger.injector_hops_for(&second_flow, &key, ip), Some(4));
+
+        // Third flow observes its own SYN-ACK with a different hop count; hint wins.
+        ledger.observe(
+            TcpObservation::SynAck {
+                flow: third_flow,
+                ttl: 58,
+            },
+            Duration::from_millis(30),
+        );
+        assert_eq!(ledger.server_hops_for(&third_flow, &key, ip), Some(6));
     }
 }

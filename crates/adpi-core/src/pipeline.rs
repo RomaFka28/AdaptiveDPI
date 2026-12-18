@@ -61,8 +61,8 @@ use adpi_packet::{
     TCP_MIN_HEADER_LEN,
 };
 use adpi_strategies::{
-    mss::limit_plan, quic_fake, voice_fake, OutPacket, OutPacketKind, Strategy, StrategyProfile,
-    TlsRecordSplitProfile, TransformPlan,
+    mss::limit_plan, quic_fake, voice_fake, wssize, ApplyContext, OutPacket, OutPacketKind,
+    Strategy, StrategyProfile, TlsRecordSplitProfile, TransformPlan,
 };
 
 use crate::classify::{
@@ -1916,11 +1916,32 @@ where
     /// заголовков первого сегмента. Стратегия применяется напрямую, без
     /// повторного прохода pipeline. Возвращает план и длину неизменного хвоста
     /// (0 без хвоста); счётчик хвоста растёт только после принятия плана.
+    fn apply_context(&self, flow: &FlowKey, rule_key: &RuleKey) -> ApplyContext {
+        let IpAddr::V4(dst_ip) = flow.dst_ip else {
+            return ApplyContext::default();
+        };
+        ApplyContext {
+            server_hops: self.health.server_hops_for(flow, rule_key, dst_ip),
+            injector_hops: self.health.injector_hops_for(flow, rule_key, dst_ip),
+        }
+    }
+
+    #[cfg(test)]
     fn held_release_plan(
         &self,
         flow: &FlowKey,
         strategy: &Strategy,
         mss: usize,
+    ) -> Option<(TransformPlan, usize)> {
+        self.held_release_plan_with_context(flow, strategy, mss, ApplyContext::default())
+    }
+
+    fn held_release_plan_with_context(
+        &self,
+        flow: &FlowKey,
+        strategy: &Strategy,
+        mss: usize,
+        ctx: ApplyContext,
     ) -> Option<(TransformPlan, usize)> {
         let state = self.segmented_client_hellos.get(flow)?;
         if !state.held_ready() {
@@ -1938,14 +1959,14 @@ where
                 Vec::new(),
             ),
             StrategyProfile::FakeTls(profile) => {
-                let fakes = held_fake_packets(strategy, held, state.origin, expected)?;
+                let fakes = held_fake_packets(strategy, held, state.origin, expected, ctx)?;
                 let split = profile.real_split_profile();
                 let (boundaries, disorder, seqovl) = held_split_parameters(split.as_ref(), first);
                 (boundaries, disorder, seqovl, fakes)
             }
             StrategyProfile::Composite(profile) => {
                 let fakes = if profile.fake().is_some() {
-                    held_fake_packets(strategy, held, state.origin, expected)?
+                    held_fake_packets(strategy, held, state.origin, expected, ctx)?
                 } else {
                     Vec::new()
                 };
@@ -1954,7 +1975,7 @@ where
             }
             StrategyProfile::Direct => return None,
         };
-        held_release_plan(
+        let (plan, tail_bytes) = held_release_plan(
             state.origin,
             held,
             expected,
@@ -1965,7 +1986,12 @@ where
                 mss,
                 fakes,
             },
-        )
+        )?;
+        let plan = match strategy.window_size {
+            Some(window) => wssize::clamp_plan(plan, window),
+            None => plan,
+        };
+        Some((plan, tail_bytes))
     }
 
     /// Считает незавершённые пересборки, у которых истёк flow TTL.
@@ -2991,11 +3017,12 @@ where
 
         // Длина выпущенного хвоста: счётчик растёт только после того, как план
         // принят limit_plan; отклонённый план хвост не выпускает.
+        let ctx = self.apply_context(&key, &rule_key);
         let mut held_tail_bytes = 0_usize;
         let plan = if held_complete {
             // Все сегменты первого полёта ещё в pipeline: можно переписать
             // сообщение целиком по профилю стратегии.
-            match self.held_release_plan(&key, &strategy, mss) {
+            match self.held_release_plan_with_context(&key, &strategy, mss, ctx) {
                 Some((plan, tail_bytes)) => {
                     held_tail_bytes = tail_bytes;
                     plan
@@ -3070,7 +3097,7 @@ where
                 // same fail-open arm as a real strategy panic.
                 #[cfg(debug_assertions)]
                 assert!(!test_transform_panic, "test-only transform panic");
-                strategy.apply(&view)
+                strategy.apply_with_context(&view, ctx)
             })) {
                 Ok(plan) => plan,
                 Err(_) => {
@@ -4208,5 +4235,230 @@ mod prune_tests {
         assert!(pipeline.quic_flows.contains_key(&live_quic));
         assert!(!pipeline.direct_flows.contains_key(&expired_direct));
         assert!(pipeline.direct_flows.contains_key(&live_direct));
+    }
+}
+
+#[cfg(test)]
+mod t2_auto_ttl_and_wssize_tests {
+    use super::*;
+    use crate::resolver::InMemoryResolver;
+    use crate::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+    use adpi_model::{DomainName, Protocol};
+    use adpi_packet::tcp_checksum;
+    use adpi_strategies::{AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile};
+    use std::net::Ipv4Addr;
+
+    use super::tests::generate;
+
+    fn test_flow(port: u16) -> FlowKey {
+        FlowKey::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            port,
+            TLS_PORT,
+            Protocol::Tcp,
+        )
+    }
+
+    fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
+        packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
+        fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+        fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
+        packet
+    }
+
+    fn inbound_synack(client_port: u16, seq: u32, ttl: u8) -> PacketRecord {
+        let packet = generate::tcp_packet(TLS_PORT, seq, TCP_FLAG_SYN | TCP_FLAG_ACK, b"");
+        let mut bytes = packet.bytes().to_vec();
+        bytes[8] = ttl;
+        bytes[20..22].copy_from_slice(&TLS_PORT.to_be_bytes());
+        bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
+        let source = bytes[12..16].to_vec();
+        let destination = bytes[16..20].to_vec();
+        bytes[12..16].copy_from_slice(&destination);
+        bytes[16..20].copy_from_slice(&source);
+        fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+        PacketRecord::new(bytes, PacketAddr::inbound())
+    }
+
+    fn auto_ttl_fake_options(split_at: usize) -> FakeTlsOptions {
+        FakeTlsOptions {
+            sni: DomainName::parse("decoy.example").expect("valid decoy"),
+            ttl: 3,
+            repeats: 1,
+            seq_offset: 0,
+            split_at,
+            split_positions: Vec::new(),
+            disorder: false,
+            seqovl: 0,
+            rnd: false,
+            dupsid: false,
+            rndsni: Vec::new(),
+            tcp_md5: false,
+            tcp_ts_up: false,
+            ack_offset: 0,
+            ip_id_zero: false,
+            badsum: false,
+            auto_ttl: Some(AutoTtl {
+                delta: 2,
+                min: 2,
+                max: 16,
+            }),
+        }
+    }
+
+    #[test]
+    fn held_release_plan_applies_auto_ttl_context_and_wssize_clamp() {
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let cut = hello.len() / 2;
+        let flow = test_flow(41_501);
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+
+        let cut_u32 = u32::try_from(cut).expect("cut fits in u32");
+        let p1 = with_source_port(
+            generate::tcp_packet(TLS_PORT, 2, 0x10, &hello[..cut]),
+            41_501,
+        );
+        let p2 = with_source_port(
+            generate::tcp_packet(TLS_PORT, 2 + cut_u32, 0x18, &hello[cut..]),
+            41_501,
+        );
+        let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        let _ = state.observe(None, 2, &hello[..cut], 0x10, Duration::ZERO);
+        state.start_hold(&p1, &hello[..cut], 0x10, Duration::ZERO);
+        assert_eq!(
+            state.observe(Some(&p2), 2 + cut_u32, &hello[cut..], 0x18, Duration::ZERO),
+            SegmentedObserve::Complete
+        );
+        pipeline.segmented_client_hellos.insert(flow, state);
+
+        let fake = FakeTlsProfile::with_options(auto_ttl_fake_options(0)).expect("fake profile");
+        let split = TlsRecordSplitProfile::new(20).expect("split profile");
+        let composite = CompositeProfile::new(Some(fake), Some(split)).expect("composite");
+        let strategy = Strategy::new(
+            StrategyId::new("composite_auto_wssize"),
+            StrategyProfile::Composite(composite),
+        )
+        .with_window_size(Some(2));
+
+        let ctx = ApplyContext {
+            server_hops: Some(10),
+            injector_hops: None,
+        };
+        let (plan, tail_bytes) = pipeline
+            .held_release_plan_with_context(&flow, &strategy, DEFAULT_MSS, ctx)
+            .expect("held release plan");
+        assert_eq!(tail_bytes, 0);
+        assert_eq!(plan.fake_packets.len(), 1);
+        let fake_view =
+            PacketView::parse(&plan.fake_packets[0].bytes, &plan.fake_packets[0].address)
+                .expect("fake parses");
+        assert_eq!(
+            fake_view.ipv4().ttl,
+            8,
+            "auto_ttl with 10 server_hops and delta=2 must emit TTL=8 instead of fallback 3"
+        );
+        assert_eq!(plan.outputs.len(), 2);
+        for output in &plan.outputs {
+            let win_off = usize::from(output.bytes[0] & 0x0f) * 4 + 14;
+            assert_eq!(
+                u16::from_be_bytes([output.bytes[win_off], output.bytes[win_off + 1]]),
+                2,
+                "wssize must clamp every real output"
+            );
+            assert_eq!(
+                u16::from_be_bytes([output.bytes[36], output.bytes[37]]),
+                tcp_checksum(&output.bytes).expect("tcp checksum"),
+                "wssize must repair TCP checksum"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_flow_segmented_client_hello_uses_synack_hops_and_wssize_end_to_end() {
+        struct ApplyComposite;
+        impl Controller for ApplyComposite {
+            fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+                Decision::Apply(StrategyId::new("auto_wssize"))
+            }
+
+            fn observe(&self, _event: &AuditEvent) {}
+        }
+
+        let fake = FakeTlsProfile::with_options(auto_ttl_fake_options(20)).expect("fake");
+        let strategy = Strategy::new(
+            StrategyId::new("auto_wssize"),
+            StrategyProfile::FakeTls(fake),
+        )
+        .with_window_size(Some(4));
+        let config = PipelineConfig {
+            strategies: vec![strategy].into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(ApplyComposite);
+
+        let client_port = 41_502_u16;
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let cut = hello.len() / 2;
+        let syn = with_source_port(generate::tcp_packet(TLS_PORT, 100, 0x02, b""), client_port);
+        // SYN-ACK with TTL=54 -> 64 - 54 = 10 server_hops -> auto_ttl (delta=2) = 8.
+        let synack = inbound_synack(client_port, 1, 54);
+        let cut_u32 = u32::try_from(cut).expect("cut fits in u32");
+        let part1 = with_source_port(
+            generate::tcp_packet(TLS_PORT, 101, 0x10, &hello[..cut]),
+            client_port,
+        );
+        let part2 = with_source_port(
+            generate::tcp_packet(TLS_PORT, 101 + cut_u32, 0x18, &hello[cut..]),
+            client_port,
+        );
+
+        pipeline.process(syn).expect("SYN");
+        pipeline.process(synack).expect("SYN-ACK");
+        assert_eq!(pipeline.process(part1).expect("part1"), PipelineStep::Held);
+        assert_eq!(pipeline.process(part2).expect("part2"), PipelineStep::Held);
+
+        assert_eq!(pipeline.pending_delivery.len(), 2);
+        for (index, item) in pipeline.pending_delivery.iter().enumerate() {
+            match item {
+                PendingDelivery::Rewritten { output, fakes, .. } => {
+                    if index == 0 {
+                        assert_eq!(fakes.len(), 1);
+                        let fake_view = PacketView::parse(&fakes[0].bytes, &fakes[0].address)
+                            .expect("fake parses");
+                        assert_eq!(
+                            fake_view.ipv4().ttl,
+                            8,
+                            "cold flow must use SYN-ACK hint hops before TcpObservation::Hello"
+                        );
+                    } else {
+                        assert!(fakes.is_empty());
+                    }
+                    let win_off = usize::from(output.bytes[0] & 0x0f) * 4 + 14;
+                    assert_eq!(
+                        u16::from_be_bytes([output.bytes[win_off], output.bytes[win_off + 1]]),
+                        4,
+                        "wssize must clamp released outputs"
+                    );
+                }
+                other => panic!("expected Rewritten delivery, got {other:?}"),
+            }
+        }
     }
 }

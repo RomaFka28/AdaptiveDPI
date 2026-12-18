@@ -957,6 +957,10 @@ fn validate_step_cross_fields(
         _ => {}
     }
 
+    if step.kind == "fake" {
+        validate_auto_ttl_parameters(&step.parameters, &prefix, issues);
+    }
+
     if has("sni") && has("rndsni") {
         push(
             issues,
@@ -993,6 +997,11 @@ const FAKE_TLS_MAX_TTL: u64 = 8;
 const FAKE_TLS_MAX_REPEATS: u64 = 8;
 const FAKE_TLS_MAX_SEQ_OFFSET: u64 = 65_535;
 const FAKE_TLS_MAX_ACK_OFFSET: i64 = 65_535;
+const FAKE_TLS_MAX_AUTO_TTL_DELTA: u64 = 16;
+const FAKE_TLS_MAX_AUTO_TTL_MIN: u64 = 16;
+const FAKE_TLS_MAX_AUTO_TTL_MAX: u64 = 32;
+const FAKE_TLS_DEFAULT_AUTO_TTL_MIN: i64 = 2;
+const FAKE_TLS_DEFAULT_AUTO_TTL_MAX: i64 = 16;
 /// Mirrors TlsRecordSplitProfile::MAX_SPLIT_POSITIONS.
 const MAX_SPLIT_POSITIONS: usize = 8;
 /// Mirrors TlsRecordSplitProfile::MAX_SEQOVL.
@@ -1213,6 +1222,30 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         kind: ParameterKind::Boolean,
         required: false,
     },
+    ParameterSpec {
+        name: "auto_ttl_delta",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_AUTO_TTL_DELTA,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "auto_ttl_min",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_AUTO_TTL_MIN,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "auto_ttl_max",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_AUTO_TTL_MAX,
+        },
+        required: false,
+    },
 ];
 
 const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
@@ -1307,6 +1340,30 @@ const FAKE_STEP_PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec {
         name: "badsum",
         kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "auto_ttl_delta",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_AUTO_TTL_DELTA,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "auto_ttl_min",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_AUTO_TTL_MIN,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "auto_ttl_max",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_AUTO_TTL_MAX,
+        },
         required: false,
     },
 ];
@@ -1528,6 +1585,75 @@ fn validate_randomize_split(
     }
 }
 
+/// Validates `auto_ttl_*` parameter combinations for both flat `tls_fake_sni`
+/// profiles and typed `fake` steps.
+fn validate_auto_ttl_parameters(
+    parameters: &StrategyParameters,
+    field_prefix: &str,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let has_delta = parameters.contains_key("auto_ttl_delta");
+    let min = parameters
+        .get("auto_ttl_min")
+        .and_then(toml::Value::as_integer);
+    let max = parameters
+        .get("auto_ttl_max")
+        .and_then(toml::Value::as_integer);
+
+    if !has_delta
+        && (parameters.contains_key("auto_ttl_min") || parameters.contains_key("auto_ttl_max"))
+    {
+        push(
+            issues,
+            ValidationCode::MissingStrategyParameter,
+            format!("{field_prefix}.auto_ttl_delta"),
+            "auto_ttl_min and auto_ttl_max require auto_ttl_delta",
+        );
+    }
+
+    if let (Some(min), Some(max)) = (min, max) {
+        if min > max {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                format!("{field_prefix}.auto_ttl_min"),
+                format!("auto_ttl_min ({min}) must not exceed auto_ttl_max ({max})"),
+            );
+        }
+        return;
+    }
+
+    if let Some(min) = min {
+        if (1..=i64::try_from(FAKE_TLS_MAX_AUTO_TTL_MIN).unwrap_or(16)).contains(&min)
+            && min > FAKE_TLS_DEFAULT_AUTO_TTL_MAX
+        {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                format!("{field_prefix}.auto_ttl_min"),
+                format!(
+                    "auto_ttl_min ({min}) exceeds the default auto_ttl_max ({FAKE_TLS_DEFAULT_AUTO_TTL_MAX}); set auto_ttl_max explicitly"
+                ),
+            );
+        }
+    }
+
+    if let Some(max) = max {
+        if (1..=i64::try_from(FAKE_TLS_MAX_AUTO_TTL_MAX).unwrap_or(32)).contains(&max)
+            && max < FAKE_TLS_DEFAULT_AUTO_TTL_MIN
+        {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                format!("{field_prefix}.auto_ttl_max"),
+                format!(
+                    "auto_ttl_max ({max}) is less than the default auto_ttl_min ({FAKE_TLS_DEFAULT_AUTO_TTL_MIN}); set auto_ttl_min explicitly"
+                ),
+            );
+        }
+    }
+}
+
 fn validate_cross_field_parameters(
     index: usize,
     strategy: &StrategyConfig,
@@ -1596,6 +1722,11 @@ fn validate_cross_field_parameters(
                     "sni and rndsni are mutually exclusive; rndsni already supplies every fake name",
                 );
             }
+            validate_auto_ttl_parameters(
+                &strategy.parameters,
+                &format!("strategies[{index}].parameters"),
+                issues,
+            );
         }
         _ => {}
     }

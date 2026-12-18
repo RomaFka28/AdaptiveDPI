@@ -27,7 +27,7 @@ impl Controller for RecordingController {
 
 #[path = "../../../../tests/fixtures/generate.rs"]
 #[allow(dead_code)]
-mod generate;
+pub(super) mod generate;
 
 fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
     packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
