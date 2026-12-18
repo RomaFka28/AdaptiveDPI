@@ -530,7 +530,7 @@ impl TcpAttempt {
 }
 
 /// Ограниченная таблица SYN-попыток по адресам.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AttemptTable {
     attempts: HashMap<FlowKey, (Ipv4Addr, TcpAttempt)>,
     /// Индекс по адресу: tcp_failing сканирует только попытки этого IP, а не
@@ -541,6 +541,12 @@ pub struct AttemptTable {
     capacity: usize,
     per_ip_capacity: usize,
     ttl: Duration,
+}
+
+impl Default for AttemptTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AttemptTable {
@@ -708,14 +714,27 @@ pub struct SniEvidence {
     pub server_hello: bool,
 }
 
+#[derive(Debug)]
+struct TrackedSniEvidence {
+    first_seen: Duration,
+    server_hello: bool,
+    last_certificate_failure: Option<Duration>,
+}
+
 /// Свидетельства хостов по адресам.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SniTable {
-    hosts: HashMap<Ipv4Addr, BTreeMap<DomainName, SniEvidence>>,
+    hosts: HashMap<Ipv4Addr, BTreeMap<DomainName, TrackedSniEvidence>>,
     last_healthy: HashMap<Ipv4Addr, Duration>,
     per_ip_capacity: usize,
     capacity: usize,
     total: usize,
+}
+
+impl Default for SniTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SniTable {
@@ -784,9 +803,10 @@ impl SniTable {
         }
         let hosts = self.hosts.entry(ip).or_default();
         let vacant = !hosts.contains_key(&host);
-        let entry = hosts.entry(host).or_insert(SniEvidence {
+        let entry = hosts.entry(host).or_insert(TrackedSniEvidence {
             first_seen: now,
-            ..SniEvidence::default()
+            server_hello: false,
+            last_certificate_failure: None,
         });
         if vacant {
             self.total = self.total.saturating_add(1);
@@ -795,7 +815,7 @@ impl SniTable {
             entry.server_hello = true;
         }
         if certificate_failure {
-            entry.certificate_failure = true;
+            entry.last_certificate_failure = Some(now);
         }
     }
 
@@ -813,8 +833,9 @@ impl SniTable {
             hosts
                 .values()
                 .filter(|evidence| {
-                    evidence.certificate_failure
-                        && now.saturating_sub(evidence.first_seen) < DEFAULT_VERDICT_WINDOW
+                    evidence
+                        .last_certificate_failure
+                        .is_some_and(|at| now.saturating_sub(at) < DEFAULT_VERDICT_WINDOW)
                 })
                 .count()
                 >= 4
@@ -825,7 +846,12 @@ impl SniTable {
     pub fn prune(&mut self, now: Duration) {
         let window = DEFAULT_VERDICT_WINDOW;
         self.hosts.retain(|_, hosts| {
-            hosts.retain(|_, evidence| now.saturating_sub(evidence.first_seen) < window);
+            hosts.retain(|_, tracked| {
+                let latest = tracked
+                    .last_certificate_failure
+                    .unwrap_or(tracked.first_seen);
+                now.saturating_sub(latest) < window
+            });
             !hosts.is_empty()
         });
         self.last_healthy
@@ -837,7 +863,7 @@ impl SniTable {
         if let Some(hosts) = self.hosts.get_mut(&ip) {
             let oldest = hosts
                 .iter()
-                .min_by_key(|(_, evidence)| evidence.first_seen)
+                .min_by_key(|(_, tracked)| tracked.first_seen)
                 .map(|(host, _)| host.clone());
             if let Some(host) = oldest {
                 hosts.remove(&host);
@@ -854,7 +880,7 @@ impl SniTable {
             .flat_map(|(ip, hosts)| {
                 hosts
                     .iter()
-                    .map(move |(host, evidence)| (*ip, host.clone(), evidence.first_seen))
+                    .map(move |(host, tracked)| (*ip, host.clone(), tracked.first_seen))
             })
             .min_by_key(|(_, _, first_seen)| *first_seen)
             .map(|(ip, host, _)| (ip, host));
@@ -938,13 +964,19 @@ pub fn classify_rst_origin(server_ttl: Option<u8>, rst_ttl: u8) -> RstOrigin {
 }
 
 /// Ограниченная таблица свидетельств соединений по 4-tuple.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ConnTable {
     conns: HashMap<FlowKey, (RuleKey, Ipv4Addr, ConnEvidence)>,
     per_endpoint_capacity: usize,
     capacity: usize,
     ttl: Duration,
     late_events: u64,
+}
+
+impl Default for ConnTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ConnTable {
@@ -989,9 +1021,6 @@ impl ConnTable {
     ) -> &mut ConnEvidence {
         self.prune(now);
         self.conns.remove(&flow);
-        if self.conns.len() >= self.capacity {
-            self.evict_globally();
-        }
         let count = self
             .conns
             .values()
@@ -1008,10 +1037,13 @@ impl ConnTable {
                 self.conns.remove(&flow);
             }
         }
+        if self.conns.len() >= self.capacity {
+            self.evict_globally();
+        }
         let entry = self
             .conns
             .entry(flow)
-            .or_insert_with(|| (rule, ip, ConnEvidence::new(strategy.clone(), src_port, now)));
+            .or_insert_with(|| (rule, ip, ConnEvidence::new(strategy, src_port, now)));
         &mut entry.2
     }
 
@@ -1970,6 +2002,70 @@ mod tests {
             ev.note_rst(40_002, RstOrigin::Injector, Duration::from_secs(2)),
             Some(Verdict::InjectedReset)
         );
+    }
+
+    #[test]
+    fn interception_window_starts_at_the_last_certificate_failure() {
+        let mut table = SniTable::default();
+        let ip = Ipv4Addr::new(198, 51, 100, 30);
+        let domains = ["a.example", "b.example", "c.example", "d.example"];
+        for domain in domains {
+            table.note(ip, host(domain), true, false, Duration::ZERO);
+            table.note(ip, host(domain), false, true, Duration::from_secs(599));
+        }
+        let now = Duration::from_secs(601);
+        table.prune(now);
+        assert!(table.intercepted(ip, now));
+
+        for domain in domains {
+            table.note(ip, host(domain), true, false, Duration::from_secs(900));
+        }
+        assert!(table.intercepted(ip, Duration::from_secs(1198)));
+        let expiry = Duration::from_secs(1199);
+        assert!(!table.intercepted(ip, expiry));
+        table.prune(expiry);
+        assert_eq!(table.total, 0);
+    }
+
+    #[test]
+    fn default_tables_use_standard_limits() {
+        let attempts = AttemptTable::default();
+        assert_eq!(attempts.capacity, DEFAULT_ATTEMPTS_CAPACITY);
+        assert_eq!(attempts.per_ip_capacity, DEFAULT_ATTEMPTS_PER_IP);
+        assert_eq!(attempts.ttl, DEFAULT_ATTEMPT_TTL);
+
+        let sni = SniTable::default();
+        assert_eq!(sni.capacity, DEFAULT_SNI_CAPACITY);
+        assert_eq!(sni.per_ip_capacity, DEFAULT_SNI_PER_IP);
+
+        let conns = ConnTable::default();
+        assert_eq!(conns.capacity, DEFAULT_CONNS_CAPACITY);
+        assert_eq!(conns.per_endpoint_capacity, DEFAULT_CONNS_PER_ENDPOINT);
+        assert_eq!(conns.ttl, DEFAULT_CONN_TTL);
+    }
+
+    #[test]
+    fn local_connection_eviction_makes_room_at_the_global_limit() {
+        let mut table = ConnTable::with_global_limits(1, 2, DEFAULT_CONN_TTL);
+        let ip = Ipv4Addr::new(198, 51, 100, 30);
+        for (index, domain) in ["a.example", "b.example", "b.example"]
+            .into_iter()
+            .enumerate()
+        {
+            let port = 40_200 + index as u16;
+            table.open(
+                flow(port),
+                crate::rules::RuleKey::domain(host(domain)),
+                ip,
+                strategy("tls_split"),
+                port,
+                Duration::from_secs(index as u64),
+            );
+        }
+        assert_eq!(table.len(), 2);
+        assert!(table.get(&flow(40_200)).is_some());
+        assert!(table.get(&flow(40_201)).is_none());
+        assert!(table.get(&flow(40_202)).is_some());
     }
 
     #[test]

@@ -124,7 +124,7 @@ impl fmt::Display for HostsPinError {
                 "host {host:?} exceeds the limit of {MAX_ADDRESSES_PER_HOST} addresses"
             ),
             Self::MalformedBlock => f.write_str(
-                "the hosts file has a block start marker without an end marker; it was left untouched",
+                "the hosts file has nested or unterminated managed block markers; it was left untouched",
             ),
             Self::NotUtf8 => {
                 f.write_str("the hosts file is not valid UTF-8; it was left untouched")
@@ -169,7 +169,7 @@ pub fn render_block(pins: &[HostPin], newline: &str) -> String {
 ///
 /// Returns [`HostsPinError::InvalidHost`], [`HostsPinError::TooManyPins`] or
 /// [`HostsPinError::TooManyAddresses`] for invalid input, and
-/// [`HostsPinError::MalformedBlock`] when the start marker has no matching end
+/// [`HostsPinError::MalformedBlock`] when a block is nested or has no matching end
 /// marker. Identical `(host, address)` pairs are counted once.
 pub fn rewrite(original: &str, pins: &[HostPin]) -> Result<String, HostsPinError> {
     // The same pair can arrive twice when a caller merges answers; collapse it
@@ -267,7 +267,7 @@ pub fn clear_at(path: &Path) -> Result<bool, HostsPinError> {
 /// # Errors
 ///
 /// Returns [`HostsPinError::NotUtf8`] for a file that is not UTF-8 and
-/// [`HostsPinError::MalformedBlock`] for an unterminated block.
+/// [`HostsPinError::MalformedBlock`] for a nested or unterminated block.
 pub fn read_pins(path: &Path) -> Result<Vec<HostPin>, HostsPinError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -286,6 +286,9 @@ pub fn read_pins(path: &Path) -> Result<Vec<HostPin>, HostsPinError> {
                 inside = true;
             }
             continue;
+        }
+        if content == BLOCK_BEGIN {
+            return Err(HostsPinError::MalformedBlock);
         }
         if content == BLOCK_END {
             inside = false;
@@ -363,6 +366,9 @@ fn strip_block(text: &str) -> Result<String, HostsPinError> {
             .trim_start_matches('\u{feff}')
             .trim();
         if inside {
+            if content == BLOCK_BEGIN {
+                return Err(HostsPinError::MalformedBlock);
+            }
             if content == BLOCK_END {
                 inside = false;
             }
@@ -672,6 +678,32 @@ mod tests {
             rewrite("", &pins),
             Err(HostsPinError::TooManyPins(_))
         ));
+    }
+
+    #[test]
+    fn malformed_markers_leave_the_hosts_file_untouched() {
+        let dir = temp_dir("malformed-markers");
+        let path = dir.join("hosts");
+        let pins = [pin("example.test", "203.0.113.7")];
+        for suffix in ["".to_owned(), format!("{BLOCK_BEGIN}\r\n{BLOCK_END}\r\n")] {
+            let original = format!("\u{feff}{BLOCK_BEGIN}\r\n127.0.0.1 localhost\r\n{suffix}");
+            fs::write(&path, &original).unwrap();
+            assert!(matches!(
+                read_pins(&path),
+                Err(HostsPinError::MalformedBlock)
+            ));
+            assert!(matches!(
+                clear_at(&path),
+                Err(HostsPinError::MalformedBlock)
+            ));
+            assert!(matches!(
+                apply_at(&path, &pins),
+                Err(HostsPinError::MalformedBlock)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+            assert!(!backup_path(&path).exists());
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

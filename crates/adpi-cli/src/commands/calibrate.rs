@@ -2817,9 +2817,9 @@ fn append_apply_summary(out: &mut String, apply: &ApplySummary) {
     }
     let status = if apply.applied {
         "domains.toml обновлён и применён через ConfigCommand::Apply"
-    } else if apply.error.is_none()
-        && (!apply.updated_patterns.is_empty() || !apply.added_patterns.is_empty())
-    {
+    } else if apply.error.is_some() {
+        "применение не подтверждено"
+    } else if !apply.updated_patterns.is_empty() || !apply.added_patterns.is_empty() {
         "изменения сохранены в domains.toml (не применены к активному конвейеру)"
     } else {
         "domains.toml не изменён"
@@ -4605,6 +4605,10 @@ strategy_candidates = # [fake comment bracket]
         let summary_unchanged =
             apply_calibration_results(&target, &results, Some(&dir), &mut ipc_unchanged, Some(3));
         assert!(!summary_unchanged.applied);
+        let mut output = String::new();
+        append_apply_summary(&mut output, &summary_unchanged);
+        assert!(!output.contains("domains.toml не изменён"), "{output}");
+        assert!(output.contains("откачен"), "{output}");
         assert_eq!(
             fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
             original
@@ -4627,9 +4631,15 @@ strategy_candidates = # [fake comment bracket]
         let summary_advanced =
             apply_calibration_results(&target, &results, Some(&dir), &mut ipc_advanced, Some(3));
         assert!(!summary_advanced.applied);
-        assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
-            .unwrap()
-            .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
+        let mut output = String::new();
+        append_apply_summary(&mut output, &summary_advanced);
+        assert!(!output.contains("domains.toml не изменён"), "{output}");
+        assert!(output.contains("резервная копия сохранена"), "{output}");
+        assert!(
+            fs::read_to_string(dir.join(DOMAINS_FILE))
+                .unwrap()
+                .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]")
+        );
         let backups_adv = list_domain_backups(&dir);
         assert_eq!(backups_adv.len(), 1);
         let err_adv = summary_advanced
