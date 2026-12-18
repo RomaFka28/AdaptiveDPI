@@ -38,8 +38,9 @@
 # badsum = true (opt-in) портит TCP-контрольную сумму подделки: DPI видит
 # сегмент, а получатель молча отбрасывает его как битый. IP-сумма остаётся
 # корректной, поэтому пакет маршрутизируется.
-# Реестр принимает только реализованные профили: tls_split, tls_multidisorder,
-# tls_fake_sni, http_host_split. Параметр repeat не реализован и отклоняется,
+# Реестр принимает плоские профили (tls_split, tls_multidisorder, tls_fake_sni,
+# http_host_split) и составные steps-профили (tls_fake_badsum, tls_fake_md5,
+# tls_split_wssize, tls_fake_autottl). Параметр repeat не реализован и отклоняется,
 # как и стратегия tls_disorder из предыдущего alpha-снимка; диагностика
 # объясняет, как исправить конфигурацию (docs/release-notes.md,
 # «Совместимость схемы v1»).
@@ -145,23 +146,25 @@ kind = "split"
 split_positions = ["sni", "midsld"]
 disorder = true
 
-# Профиль для адаптивного TTL будет включён в v1.1.1+ (параметры auto_ttl_* не входят в схему v1.0.6):
-# [[strategies]]
-# id = "tls_fake_autottl"
-# enabled = true
-# risk = "medium"
-# cost = 25
-#
-# [[strategies.steps]]
-# kind = "fake"
-# fake_host = "www.google.com"
-# ttl = 8
-# repeats = 2
-# seq_offset = 1000
-# auto_ttl_delta = 2
-# auto_ttl_min = 2
-# auto_ttl_max = 12
-#
-# [[strategies.steps]]
-# kind = "split"
-# split_positions = ["sni", "midsld"]
+# Профиль для адаптивного TTL включён по умолчанию с v1.1.1 (прямой авто-апгрейд
+# через встроенный updater — с v1.1.0+; обновление напрямую с v1.0.6 — через
+# AdaptiveDPI-Setup.exe):
+[[strategies]]
+id = "tls_fake_autottl"
+enabled = true
+risk = "medium"
+cost = 25
+
+[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 8
+repeats = 2
+seq_offset = 1000
+auto_ttl_delta = 2
+auto_ttl_min = 2
+auto_ttl_max = 12
+
+[[strategies.steps]]
+kind = "split"
+split_positions = ["sni", "midsld"]

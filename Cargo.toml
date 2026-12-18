@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/adpi-model", "crates/adpi-core", "crates/adpi-packet", "crates/adpi-config", "crates/adpi-win", "crates/adpi-strategies", "crates/adpi-ipc", "crates/adpi-service", "crates/adpi-cli", "crates/adpi-window", "crates/adpi-setup"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"

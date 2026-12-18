@@ -2768,7 +2768,7 @@ fn auto_ttl_parameters_validate_in_flat_and_typed_fake_profiles() {
 }
 
 #[test]
-fn shipped_strategies_use_only_v1_0_6_schema_and_include_orthogonal_profiles() {
+fn shipped_strategies_validate_and_include_orthogonal_and_autottl_profiles() {
     let strategies_path = workspace_root().join("config").join("strategies.toml");
     let raw = std::fs::read_to_string(&strategies_path).expect("shipped strategies.toml reads");
     let parsed: adpi_config::StrategiesFile =
@@ -2779,39 +2779,76 @@ fn shipped_strategies_use_only_v1_0_6_schema_and_include_orthogonal_profiles() {
         ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
     validate_bundle(&bundle).expect("shipped config validates");
 
-    // Ensure no active profile in config/strategies.toml uses post-v1.0.6 parameters.
-    for strategy in &bundle.strategies {
-        for key in ["auto_ttl_delta", "auto_ttl_min", "auto_ttl_max"] {
-            assert!(
-                !strategy.parameters.contains_key(key),
-                "active strategy {} must not set {key} in shipped config",
-                strategy.id
-            );
-            if let Some(steps) = &strategy.steps {
-                for step in steps {
-                    assert!(
-                        !step.parameters.contains_key(key),
-                        "active strategy {} step {} must not set {key} in shipped config",
-                        strategy.id,
-                        step.kind
-                    );
-                }
-            }
-        }
-    }
-
-    assert!(
-        !bundle
-            .strategies
-            .iter()
-            .any(|strategy| strategy.id.as_str() == "tls_fake_autottl"),
-        "tls_fake_autottl must remain commented out in shipped config until v1.1.1+"
+    let autottl = bundle
+        .strategies
+        .iter()
+        .find(|strategy| strategy.id.as_str() == "tls_fake_autottl")
+        .expect("tls_fake_autottl must be shipped in v1.1.1+");
+    assert!(autottl.enabled);
+    assert_eq!(autottl.risk, adpi_config::RiskLevel::Medium);
+    assert_eq!(autottl.cost, 25);
+    let autottl_steps = autottl.steps.as_ref().expect("tls_fake_autottl uses steps");
+    assert_eq!(autottl_steps.len(), 2);
+    assert_eq!(autottl_steps[0].kind, "fake");
+    assert_eq!(
+        autottl_steps[0]
+            .parameters
+            .get("fake_host")
+            .and_then(toml::Value::as_str),
+        Some("www.google.com")
     );
-    assert!(
-        raw.lines()
-            .any(|line| line.trim_start().starts_with('#') && line.contains("tls_fake_autottl")),
-        "shipped strategies.toml should keep commented tls_fake_autottl reference"
+    assert_eq!(
+        autottl_steps[0]
+            .parameters
+            .get("ttl")
+            .and_then(toml::Value::as_integer),
+        Some(8)
     );
+    assert_eq!(
+        autottl_steps[0]
+            .parameters
+            .get("repeats")
+            .and_then(toml::Value::as_integer),
+        Some(2)
+    );
+    assert_eq!(
+        autottl_steps[0]
+            .parameters
+            .get("seq_offset")
+            .and_then(toml::Value::as_integer),
+        Some(1000)
+    );
+    assert_eq!(
+        autottl_steps[0]
+            .parameters
+            .get("auto_ttl_delta")
+            .and_then(toml::Value::as_integer),
+        Some(2)
+    );
+    assert_eq!(
+        autottl_steps[0]
+            .parameters
+            .get("auto_ttl_min")
+            .and_then(toml::Value::as_integer),
+        Some(2)
+    );
+    assert_eq!(
+        autottl_steps[0]
+            .parameters
+            .get("auto_ttl_max")
+            .and_then(toml::Value::as_integer),
+        Some(12)
+    );
+    assert_eq!(autottl_steps[1].kind, "split");
+    let split_positions: Vec<&str> = autottl_steps[1]
+        .parameters
+        .get("split_positions")
+        .and_then(toml::Value::as_array)
+        .expect("tls_fake_autottl split step sets split_positions")
+        .iter()
+        .map(|value| value.as_str().expect("split_positions entries are strings"))
+        .collect();
+    assert_eq!(split_positions, vec!["sni", "midsld"]);
 
     let badsum = bundle
         .strategies
