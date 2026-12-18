@@ -4635,11 +4635,9 @@ strategy_candidates = # [fake comment bracket]
         append_apply_summary(&mut output, &summary_advanced);
         assert!(!output.contains("domains.toml не изменён"), "{output}");
         assert!(output.contains("резервная копия сохранена"), "{output}");
-        assert!(
-            fs::read_to_string(dir.join(DOMAINS_FILE))
-                .unwrap()
-                .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]")
-        );
+        assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
+            .unwrap()
+            .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
         let backups_adv = list_domain_backups(&dir);
         assert_eq!(backups_adv.len(), 1);
         let err_adv = summary_advanced

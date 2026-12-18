@@ -696,7 +696,10 @@ impl QuicReassembly {
 
     fn insert(&mut self, fragment: &QuicCryptoFragment) -> bool {
         let previous_len = self.fragments.get(&fragment.offset).map(Vec::len);
-        let added = fragment.data.len().saturating_sub(previous_len.unwrap_or(0));
+        let added = fragment
+            .data
+            .len()
+            .saturating_sub(previous_len.unwrap_or(0));
         if added == 0
             || (previous_len.is_none() && self.fragments.len() >= MAX_QUIC_FRAGMENTS)
             || self.bytes.saturating_add(added) > MAX_QUIC_CRYPTO_BYTES
