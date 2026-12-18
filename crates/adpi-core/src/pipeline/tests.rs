@@ -5,6 +5,44 @@ use adpi_model::{Decision, FlowKey, Protocol};
 use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr};
 
+#[test]
+fn longer_crypto_repeat_uses_only_remaining_budget_at_fragment_limit() {
+    let mut entry = QuicReassembly::new(Duration::ZERO);
+    for offset in 1..MAX_QUIC_FRAGMENTS as u64 {
+        assert!(entry.insert(&QuicCryptoFragment {
+            offset,
+            data: vec![1],
+        }));
+    }
+    let mut first = QuicCryptoFragment {
+        offset: 0,
+        data: vec![0; 2],
+    };
+    assert!(entry.insert(&first));
+    assert!(!entry.insert(&first));
+    first.data.pop();
+    assert!(!entry.insert(&first));
+    assert_eq!(entry.bytes, MAX_QUIC_FRAGMENTS + 1);
+    assert!(!entry.insert(&QuicCryptoFragment {
+        offset: MAX_QUIC_FRAGMENTS as u64,
+        data: vec![1],
+    }));
+
+    let max_first_len = MAX_QUIC_CRYPTO_BYTES - (MAX_QUIC_FRAGMENTS - 1);
+    first.data.resize(max_first_len, 0);
+    first.data[0] = 1;
+    assert!(!entry.insert(&first));
+    first.data[0] = 0;
+    assert!(entry.insert(&first));
+    assert_eq!(entry.bytes, MAX_QUIC_CRYPTO_BYTES);
+    assert_eq!(entry.prefix(), first.data);
+
+    first.data.push(0);
+    assert!(!entry.insert(&first));
+    assert_eq!(entry.bytes, MAX_QUIC_CRYPTO_BYTES);
+    assert_eq!(entry.prefix(), first.data[..max_first_len]);
+}
+
 #[derive(Default)]
 struct RecordingController {
     events: RefCell<Vec<AuditEvent>>,

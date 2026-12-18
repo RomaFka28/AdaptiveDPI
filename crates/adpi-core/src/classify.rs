@@ -296,9 +296,9 @@ struct Fragment {
 ///
 /// Буфер ограничен MAX_HANDSHAKE_BYTES и MAX_HANDSHAKE_FRAGMENTS. Фрагменты
 /// хранятся по смещению от origin, поэтому перестановка и повторная доставка не
-/// меняют результат. Повтор с тем же смещением игнорируется: первый вариант
-/// выигрывает, второй не может переписать уже принятые байты. Конфликт
-/// смещений разрешается перекрытием в пользу первого принятого байта. Когда
+/// меняют результат. Совпадающий повтор с тем же смещением может удлинить
+/// фрагмент, расхождение байтов прекращает пересборку. Перекрытия фрагментов
+/// с разными смещениями разрешаются в пользу меньшего смещения. Когда
 /// лимит исчерпан, буфер освобождается вместе с ёмкостью Vec и поток больше не
 /// пересобирается — он уходит direct.
 #[derive(Debug)]
@@ -342,35 +342,51 @@ impl HandshakeBuffer {
 
     /// Добавляет фрагмент и пересобирает непрерывный префикс.
     ///
-    /// Возвращает false, когда фрагмент уже известен, конфликтует по смещению
-    /// с известным или не помещается в лимит. В последнем случае буфер
-    /// освобождается и пересборка потока прекращается.
+    /// Возвращает false, если фрагмент не добавляет байтов, конфликтует
+    /// с известным фрагментом или превышает лимит. При конфликте или
+    /// превышении лимита буфер освобождается и пересборка прекращается.
     pub(crate) fn insert(&mut self, offset: u32, payload: &[u8]) -> bool {
         if self.gave_up || payload.is_empty() {
             return false;
         }
-        if self
+        let existing = self
             .fragments
             .iter()
-            .any(|fragment| fragment.offset == offset)
-        {
-            // Дубликат или конфликт: уже принятые байты не переписываются.
-            return false;
+            .position(|fragment| fragment.offset == offset);
+        let mut added = payload.len();
+        if let Some(index) = existing {
+            let bytes = &self.fragments[index].bytes;
+            let overlap = bytes.len().min(payload.len());
+            if bytes[..overlap] != payload[..overlap] {
+                self.clear();
+                self.gave_up = true;
+                return false;
+            }
+            added -= overlap;
+            if added == 0 {
+                return false;
+            }
         }
-        if self.fragments.len() >= MAX_HANDSHAKE_FRAGMENTS
-            || self.buffered + payload.len() > MAX_HANDSHAKE_BYTES
+        if (existing.is_none() && self.fragments.len() >= MAX_HANDSHAKE_FRAGMENTS)
+            || self.buffered.saturating_add(added) > MAX_HANDSHAKE_BYTES
         {
             self.clear();
             self.gave_up = true;
             return false;
         }
 
-        self.fragments.push(Fragment {
-            offset,
-            bytes: payload.to_vec(),
-        });
-        self.fragments.sort_by_key(|fragment| fragment.offset);
-        self.buffered += payload.len();
+        if let Some(index) = existing {
+            self.fragments[index]
+                .bytes
+                .extend_from_slice(&payload[payload.len() - added..]);
+        } else {
+            self.fragments.push(Fragment {
+                offset,
+                bytes: payload.to_vec(),
+            });
+            self.fragments.sort_by_key(|fragment| fragment.offset);
+        }
+        self.buffered += added;
         self.rebuild();
 
         true
@@ -495,6 +511,23 @@ mod tests {
         assert!(!buffer.has_pending());
         assert_eq!(buffer.fragments.capacity(), 0);
         assert_eq!(buffer.merged.capacity(), 0);
+    }
+
+    #[test]
+    fn longer_retransmission_uses_only_remaining_byte_budget_at_fragment_limit() {
+        let mut buffer = HandshakeBuffer::new();
+        let other_fragments = MAX_HANDSHAKE_FRAGMENTS - 1;
+        let max_first_len = MAX_HANDSHAKE_BYTES - other_fragments;
+        for offset in max_first_len..MAX_HANDSHAKE_BYTES {
+            assert!(buffer.insert(offset as u32, &[1]));
+        }
+        let payload = vec![0; max_first_len + 1];
+        assert!(buffer.insert(0, &payload[..12]));
+        assert!(buffer.insert(0, &payload[..max_first_len]));
+        assert_eq!(buffer.buffered_len(), MAX_HANDSHAKE_BYTES);
+        assert_eq!(buffer.bytes().len(), MAX_HANDSHAKE_BYTES);
+        assert!(!buffer.insert(0, &payload));
+        assert!(!buffer.accepting());
     }
 
     #[test]

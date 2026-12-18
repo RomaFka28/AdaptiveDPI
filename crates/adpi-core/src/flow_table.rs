@@ -225,6 +225,10 @@ impl FlowEntry {
         self.handshake.has_pending()
     }
 
+    pub(crate) fn accepts_handshake(&self) -> bool {
+        self.handshake.accepting()
+    }
+
     /// Запоминает ISN из SYN и вычисляет начало данных (ISN+1).
     ///
     /// Повторный SYN (ретрансмиссия) не сдвигает origin: байты уже принятого
@@ -258,13 +262,14 @@ impl FlowEntry {
     /// всегда даёт Unchanged, то есть direct.
     ///
     /// Полный ClientHello или HTTP-запрос, начинающийся ровно с origin,
-    /// классифицируется сразу. Только Incomplete (валидный префикс) может
+    /// классифицируется сразу, если накопленный префикс ему не противоречит.
+    /// Только Incomplete (валидный префикс) может
     /// начать пересборку; Unclassified payload в буфер не попадает. Уже
     /// начатую пересборку могут продолжить любые сегменты внутри окна, в том
     /// числе пришедшие не по порядку и не разбираемые по отдельности. После
     /// первого известного домена поток не классифицируется повторно:
     /// дубликат или ретрансмиссия не создают вторую мутацию. Сегмент с
-    /// IP-литералом (NonDomain) не классифицируется и в буфер не попадает.
+    /// IP-литералом (NonDomain) сам по себе пересборку не начинает.
     pub fn observe_segment(&mut self, seq: u32, payload: &[u8]) -> FlowUpdate {
         self.segments = self.segments.saturating_add(1);
         if !payload.is_empty() {
@@ -293,22 +298,28 @@ impl FlowEntry {
             return FlowUpdate::Unchanged;
         }
 
-        match segment_outcome(port, payload) {
-            SegmentOutcome::Known(classification) if offset == 0 => {
+        let segment = segment_outcome(port, payload);
+        match segment {
+            SegmentOutcome::Known(classification) if !continuation => {
                 return self.record(classification);
             }
             // Полный handshake не с начала потока станет доказательством
             // только после сборки непрерывного префикса от origin.
             SegmentOutcome::Known(_) | SegmentOutcome::Incomplete => {}
-            // IP-литерал — законченный ответ без домена: пересобирать нечего,
-            // а resolver fallback для него запрещён в pipeline.
-            SegmentOutcome::NonDomain => return FlowUpdate::Unchanged,
-            SegmentOutcome::Unclassified if continuation => {}
-            SegmentOutcome::Unclassified => return FlowUpdate::Unchanged,
+            // IP-литерал и нераспознанный payload могут только продолжить
+            // существующую пересборку.
+            SegmentOutcome::NonDomain | SegmentOutcome::Unclassified if !continuation => {
+                return FlowUpdate::Unchanged;
+            }
+            SegmentOutcome::NonDomain | SegmentOutcome::Unclassified => {}
         }
 
         if !self.handshake.insert(offset, payload) {
             return FlowUpdate::Unchanged;
+        }
+
+        if let (0, SegmentOutcome::Known(classification)) = (offset, segment) {
+            return self.record(classification);
         }
 
         let merged = segment_outcome(port, self.handshake.bytes());

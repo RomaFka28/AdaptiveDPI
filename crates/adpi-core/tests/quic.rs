@@ -591,6 +591,49 @@ fn a_split_client_hello_is_reassembled_and_faked_once() {
 }
 
 #[test]
+fn a_longer_same_offset_retransmission_reassembles_the_client_hello() {
+    let hello = client_hello("blocked.example", 40);
+    let packets = [(0, &hello[..32]), (0, &hello[..70]), (70, &hello[70..])]
+        .into_iter()
+        .enumerate()
+        .map(|(index, fragment)| {
+            udp_packet(QUIC_PORT, &initial_with_pn(&[fragment], index as u64 + 1))
+        })
+        .collect();
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 1),
+        packets,
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("short prefix");
+    pipeline.run_next().expect("extended prefix");
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+    pipeline.run_next().expect("continuation");
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+}
+
+#[test]
+fn a_conflicting_complete_initial_cannot_bypass_reassembly() {
+    let mut hello = client_hello("blocked.example", 40);
+    let short = udp_packet(QUIC_PORT, &initial_with_pn(&[(0, &hello[..32])], 1));
+    hello[12] ^= 1;
+    let conflicting = udp_packet(QUIC_PORT, &initial_with_pn(&[(0, &hello)], 2));
+    hello[12] ^= 1;
+    let matching = udp_packet(QUIC_PORT, &initial_with_pn(&[(0, &hello)], 3));
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 1),
+        vec![short, conflicting, matching],
+        FakePacketSink::new(),
+    );
+    pipeline.run_next().expect("short prefix");
+    pipeline.run_next().expect("conflicting Initial");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    pipeline.run_next().expect("matching Initial");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+}
+
+#[test]
 fn reassembly_converges_when_the_middle_arrives_first() {
     let (first, second) = split_initial_pair("blocked.example");
     let (mut pipeline, metrics) = pipeline_with_packets(

@@ -695,6 +695,45 @@ fn syn_origin_may_wrap_around_the_sequence_space() {
 }
 
 #[test]
+fn longer_same_sequence_retransmission_reassembles_across_wrap() {
+    let mut flows = table(4, 60);
+    let entry = flows.get_or_create(flow(TLS_PORT), Duration::ZERO).unwrap();
+    let hello = client_hello("www.example.com");
+    let origin = syn(entry, u32::MAX - 16);
+
+    for len in [12, 12, 8, 32] {
+        assert_eq!(
+            entry.observe_segment(origin, &hello[..len]),
+            FlowUpdate::Unchanged
+        );
+    }
+    assert_eq!(
+        entry.observe_segment(origin.wrapping_add(32), &hello[32..]),
+        FlowUpdate::Classified
+    );
+    assert_eq!(domain_of(entry), Some("www.example.com"));
+}
+
+#[test]
+fn conflicting_complete_retransmission_abandons_reassembly() {
+    let mut flows = table(4, 60);
+    let entry = flows.get_or_create(flow(TLS_PORT), Duration::ZERO).unwrap();
+    let mut hello = client_hello("www.example.com");
+    let origin = syn(entry, 100);
+    assert_eq!(
+        entry.observe_segment(origin, &hello[..16]),
+        FlowUpdate::Unchanged
+    );
+
+    hello[12] ^= 1; // ClientHello random changes without invalidating the SNI.
+    assert_eq!(entry.observe_segment(origin, &hello), FlowUpdate::Unchanged);
+    assert!(!entry.has_pending_handshake());
+    hello[12] ^= 1;
+    assert_eq!(entry.observe_segment(origin, &hello), FlowUpdate::Unchanged);
+    assert_eq!(domain_of(entry), None);
+}
+
+#[test]
 fn multi_fragment_client_hello_reassembles_across_sequence_wrap() {
     let clock = FakeClock::new();
     let mut table = table(4, 60);

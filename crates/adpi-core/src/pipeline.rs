@@ -695,17 +695,30 @@ impl QuicReassembly {
     }
 
     fn insert(&mut self, fragment: &QuicCryptoFragment) -> bool {
-        if fragment.data.is_empty()
-            || self.fragments.len() >= MAX_QUIC_FRAGMENTS
-            || self.bytes.saturating_add(fragment.data.len()) > MAX_QUIC_CRYPTO_BYTES
-            || self.fragments.contains_key(&fragment.offset)
+        let previous_len = self.fragments.get(&fragment.offset).map(Vec::len);
+        let added = fragment.data.len().saturating_sub(previous_len.unwrap_or(0));
+        if added == 0
+            || (previous_len.is_none() && self.fragments.len() >= MAX_QUIC_FRAGMENTS)
+            || self.bytes.saturating_add(added) > MAX_QUIC_CRYPTO_BYTES
+            || self.conflicts_with(fragment)
         {
             return false;
         }
-        self.bytes += fragment.data.len();
-        self.fragments
-            .insert(fragment.offset, fragment.data.clone());
+        self.bytes += added;
+        if let Some(data) = self.fragments.get_mut(&fragment.offset) {
+            data.extend_from_slice(&fragment.data[data.len()..]);
+        } else {
+            self.fragments
+                .insert(fragment.offset, fragment.data.clone());
+        }
         true
+    }
+
+    fn conflicts_with(&self, fragment: &QuicCryptoFragment) -> bool {
+        self.fragments.get(&fragment.offset).is_some_and(|data| {
+            let overlap = data.len().min(fragment.data.len());
+            data[..overlap] != fragment.data[..overlap]
+        })
     }
 
     /// Rebuilds the contiguous prefix that starts at offset zero.
@@ -2861,6 +2874,7 @@ where
             entry
                 .origin()
                 .is_some_and(|origin| seq.wrapping_sub(origin) == 0)
+                && entry.accepts_handshake()
                 && !entry.has_pending_handshake()
         });
         if domain.is_none()
@@ -3544,10 +3558,17 @@ where
         if let Some(sni) = initial.sni.as_deref() {
             // A full reassembly map must not cost the fake: without an entry
             // the flow simply cannot deduplicate its retransmissions.
-            let retransmission = Self::quic_flow(quic_flows, last_quic_full_prune, key, now)
-                .is_some_and(|flow| flow.last_faked_pn == Some(initial.packet_number));
-            if retransmission {
-                return QuicOutcome::simple(QuicKind::Faked);
+            if let Some(flow) = Self::quic_flow(quic_flows, last_quic_full_prune, key, now) {
+                if flow.last_faked_pn == Some(initial.packet_number) {
+                    return QuicOutcome::simple(QuicKind::Faked);
+                }
+                if initial
+                    .crypto
+                    .iter()
+                    .any(|fragment| flow.conflicts_with(fragment))
+                {
+                    return QuicOutcome::simple(QuicKind::NoSni);
+                }
             }
             let mut outcome = Self::quic_decision(config, view, sni);
             if matches!(outcome.kind, QuicKind::Fakes(_)) {
