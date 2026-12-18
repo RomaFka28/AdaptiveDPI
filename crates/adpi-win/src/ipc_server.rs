@@ -467,8 +467,8 @@ impl Drop for PipeHandle {
     }
 }
 
-// HANDLE is a raw pointer, but the pipe handle has a single owner and is only
-// moved to the connection thread that serves it.
+// SAFETY: HANDLE is a raw pointer, but the pipe handle has a single owner and
+// is only moved to the connection thread that serves it.
 unsafe impl Send for PipeHandle {}
 
 #[derive(Debug)]
@@ -1516,6 +1516,8 @@ fn connect_instance(
     if connected != 0 {
         return Ok(true);
     }
+    // SAFETY: GetLastError takes no arguments and reads the calling thread's
+    // last-error code immediately after ConnectNamedPipe failed.
     let code = unsafe { GetLastError() };
     if code == ERROR_PIPE_CONNECTED {
         return Ok(true);
@@ -1584,6 +1586,7 @@ fn wait_overlapped(
             if completed != 0 {
                 return Ok(transferred);
             }
+            // SAFETY: GetLastError takes no arguments and reads the error from GetOverlappedResult.
             let code = unsafe { GetLastError() };
             if code == ERROR_OPERATION_ABORTED {
                 return Err(IpcServerError::Cancelled);
@@ -1595,6 +1598,13 @@ fn wait_overlapped(
             continue;
         }
 
+        let wait_error = if wait_result != WAIT_OBJECT_0 + 1 && wait_result != WAIT_TIMEOUT {
+            // SAFETY: GetLastError takes no arguments and must run before cancel_overlapped
+            // overwrites the thread-local error code.
+            Some(unsafe { GetLastError() })
+        } else {
+            None
+        };
         cancel_overlapped(handle, overlapped);
         if wait_result == WAIT_OBJECT_0 + 1 || stop.is_some_and(|flag| flag.load(Ordering::Acquire))
         {
@@ -1602,6 +1612,9 @@ fn wait_overlapped(
         }
         if wait_result == WAIT_TIMEOUT {
             return Err(IpcServerError::Timeout { operation });
+        }
+        if let Some(code) = wait_error {
+            return Err(IpcServerError::Win32 { operation, code });
         }
         return Err(IpcServerError::win32(operation));
     }
@@ -1664,6 +1677,7 @@ fn read_some(
     if ok != 0 {
         return Ok(read as usize);
     }
+    // SAFETY: GetLastError takes no arguments and reads the error immediately after ReadFile.
     let code = unsafe { GetLastError() };
     if is_eof_code(code) {
         return Ok(0);
@@ -1727,6 +1741,7 @@ fn read_exact_until(
         let read = if ok != 0 {
             read
         } else {
+            // SAFETY: GetLastError takes no arguments and reads the error immediately after ReadFile.
             let code = unsafe { GetLastError() };
             if is_eof_code(code) {
                 return Ok(false);
@@ -1793,6 +1808,7 @@ fn write_all(
         let written = if ok != 0 {
             written
         } else {
+            // SAFETY: GetLastError takes no arguments and reads the error immediately after WriteFile.
             let code = unsafe { GetLastError() };
             if code != ERROR_IO_PENDING {
                 return Err(IpcServerError::Win32 {

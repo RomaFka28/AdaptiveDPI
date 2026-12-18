@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -188,11 +188,23 @@ pub fn extract_and_verify_in(archive: &[u8], base: &Path) -> Result<TempPayload,
     Ok(payload)
 }
 
+/// Maximum total number of bytes extracted from the embedded payload archive.
+const MAX_PAYLOAD_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
+
 fn extract_into(archive_bytes: &[u8], dir: &Path) -> Result<(), SetupError> {
+    extract_into_with_limit(archive_bytes, dir, MAX_PAYLOAD_EXTRACTED_BYTES)
+}
+
+fn extract_into_with_limit(
+    archive_bytes: &[u8],
+    dir: &Path,
+    max_bytes: u64,
+) -> Result<(), SetupError> {
     let mut archive = ZipArchive::new(Cursor::new(archive_bytes))?;
     if archive.is_empty() {
         return Err(SetupError::Placeholder);
     }
+    let mut total_extracted: u64 = 0;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let raw_name = entry.name().to_owned();
@@ -207,8 +219,18 @@ fn extract_into(archive_bytes: &[u8], dir: &Path) -> Result<(), SetupError> {
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let remaining = max_bytes.saturating_sub(total_extracted);
+        let mut limited = Read::take(&mut entry, remaining.saturating_add(1));
         let mut out_file = std::fs::File::create(&out_path)?;
-        std::io::copy(&mut entry, &mut out_file)?;
+        let copied = std::io::copy(&mut limited, &mut out_file)?;
+        if copied > remaining {
+            drop(out_file);
+            let _ = std::fs::remove_file(&out_path);
+            return Err(SetupError::Zip(format!(
+                "превышен допустимый размер распакованных данных ({max_bytes} байт)"
+            )));
+        }
+        total_extracted += copied;
     }
     Ok(())
 }
@@ -272,8 +294,18 @@ fn parse_sums(text: &str) -> Result<HashMap<String, String>, SetupError> {
 }
 
 fn hash_file(path: &Path) -> Result<String, SetupError> {
-    let bytes = std::fs::read(path)?;
-    let digest = Sha256::digest(&bytes);
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let digest = hasher.finalize();
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -437,5 +469,53 @@ mod tests {
         let error = extract_and_verify_in(&zip, Path::new("relative-staging"))
             .expect_err("relative staging base must fail ancestor validation");
         assert!(matches!(error, SetupError::Io(_)));
+    }
+
+    #[test]
+    fn hash_file_streams_across_multiple_buffers() {
+        let dir = TempPayload::new().expect("temp dir");
+        let empty_path = dir.dir().join("empty.bin");
+        std::fs::write(&empty_path, b"").expect("empty file");
+        assert_eq!(hash_file(&empty_path).expect("hash empty"), digest_hex(b""));
+
+        let data: Vec<u8> = (0..(200 * 1024 + 137))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let multi_path = dir.dir().join("multi.bin");
+        std::fs::write(&multi_path, &data).expect("multi-chunk file");
+        assert_eq!(
+            hash_file(&multi_path).expect("hash multi"),
+            digest_hex(&data)
+        );
+    }
+
+    #[test]
+    fn extract_into_with_limit_rejects_archive_exceeding_budget() {
+        assert_eq!(MAX_PAYLOAD_EXTRACTED_BYTES, 128 * 1024 * 1024);
+
+        let exact = build_zip(&[("a.bin", &[b'a'; 600]), ("b.bin", &[b'b'; 400])]);
+        let ok_dir = TempPayload::new().expect("ok temp dir");
+        extract_into_with_limit(&exact, ok_dir.dir(), 1000)
+            .expect("archive exactly at limit extracts");
+        assert_eq!(
+            std::fs::read(ok_dir.dir().join("b.bin"))
+                .expect("b.bin")
+                .len(),
+            400
+        );
+
+        let single_over = build_zip(&[("big.bin", &[b'x'; 1001])]);
+        let single_dir = TempPayload::new().expect("single over temp dir");
+        let err = extract_into_with_limit(&single_over, single_dir.dir(), 1000)
+            .expect_err("single oversized entry must fail");
+        assert!(matches!(err, SetupError::Zip(_)));
+        assert!(!single_dir.dir().join("big.bin").exists());
+
+        let multi_over = build_zip(&[("a.bin", &[b'a'; 600]), ("b.bin", &[b'b'; 401])]);
+        let multi_dir = TempPayload::new().expect("multi over temp dir");
+        let err = extract_into_with_limit(&multi_over, multi_dir.dir(), 1000)
+            .expect_err("cumulative oversized entries must fail");
+        assert!(matches!(err, SetupError::Zip(_)));
+        assert!(!multi_dir.dir().join("b.bin").exists());
     }
 }

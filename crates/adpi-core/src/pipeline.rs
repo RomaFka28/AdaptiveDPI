@@ -1308,6 +1308,9 @@ where
         self.flush_expired_held(now);
         self.prune_segmented_client_hellos(now);
         self.reap_expired_handshakes(now, observed_only);
+        self.quic_flows
+            .retain(|_, flow| now.saturating_sub(flow.last_seen) < QUIC_FLOW_TTL);
+        self.direct_flows.retain(|_, sticky| sticky.until > now);
         let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
         let _ = catch_unwind(AssertUnwindSafe(|| self.verdicts.prune(now)));
         let _ = catch_unwind(AssertUnwindSafe(|| self.traffic.prune(now)));
@@ -3265,7 +3268,11 @@ where
                         .with_if_idx(packet.addr.if_idx)
                         .with_sub_if_idx(packet.addr.sub_if_idx)
                         .with_impostor(true);
-                    let _ = self.sink.send_parts(&icmp_bytes, &icmp_addr);
+                    if let Err(DeliveryError::Failed(_)) =
+                        self.deliver_parts(&icmp_bytes, &icmp_addr)
+                    {
+                        self.increment_id(CounterId::SinkErrors, 1);
+                    }
                 }
                 self.sink.discard(&packet);
                 return Ok(PipelineStep::Dropped);
@@ -3277,20 +3284,8 @@ where
             }
         };
 
-        for output in &fakes {
-            let address = output_address(output);
-            match self.deliver_parts(&output.bytes, &address) {
-                Ok(()) => self.increment_id(CounterId::UdpFakeSent, 1),
-                Err(DeliveryError::Failed(_)) => {
-                    self.increment_id(CounterId::SinkErrors, 1);
-                    self.increment_id(CounterId::UdpFailOpen, 1);
-                    return self.forward(packet);
-                }
-                Err(DeliveryError::Panicked) => {
-                    self.increment_id(CounterId::UdpFailOpen, 1);
-                    return self.forward(packet);
-                }
-            }
+        if !self.deliver_udp_fakes(&fakes) {
+            return self.forward(packet);
         }
 
         // Opt-in fragmentation replaces the whole Initial on the wire with two
@@ -3363,22 +3358,30 @@ where
             self.increment_id(CounterId::UdpFailOpen, 1);
             return self.forward(packet);
         }
-        for output in &fakes {
+        if !self.deliver_udp_fakes(&fakes) {
+            return self.forward(packet);
+        }
+        self.forward(packet)
+    }
+
+    /// Sends a burst of UDP decoy packets; returns `false` after counting a fail-open abort.
+    fn deliver_udp_fakes(&mut self, fakes: &[OutPacket]) -> bool {
+        for output in fakes {
             let address = output_address(output);
             match self.deliver_parts(&output.bytes, &address) {
                 Ok(()) => self.increment_id(CounterId::UdpFakeSent, 1),
                 Err(DeliveryError::Failed(_)) => {
                     self.increment_id(CounterId::SinkErrors, 1);
                     self.increment_id(CounterId::UdpFailOpen, 1);
-                    return self.forward(packet);
+                    return false;
                 }
                 Err(DeliveryError::Panicked) => {
                     self.increment_id(CounterId::UdpFailOpen, 1);
-                    return self.forward(packet);
+                    return false;
                 }
             }
         }
-        self.forward(packet)
+        true
     }
 
     /// Inspects one datagram for a decryptable, allowlisted QUIC Initial.
@@ -4151,3 +4154,59 @@ impl Controller for DirectController {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+    use crate::resolver::InMemoryResolver;
+    use crate::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+    use adpi_model::Protocol;
+    use std::net::Ipv4Addr;
+
+    fn test_flow(port: u16, protocol: Protocol) -> FlowKey {
+        FlowKey::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            port,
+            TLS_PORT,
+            protocol,
+        )
+    }
+
+    #[test]
+    fn prune_at_evicts_expired_quic_and_direct_flows_only() {
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+
+        let flow_ttl = pipeline.config.flow_ttl;
+        let prune_now = flow_ttl.max(QUIC_FLOW_TTL);
+        let fresh_at = prune_now.saturating_sub(Duration::from_secs(1));
+
+        let expired_quic = test_flow(40_001, Protocol::Udp);
+        let live_quic = test_flow(40_002, Protocol::Udp);
+        pipeline
+            .quic_flows
+            .insert(expired_quic, QuicReassembly::new(Duration::ZERO));
+        pipeline
+            .quic_flows
+            .insert(live_quic, QuicReassembly::new(fresh_at));
+
+        let expired_direct = test_flow(40_003, Protocol::Tcp);
+        let live_direct = test_flow(40_004, Protocol::Tcp);
+        pipeline.mark_direct(expired_direct, Some(1), Duration::ZERO);
+        pipeline.mark_direct(live_direct, Some(2), fresh_at);
+
+        pipeline.prune_at(prune_now, true);
+
+        assert!(!pipeline.quic_flows.contains_key(&expired_quic));
+        assert!(pipeline.quic_flows.contains_key(&live_quic));
+        assert!(!pipeline.direct_flows.contains_key(&expired_direct));
+        assert!(pipeline.direct_flows.contains_key(&live_direct));
+    }
+}

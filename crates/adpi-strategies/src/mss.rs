@@ -44,8 +44,8 @@ pub fn limit_plan(plan: TransformPlan, mss: usize) -> Option<TransformPlan> {
         return None;
     }
     let mut remaining = MAX_PLAN_OUTPUTS;
-    let outputs = split_outputs(&plan.outputs, mss, &mut remaining, true)?;
-    let fake_packets = split_outputs(&plan.fake_packets, mss, &mut remaining, true)?;
+    let outputs = split_outputs(plan.outputs, mss, &mut remaining, true)?;
+    let fake_packets = split_outputs(plan.fake_packets, mss, &mut remaining, true)?;
     Some(TransformPlan {
         outputs,
         fake_packets,
@@ -55,14 +55,14 @@ pub fn limit_plan(plan: TransformPlan, mss: usize) -> Option<TransformPlan> {
 
 /// Делит одну группу выходов, сохраняя их порядок и общий бюджет пакетов.
 fn split_outputs(
-    outputs: &[OutPacket],
+    outputs: Vec<OutPacket>,
     mss: usize,
     remaining: &mut usize,
     keep_psh_on_last: bool,
 ) -> Option<Vec<OutPacket>> {
     let mut limited = Vec::with_capacity(outputs.len());
     let total = outputs.len();
-    for (index, output) in outputs.iter().enumerate() {
+    for (index, output) in outputs.into_iter().enumerate() {
         split_output(
             output,
             mss,
@@ -74,9 +74,9 @@ fn split_outputs(
     Some(limited)
 }
 
-/// Делит один output или копирует его без изменений.
+/// Делит один output или переносит его без изменений.
 fn split_output(
-    output: &OutPacket,
+    output: OutPacket,
     mss: usize,
     remaining: &mut usize,
     limited: &mut Vec<OutPacket>,
@@ -101,7 +101,7 @@ fn split_output(
             return None;
         }
         *remaining -= 1;
-        limited.push(output.clone());
+        limited.push(output);
         return Some(());
     }
     if has_control_flags(tcp.header.flags) {

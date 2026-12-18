@@ -786,10 +786,10 @@ impl<'a> Installer<'a> {
         }
         // A live updater owns this root. Deleting its payload and lock under it
         // would let two writers replace the installation at once, so a live
-        // lock refuses; a stale one is replaced by our own claim, which keeps
-        // a new updater out for the rest of the removal. An absent install
-        // returned above and never reaches this.
-        claim_install_root_for_uninstall(&install_root)?;
+        // lock refuses; a stale one is replaced by our own exclusive claim,
+        // which keeps a new updater out for the rest of the removal. An absent
+        // install returned above and never reaches this.
+        let update_lock = claim_install_root_for_uninstall(&install_root)?;
         let record = read_install_record(&data_root.join(INSTALL_RECORD_FILE))?;
         record.validate(options)?;
         verify_data_root_removable(&data_root, self.host.data_root_extra_entries())?;
@@ -854,9 +854,10 @@ impl<'a> Installer<'a> {
         // The updater may leave its state, lock, rollback backup, staging
         // directory and atomic temporaries in the install root. They are
         // product artifacts, and an interrupted update must not turn them
-        // into a permanent uninstall blocker.
+        // into a permanent uninstall blocker. The lock itself stays claimed
+        // until every other artifact is gone, then is dropped right before
+        // deleting the install root.
         remove_owned_file(&install_root.join(UPDATE_STATE_FILE))?;
-        remove_owned_file(&install_root.join(UPDATE_LOCK_FILE))?;
         let mut install_owned: Vec<String> = vec![SERVICE_BINARY_FILE.to_owned()];
         install_owned.extend(
             self.host
@@ -903,6 +904,10 @@ impl<'a> Installer<'a> {
         }
         remove_owned_temporaries(&logs, &log_names, &[])?;
         remove_owned_directory(&logs)?;
+        // Release and remove the lock before removing the install root so our
+        // own exclusive handle never blocks directory deletion.
+        drop(update_lock);
+        remove_owned_file(&install_root.join(UPDATE_LOCK_FILE))?;
         // A preserved foreign payload file keeps the install root alive; the
         // report names it so the operator can inspect it. An empty preserved
         // list means every entry this install recorded is gone.
@@ -1590,20 +1595,44 @@ fn verify_data_root_removable(
     Ok(())
 }
 
+/// RAII guard for the install-root `.update.lock` claimed by uninstall.
+///
+/// On Windows, keeps the lock file open with `share_mode(0)` so the kernel
+/// releases it automatically on crash and any concurrent updater fails closed.
+#[cfg(windows)]
+struct UninstallUpdateLock {
+    path: PathBuf,
+    _file: Option<fs::File>,
+}
+
+#[cfg(windows)]
+impl Drop for UninstallUpdateLock {
+    fn drop(&mut self) {
+        drop(self._file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// No updater runs outside Windows, so nothing can hold the lock there.
+#[cfg(not(windows))]
+struct UninstallUpdateLock;
+
 /// Claims the install-root lock for the uninstall, refusing a live updater.
 ///
-/// The updater keeps the lock for the whole maintenance/install/commit
-/// sequence by the file's existence and records its pid. A live pid refuses;
-/// a stale lock left by a crash is replaced by our own claim, so a new updater
-/// cannot start in the middle of the removal.
+/// The updater holds `.update.lock` open with `share_mode(0)` (and records its
+/// pid) for the whole maintenance/install/commit sequence. An active sharing
+/// lock or a live pid refuses; a stale lock left by a crash is replaced by our
+/// own exclusive claim so a new updater cannot start in the middle of removal.
 #[cfg(windows)]
-fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceControlError> {
+fn claim_install_root_for_uninstall(
+    install_root: &Path,
+) -> Result<UninstallUpdateLock, ServiceControlError> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+
     let path = install_root.join(UPDATE_LOCK_FILE);
-    // The updater owns the lock by the file's existence (create_new, then the
-    // handle is dropped), so an exclusive open proves nothing. The pid inside
-    // decides whether the lock is live. A stale lock is replaced by our own
-    // claim, created with create_new: an updater that starts after this point
-    // fails closed instead of racing the removal.
     for attempt in 0..8 {
         match fs::read(&path) {
             Ok(bytes) => {
@@ -1637,6 +1666,17 @@ fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceCo
                 match fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error)
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                        ) =>
+                    {
+                        return Err(ServiceControlError::Io(format!(
+                            "{} is held by an active updater; finish or stop the update first",
+                            path.display()
+                        )))
+                    }
                     Err(error) => {
                         return Err(ServiceControlError::Io(format!(
                             "{} cannot be removed: {error}",
@@ -1646,6 +1686,17 @@ fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceCo
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                ) =>
+            {
+                return Err(ServiceControlError::Io(format!(
+                    "{} is held by an active updater; finish or stop the update first",
+                    path.display()
+                )))
+            }
             Err(error) => {
                 return Err(ServiceControlError::Io(format!(
                     "{} cannot be read: {error}",
@@ -1656,6 +1707,7 @@ fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceCo
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .share_mode(0)
             .open(&path)
         {
             Ok(mut file) => {
@@ -1663,8 +1715,12 @@ fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceCo
                 let written = std::io::Write::write_all(&mut file, note.as_bytes())
                     .and_then(|()| file.sync_all());
                 return match written {
-                    Ok(()) => Ok(()),
+                    Ok(()) => Ok(UninstallUpdateLock {
+                        path,
+                        _file: Some(file),
+                    }),
                     Err(error) => {
+                        drop(file);
                         let _ = fs::remove_file(&path);
                         Err(ServiceControlError::Io(format!(
                             "{} cannot be written: {error}",
@@ -1673,11 +1729,24 @@ fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceCo
                     }
                 };
             }
-            // An updater won the race; loop and judge its pid.
+            // An updater won the race; loop and judge its sharing lock or pid.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                ) =>
+            {
+                return Err(ServiceControlError::Io(format!(
+                    "{} is held by an active updater; finish or stop the update first",
+                    path.display()
+                )))
+            }
             // No install root means nothing to protect; the absent-install
             // path above owns that case and stale staging is reaped before.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(UninstallUpdateLock { path, _file: None })
+            }
             Err(error) => {
                 return Err(ServiceControlError::Io(format!(
                     "{} cannot be created: {error}",
@@ -1694,8 +1763,10 @@ fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceCo
 
 /// No updater runs outside Windows, so nothing can hold the lock there.
 #[cfg(not(windows))]
-fn claim_install_root_for_uninstall(_install_root: &Path) -> Result<(), ServiceControlError> {
-    Ok(())
+fn claim_install_root_for_uninstall(
+    _install_root: &Path,
+) -> Result<UninstallUpdateLock, ServiceControlError> {
+    Ok(UninstallUpdateLock)
 }
 /// Rejects an uninstall whose own image lives in the root it deletes.
 fn ensure_uninstall_not_from_install_root(

@@ -330,6 +330,7 @@ struct Hint {
 #[derive(Debug)]
 pub struct HealthLedger {
     endpoints: HashMap<(RuleKey, Ipv4Addr), EndpointHealth>,
+    domain_counts: HashMap<RuleKey, usize>,
     hints: HashMap<FlowKey, Hint>,
     classified: HashMap<FlowKey, ClassifiedFlow>,
     tcp: HashMap<Ipv4Addr, TcpPhaseHealth>,
@@ -371,6 +372,7 @@ impl HealthLedger {
     ) -> Self {
         Self {
             endpoints: HashMap::new(),
+            domain_counts: HashMap::new(),
             hints: HashMap::new(),
             classified: HashMap::new(),
             tcp: HashMap::new(),
@@ -622,8 +624,14 @@ impl HealthLedger {
         self.tcp
             .retain(|_, phase| now.saturating_sub(phase.last_seen) < tcp_ttl);
         let endpoint_ttl = self.endpoint_ttl;
-        self.endpoints
-            .retain(|_, health| now.saturating_sub(health.last_seen) < endpoint_ttl);
+        let domain_counts = &mut self.domain_counts;
+        self.endpoints.retain(|(rule, _), health| {
+            let keep = now.saturating_sub(health.last_seen) < endpoint_ttl;
+            if !keep {
+                Self::decrement_domain_count(domain_counts, rule);
+            }
+            keep
+        });
         let hint_ttl = self.hint_ttl;
         self.hints
             .retain(|_, hint| now.saturating_sub(hint.last_seen) < hint_ttl);
@@ -687,14 +695,16 @@ impl HealthLedger {
     /// Снимает подсказку, перенося её байты и пакеты в endpoint.
     fn remove_hint(&mut self, flow: FlowKey, now: Duration) {
         if let Some(hint) = self.hints.remove(&flow) {
-            if let Some(endpoint) = hint.endpoint {
-                let health = self.endpoint_mut(&endpoint, now);
-                health.bytes_after_hello = health
-                    .bytes_after_hello
-                    .saturating_add(hint.bytes_after_hello);
-                health.packets_after_hello = health
-                    .packets_after_hello
-                    .saturating_add(hint.packets_after_hello);
+            if hint.bytes_after_hello > 0 || hint.packets_after_hello > 0 {
+                if let Some(endpoint) = hint.endpoint {
+                    let health = self.endpoint_mut(&endpoint, now);
+                    health.bytes_after_hello = health
+                        .bytes_after_hello
+                        .saturating_add(hint.bytes_after_hello);
+                    health.packets_after_hello = health
+                        .packets_after_hello
+                        .saturating_add(hint.packets_after_hello);
+                }
             }
         }
     }
@@ -802,17 +812,14 @@ impl HealthLedger {
         now: Duration,
     ) -> &mut EndpointHealth {
         if !self.endpoints.contains_key(endpoint) {
-            let domain_count = self
-                .endpoints
-                .keys()
-                .filter(|(key, _)| key == &endpoint.0)
-                .count();
+            let domain_count = self.domain_counts.get(&endpoint.0).copied().unwrap_or(0);
             if domain_count >= self.endpoints_per_domain {
                 self.evict_oldest_endpoint_of(&endpoint.0);
             }
             if self.endpoints.len() >= self.endpoint_capacity {
                 self.evict_oldest_endpoint();
             }
+            *self.domain_counts.entry(endpoint.0.clone()).or_insert(0) += 1;
         }
         let health = self.endpoints.entry(endpoint.clone()).or_default();
         health.touch(now);
@@ -826,7 +833,7 @@ impl HealthLedger {
             .min_by_key(|(_, health)| health.last_seen)
             .map(|(key, _)| key.clone());
         if let Some(key) = oldest {
-            self.endpoints.remove(&key);
+            self.remove_endpoint(&key);
         }
     }
 
@@ -838,7 +845,23 @@ impl HealthLedger {
             .min_by_key(|(_, health)| health.last_seen)
             .map(|(endpoint_key, _)| endpoint_key.clone());
         if let Some(endpoint) = oldest {
-            self.endpoints.remove(&endpoint);
+            self.remove_endpoint(&endpoint);
+        }
+    }
+
+    fn remove_endpoint(&mut self, endpoint: &(RuleKey, Ipv4Addr)) {
+        if self.endpoints.remove(endpoint).is_some() {
+            Self::decrement_domain_count(&mut self.domain_counts, &endpoint.0);
+        }
+    }
+
+    fn decrement_domain_count(domain_counts: &mut HashMap<RuleKey, usize>, rule: &RuleKey) {
+        if let Some(count) = domain_counts.get_mut(rule) {
+            if *count <= 1 {
+                domain_counts.remove(rule);
+            } else {
+                *count -= 1;
+            }
         }
     }
 }
@@ -1445,5 +1468,105 @@ mod tests {
             .expect("endpoint");
         assert_eq!(endpoint.server_hello, 1);
         assert_eq!(endpoint.ttl.server_ttl, Some(59));
+    }
+
+    #[test]
+    fn domain_counts_stay_in_sync_across_eviction_and_prune() {
+        let mut ledger =
+            HealthLedger::with_limits(3, 2, Duration::from_secs(60), 8, Duration::from_secs(60));
+        let a = domain_key("a.example");
+        let b = domain_key("b.example");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 1);
+        let ip2 = Ipv4Addr::new(203, 0, 113, 2);
+        let ip3 = Ipv4Addr::new(203, 0, 113, 3);
+        let ip4 = Ipv4Addr::new(203, 0, 113, 4);
+
+        // Per-domain eviction keeps 2 endpoints for `a`.
+        hello(
+            &mut ledger,
+            flow(5_001, ip1),
+            a.clone(),
+            Duration::from_secs(1),
+        );
+        hello(
+            &mut ledger,
+            flow(5_002, ip2),
+            a.clone(),
+            Duration::from_secs(2),
+        );
+        hello(
+            &mut ledger,
+            flow(5_003, ip3),
+            a.clone(),
+            Duration::from_secs(3),
+        );
+        assert_eq!(ledger.domain_counts.get(&a).copied(), Some(2));
+        assert_eq!(ledger.len(), 2);
+        assert!(ledger.endpoint(&a, ip1).is_none());
+
+        // Adding `b` fills global endpoint_capacity=3 without evicting `a`.
+        hello(
+            &mut ledger,
+            flow(5_004, ip4),
+            b.clone(),
+            Duration::from_secs(4),
+        );
+        assert_eq!(ledger.domain_counts.get(&a).copied(), Some(2));
+        assert_eq!(ledger.domain_counts.get(&b).copied(), Some(1));
+        assert_eq!(ledger.len(), 3);
+
+        // Re-introducing ip1 under `b` evicts the oldest global endpoint (ip2 of `a`).
+        hello(
+            &mut ledger,
+            flow(5_005, ip1),
+            b.clone(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(ledger.domain_counts.get(&a).copied(), Some(1));
+        assert_eq!(ledger.domain_counts.get(&b).copied(), Some(2));
+        assert!(ledger.endpoint(&a, ip2).is_none());
+
+        // Pruning expires all entries and clears domain_counts.
+        ledger.prune(Duration::from_secs(100));
+        assert!(ledger.is_empty());
+        assert!(ledger.domain_counts.is_empty());
+
+        // Hint eviction flushes buffered bytes and keeps domain_counts in sync.
+        let mut hint_ledger =
+            HealthLedger::with_limits(4, 2, Duration::from_secs(60), 2, Duration::from_secs(60));
+        hello(
+            &mut hint_ledger,
+            flow(5_001, ip1),
+            a.clone(),
+            Duration::from_secs(1),
+        );
+        hint_ledger.observe(
+            TcpObservation::AppBytes {
+                flow: flow(5_001, ip1),
+                bytes: 500,
+            },
+            Duration::from_secs(1),
+        );
+        hello(
+            &mut hint_ledger,
+            flow(5_002, ip2),
+            a.clone(),
+            Duration::from_secs(2),
+        );
+        hello(
+            &mut hint_ledger,
+            flow(5_003, ip3),
+            b.clone(),
+            Duration::from_secs(3),
+        );
+        assert_eq!(
+            hint_ledger
+                .endpoint(&a, ip1)
+                .expect("endpoint")
+                .bytes_after_hello,
+            500
+        );
+        assert_eq!(hint_ledger.domain_counts.get(&a).copied(), Some(2));
+        assert_eq!(hint_ledger.domain_counts.get(&b).copied(), Some(1));
     }
 }

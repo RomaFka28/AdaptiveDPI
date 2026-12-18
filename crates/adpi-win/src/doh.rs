@@ -126,13 +126,21 @@ fn query_a_with(
         return Err(DohError::InvalidTimeout);
     }
 
+    let budget = RequestBudget::from_timeout(timeout);
     let primary =
         fetch(DOH_HOST, &google_query_path(&name), timeout).and_then(|body| parse_json(&body));
     if matches!(&primary, Ok(answer) if !answer.addresses.is_empty() || answer.status == 3) {
         return primary;
     }
 
-    let fallback = fetch(DOH_FALLBACK_HOST, &cloudflare_query_path(&name), timeout)
+    let Ok(remaining) = budget.remaining() else {
+        return match primary {
+            Ok(primary_answer) => Ok(primary_answer),
+            Err(_) => Err(DohError::Timeout),
+        };
+    };
+
+    let fallback = fetch(DOH_FALLBACK_HOST, &cloudflare_query_path(&name), remaining)
         .and_then(|body| parse_json(&body));
     match (primary, fallback) {
         (Ok(_), Ok(fb_answer)) if !fb_answer.addresses.is_empty() => Ok(fb_answer),
@@ -206,6 +214,50 @@ fn normalize_name(name: &str) -> Result<String, DohError> {
     Ok(normalized)
 }
 
+/// Wall-clock deadline shared across every WinHTTP phase of one request.
+///
+/// `None` represents a non-expiring horizon when `Instant::now() + timeout`
+/// overflows `Instant` (for example `Duration::MAX`).
+#[derive(Clone, Copy, Debug)]
+struct RequestBudget {
+    deadline: Option<Instant>,
+}
+
+impl RequestBudget {
+    fn from_timeout(timeout: Duration) -> Self {
+        Self {
+            deadline: Instant::now().checked_add(timeout),
+        }
+    }
+
+    fn remaining(&self) -> Result<Duration, DohError> {
+        let Some(deadline) = self.deadline else {
+            return Ok(Duration::MAX);
+        };
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(DohError::Timeout)
+    }
+
+    fn remaining_ms(&self) -> Result<i32, DohError> {
+        let ms = i32::try_from(self.remaining()?.as_millis()).unwrap_or(i32::MAX);
+        // WinHTTP treats 0 as infinite timeout; clamp sub-millisecond remainders to 1 ms.
+        Ok(ms.max(1))
+    }
+}
+
+fn apply_timeouts(handle: *mut c_void, budget: &RequestBudget) -> Result<(), DohError> {
+    let timeout_ms = budget.remaining_ms()?;
+    // SAFETY: the WinHTTP handle is live and every timeout is positive.
+    let applied =
+        unsafe { WinHttpSetTimeouts(handle, timeout_ms, timeout_ms, timeout_ms, timeout_ms) };
+    if applied == 0 {
+        return Err(last_winhttp("WinHttpSetTimeouts"));
+    }
+    Ok(())
+}
+
 /// Returns true when `host` completes a TLS handshake with a valid
 /// certificate for its name through the system resolver.
 ///
@@ -215,16 +267,17 @@ fn normalize_name(name: &str) -> Result<String, DohError> {
 /// uses this to keep a pin only after the block points at the address.
 #[must_use]
 pub fn probe_tls(host: &str, timeout: Duration) -> bool {
+    let budget = RequestBudget::from_timeout(timeout);
     // No proxy: the probe must reach the address the hosts block names, and a
     // proxy would resolve the name itself and prove nothing about the pin.
     let Ok((_session, _connect, request)) =
-        open_request(host, "/", timeout, WINHTTP_ACCESS_TYPE_NO_PROXY, None)
+        open_request(host, "/", &budget, WINHTTP_ACCESS_TYPE_NO_PROXY, None)
     else {
         return false;
     };
     // Headers only: a large page must not turn a good certificate into a
     // failure, so the body is never read here.
-    probe_result(send_request(&request))
+    probe_result(send_request(&request, &budget))
 }
 
 /// Any completed exchange proves the certificate; only a transport failure
@@ -235,39 +288,30 @@ fn probe_result(result: Result<u16, DohError>) -> bool {
 
 /// One bounded HTTPS GET against `host`.
 fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
-    // WinHTTP applies its timeout to each phase. The absolute budget is
-    // re-checked between phases and bounds the body loop; a single stalled
-    // phase can still overrun it by at most one phase timeout, but the
-    // formerly unbounded drip is closed.
-    let deadline = Instant::now() + timeout;
+    let budget = RequestBudget::from_timeout(timeout);
     let (_session, _connect, request) = open_request(
         host,
         path,
-        timeout,
+        &budget,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         Some(ACCEPT_HEADER),
     )?;
-    if Instant::now() >= deadline {
-        return Err(DohError::Timeout);
-    }
-    let status = send_request(&request)?;
+    let status = send_request(&request, &budget)?;
     if status != 200 {
         return Err(DohError::Status(status));
     }
-    read_body(&request, deadline)
+    read_body(&request, &budget)
 }
 
 /// Opens one secured GET request; the returned handles keep it alive.
 fn open_request(
     host: &str,
     path: &str,
-    timeout: Duration,
+    budget: &RequestBudget,
     access_type: u32,
     accept_header: Option<&str>,
 ) -> Result<(Session, Connect, Request), DohError> {
-    let timeout_ms = i32::try_from(timeout.as_millis())
-        .unwrap_or(i32::MAX)
-        .max(1);
+    budget.remaining()?;
     let agent = wide(USER_AGENT);
     // SAFETY: the agent string is NUL-terminated and no proxy arguments are
     // passed; the returned session handle is checked and owned below.
@@ -275,12 +319,7 @@ fn open_request(
     if session.0.is_null() {
         return Err(last_winhttp("WinHttpOpen"));
     }
-    // SAFETY: the session handle is live and every timeout is positive.
-    let applied =
-        unsafe { WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms) };
-    if applied == 0 {
-        return Err(last_winhttp("WinHttpSetTimeouts"));
-    }
+    apply_timeouts(session.0, budget)?;
 
     let host = wide(host);
     // SAFETY: the session is live, the host is NUL-terminated and the port is
@@ -359,12 +398,14 @@ fn open_request(
 }
 
 /// Sends the request and returns the HTTP status after the TLS handshake.
-fn send_request(request: &Request) -> Result<u16, DohError> {
+fn send_request(request: &Request, budget: &RequestBudget) -> Result<u16, DohError> {
+    apply_timeouts(request.0, budget)?;
     // SAFETY: the request handle is live; this is a body-less GET.
     let sent = unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) };
     if sent == 0 {
         return Err(last_winhttp("WinHttpSendRequest"));
     }
+    apply_timeouts(request.0, budget)?;
     // SAFETY: the request handle is live and no context is needed.
     let received = unsafe { WinHttpReceiveResponse(request.0, null_mut()) };
     if received == 0 {
@@ -374,12 +415,10 @@ fn send_request(request: &Request) -> Result<u16, DohError> {
 }
 
 /// Reads the response body with a hard cap.
-fn read_body(request: &Request, deadline: Instant) -> Result<Vec<u8>, DohError> {
+fn read_body(request: &Request, budget: &RequestBudget) -> Result<Vec<u8>, DohError> {
     let mut body = Vec::new();
     loop {
-        if Instant::now() >= deadline {
-            return Err(DohError::Timeout);
-        }
+        apply_timeouts(request.0, budget)?;
         let mut available: u32 = 0;
         // SAFETY: the request handle is live and the output size is written
         // only on success.
@@ -708,5 +747,92 @@ mod tests {
             Err(DohError::InvalidTimeout)
         );
         assert!(!called.get());
+    }
+
+    #[test]
+    fn request_budget_reports_remaining_and_times_out_when_expired() {
+        let active = RequestBudget::from_timeout(Duration::from_secs(1));
+        assert!(active.remaining().is_ok());
+        assert!(active.remaining_ms().is_ok());
+
+        let expired = RequestBudget::from_timeout(Duration::ZERO);
+        assert_eq!(expired.remaining(), Err(DohError::Timeout));
+        assert_eq!(expired.remaining_ms(), Err(DohError::Timeout));
+
+        let max_budget = RequestBudget::from_timeout(Duration::MAX);
+        assert_eq!(max_budget.remaining(), Ok(Duration::MAX));
+        assert_eq!(max_budget.remaining_ms(), Ok(i32::MAX));
+    }
+
+    #[test]
+    fn large_timeout_does_not_overflow_deadline() {
+        let answer = query_a_with("example.org", Duration::MAX, |host, _, budget| match host {
+            DOH_HOST => Err(DohError::Status(503)),
+            DOH_FALLBACK_HOST => {
+                assert_eq!(budget, Duration::MAX);
+                Ok(br#"{"Status":0,"Answer":[{"type":1,"TTL":30,"data":"203.0.113.5"}]}"#.to_vec())
+            }
+            _ => panic!("unexpected host {host}"),
+        })
+        .expect("fallback succeeds without Instant overflow");
+
+        assert_eq!(answer.addresses, vec![Ipv4Addr::new(203, 0, 113, 5)]);
+    }
+
+    #[test]
+    fn exhausted_budget_on_primary_skips_fallback() {
+        use std::cell::RefCell;
+
+        let calls = RefCell::new(Vec::new());
+        let err = query_a_with("example.org", Duration::from_millis(10), |host, _, _| {
+            calls.borrow_mut().push(host.to_owned());
+            std::thread::sleep(Duration::from_millis(30));
+            Err(DohError::Status(503))
+        });
+
+        assert_eq!(err, Err(DohError::Timeout));
+        assert_eq!(calls.into_inner(), vec![DOH_HOST.to_owned()]);
+
+        let empty_calls = RefCell::new(Vec::new());
+        let empty = query_a_with("nodata.example", Duration::from_millis(10), |host, _, _| {
+            empty_calls.borrow_mut().push(host.to_owned());
+            std::thread::sleep(Duration::from_millis(30));
+            Ok(br#"{"Status":0,"Answer":[]}"#.to_vec())
+        })
+        .expect("empty primary answer when budget expires before fallback");
+
+        assert_eq!(empty.status, 0);
+        assert!(empty.addresses.is_empty());
+        assert_eq!(empty_calls.into_inner(), vec![DOH_HOST.to_owned()]);
+    }
+
+    #[test]
+    fn fallback_receives_only_remaining_budget() {
+        use std::cell::RefCell;
+
+        let total = Duration::from_secs(2);
+        let timeouts = RefCell::new(Vec::new());
+        let answer = query_a_with("example.org", total, |host, _, budget| {
+            timeouts.borrow_mut().push((host.to_owned(), budget));
+            match host {
+                DOH_HOST => {
+                    std::thread::sleep(Duration::from_millis(30));
+                    Err(DohError::Timeout)
+                }
+                DOH_FALLBACK_HOST => Ok(
+                    br#"{"Status":0,"Answer":[{"type":1,"TTL":30,"data":"203.0.113.5"}]}"#.to_vec(),
+                ),
+                _ => panic!("unexpected host {host}"),
+            }
+        })
+        .expect("fallback succeeds within remaining budget");
+
+        assert_eq!(answer.addresses, vec![Ipv4Addr::new(203, 0, 113, 5)]);
+        let recorded = timeouts.into_inner();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], (DOH_HOST.to_owned(), total));
+        assert_eq!(recorded[1].0, DOH_FALLBACK_HOST);
+        assert!(!recorded[1].1.is_zero());
+        assert!(recorded[1].1 < total);
     }
 }

@@ -153,13 +153,32 @@ fn base64_encode(input: &[u8]) -> String {
 }
 
 #[cfg(windows)]
+const MAX_KNOWN_FOLDER_WIDE: usize = 32_768;
+
+#[cfg(windows)]
+struct CoTaskMemStr(windows_sys::core::PWSTR);
+
+#[cfg(windows)]
+impl Drop for CoTaskMemStr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `SHGetKnownFolderPath` and is freed once here.
+            #[allow(unsafe_code)]
+            unsafe {
+                CoTaskMemFree(self.0.cast());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn known_folder_path(
     folder_id: &windows_sys::core::GUID,
     label: &str,
 ) -> Result<PathBuf, SetupFailure> {
     let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
     // SAFETY: `folder_id` is a valid GUID reference and `raw` receives a
-    // CoTaskMem-allocated null-terminated UTF-16 path freed below.
+    // CoTaskMem-allocated null-terminated UTF-16 path freed on drop of `CoTaskMemStr`.
     #[allow(unsafe_code)]
     let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, std::ptr::null_mut(), &mut raw) };
     if hr != S_OK || raw.is_null() {
@@ -167,22 +186,26 @@ fn known_folder_path(
             "Не удалось определить системную папку {label} (код 0x{hr:08x})."
         )));
     }
+    let owned = CoTaskMemStr(raw);
+    // SAFETY: `owned.0` is a valid non-null CoTaskMem-allocated UTF-16 buffer bounded by
+    // `MAX_KNOWN_FOLDER_WIDE`.
     #[allow(unsafe_code)]
     let len = unsafe {
         let mut n = 0usize;
-        while *raw.add(n) != 0 {
+        while n < MAX_KNOWN_FOLDER_WIDE && *owned.0.add(n) != 0 {
             n += 1;
+        }
+        if n == MAX_KNOWN_FOLDER_WIDE {
+            return Err(SetupFailure::plain(format!(
+                "Системная папка {label} вернула слишком длинный путь."
+            )));
         }
         n
     };
+    // SAFETY: `owned.0` points to `len` initialized UTF-16 code units before the NUL terminator.
     #[allow(unsafe_code)]
-    let slice = unsafe { std::slice::from_raw_parts(raw, len) };
-    let path = PathBuf::from(String::from_utf16_lossy(slice));
-    #[allow(unsafe_code)]
-    unsafe {
-        CoTaskMemFree(raw.cast());
-    }
-    Ok(path)
+    let slice = unsafe { std::slice::from_raw_parts(owned.0, len) };
+    Ok(PathBuf::from(String::from_utf16_lossy(slice)))
 }
 
 /// `%ProgramData%\Microsoft\Windows\Start Menu\Programs\AdaptiveDPI` via Known Folders API.

@@ -77,6 +77,21 @@ impl FrameDecoder {
                 actual,
             });
         }
+        if self.buffer.len().saturating_add(input.len()) >= 4 {
+            let mut header = [0_u8; 4];
+            let buffered = self.buffer.len().min(4);
+            header[..buffered].copy_from_slice(&self.buffer[..buffered]);
+            header[buffered..].copy_from_slice(&input[..4 - buffered]);
+            let len = u32::from_be_bytes(header) as usize;
+            if len > MAX_FRAME_SIZE {
+                self.poisoned = Some(len);
+                self.buffer = Vec::new();
+                return Err(ProtocolError::FrameTooLarge {
+                    max: MAX_FRAME_SIZE,
+                    actual: len,
+                });
+            }
+        }
         self.buffer.extend_from_slice(input);
 
         if self.buffer.len() < 4 {
@@ -88,14 +103,6 @@ impl FrameDecoder {
             self.buffer[2],
             self.buffer[3],
         ]) as usize;
-        if len > MAX_FRAME_SIZE {
-            self.poisoned = Some(len);
-            self.buffer = Vec::new();
-            return Err(ProtocolError::FrameTooLarge {
-                max: MAX_FRAME_SIZE,
-                actual: len,
-            });
-        }
         let total = 4 + len;
         if self.buffer.len() < total {
             return Ok(None);
@@ -122,5 +129,23 @@ mod tests {
             decoder.buffer.is_empty(),
             "a poisoned decoder must not grow on later input"
         );
+    }
+
+    #[test]
+    fn oversized_single_chunk_is_rejected_without_buffering() {
+        let mut decoder = FrameDecoder::new();
+        let mut chunk = Vec::with_capacity(4 + 1024);
+        chunk.extend_from_slice(&((MAX_FRAME_SIZE + 1) as u32).to_be_bytes());
+        chunk.extend_from_slice(&[0xab; 1024]);
+        let err = decoder.push(&chunk).expect_err("oversized frame must fail");
+        assert!(matches!(
+            err,
+            crate::ProtocolError::FrameTooLarge {
+                max: MAX_FRAME_SIZE,
+                actual,
+            } if actual == MAX_FRAME_SIZE + 1
+        ));
+        assert!(decoder.buffer.is_empty());
+        assert_eq!(decoder.buffer.capacity(), 0);
     }
 }

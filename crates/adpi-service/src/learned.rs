@@ -294,26 +294,55 @@ impl LearnedLock {
         // Три попытки: вторая и третья только после перехвата устаревшего
         // lock под отдельным guard-файлом.
         for attempt in 0..3 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let nonce = format!(
-                        "{}-{}-{}",
-                        process::id(),
-                        wall_clock_ms(),
-                        LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-                    );
-                    if let Err(error) = writeln!(
-                        file,
-                        "pid {}\nwall_ms {}\nnonce {nonce}",
-                        process::id(),
-                        wall_clock_ms()
-                    ) {
-                        drop(file);
-                        let _ = fs::remove_file(&path);
-                        return Err(error);
+            let stamp = wall_clock_ms();
+            let nonce = format!(
+                "{}-{stamp}-{}",
+                process::id(),
+                LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            );
+            let contents = format!("pid {}\nwall_ms {}\nnonce {nonce}\n", process::id(), stamp);
+            let temp = directory.join(format!(
+                ".learned.lock.{}.{stamp}.{}.tmp",
+                process::id(),
+                LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut temp_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            if let Err(error) = temp_file.write_all(contents.as_bytes()) {
+                drop(temp_file);
+                let _ = fs::remove_file(&temp);
+                return Err(error);
+            }
+            drop(temp_file);
+
+            let link_result = fs::hard_link(&temp, &path);
+            let _ = fs::remove_file(&temp);
+            let acquire_result = match link_result {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    match OpenOptions::new().write(true).create_new(true).open(&path) {
+                        Ok(mut file) => {
+                            if let Err(error) = file.write_all(contents.as_bytes()) {
+                                drop(file);
+                                let _ = fs::remove_file(&path);
+                                return Err(error);
+                            }
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
                     }
-                    return Ok(Self { path, nonce });
                 }
+                Err(error) => Err(error),
+            };
+            match acquire_result {
+                Ok(()) => return Ok(Self { path, nonce }),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 2 => {
                     if !lock_is_stale(&path) {
                         return Err(error);
@@ -782,6 +811,33 @@ mod tests {
         .expect("valid json");
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.entries[0].strategy, StrategyId::new("a"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn acquired_lock_is_never_observed_empty_and_cleans_temp_files() {
+        let dir = temp_dir("atomic-lock-publish");
+        let lock = super::LearnedLock::acquire(&dir).expect("acquire lock");
+        let contents = fs::read_to_string(&lock.path).expect("read published lock");
+        assert!(contents.contains("pid "));
+        assert!(contents.contains("wall_ms "));
+        assert!(contents.contains(&format!("nonce {}", lock.nonce)));
+        assert!(!super::lock_is_stale(&lock.path));
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".learned.lock.")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary lock files must not remain: {leftovers:?}"
+        );
+        drop(lock);
         let _ = fs::remove_dir_all(dir);
     }
 }

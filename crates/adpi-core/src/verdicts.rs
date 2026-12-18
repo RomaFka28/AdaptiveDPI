@@ -5,7 +5,9 @@
 //! pipeline и селектор — следующий шаг; здесь только данные, пороги и тесты.
 //! Семантика вердиктов задана правилами этого модуля; пороги фиксируют тесты ниже.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
@@ -1120,9 +1122,65 @@ pub struct VerdictState {
 
     attempts: AttemptTable,
     snis: SniTable,
-    strategies: HashMap<(RuleKey, Ipv4Addr), HashMap<StrategyId, StrategyEvidence>>,
+    strategies: HashMap<EndpointId, HashMap<StrategyId, StrategyEvidence>>,
     endpoint_capacity: usize,
     strategy_capacity: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EndpointId(RuleKey, Ipv4Addr);
+
+impl Hash for EndpointId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+trait EndpointKey {
+    fn rule(&self) -> &RuleKey;
+    fn ip(&self) -> Ipv4Addr;
+}
+
+impl EndpointKey for EndpointId {
+    fn rule(&self) -> &RuleKey {
+        &self.0
+    }
+
+    fn ip(&self) -> Ipv4Addr {
+        self.1
+    }
+}
+
+impl EndpointKey for (&RuleKey, Ipv4Addr) {
+    fn rule(&self) -> &RuleKey {
+        self.0
+    }
+
+    fn ip(&self) -> Ipv4Addr {
+        self.1
+    }
+}
+
+impl PartialEq for dyn EndpointKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.rule() == other.rule() && self.ip() == other.ip()
+    }
+}
+
+impl Eq for dyn EndpointKey + '_ {}
+
+impl Hash for dyn EndpointKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.rule().hash(state);
+        self.ip().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn EndpointKey + 'a> for EndpointId {
+    fn borrow(&self) -> &(dyn EndpointKey + 'a) {
+        self
+    }
 }
 
 impl VerdictState {
@@ -1568,10 +1626,10 @@ impl VerdictState {
         strategy: &StrategyId,
         now: Duration,
     ) -> bool {
+        let lookup: &dyn EndpointKey = &(rule, ip);
         self.strategies
-            .iter()
-            .find(|((key_rule, key_ip), _)| key_rule == rule && *key_ip == ip)
-            .and_then(|(_, endpoint)| endpoint.get(strategy))
+            .get(lookup)
+            .and_then(|endpoint| endpoint.get(strategy))
             .is_some_and(|evidence| evidence.is_banned(now))
     }
 
@@ -1587,11 +1645,11 @@ impl VerdictState {
         let conn_negative = evidence
             .verdict
             .is_some_and(|verdict| verdict.is_negative());
+        let lookup: &dyn EndpointKey = &(rule, ip);
         let strategy_negative = self
             .strategies
-            .iter()
-            .find(|((key_rule, key_ip), _)| key_rule == rule && *key_ip == ip)
-            .and_then(|(_, endpoint)| endpoint.get(&evidence.strategy))
+            .get(lookup)
+            .and_then(|endpoint| endpoint.get(&evidence.strategy))
             .and_then(|strategy| strategy.verdict)
             .is_some_and(|(verdict, _)| verdict.is_negative());
         (conn_negative || strategy_negative).then(|| VerdictBan {
@@ -1619,7 +1677,7 @@ fn ipv4_dst(flow: FlowKey) -> Option<Ipv4Addr> {
 /// Возвращает свидетельство стратегии, создавая endpoint и стратегию с
 /// вытеснением старейших по `last_seen`.
 fn strategy_mut<'a>(
-    strategies: &'a mut HashMap<(RuleKey, Ipv4Addr), HashMap<StrategyId, StrategyEvidence>>,
+    strategies: &'a mut HashMap<EndpointId, HashMap<StrategyId, StrategyEvidence>>,
     endpoint_capacity: usize,
     strategy_capacity: usize,
     rule: &RuleKey,
@@ -1627,22 +1685,16 @@ fn strategy_mut<'a>(
     strategy: &StrategyId,
     now: Duration,
 ) -> &'a mut StrategyEvidence {
-    if strategies
-        .keys()
-        .any(|(key_rule, key_ip)| key_rule == rule && *key_ip == ip)
-    {
-        // Ветки match взаимоисключающие: возврат из Some не продлевает
-        // заимствование в ветку None (ограничение NLL).
-        let (_, endpoint) = strategies
-            .iter_mut()
-            .find(|((key_rule, key_ip), _)| key_rule == rule && *key_ip == ip)
-            .expect("endpoint exists");
-        return strategy_in_endpoint(endpoint, strategy_capacity, strategy, now);
+    let lookup: &dyn EndpointKey = &(rule, ip);
+    if !strategies.contains_key(lookup) {
+        if strategies.len() >= endpoint_capacity {
+            evict_endpoint(strategies);
+        }
+        strategies.insert(EndpointId(rule.clone(), ip), HashMap::new());
     }
-    if strategies.len() >= endpoint_capacity {
-        evict_endpoint(strategies);
-    }
-    let endpoint = strategies.entry((rule.clone(), ip)).or_default();
+    let endpoint = strategies
+        .get_mut(lookup)
+        .expect("endpoint exists after insert");
     strategy_in_endpoint(endpoint, strategy_capacity, strategy, now)
 }
 
@@ -1653,7 +1705,7 @@ fn strategy_in_endpoint<'a>(
     strategy: &StrategyId,
     now: Duration,
 ) -> &'a mut StrategyEvidence {
-    if endpoint.get(strategy).is_none() {
+    if !endpoint.contains_key(strategy) {
         if endpoint.len() >= capacity {
             let victim = endpoint
                 .iter()
@@ -1665,15 +1717,15 @@ fn strategy_in_endpoint<'a>(
         }
         endpoint.insert(strategy.clone(), StrategyEvidence::default());
     }
-    let evidence = endpoint.get_mut(strategy).expect("strategy exists");
+    let evidence = endpoint
+        .get_mut(strategy)
+        .expect("strategy exists after insert");
     evidence.last_seen = evidence.last_seen.max(now);
     evidence
 }
 
 /// Вытесняет endpoint со старейшим максимальным `last_seen`.
-fn evict_endpoint(
-    strategies: &mut HashMap<(RuleKey, Ipv4Addr), HashMap<StrategyId, StrategyEvidence>>,
-) {
+fn evict_endpoint(strategies: &mut HashMap<EndpointId, HashMap<StrategyId, StrategyEvidence>>) {
     let victim = strategies
         .iter()
         .map(|(key, endpoint)| {

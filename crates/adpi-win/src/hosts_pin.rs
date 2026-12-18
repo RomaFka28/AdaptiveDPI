@@ -17,6 +17,9 @@
 //! The pure [`rewrite`] function is testable on every platform; the Windows
 //! wrapper adds the resolver-cache flush.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -59,8 +62,8 @@ pub const MAX_ADDRESSES_PER_HOST: usize = 4;
 
 /// First backup of the file as it was before the block was added.
 const BACKUP_NAME: &str = "hosts.adpi-backup";
-/// Temporary file used for the atomic replace.
-const TEMP_NAME: &str = "hosts.adpi-tmp";
+/// Sequence counter for unique temporary file names.
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// Longest accepted host name.
 const MAX_HOST_LEN: usize = 253;
 /// Longest accepted single label.
@@ -418,16 +421,52 @@ fn discard_restored_backup(path: &Path, current: &[u8]) {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), HostsPinError> {
-    let temp = path.with_file_name(TEMP_NAME);
-    {
-        let mut file = fs::File::create(&temp).map_err(HostsPinError::Io)?;
-        file.write_all(bytes).map_err(HostsPinError::Io)?;
-        // The data must reach the disk before the replace, otherwise a power
-        // loss can leave an empty or truncated hosts file behind.
-        file.sync_all().map_err(HostsPinError::Io)?;
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
     }
-    replace_file(&temp, path)
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), HostsPinError> {
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let temp = path.with_file_name(format!(
+        ".hosts.adpi-{}-{stamp}-{sequence}.tmp",
+        std::process::id()
+    ));
+    let mut guard = TempFileGuard::new(temp);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&guard.path)
+        .map_err(HostsPinError::Io)?;
+    file.write_all(bytes).map_err(HostsPinError::Io)?;
+    // The data must reach the disk before the replace, otherwise a power
+    // loss can leave an empty or truncated hosts file behind.
+    file.sync_all().map_err(HostsPinError::Io)?;
+    drop(file);
+    replace_file(&guard.path, path)?;
+    guard.disarm();
+    Ok(())
 }
 
 /// Replaces `path` with `temp`, keeping the destination's security descriptor.
@@ -851,5 +890,29 @@ mod tests {
     fn flush_resolver_cache_can_be_called_repeatedly_from_system32() {
         flush_resolver_cache();
         flush_resolver_cache();
+    }
+
+    #[test]
+    fn failed_write_atomic_cleans_up_temporary_file() {
+        let dir = temp_dir("write-atomic-cleanup");
+        let target_as_dir = dir.join("hosts");
+        fs::create_dir_all(&target_as_dir).unwrap();
+        let err = write_atomic(&target_as_dir, b"127.0.0.1 localhost\n");
+        assert!(err.is_err());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".hosts.adpi-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files must be cleaned up on failure: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -14,7 +14,7 @@ use adpi_packet::{
     client_hello_info, fnv1a64, PacketView, TCP_FLAG_ACK, TCP_FLAG_PSH, TCP_MIN_HEADER_LEN,
 };
 
-use crate::plan::{self, TcpOverrides, TransformPlan};
+use crate::plan::{self, OutPacket, TcpOverrides, TransformPlan};
 use crate::split_position::TlsSplitPosition;
 use crate::tls_record_split::{client_hello_record, TlsRecordSplitProfile};
 use crate::ProfileError;
@@ -447,20 +447,20 @@ impl FakeTlsProfile {
     }
 }
 
-/// Применяет fake TLS или возвращает Direct.
-pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> TransformPlan {
-    let Some(tcp) = packet.tcp() else {
-        return TransformPlan::direct_view(packet);
-    };
+/// Собирает синтетические пакеты-приманки для одного ClientHello.
+///
+/// Возвращает `None`, если пакет не подходит под профиль или не удалось собрать
+/// хотя бы одну подделку (вызывающий должен перейти в Direct).
+pub(crate) fn build_fakes(
+    profile: &FakeTlsProfile,
+    packet: &PacketView<'_>,
+) -> Option<Vec<OutPacket>> {
+    let tcp = packet.tcp()?;
     if plan::has_control_flags(tcp.header.flags) {
-        return TransformPlan::direct_view(packet);
+        return None;
     }
-    if client_hello_record(packet).is_none() {
-        return TransformPlan::direct_view(packet);
-    }
-    let Some(payload) = packet.tcp_payload() else {
-        return TransformPlan::direct_view(packet);
-    };
+    client_hello_record(packet)?;
+    let payload = packet.tcp_payload()?;
     // The real ClientHello is parsed only when dupsid needs its session id.
     // Without this parameter the fake path must stay byte-identical even for a
     // structurally valid ClientHello that carries no server_name extension.
@@ -492,9 +492,7 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         };
         // rndsni, when present, replaces the fixed SNI for every copy.
         let sni = fake_sni(profile, copy, seed);
-        let Some(fake_payload) = build_client_hello(sni, random, session_id) else {
-            return TransformPlan::direct_view(packet);
-        };
+        let fake_payload = build_client_hello(sni, random, session_id)?;
         // The fake ends below the current segment, so a compliant peer either
         // sees an old duplicate (end at or below RCV.NXT) or a segment far
         // outside the window; both are discarded and never buffered. On a fresh
@@ -508,9 +506,7 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         // earlier data is still unacknowledged is not covered by it. Placing the
         // fake in front of the data (an in-window hole) would be queued and
         // could replace real bytes.
-        let Ok(fake_len) = u32::try_from(fake_payload.len()) else {
-            return TransformPlan::direct_view(packet);
-        };
+        let fake_len = u32::try_from(fake_payload.len()).ok()?;
         let behind = fake_len.wrapping_add(1).wrapping_add(profile.seq_offset());
         let seq = tcp.header.seq.wrapping_sub(behind);
         let ack = if profile.ack_offset() != 0 && tcp.header.flags & TCP_FLAG_ACK != 0 {
@@ -521,7 +517,7 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         let options = match fake_tcp_options(packet, profile, copy, seed) {
             FakeTcpOptions::Unchanged => None,
             FakeTcpOptions::Replace(options) => Some(options),
-            FakeTcpOptions::Unrepresentable => return TransformPlan::direct_view(packet),
+            FakeTcpOptions::Unrepresentable => return None,
         };
         let overrides = TcpOverrides {
             ttl: Some(profile.ttl()),
@@ -530,15 +526,13 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
             ack,
             options: options.as_deref(),
         };
-        let Some(bytes) = plan::rebuild_tcp_with(
+        let bytes = plan::rebuild_tcp_with(
             packet,
             seq,
             TCP_FLAG_PSH | TCP_FLAG_ACK,
             &fake_payload,
             overrides,
-        ) else {
-            return TransformPlan::direct_view(packet);
-        };
+        )?;
         fake_packets.push(plan::fake(
             bytes,
             packet
@@ -547,6 +541,15 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
                 .with_preserve_tcp_checksum(profile.badsum()),
         ));
     }
+
+    (!fake_packets.is_empty()).then_some(fake_packets)
+}
+
+/// Применяет fake TLS или возвращает Direct.
+pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> TransformPlan {
+    let Some(fake_packets) = build_fakes(profile, packet) else {
+        return TransformPlan::direct_view(packet);
+    };
 
     // fake,fakedsplit: the decoy is useful only when the real ClientHello is
     // also fragmented; some DPI reassembles the flow and would otherwise see
@@ -761,10 +764,17 @@ fn move_timestamp_first(options: &[u8]) -> Option<Vec<u8>> {
 /// option помещается в уже заполненную область. Если места всё равно нет,
 /// возвращает None — вызывающий обязан уйти в Direct, а не отбросить параметр.
 fn append_md5_option(options: &[u8], digest: [u8; 16]) -> Option<Vec<u8>> {
-    let mut extended = logical_options(options)?.to_vec();
-    while extended.last() == Some(&TCP_OPTION_NOP) {
-        extended.pop();
+    let logical = logical_options(options)?;
+    let mut spans = option_spans(logical)?;
+    while let Some(&(start, end)) = spans.last() {
+        if end - start == 1 && logical.get(start) == Some(&TCP_OPTION_NOP) {
+            spans.pop();
+        } else {
+            break;
+        }
     }
+    let trimmed_len = spans.last().map_or(0, |&(_, end)| end);
+    let mut extended = logical.get(..trimmed_len)?.to_vec();
     extended.push(TCP_OPTION_MD5);
     extended.push(18);
     extended.extend_from_slice(&digest);
@@ -859,5 +869,22 @@ mod tests {
             random.iter().any(|byte| *byte != 0),
             "zero seed must not produce an all-zero random"
         );
+    }
+
+    #[test]
+    fn append_md5_preserves_option_value_ending_with_nop_byte() {
+        let digest = [0xaa; 16];
+
+        // Window Scale option [kind=3, len=3, shift=1]: trailing 0x01 is data, not NOP.
+        let ws_only = [3_u8, 3, 1];
+        let out = append_md5_option(&ws_only, digest).expect("fits with MD5 option");
+        assert_eq!(&out[..5], &[3, 3, 1, TCP_OPTION_MD5, 18]);
+        assert_eq!(&out[5..21], &digest);
+        assert_eq!(out.len() % 4, 0);
+
+        // Window Scale followed by two real NOP padding bytes: only the NOP spans are stripped.
+        let ws_padded = [3_u8, 3, 1, TCP_OPTION_NOP, TCP_OPTION_NOP];
+        let out_padded = append_md5_option(&ws_padded, digest).expect("fits with MD5 option");
+        assert_eq!(out_padded, out);
     }
 }

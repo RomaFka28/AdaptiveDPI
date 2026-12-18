@@ -1,6 +1,28 @@
-# Release notes — 1.0.5
+# Release notes — 1.0.6
 
-Версия: 1.0.5. Дата: 2026-12-16.
+Версия: 1.0.6. Дата: 2026-12-18.
+
+## 1.0.6 (2026-12-18)
+
+- **Безопасность, блокировки и атомарность I/O:**
+  - Взаимная OS-level блокировка `.update.lock` через RAII `UninstallUpdateLock` (`share_mode(0)`) между `adpi-win::installer` и `adpi-service::update` с fail-closed обработкой `ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION`.
+  - Устранена гонка пустого `learned.lock` в `adpi-service::learned` (атомарная публикация через `hard_link` с fallback на `create_new(true)`).
+  - Валидация `install_root` и `staging_root` на отсутствие `.`/`..` компонентов и reparse points (`adpi-service::update`, в т.ч. до `acquire_update_lock`/`enter_maintenance`).
+  - Атомарный rollback `restore_backup` и уникальные временные файлы с `create_new(true)` + RAII-очисткой в `hosts_pin` и `update`.
+  - Ранняя проверка `MAX_FRAME_SIZE` до буферизации в `adpi-ipc::framing`; сохранение `GetLastError()` до `cancel_overlapped` в `ipc_server`; лимит потоков `adpi-dns-lookup` (`MAX_ACTIVE_SYSTEM_LOOKUPS = 8`); RAII `CoTaskMemStr` и лимит длины пути в `adpi-setup::shortcuts`; `PoisonError::into_inner` в `installer_windows::host`.
+- **Сеть, стратегии и горячий путь ядра:**
+  - Исправлена порча TCP-опций (например, Window Scale со значением `1`) в `fake_tls::append_md5_option` за счёт разбора `option_spans`.
+  - Единый `RequestBudget` (с `checked_add`, без переполнения на `Duration::MAX`) в `adpi-win::doh` с обновлением WinHTTP-таймаутов перед отправкой, ответом и на каждой итерации чтения тела, а также передачей остатка бюджета в Cloudflare fallback.
+  - Защита `QuicKind::IcmpUnreachable` через `deliver_parts` и объединение `deliver_udp_fakes`; O(1) lookup стратегий в `verdicts.rs` и O(1) `domain_counts` в `health.rs`; очистка просроченных `quic_flows` и `direct_flows` в `pipeline::prune_at`.
+  - Fallback на доступных `Closed`-кандидатов при исчерпанном `probe_budget` в `domain_state.rs`; снятие вложенного лока `runtime.traffic` внутри `selector` в `selection.rs`; zero-clone `mss::split_outputs` и `fake_tls::build_fakes` для `composite`; ошибка `QuicError::CryptoTooLarge` при суммарном переполнении `MAX_CRYPTO_BYTES`; дедупликация `publish_pass`/`publish_dryrun` в `adpi-window::evidence`.
+- **Установщик `adpi-setup`:**
+  - Обновление бинарей меню `sync_root_binaries` переведено на общий `replace_binary_in_dir` с возвратом ошибок; в `reinstall` проверка `not_installed` выполняется до файловых мутаций; `stage_payload` отклоняет reparse points; удаление из установленного образа планирует `schedule_delete_on_reboot` и для каталога `parking`; добавлен лимит распаковки `128 MiB` и потоковый `hash_file`.
+
+### English Summary
+
+- **Security, locking & atomic I/O:** mutual `.update.lock` enforcement (`share_mode(0)` RAII `UninstallUpdateLock`), race-free `learned.lock` publication via `hard_link`, `.`/`..` and reparse-point checks on `install_root`/`staging_root`, atomic `restore_backup` and `create_new(true)` temporary files, pre-buffering `MAX_FRAME_SIZE` rejection in `adpi-ipc`, preserved `GetLastError()` before `cancel_overlapped`, bounded `adpi-dns-lookup` threads (`8`), RAII `CoTaskMemStr` in `adpi-setup`, and `PoisonError::into_inner`.
+- **Networking, strategies & core hot-path:** fixed TCP option corruption in `fake_tls::append_md5_option` via `option_spans`, unified `RequestBudget` across all WinHTTP phases and DoH fallback, protected `IcmpUnreachable` sink delivery, O(1) `EndpointId` lookup in `verdicts` and `domain_counts` in `health`, `quic_flows`/`direct_flows` pruning in `prune_at`, `Closed` candidate fallback when `probe_budget` is exhausted, unnested `selector`/`traffic` locks in `selection`, zero-clone `mss::split_outputs` + `fake_tls::build_fakes`, `QuicError::CryptoTooLarge`, and unified `publish_artifact` in `adpi-window`.
+- **`adpi-setup` hardening:** error-propagating `sync_root_binaries`, pre-mutation `not_installed` check in `reinstall`, reparse-point guard in `stage_payload`, reboot cleanup for `parking` directory, `128 MiB` extraction cap, and streaming `hash_file`.
 
 ## 1.0.5 (2026-12-16)
 

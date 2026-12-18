@@ -494,6 +494,18 @@ pub struct SelectionRuntime {
     traffic: Mutex<SelectionTraffic>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublishPolicy {
+    IfNewer,
+    ForceSameOrNewer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublishOutcome {
+    Published,
+    SkippedStale,
+}
+
 impl SelectionRuntime {
     /// Создаёт runtime с выключенным автоматическим переключением.
     #[must_use]
@@ -587,17 +599,30 @@ impl SelectionRuntime {
             != generation
     }
 
-    fn publish(&self, generation: u64, status: SelectionStatus) {
+    fn publish_with_policy(
+        &self,
+        generation: u64,
+        status: SelectionStatus,
+        policy: PublishPolicy,
+    ) -> PublishOutcome {
         let mut published = self
             .published
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let should_publish = match policy {
+            PublishPolicy::IfNewer => generation > published.generation,
+            PublishPolicy::ForceSameOrNewer => generation >= published.generation,
+        };
+        if !should_publish {
+            return PublishOutcome::SkippedStale;
+        }
         published.generation = generation;
         published.status = status;
         // The admin gate can change between snapshot construction and this
         // lock. The atomic is authoritative, so status never reports a stale
         // flag that disagrees with the controller's record_outcome gate.
         published.status.auto_switch = self.auto_switch.load(Ordering::SeqCst);
+        PublishOutcome::Published
     }
 }
 
@@ -2158,26 +2183,36 @@ impl SelectorController {
 
     /// Публикует снимок выбора, если generation изменилась или force=true.
     ///
-    /// Runtime-мьютекс никогда не удерживается при захвате selector: порядок
-    /// всегда selector -> runtime, обратного пути нет.
+    /// Порядок блокировок всегда `selector -> runtime.published`; мьютекс
+    /// `runtime.traffic` читается уже после освобождения `selector`, чтобы
+    /// исключить вложенный захват `traffic` под `selector`.
     fn publish_selection_status(&self, force: bool) {
-        let selector = self
-            .selector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = selector.status_generation();
-        if !force && !self.runtime.needs_publish(generation) {
-            return;
-        }
-        let mut status = selector.selection_status(self.runtime.auto_switch());
-        self.runtime.project_traffic(&mut status);
-        let rank = RankSnapshot {
-            captured_at: selector.last_now,
-            entries: selector.rank_observations(),
+        let (generation, mut status, rank) = {
+            let selector = self
+                .selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let generation = selector.status_generation();
+            if !force && !self.runtime.needs_publish(generation) {
+                return;
+            }
+            let status = selector.selection_status(self.runtime.auto_switch());
+            let rank = RankSnapshot {
+                captured_at: selector.last_now,
+                entries: selector.rank_observations(),
+            };
+            (generation, status, rank)
         };
-        drop(selector);
-        self.runtime.publish(generation, status);
-        self.runtime.publish_rank(rank);
+        self.runtime.project_traffic(&mut status);
+        let policy = if force {
+            PublishPolicy::ForceSameOrNewer
+        } else {
+            PublishPolicy::IfNewer
+        };
+        match self.runtime.publish_with_policy(generation, status, policy) {
+            PublishOutcome::Published => self.runtime.publish_rank(rank),
+            PublishOutcome::SkippedStale => {}
+        }
     }
 
     /// Публикует текущий снимок ранга независимо от generation.
@@ -2973,7 +3008,11 @@ mod tests {
     #[test]
     fn the_runtime_status_includes_the_published_traffic() {
         let runtime = SelectionRuntime::new();
-        runtime.publish(0, SelectionStatus::default());
+        runtime.publish_with_policy(
+            0,
+            SelectionStatus::default(),
+            super::PublishPolicy::ForceSameOrNewer,
+        );
         let mut summary = SelectionTraffic::default();
         summary.global_losses.insert(TrafficAttribution::IdleGap, 2);
         runtime.publish_traffic(summary);

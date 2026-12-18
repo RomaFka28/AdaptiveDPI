@@ -200,7 +200,10 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
             }
         };
         let verified = verifier.verify_in_staging(&config.package, &anchor, staging)?;
-        *self.prepared.lock().expect("prepared package lock") = Some(verified);
+        *self
+            .prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(verified);
         Ok(())
     }
 
@@ -212,7 +215,12 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
         let Some(config) = &self.windivert else {
             return Ok(());
         };
-        let Some(verified) = self.prepared.lock().expect("prepared package lock").take() else {
+        let Some(verified) = self
+            .prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
             return Err(io_error(
                 "the WinDivert package was not verified before final installation",
             ));

@@ -1730,80 +1730,21 @@ impl EvidenceStore {
         binding: &RunBinding<'_>,
         hasher: &dyn FileHasher,
     ) -> Result<PathBuf, EvidenceError> {
-        let final_path = self.final_path();
-        if fs::symlink_metadata(&final_path).is_ok() {
-            return Err(invalid(format!(
-                "refusing to overwrite existing final evidence '{}'",
-                display_path(&final_path)
-            )));
-        }
-        let digest_path = self.staging.join(EVIDENCE_FINAL_DIGEST_FILE);
-        if fs::symlink_metadata(&digest_path).is_ok() {
-            return Err(invalid(format!(
-                "refusing to overwrite existing evidence digest '{}'",
-                display_path(&digest_path)
-            )));
-        }
-        let pending = self.pending_path();
-        let bytes = fs::read(&pending).map_err(|error| {
-            invalid(format!(
-                "pending evidence is stale or unreadable and cannot be published as final: cannot read '{}': {error}",
-                display_path(&pending)
-            ))
-        })?;
-        let evidence: Evidence = serde_json::from_slice(&bytes).map_err(|error| {
-            invalid(format!(
-                "pending evidence is stale or unreadable and cannot be published as final: cannot parse: {error}"
-            ))
-        })?;
-        if evidence.mode != RunMode::Live {
-            return Err(invalid(
-                "refusing to publish dry-run evidence as final; a rehearsal publishes only a dry-run artifact",
-            ));
-        }
-        evidence.validate_bound(binding)?;
-        if evidence.outcome != Outcome::Pass {
-            return Err(invalid("refusing to publish failed evidence as final"));
-        }
-        if evidence.window_id != self.window_id || evidence.nonce != self.nonce {
-            return Err(invalid(
-                "pending evidence does not belong to this window and nonce",
-            ));
-        }
-        let digest = hasher
-            .sha256_file(&pending)
-            .map_err(|error| invalid(format!("cannot hash published evidence: {error}")))?;
-        if digest.len() != HASH_HEX_LEN || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(invalid("published evidence digest is not SHA-256 hex"));
-        }
-        let mut sidecar = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&digest_path)
-            .map_err(|error| {
-                invalid(format!(
-                    "cannot create evidence digest '{}': {error}",
-                    display_path(&digest_path)
-                ))
-            })?;
-        let line = format!("{}  {}\n", digest.to_ascii_lowercase(), EVIDENCE_FINAL_FILE);
-        sidecar
-            .write_all(line.as_bytes())
-            .and_then(|()| sidecar.sync_all())
-            .map_err(|error| {
-                invalid(format!(
-                    "cannot write evidence digest '{}': {error}",
-                    display_path(&digest_path)
-                ))
-            })?;
-        drop(sidecar);
-        fs::rename(&pending, &final_path).map_err(|error| {
-            invalid(format!(
-                "cannot publish '{}': {error}",
-                display_path(&final_path)
-            ))
-        })?;
-        Ok(final_path)
+        self.publish_artifact(
+            binding,
+            hasher,
+            PublishArtifactSpec {
+                target_path: self.final_path(),
+                digest_path: self.staging.join(EVIDENCE_FINAL_DIGEST_FILE),
+                target_file_name: EVIDENCE_FINAL_FILE,
+                expected_mode: RunMode::Live,
+                allowed_outcomes: &[Outcome::Pass],
+                existing_target_prefix: "refusing to overwrite existing final evidence",
+                existing_digest_prefix: "refusing to overwrite existing evidence digest",
+                pending_role: "final",
+                mode_mismatch_message: "refusing to publish dry-run evidence as final; a rehearsal publishes only a dry-run artifact",
+            },
+        )
     }
 
     /// Writes the SHA-256 digest sidecar and then renames validated passing
@@ -1825,40 +1766,66 @@ impl EvidenceStore {
         binding: &RunBinding<'_>,
         hasher: &dyn FileHasher,
     ) -> Result<PathBuf, EvidenceError> {
-        let dryrun_path = self.dryrun_path();
-        if fs::symlink_metadata(&dryrun_path).is_ok() {
+        self.publish_artifact(
+            binding,
+            hasher,
+            PublishArtifactSpec {
+                target_path: self.dryrun_path(),
+                digest_path: self.staging.join(EVIDENCE_DRYRUN_DIGEST_FILE),
+                target_file_name: EVIDENCE_DRYRUN_FILE,
+                expected_mode: RunMode::DryRun,
+                allowed_outcomes: &[Outcome::Pass],
+                existing_target_prefix: "refusing to overwrite existing dry-run evidence",
+                existing_digest_prefix: "refusing to overwrite existing dry-run evidence digest",
+                pending_role: "dry-run",
+                mode_mismatch_message: "refusing to publish live evidence as a dry-run artifact",
+            },
+        )
+    }
+
+    fn publish_artifact(
+        &self,
+        binding: &RunBinding<'_>,
+        hasher: &dyn FileHasher,
+        spec: PublishArtifactSpec,
+    ) -> Result<PathBuf, EvidenceError> {
+        if fs::symlink_metadata(&spec.target_path).is_ok() {
             return Err(invalid(format!(
-                "refusing to overwrite existing dry-run evidence '{}'",
-                display_path(&dryrun_path)
+                "{} '{}'",
+                spec.existing_target_prefix,
+                display_path(&spec.target_path)
             )));
         }
-        let digest_path = self.staging.join(EVIDENCE_DRYRUN_DIGEST_FILE);
-        if fs::symlink_metadata(&digest_path).is_ok() {
+        if fs::symlink_metadata(&spec.digest_path).is_ok() {
             return Err(invalid(format!(
-                "refusing to overwrite existing dry-run evidence digest '{}'",
-                display_path(&digest_path)
+                "{} '{}'",
+                spec.existing_digest_prefix,
+                display_path(&spec.digest_path)
             )));
         }
         let pending = self.pending_path();
         let bytes = fs::read(&pending).map_err(|error| {
             invalid(format!(
-                "pending evidence is stale or unreadable and cannot be published as dry-run: cannot read '{}': {error}",
+                "pending evidence is stale or unreadable and cannot be published as {}: cannot read '{}': {error}",
+                spec.pending_role,
                 display_path(&pending)
             ))
         })?;
         let evidence: Evidence = serde_json::from_slice(&bytes).map_err(|error| {
             invalid(format!(
-                "pending evidence is stale or unreadable and cannot be published as dry-run: cannot parse: {error}"
+                "pending evidence is stale or unreadable and cannot be published as {}: cannot parse: {error}",
+                spec.pending_role
             ))
         })?;
-        if evidence.mode != RunMode::DryRun {
-            return Err(invalid(
-                "refusing to publish live evidence as a dry-run artifact",
-            ));
+        if evidence.mode != spec.expected_mode {
+            return Err(invalid(spec.mode_mismatch_message));
         }
         evidence.validate_bound(binding)?;
-        if evidence.outcome != Outcome::Pass {
-            return Err(invalid("refusing to publish failed evidence as dry-run"));
+        if !spec.allowed_outcomes.contains(&evidence.outcome) {
+            return Err(invalid(format!(
+                "refusing to publish failed evidence as {}",
+                spec.pending_role
+            )));
         }
         if evidence.window_id != self.window_id || evidence.nonce != self.nonce {
             return Err(invalid(
@@ -1874,17 +1841,17 @@ impl EvidenceStore {
         let mut sidecar = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&digest_path)
+            .open(&spec.digest_path)
             .map_err(|error| {
                 invalid(format!(
                     "cannot create evidence digest '{}': {error}",
-                    display_path(&digest_path)
+                    display_path(&spec.digest_path)
                 ))
             })?;
         let line = format!(
             "{}  {}\n",
             digest.to_ascii_lowercase(),
-            EVIDENCE_DRYRUN_FILE
+            spec.target_file_name
         );
         sidecar
             .write_all(line.as_bytes())
@@ -1892,18 +1859,30 @@ impl EvidenceStore {
             .map_err(|error| {
                 invalid(format!(
                     "cannot write evidence digest '{}': {error}",
-                    display_path(&digest_path)
+                    display_path(&spec.digest_path)
                 ))
             })?;
         drop(sidecar);
-        fs::rename(&pending, &dryrun_path).map_err(|error| {
+        fs::rename(&pending, &spec.target_path).map_err(|error| {
             invalid(format!(
                 "cannot publish '{}': {error}",
-                display_path(&dryrun_path)
+                display_path(&spec.target_path)
             ))
         })?;
-        Ok(dryrun_path)
+        Ok(spec.target_path)
     }
+}
+
+struct PublishArtifactSpec {
+    target_path: PathBuf,
+    digest_path: PathBuf,
+    target_file_name: &'static str,
+    expected_mode: RunMode,
+    allowed_outcomes: &'static [Outcome],
+    existing_target_prefix: &'static str,
+    existing_digest_prefix: &'static str,
+    pending_role: &'static str,
+    mode_mismatch_message: &'static str,
 }
 
 #[cfg(test)]

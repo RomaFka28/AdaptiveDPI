@@ -317,13 +317,14 @@ fn parse_crypto_frames(plaintext: &[u8]) -> Result<Vec<QuicCryptoFragment>, Quic
                 if frame_end > MAX_CRYPTO_BYTES {
                     return Err(QuicError::CryptoTooLarge);
                 }
-                total_bytes = total_bytes.saturating_add(len);
-                if total_bytes <= MAX_CRYPTO_BYTES {
-                    fragments.push(QuicCryptoFragment {
-                        offset: frame_offset,
-                        data: data.to_vec(),
-                    });
-                }
+                total_bytes = total_bytes
+                    .checked_add(len)
+                    .filter(|&total| total <= MAX_CRYPTO_BYTES)
+                    .ok_or(QuicError::CryptoTooLarge)?;
+                fragments.push(QuicCryptoFragment {
+                    offset: frame_offset,
+                    data: data.to_vec(),
+                });
                 offset = end;
             }
             _ => break,
@@ -483,5 +484,31 @@ mod tests {
         assert_eq!(fragments.len(), 1);
         assert_eq!(fragments[0].offset, 10);
         assert!(reassemble_crypto_prefix(&fragments).is_none());
+    }
+
+    #[test]
+    fn crypto_frames_exceeding_max_crypto_bytes_fail_with_crypto_too_large() {
+        // Two duplicate CRYPTO frames at offset 0, each 32769 bytes (sum 65538 > 65536).
+        let mut duplicate_overflow = Vec::new();
+        for _ in 0..2 {
+            duplicate_overflow.push(0x06);
+            duplicate_overflow.push(0x00);
+            duplicate_overflow.extend_from_slice(&[0x80, 0x00, 0x80, 0x01]);
+            duplicate_overflow.resize(duplicate_overflow.len() + 32_769, 0xaa);
+        }
+        assert_eq!(
+            parse_crypto_frames(&duplicate_overflow),
+            Err(QuicError::CryptoTooLarge)
+        );
+
+        // Single frame whose offset + length exceeds MAX_CRYPTO_BYTES.
+        let mut offset_overflow = vec![0x06];
+        offset_overflow.extend_from_slice(&[0x80, 0x01, 0x00, 0x00]); // offset 65536
+        offset_overflow.push(0x01); // len 1
+        offset_overflow.push(0xbb);
+        assert_eq!(
+            parse_crypto_frames(&offset_overflow),
+            Err(QuicError::CryptoTooLarge)
+        );
     }
 }

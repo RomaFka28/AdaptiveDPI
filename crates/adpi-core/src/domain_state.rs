@@ -1090,21 +1090,20 @@ impl DomainState {
             // HalfOpen требует ровно одну пробу: её токен забирает
             // prepare_probe, и до исхода стратегия считается недоступной.
             if self.breaker_is_half_open(&current) {
-                return if self.prepare_probe(&current, policy, now) {
-                    Decision::Probe(current)
-                } else {
-                    Decision::Direct
-                };
-            }
-            if let Some(candidate) = self.exploration_candidate(candidates, policy, now) {
-                if self.prepare_probe(&candidate, policy, now) {
-                    return Decision::Probe(candidate);
+                if self.prepare_probe(&current, policy, now) {
+                    return Decision::Probe(current);
                 }
+            } else {
+                if let Some(candidate) = self.exploration_candidate(candidates, policy, now) {
+                    if self.prepare_probe(&candidate, policy, now) {
+                        return Decision::Probe(candidate);
+                    }
+                }
+                if let Some(decision) = self.best_switch_decision(candidates, policy, now) {
+                    return decision;
+                }
+                return Decision::Apply(current);
             }
-            if let Some(decision) = self.best_switch_decision(candidates, policy, now) {
-                return decision;
-            }
-            return Decision::Apply(current);
         }
 
         if let Some((best, score)) =
@@ -2308,5 +2307,49 @@ mod tests {
         assert_eq!(state.current(), Some(&a), "shadow does not change current");
         assert_eq!(state.budget.count(Duration::ZERO), budget_used);
         assert_eq!(state.switches(), switches);
+    }
+
+    #[test]
+    fn half_open_current_with_exhausted_probe_budget_falls_back_to_closed_candidate() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            breaker: BreakerConfig {
+                cooldown: Duration::from_secs(1),
+                ..BreakerConfig::default()
+            },
+            ..SelectionPolicy::default()
+        };
+        let mut state = shadow_state(&candidates, policy);
+
+        for _ in 0..policy.min_samples.max(1) {
+            state.observe(&b, AttemptOutcome::Success, Duration::ZERO, Duration::ZERO);
+        }
+        open_breaker(&mut state, &a, &policy, Duration::ZERO);
+
+        let now = Duration::from_secs(2);
+        for _ in 0..policy.max_probes_per_domain_per_hour {
+            assert!(state.probe_budget.record(now));
+        }
+        assert_eq!(state.probe_budget_remaining(now), 0);
+
+        assert_eq!(
+            state.choose_decision(&candidates, &policy, now),
+            Decision::Apply(b.clone()),
+            "exhausted probe budget on HalfOpen current must fall back to eligible Closed candidate"
+        );
+        assert_eq!(state.current(), Some(&b));
+
+        let mut unready = shadow_state(&candidates, policy);
+        open_breaker(&mut unready, &a, &policy, Duration::ZERO);
+        for _ in 0..policy.max_probes_per_domain_per_hour {
+            assert!(unready.probe_budget.record(now));
+        }
+        assert_eq!(
+            unready.choose_decision(&candidates, &policy, now),
+            Decision::Direct
+        );
     }
 }

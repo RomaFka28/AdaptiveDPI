@@ -442,6 +442,36 @@ fn shares_address(system: &[Ipv4Addr], doh: &[Ipv4Addr]) -> bool {
     system.iter().any(|address| doh.contains(address))
 }
 
+const MAX_ACTIVE_SYSTEM_LOOKUPS: usize = 8;
+static ACTIVE_SYSTEM_LOOKUPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct ActiveLookupGuard;
+
+impl Drop for ActiveLookupGuard {
+    fn drop(&mut self) {
+        ACTIVE_SYSTEM_LOOKUPS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_lookup_slot() -> Option<ActiveLookupGuard> {
+    let mut current = ACTIVE_SYSTEM_LOOKUPS.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        if current >= MAX_ACTIVE_SYSTEM_LOOKUPS {
+            return None;
+        }
+        match ACTIVE_SYSTEM_LOOKUPS.compare_exchange_weak(
+            current,
+            current + 1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(ActiveLookupGuard),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// Returns the IPv4 addresses the system resolver reports for `host`.
 ///
 /// `getaddrinfo` has no timeout, so the lookup runs on a short-lived helper
@@ -449,11 +479,15 @@ fn shares_address(system: &[Ipv4Addr], doh: &[Ipv4Addr]) -> bool {
 /// cannot hold a service stop past its window. A timed-out lookup answers
 /// empty, which the caller treats like a mismatching answer.
 fn resolve_system(host: &str) -> Vec<Ipv4Addr> {
+    let Some(guard) = try_acquire_lookup_slot() else {
+        return Vec::new();
+    };
     let (sender, receiver) = std::sync::mpsc::channel();
     let name = host.to_owned();
     let spawned = std::thread::Builder::new()
         .name("adpi-dns-lookup".to_owned())
         .spawn(move || {
+            let _guard = guard;
             let _ = sender.send(resolve_system_blocking(&name));
         });
     if spawned.is_err() {

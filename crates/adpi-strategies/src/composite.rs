@@ -95,11 +95,11 @@ pub(crate) fn apply(profile: &CompositeProfile, packet: &PacketView<'_>) -> Tran
         (Some(fake), None) => fake_tls::apply(fake, packet),
         (None, Some(split)) => tls_record_split::apply(split, packet),
         (Some(fake), Some(split)) => {
-            let mut plan = fake_tls::apply(fake, packet);
-            if plan.fake_packets.is_empty() {
-                return plan;
-            }
-            plan.outputs = tls_record_split::apply(split, packet).outputs;
+            let Some(fake_packets) = fake_tls::build_fakes(fake, packet) else {
+                return TransformPlan::direct_view(packet);
+            };
+            let mut plan = tls_record_split::apply(split, packet);
+            plan.fake_packets = fake_packets;
             plan
         }
         (None, None) => TransformPlan::direct_view(packet),

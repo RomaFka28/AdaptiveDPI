@@ -175,12 +175,19 @@ fn remove_service_with(
     if service_parked {
         remove_parked_package(&parked_service)?;
     }
+    let mut parked_scheduled = false;
     if let Some(parked) = parked_setup {
-        let _ = fs::remove_file(&parked);
+        if fs::remove_file(&parked).is_err() {
+            let _ = schedule_delete_on_reboot(&parked);
+            parked_scheduled = true;
+        }
     }
-    // Only an empty parking directory is removed; preserved foreign files
-    // keep it in place.
-    let _ = fs::remove_dir(&parking);
+    // Only an empty parking directory is removed immediately; if removal fails
+    // or the parked setup binary was scheduled for reboot deletion, schedule
+    // the parking directory as well.
+    if fs::remove_dir(&parking).is_err() || parked_scheduled {
+        let _ = schedule_delete_on_reboot(&parking);
+    }
     Ok(true)
 }
 

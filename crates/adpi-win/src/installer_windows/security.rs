@@ -159,6 +159,8 @@ pub fn set_dacl_sddl(path: &Path, sddl: &str) -> Result<(), ServiceControlError>
 
     let mut control = 0u16;
     let mut revision = 0u32;
+    // SAFETY: `descriptor.0` is a valid security descriptor populated by
+    // OwnedSecurityDescriptor::from_sddl; `control` and `revision` are valid aligned out-pointers.
     let info_bits =
         if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } != 0
             && (control & SE_DACL_PROTECTED) != 0
@@ -189,8 +191,11 @@ pub fn set_dacl_sddl(path: &Path, sddl: &str) -> Result<(), ServiceControlError>
         // which fails with ERROR_ACCESS_DENIED when an owner-only DACL (e.g.
         // D:P(SY)(BA)) omits those bits. Fall back to SetFileSecurityW after
         // reparse-point validation.
+        // SAFETY: GetLastError takes no arguments and reads the error from CreateFileW.
         if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
             reject_reparse_components(path)?;
+            // SAFETY: `path_wide` is NUL-terminated, non-reparse components were verified
+            // above, and `descriptor.0` is a valid security descriptor.
             let applied = unsafe { SetFileSecurityW(path_wide.as_ptr(), info_bits, descriptor.0) };
             if applied == 0 {
                 return Err(win32_error("SetFileSecurityW", path));

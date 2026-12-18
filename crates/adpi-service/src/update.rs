@@ -918,6 +918,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         staging_root: &Path,
         trust: &dyn AttestationTrust,
     ) -> Result<StagedRelease, UpdateError> {
+        validate_plain_local_dir(staging_root, "staging root", DirPresence::MayBeCreated)?;
         metadata.validate()?;
         metadata.verify_attestation(trust)?;
 
@@ -1733,6 +1734,7 @@ impl InstallRoot {
         if self.lock.is_some() {
             return Ok(());
         }
+        validate_plain_local_dir(&self.root, "install root", DirPresence::MayBeCreated)?;
         fs::create_dir_all(&self.root).map_err(|source| io_error(&self.root, source))?;
         let path = self.update_lock_path();
         #[cfg(windows)]
@@ -1872,6 +1874,7 @@ impl InstallRoot {
     /// built before another process installed a version cannot silently
     /// downgrade or skip an installation.
     pub fn install(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
+        validate_plain_local_dir(&self.root, "install root", DirPresence::MayBeCreated)?;
         self.acquire_update_lock()?;
         if plan.verified.is_empty() {
             return Err(UpdateError::VerifiedDigestsMissing);
@@ -2128,7 +2131,8 @@ impl InstallRoot {
             }
             let source = backup.directory.join(name);
             let target = self.root.join(name);
-            fs::copy(&source, &target).map_err(|error| io_error(&target, error))?;
+            let bytes = fs::read(&source).map_err(|error| io_error(&source, error))?;
+            write_atomic(&target, &bytes)?;
         }
         for name in &backup.installed {
             if backup.existed.contains(name) {
@@ -2888,10 +2892,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
         .and_then(|name| name.to_str())
         .unwrap_or("asset");
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temp = directory.join(format!(".{name}.{}.{sequence}.tmp", std::process::id()));
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let temp = directory.join(format!(
+        ".{name}.{}.{stamp}.{sequence}.tmp",
+        std::process::id()
+    ));
 
     let outcome = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&temp)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -2910,10 +2923,61 @@ struct PreparedDataRootUpdate {
     sync_active: bool,
 }
 
-fn validate_plain_local_dir(path: &Path) -> Result<(), UpdateError> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirPresence {
+    MustExist,
+    MayBeCreated,
+}
+
+fn ensure_plain_dir_metadata(
+    target: &Path,
+    label: &str,
+    meta: &fs::Metadata,
+) -> Result<(), UpdateError> {
+    if meta.file_type().is_symlink() {
+        return Err(UpdateError::Host(format!(
+            "{label} {} must not be a symlink or reparse point",
+            target.display()
+        )));
+    }
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(UpdateError::Host(format!(
+                "{label} {} must not be a reparse point",
+                target.display()
+            )));
+        }
+    }
+    if !meta.is_dir() {
+        return Err(UpdateError::Host(format!(
+            "{label} {} must be a directory",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_plain_local_dir(
+    path: &Path,
+    label: &str,
+    presence: DirPresence,
+) -> Result<(), UpdateError> {
     if !path.is_absolute() {
         return Err(UpdateError::Host(format!(
-            "data root {} must be an absolute path",
+            "{label} {} must be an absolute path",
+            path.display()
+        )));
+    }
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(UpdateError::Host(format!(
+            "{label} {} must not contain '.' or '..' components",
             path.display()
         )));
     }
@@ -2926,36 +2990,32 @@ fn validate_plain_local_dir(path: &Path) -> Result<(), UpdateError> {
         ) {
             continue;
         }
-        let meta = fs::symlink_metadata(&acc).map_err(|e| {
-            UpdateError::Host(format!(
-                "data root component {} is not accessible: {e}",
-                acc.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(UpdateError::Host(format!(
-                "data root component {} must not be a symlink or reparse point",
-                acc.display()
-            )));
-        }
-        #[cfg(windows)]
-        {
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        let meta = match fs::symlink_metadata(&acc) {
+            Ok(meta) => meta,
+            Err(e)
+                if presence == DirPresence::MayBeCreated && e.kind() == io::ErrorKind::NotFound =>
+            {
+                return Ok(());
+            }
+            Err(e) => {
                 return Err(UpdateError::Host(format!(
-                    "data root component {} must not be a reparse point",
+                    "{label} component {} is not accessible: {e}",
                     acc.display()
                 )));
             }
+        };
+        ensure_plain_dir_metadata(&acc, &format!("{label} component"), &meta)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure_plain_dir_metadata(path, label, &meta),
+        Err(e) if presence == DirPresence::MayBeCreated && e.kind() == io::ErrorKind::NotFound => {
+            Ok(())
         }
-    }
-    if !path.is_dir() {
-        return Err(UpdateError::Host(format!(
-            "data root {} must be an existing directory",
+        Err(e) => Err(UpdateError::Host(format!(
+            "{label} {} must be an existing directory: {e}",
             path.display()
-        )));
+        ))),
     }
-    Ok(())
 }
 
 fn merge_release_dns_pin_hosts(
@@ -3027,7 +3087,7 @@ fn prepare_data_root_update(
     data_root: &Path,
     config_assets: &BTreeMap<String, Vec<u8>>,
 ) -> Result<PreparedDataRootUpdate, UpdateError> {
-    validate_plain_local_dir(data_root)?;
+    validate_plain_local_dir(data_root, "data root", DirPresence::MustExist)?;
     let lock = DirectoryLock::acquire(data_root).map_err(|error| {
         UpdateError::Host(format!(
             "cannot lock data root {}: {error}",
@@ -3184,6 +3244,108 @@ fn restore_data_root(backup: &DataRootBackup) -> Result<(), UpdateError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod path_validation_tests {
+    use super::*;
+
+    struct NoopTransport;
+
+    impl ReleaseTransport for NoopTransport {
+        fn get(&mut self, _request: &HttpRequest) -> Result<HttpResponse, UpdateError> {
+            unreachable!("stage must reject invalid staging_root before transport is called")
+        }
+    }
+
+    #[test]
+    fn stage_and_install_reject_relative_roots_and_non_directory_paths() {
+        let metadata = ReleaseMetadata {
+            version: ReleaseVersion::new(0, 2, 0),
+            channel: ReleaseChannel::Stable,
+            assets: Vec::new(),
+            checksums: BTreeMap::new(),
+            attestation: Attestation {
+                predicate_type: String::new(),
+                subjects: Vec::new(),
+                signature: String::new(),
+            },
+        };
+        let mut client = ReleaseClient::new(NoopTransport);
+        let stage_err = client
+            .stage(&metadata, Path::new("relative-staging"), &FailClosedTrust)
+            .unwrap_err();
+        assert!(
+            matches!(stage_err, UpdateError::Host(ref msg) if msg.contains("staging root") && msg.contains("must be an absolute path")),
+            "unexpected error: {stage_err:?}"
+        );
+        assert!(!Path::new("relative-staging").exists());
+
+        let plan = UpdatePlan::new(
+            ReleaseVersion::new(0, 1, 0),
+            ReleaseVersion::new(0, 2, 0),
+            PathBuf::from("unused"),
+        )
+        .unwrap();
+        let mut installer = InstallRoot::new("relative-install");
+        let lock_err = installer.acquire_update_lock().unwrap_err();
+        assert!(
+            matches!(lock_err, UpdateError::Host(ref msg) if msg.contains("install root") && msg.contains("must be an absolute path")),
+            "unexpected error: {lock_err:?}"
+        );
+        assert!(!Path::new("relative-install").exists());
+
+        let install_err = installer.install(&plan).unwrap_err();
+        assert!(
+            matches!(install_err, UpdateError::Host(ref msg) if msg.contains("install root") && msg.contains("must be an absolute path")),
+            "unexpected error: {install_err:?}"
+        );
+        assert!(!Path::new("relative-install").exists());
+
+        let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "adpi-update-dir-validation-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let file_path = base.join("not-a-dir");
+        fs::write(&file_path, b"file").unwrap();
+
+        assert!(validate_plain_local_dir(
+            &base.join("missing/child"),
+            "install root",
+            DirPresence::MayBeCreated
+        )
+        .is_ok());
+        let traversal_err = validate_plain_local_dir(
+            &base.join("missing").join("..").join("sub"),
+            "install root",
+            DirPresence::MayBeCreated,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(traversal_err, UpdateError::Host(ref msg) if msg.contains("must not contain '.' or '..' components")),
+            "unexpected error: {traversal_err:?}"
+        );
+        assert!(
+            validate_plain_local_dir(&file_path, "install root", DirPresence::MayBeCreated)
+                .is_err()
+        );
+        assert!(validate_plain_local_dir(
+            &file_path.join("child"),
+            "staging root",
+            DirPresence::MayBeCreated
+        )
+        .is_err());
+        assert!(validate_plain_local_dir(
+            &base.join("missing"),
+            "data root",
+            DirPresence::MustExist
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]

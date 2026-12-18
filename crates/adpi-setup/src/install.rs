@@ -133,6 +133,12 @@ fn stage_payload(payload_dir: &Path, staging: &Path) -> Result<(), SetupFailure>
                 staging.display()
             )))
         }
+        Ok(meta) if is_reparse_point(&meta) => {
+            return Err(SetupFailure::plain(format!(
+                "Временная папка {} является ссылкой (reparse point); установка прервана.",
+                staging.display()
+            )))
+        }
         Ok(_) => fs::remove_dir_all(staging).map_err(|error| {
             SetupFailure::plain(format!(
                 "Не удалось удалить прошлую временную папку {}: {error}",
@@ -157,6 +163,12 @@ fn reinstall(
     // The service must be down before any file is replaced; a failed stop is a
     // plain error, not a silent replacement under a running image.
     ensure_service_stopped(service_dir, payload.dir())?;
+    if scm_state_name().as_deref() == Some("not_installed") {
+        return Err(SetupFailure::plain(
+            "Служба AdaptiveDPI не зарегистрирована, хотя файлы установки остались. Удалите AdaptiveDPI через «Параметры → Приложения» и запустите установку снова."
+                .to_owned(),
+        ));
+    }
     prepare_directory(install_root)?;
     prepare_directory(service_dir)?;
     copy_package(payload.dir(), service_dir)?;
@@ -175,12 +187,6 @@ fn reinstall(
                 record_path.display()
             ))
         })?;
-    if scm_state_name().as_deref() == Some("not_installed") {
-        return Err(SetupFailure::plain(
-            "Служба AdaptiveDPI не зарегистрирована, хотя файлы установки остались. Удалите AdaptiveDPI через «Параметры → Приложения» и запустите установку снова."
-                .to_owned(),
-        ));
-    }
     let cli = service_dir.join(CLI_EXE);
     run_cli(&cli, &["start"])?;
     let attached = wait_for_pipeline(&cli)?;
@@ -401,21 +407,24 @@ fn setup_copy_error(path: &Path, error: &std::io::Error) -> SetupFailure {
     }
 }
 
-/// Replaces an installed binary in `install_root`, keeping the old one until
-/// the new one is in place.
-fn replace_root_binary(
-    payload_dir: &Path,
-    install_root: &Path,
+/// Replaces a binary in `dest_dir` from `source_dir`, keeping the old one
+/// until the new one is in place.
+pub(crate) fn replace_binary_in_dir(
+    source_dir: &Path,
+    dest_dir: &Path,
     binary_name: &str,
 ) -> Result<(), SetupFailure> {
-    let source = payload_dir.join(binary_name);
+    let source = source_dir.join(binary_name);
     if !source.is_file() {
-        return Err(SetupFailure::plain(format!("В payload нет {binary_name}.")));
+        return Err(SetupFailure::plain(format!(
+            "В {} нет {binary_name}.",
+            source_dir.display()
+        )));
     }
-    let destination = install_root.join(binary_name);
-    let staging = install_root.join(format!("{binary_name}.new"));
+    let destination = dest_dir.join(binary_name);
+    let staging = dest_dir.join(format!("{binary_name}.new"));
     fs::copy(&source, &staging).map_err(|error| copy_error(&staging, &error))?;
-    let old = install_root.join(format!("{binary_name}.old-{}", std::process::id()));
+    let old = dest_dir.join(format!("{binary_name}.old-{}", std::process::id()));
     let had_old = match fs::rename(&destination, &old) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -437,6 +446,16 @@ fn replace_root_binary(
         }
     }
     Ok(())
+}
+
+/// Replaces an installed binary in `install_root`, keeping the old one until
+/// the new one is in place.
+fn replace_root_binary(
+    payload_dir: &Path,
+    install_root: &Path,
+    binary_name: &str,
+) -> Result<(), SetupFailure> {
+    replace_binary_in_dir(payload_dir, install_root, binary_name)
 }
 
 /// Refreshes WinDivert in `install_root` during reinstall when the payload
@@ -614,7 +633,8 @@ mod tests {
 
     use super::{
         cleanup_leftover_staging, ensure_service_stopped_with, fill_missing_configs,
-        replace_root_binary, stage_setup_copy, stage_setup_copy_with, CONFIG_FILES, STAGING_DIR,
+        is_reparse_point, replace_root_binary, stage_payload, stage_setup_copy,
+        stage_setup_copy_with, CONFIG_FILES, STAGING_DIR,
     };
     use crate::{SetupFailure, CLI_EXE, SETUP_EXE};
 
@@ -790,5 +810,55 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&program_files);
+    }
+
+    #[test]
+    fn stage_payload_rejects_reparse_point_without_removing_target() {
+        let payload = scratch("stage-reparse-payload");
+        let regular_dir = scratch("stage-reparse-regular");
+        assert!(
+            !is_reparse_point(&fs::symlink_metadata(&regular_dir).expect("regular dir metadata")),
+            "regular directory must not be flagged as a reparse point"
+        );
+
+        #[cfg(windows)]
+        {
+            let root = scratch("stage-reparse-root");
+            let staging = root.join(STAGING_DIR);
+            let target = scratch("stage-reparse-target");
+            fs::write(target.join("keep.txt"), b"keep").expect("target file");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&staging)
+                .arg(&target)
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "junction created");
+
+            let meta = fs::symlink_metadata(&staging).expect("junction metadata");
+            assert!(
+                is_reparse_point(&meta),
+                "junction must be detected as a reparse point"
+            );
+
+            let err = stage_payload(&payload, &staging)
+                .expect_err("stage_payload must reject a reparse point");
+            assert!(err.to_string().contains("reparse point"));
+            assert!(
+                fs::symlink_metadata(&staging).is_ok(),
+                "junction must not be removed"
+            );
+            assert_eq!(
+                fs::read(target.join("keep.txt")).expect("target intact"),
+                b"keep"
+            );
+
+            let _ = fs::remove_dir(&staging);
+            let _ = fs::remove_dir_all(&target);
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        let _ = fs::remove_dir_all(&regular_dir);
+        let _ = fs::remove_dir_all(&payload);
     }
 }
