@@ -181,9 +181,23 @@ fn non_fault_categories_are_informational_and_use_their_own_ids() {
 fn a_held_rotation_lock_keeps_the_record_and_skips_rotation() {
     let dir = temp_dir("lock");
     let mut log = RollingFileLog::new(&dir, 100);
+    let lock_path = dir.join(ROTATION_LOCK_FILE);
 
     log.write_line(&"a".repeat(80)).unwrap();
-    std::fs::write(dir.join(ROTATION_LOCK_FILE), b"other process").unwrap();
+    #[cfg(windows)]
+    let _held_lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&lock_path)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    std::fs::write(&lock_path, b"other process").unwrap();
     log.write_line(&"b".repeat(80)).unwrap();
 
     assert!(
@@ -196,7 +210,9 @@ fn a_held_rotation_lock_keeps_the_record_and_skips_rotation() {
         "both records must stay in the current file"
     );
 
-    std::fs::remove_file(dir.join(ROTATION_LOCK_FILE)).unwrap();
+    #[cfg(windows)]
+    drop(_held_lock);
+    std::fs::remove_file(&lock_path).unwrap();
     log.write_line(&"c".repeat(80)).unwrap();
     assert!(
         log.rotated_path().exists(),

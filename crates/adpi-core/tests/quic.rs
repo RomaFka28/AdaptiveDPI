@@ -53,12 +53,22 @@ fn initial_with_fragments(fragments: &[(u64, &[u8])]) -> Vec<u8> {
 /// The packet number is what separates a retransmission of the same Initial
 /// (same number) from a new handshake attempt (fresh number).
 fn initial_with_pn(fragments: &[(u64, &[u8])], packet_number: u64) -> Vec<u8> {
-    let (keys, _) = quic_v1_initial_keys(&CONNECTION_ID);
+    initial_with_dcid_and_pn(&CONNECTION_ID, fragments, packet_number)
+}
+
+/// Builds one client Initial with explicit DCID and QUIC packet number.
+fn initial_with_dcid_and_pn(
+    dcid: &[u8],
+    fragments: &[(u64, &[u8])],
+    packet_number: u64,
+) -> Vec<u8> {
+    assert!(dcid.len() <= 20, "QUIC v1 caps DCID at 20 bytes");
+    let (keys, _) = quic_v1_initial_keys(dcid);
     assert!(packet_number < 1 << 32, "fixture encodes four PN bytes");
     let packet_number_len = 4usize;
 
-    let mut header = vec![0xc3, 0x00, 0x00, 0x00, 0x01, CONNECTION_ID.len() as u8];
-    header.extend_from_slice(&CONNECTION_ID);
+    let mut header = vec![0xc3, 0x00, 0x00, 0x00, 0x01, dcid.len() as u8];
+    header.extend_from_slice(dcid);
     header.push(0); // source connection id length
     header.push(0); // token length
 
@@ -1757,4 +1767,195 @@ fn raknet_handshake_on_port_49152_triggers_fakes_while_game_data_passes_direct()
     assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 6);
     assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 0);
     assert_eq!(metrics.counter(METRIC_DIRECT), 2);
+}
+
+#[test]
+fn same_flow_different_dcids_with_pn_zero_isolate_reassembly_and_dedup() {
+    let dcid_a = [0x11; 8];
+    let dcid_b = [0x22; 8];
+    let dcid_retry_1 = [0x33; 8];
+    let dcid_retry_2 = [0x44; 8];
+
+    // Both names have the same length so byte offsets 0..70 / 70..118 / 118..
+    // would splice into a valid ClientHello if CRYPTO buffers were shared.
+    let other_hello = client_hello("other12.example", 40);
+    let blocked_hello = client_hello("blocked.example", 40);
+    assert_eq!(other_hello.len(), blocked_hello.len());
+
+    let a_start_tail = udp_packet(
+        QUIC_PORT,
+        &initial_with_dcid_and_pn(
+            &dcid_a,
+            &[(0, &other_hello[..70]), (118, &other_hello[118..])],
+            0,
+        ),
+    );
+    let b_middle = udp_packet(
+        QUIC_PORT,
+        &initial_with_dcid_and_pn(&dcid_b, &[(70, &blocked_hello[70..118])], 0),
+    );
+    let a_middle = udp_packet(
+        QUIC_PORT,
+        &initial_with_dcid_and_pn(&dcid_a, &[(70, &other_hello[70..118])], 0),
+    );
+    let b_start_tail = udp_packet(
+        QUIC_PORT,
+        &initial_with_dcid_and_pn(
+            &dcid_b,
+            &[(0, &blocked_hello[..70]), (118, &blocked_hello[118..])],
+            0,
+        ),
+    );
+    let direct_1 = udp_packet(
+        QUIC_PORT,
+        &initial_with_dcid_and_pn(&dcid_retry_1, &[(0, &blocked_hello)], 0),
+    );
+    let direct_2 = udp_packet(
+        QUIC_PORT,
+        &initial_with_dcid_and_pn(&dcid_retry_2, &[(0, &blocked_hello)], 0),
+    );
+    let direct_1_retransmit = direct_1.clone();
+
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![
+            a_start_tail,
+            b_middle,
+            a_middle,
+            b_start_tail,
+            direct_1,
+            direct_2,
+            direct_1_retransmit,
+        ],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("dcid_a start+tail");
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+
+    pipeline.run_next().expect("dcid_b middle");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_NO_SNI),
+        2,
+        "fragments from different DCIDs on the same 5-tuple must not mix"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+
+    pipeline
+        .run_next()
+        .expect("dcid_a middle completes other12");
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+
+    pipeline
+        .run_next()
+        .expect("dcid_b start+tail completes blocked");
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+
+    pipeline.run_next().expect("direct_1 with pn=0");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        4,
+        "dcid_retry_1 with pn=0 must not be deduplicated by dcid_b"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 2);
+
+    pipeline
+        .run_next()
+        .expect("direct_2 after Retry DCID change with pn=0");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        6,
+        "a Retry DCID change with pn=0 gets its own fake burst"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 3);
+
+    pipeline.run_next().expect("retransmission of direct_1");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        6,
+        "true retransmission with the same DCID and pn=0 is still deduplicated"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 7);
+}
+
+#[test]
+fn first_fake_failure_does_not_deduplicate_retransmission() {
+    let hello = client_hello("blocked.example", 40);
+    let initial = udp_packet(QUIC_PORT, &initial_with_pn(&[(0, &hello)], 0));
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![initial.clone(), initial.clone()],
+        FakePacketSink::failing_after(0),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("first send fails open"),
+        PipelineStep::Forwarded(initial.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("retransmission retries fake burst after NoneSent"),
+        PipelineStep::Forwarded(initial.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[0], initial);
+    assert!(sent[1].addr.impostor && sent[2].addr.impostor);
+    assert_eq!(sent[3], initial);
+}
+
+#[test]
+fn partial_fake_failure_records_dedup_and_forwards_original_fail_open() {
+    let hello = client_hello("blocked.example", 40);
+    let initial = udp_packet(QUIC_PORT, &initial_with_pn(&[(0, &hello)], 0));
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![initial.clone(), initial.clone()],
+        FakePacketSink::failing_after(1),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("second fake fails open"),
+        PipelineStep::Forwarded(initial.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("retransmission after PartialSent stays direct"),
+        PipelineStep::Forwarded(initial.clone())
+    );
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        1,
+        "at least one fake already reached the sink, so last_faked_pn is recorded"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[0].addr.impostor);
+    assert_eq!(sent[1], initial);
+    assert_eq!(sent[2], initial);
 }

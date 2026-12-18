@@ -497,18 +497,6 @@ impl FakeTlsProfile {
     }
 }
 
-/// Собирает синтетические пакеты-приманки для одного ClientHello.
-///
-/// Возвращает `None`, если пакет не подходит под профиль или не удалось собрать
-/// хотя бы одну подделку (вызывающий должен перейти в Direct).
-#[allow(dead_code)]
-pub(crate) fn build_fakes(
-    profile: &FakeTlsProfile,
-    packet: &PacketView<'_>,
-) -> Option<Vec<OutPacket>> {
-    build_fakes_with_context(profile, packet, ApplyContext::default())
-}
-
 /// Собирает синтетические пакеты-приманки с учётом контекста потока.
 ///
 /// Возвращает `None`, если пакет не подходит под профиль или не удалось собрать
@@ -607,12 +595,6 @@ pub(crate) fn build_fakes_with_context(
     }
 
     (!fake_packets.is_empty()).then_some(fake_packets)
-}
-
-/// Применяет fake TLS или возвращает Direct.
-#[allow(dead_code)]
-pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> TransformPlan {
-    apply_with_context(profile, packet, ApplyContext::default())
 }
 
 /// Применяет fake TLS с учётом контекста потока или возвращает Direct.

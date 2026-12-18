@@ -14,6 +14,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::net::Ipv4Addr;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -37,6 +39,7 @@ pub const DEFAULT_MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 /// Имя межпроцессного lock-файла ротации.
 pub const ROTATION_LOCK_FILE: &str = "adaptivedpi.log.rotate";
 /// Возраст lock-файла, после которого его считают брошенным упавшим процессом.
+#[cfg(not(windows))]
 const ROTATION_LOCK_STALE: Duration = Duration::from_secs(30);
 /// Верхняя граница ответа `log-tail` в байтах.
 ///
@@ -389,37 +392,78 @@ fn backup_path(rotated: &Path, nonce: &str) -> PathBuf {
 
 /// Межпроцессная блокировка ротации.
 ///
-/// Блокировка берётся атомарно через `create_new`: второй процесс не ротирует
-/// файл, а просто дописывает запись. Владение подтверждается nonce в
-/// содержимом файла: `Drop` и stale-очистка не могут удалить чужой lock.
-/// Lock, оставленный упавшим процессом, снимается после
-/// [`ROTATION_LOCK_STALE`], иначе ротация остановилась бы навсегда.
+/// На Windows блокировка удерживается эксклюзивным файловым дескриптором
+/// (`share_mode(0)`), поэтому осиротевший lock-файл от упавшего процесса
+/// сразу перехватывается ядром, а `Drop` закрывает дескриптор перед
+/// удалением и не может удалить активную блокировку другого процесса.
+/// На других платформах блокировка берётся атомарно через `create_new` и
+/// подтверждается nonce в содержимом файла, а брошенный lock снимается
+/// после [`ROTATION_LOCK_STALE`].
 struct RotationLock {
     path: PathBuf,
     nonce: String,
+    #[cfg(windows)]
+    _file: Option<File>,
 }
 
 impl RotationLock {
     fn acquire(directory: &Path) -> Option<Self> {
         let path = directory.join(ROTATION_LOCK_FILE);
         let nonce = lock_nonce();
-        match create_lock(&path, &nonce) {
-            Ok(()) => Some(Self { path, nonce }),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if !lock_is_stale(&path) {
-                    return None;
+        #[cfg(windows)]
+        {
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            const ERROR_LOCK_VIOLATION: i32 = 33;
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true).share_mode(0);
+            match options.open(&path) {
+                Ok(mut file) => {
+                    if file
+                        .set_len(0)
+                        .and_then(|()| writeln!(file, "pid {} nonce {nonce}", std::process::id()))
+                        .is_err()
+                    {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return None;
+                    }
+                    Some(Self {
+                        path,
+                        nonce,
+                        _file: Some(file),
+                    })
                 }
-                // Брошенный lock снимается, только если его содержимое не
-                // изменилось с момента проверки: иначе его уже перехватили.
-                let observed = fs::read_to_string(&path).unwrap_or_default();
-                if !reclaim_if_unchanged(&path, &observed) {
-                    return None;
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                    ) =>
+                {
+                    None
                 }
-                create_lock(&path, &nonce)
-                    .ok()
-                    .map(|()| Self { path, nonce })
+                Err(_) => None,
             }
-            Err(_) => None,
+        }
+        #[cfg(not(windows))]
+        {
+            match create_lock(&path, &nonce) {
+                Ok(()) => Some(Self { path, nonce }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if !lock_is_stale(&path) {
+                        return None;
+                    }
+                    // Брошенный lock снимается, только если его содержимое не
+                    // изменилось с момента проверки: иначе его уже перехватили.
+                    let observed = fs::read_to_string(&path).unwrap_or_default();
+                    if !reclaim_if_unchanged(&path, &observed) {
+                        return None;
+                    }
+                    create_lock(&path, &nonce)
+                        .ok()
+                        .map(|()| Self { path, nonce })
+                }
+                Err(_) => None,
+            }
         }
     }
 
@@ -430,16 +474,27 @@ impl RotationLock {
 
 impl Drop for RotationLock {
     fn drop(&mut self) {
-        // Файл мог быть перехвачен как stale или заменён другим процессом:
-        // удаляем только тот lock, который всё ещё принадлежит нашему nonce.
-        let owned = fs::read_to_string(&self.path)
-            .is_ok_and(|content| lock_owned_by(&content, &self.nonce));
-        if owned {
+        #[cfg(windows)]
+        {
+            // Сначала закрываем дескриптор, затем удаляем файл: если другой
+            // процесс уже перехватил lock с `share_mode(0)`, удаление не пройдёт.
+            drop(self._file.take());
             let _ = fs::remove_file(&self.path);
+        }
+        #[cfg(not(windows))]
+        {
+            // Файл мог быть перехвачен как stale или заменён другим процессом:
+            // удаляем только тот lock, который всё ещё принадлежит нашему nonce.
+            let owned = fs::read_to_string(&self.path)
+                .is_ok_and(|content| lock_owned_by(&content, &self.nonce));
+            if owned {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
 }
 
+#[cfg(not(windows))]
 fn create_lock(path: &Path, nonce: &str) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     writeln!(file, "pid {} nonce {nonce}", std::process::id())
@@ -449,11 +504,13 @@ fn create_lock(path: &Path, nonce: &str) -> io::Result<()> {
 ///
 /// Сравнивается последний токен файла, а не подстрока: чужой nonce не должен
 /// совпасть с хвостом нашего.
+#[cfg(not(windows))]
 fn lock_owned_by(content: &str, nonce: &str) -> bool {
     content.split_whitespace().last() == Some(nonce)
 }
 
 /// Удаляет stale-lock, только если его содержимое не изменилось.
+#[cfg(not(windows))]
 fn reclaim_if_unchanged(path: &Path, observed: &str) -> bool {
     match fs::read_to_string(path) {
         Ok(current) if current == observed => fs::remove_file(path).is_ok(),
@@ -474,6 +531,7 @@ fn lock_nonce() -> String {
     )
 }
 
+#[cfg(not(windows))]
 fn lock_is_stale(path: &Path) -> bool {
     let age = fs::metadata(path)
         .and_then(|metadata| metadata.modified())
@@ -482,6 +540,7 @@ fn lock_is_stale(path: &Path) -> bool {
     age.is_some_and(is_stale_lock_age)
 }
 
+#[cfg(not(windows))]
 fn is_stale_lock_age(age: Duration) -> bool {
     age >= ROTATION_LOCK_STALE
 }
@@ -1447,6 +1506,7 @@ mod tests {
         assert!(text.contains("event log"), "{text}");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn rotation_lock_age_policy_reclaims_only_old_locks() {
         assert!(!is_stale_lock_age(
@@ -1455,6 +1515,7 @@ mod tests {
         assert!(is_stale_lock_age(ROTATION_LOCK_STALE));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn lock_ownership_matches_the_exact_nonce_not_a_substring() {
         assert!(lock_owned_by("pid 1 nonce 12-abc-0", "12-abc-0"));
@@ -1462,6 +1523,7 @@ mod tests {
         assert!(!lock_owned_by("pid 1 nonce other", "12-abc-0"));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn rotation_lock_drop_does_not_remove_another_owners_lock() {
         let dir = std::env::temp_dir().join(format!(
@@ -1485,6 +1547,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn stale_reclaim_only_removes_the_observed_lock_content() {
         let dir = std::env::temp_dir().join(format!(
@@ -1503,6 +1566,180 @@ mod tests {
         fs::write(&path, "pid 1 nonce a").unwrap();
         assert!(!reclaim_if_unchanged(&path, "pid 2 nonce b"));
         assert!(path.exists(), "a changed lock must not be removed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rotation_lock_recovers_orphaned_file_and_blocks_concurrent_acquire() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-win-lock-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(ROTATION_LOCK_FILE);
+
+        fs::write(&path, "pid 99999 nonce orphaned\n").unwrap();
+        let lock = RotationLock::acquire(&dir)
+            .expect("orphaned lock file without open handle recovers immediately");
+        assert!(
+            RotationLock::acquire(&dir).is_none(),
+            "live exclusive handle must block concurrent acquire"
+        );
+
+        drop(lock);
+        assert!(!path.exists(), "drop cleans up released lock file");
+        let reacquired = RotationLock::acquire(&dir).expect("reacquire after drop");
+        drop(reacquired);
+        assert!(!path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_lock_stress_test_enforces_strict_mutual_exclusion() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Barrier;
+
+        const THREADS: usize = 8;
+        const ITERATIONS: usize = 200;
+
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-lock-stress-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let active_owners = Arc::new(AtomicUsize::new(0));
+        let max_active_owners = Arc::new(AtomicUsize::new(0));
+        let successful_acquires = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let dir = dir.clone();
+            let barrier = Arc::clone(&barrier);
+            let active_owners = Arc::clone(&active_owners);
+            let max_active_owners = Arc::clone(&max_active_owners);
+            let successful_acquires = Arc::clone(&successful_acquires);
+
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..ITERATIONS {
+                    if let Some(lock) = RotationLock::acquire(&dir) {
+                        let current = active_owners.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active_owners.fetch_max(current, Ordering::SeqCst);
+                        assert_eq!(current, 1, "RotationLock allowed concurrent owners");
+                        thread::yield_now();
+                        assert_eq!(
+                            active_owners.fetch_sub(1, Ordering::SeqCst),
+                            1,
+                            "RotationLock active owner count corrupted"
+                        );
+                        successful_acquires.fetch_add(1, Ordering::Relaxed);
+                        drop(lock);
+                    } else {
+                        thread::yield_now();
+                    }
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(active_owners.load(Ordering::SeqCst), 0);
+        assert_eq!(max_active_owners.load(Ordering::SeqCst), 1);
+        assert!(successful_acquires.load(Ordering::Relaxed) > 0);
+        assert!(
+            !dir.join(ROTATION_LOCK_FILE).exists(),
+            "released rotation lock file must be cleaned up"
+        );
+        let final_lock =
+            RotationLock::acquire(&dir).expect("lock must be acquirable after contention");
+        drop(final_lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_logger_concurrent_rotation_stress_test_has_no_races() {
+        use std::sync::Barrier;
+
+        const THREADS: usize = 6;
+        const EVENTS_PER_THREAD: u64 = 40;
+
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-rotate-stress-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for worker in 0..THREADS {
+            let dir = dir.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let mut logger = AuditLogger::new(
+                    RollingFileLog::new(&dir, 256),
+                    MemoryEventLog::default(),
+                    PrivacyPolicy::redacted(),
+                );
+                barrier.wait();
+                for seq in 0..EVENTS_PER_THREAD {
+                    let ts = u64::try_from(worker).unwrap_or(0) * 1_000 + seq;
+                    logger
+                        .record(&sample_event(ts, AuditCategory::Decision))
+                        .unwrap();
+                }
+                assert_eq!(
+                    logger.events().records().len(),
+                    usize::try_from(EVENTS_PER_THREAD).unwrap()
+                );
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert!(
+            !dir.join(ROTATION_LOCK_FILE).exists(),
+            "rotation lock file must not remain after threads exit"
+        );
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".old."),
+                "leftover rotation backup file found: {name}"
+            );
+        }
+
+        let current_path = dir.join(DEFAULT_LOG_FILE);
+        let rotated_path = dir.join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}"));
+        assert!(current_path.exists(), "current log file must exist");
+        assert!(rotated_path.exists(), "rotated archive must exist");
+
+        let mut total_lines = 0usize;
+        for path in [current_path, rotated_path] {
+            let content = fs::read_to_string(&path).unwrap();
+            for line in content.lines() {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(line).expect("log line must remain valid JSON");
+                assert_eq!(parsed["category"], "decision");
+                total_lines += 1;
+            }
+        }
+        assert!(total_lines > 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

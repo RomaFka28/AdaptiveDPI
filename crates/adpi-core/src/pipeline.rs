@@ -494,6 +494,8 @@ struct QuicOutcome {
     kind: QuicKind,
     /// The SNI was assembled from more than one Initial datagram.
     reassembled: bool,
+    /// Flow key and packet number to record once at least one decoy reaches the sink.
+    dedup: Option<(QuicFlowKey, u64)>,
 }
 
 impl QuicOutcome {
@@ -501,8 +503,19 @@ impl QuicOutcome {
         Self {
             kind,
             reassembled: false,
+            dedup: None,
         }
     }
+}
+
+/// Outcome of delivering a burst of UDP decoy datagrams to the sink.
+enum UdpFakeDelivery {
+    /// Every decoy datagram in the burst was accepted by the sink.
+    All,
+    /// At least one decoy datagram reached the sink before a failure or panic.
+    Partial,
+    /// Zero decoy datagrams reached the sink (the first send failed or panicked).
+    None,
 }
 
 enum QuicKind {
@@ -614,10 +627,41 @@ const QUIC_FRAGMENT_TTL: Duration = Duration::from_secs(2);
 const QUIC_FLOW_TTL: Duration = Duration::from_secs(60);
 /// Maximum number of flows whose CRYPTO stream is buffered.
 const MAX_QUIC_FLOWS: usize = 256;
+/// Minimum interval between full TTL sweeps when `quic_flows` is at capacity.
+const QUIC_FULL_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum CRYPTO bytes kept per flow.
 const MAX_QUIC_CRYPTO_BYTES: usize = 8 * 1024;
 /// Maximum CRYPTO fragments kept per flow.
 const MAX_QUIC_FRAGMENTS: usize = 16;
+
+/// Stack-allocated QUIC destination connection ID (RFC 9000 caps length at 20 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct QuicDcid {
+    len: u8,
+    bytes: [u8; 20],
+}
+
+impl QuicDcid {
+    /// Builds a stack-allocated DCID from wire bytes, rejecting lengths above 20 bytes.
+    fn from_slice(slice: &[u8]) -> Option<Self> {
+        if slice.len() > 20 {
+            return None;
+        }
+        let len = u8::try_from(slice.len()).ok()?;
+        let mut bytes = [0u8; 20];
+        bytes[..slice.len()].copy_from_slice(slice);
+        Some(Self { len, bytes })
+    }
+}
+
+/// Stack-allocated key isolating QUIC Initial reassembly and deduplication by
+/// 5-tuple, QUIC version, and destination connection ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct QuicFlowKey {
+    flow: FlowKey,
+    version: u32,
+    dcid: QuicDcid,
+}
 
 /// Bounded reassembly of one QUIC flow's CRYPTO stream.
 ///
@@ -934,8 +978,10 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     /// Устаревшие записи — снятое удержание или заменённый дедлайн —
     /// отбрасываются при чтении вершины; счётчик не зависит от их числа.
     held_deadlines: BinaryHeap<Reverse<(Duration, FlowKey)>>,
-    /// Bounded CRYPTO reassembly for opt-in QUIC Initials, keyed by flow.
-    quic_flows: HashMap<FlowKey, QuicReassembly>,
+    /// Bounded CRYPTO reassembly for opt-in QUIC Initials, keyed by flow, version, and DCID.
+    quic_flows: HashMap<QuicFlowKey, QuicReassembly>,
+    /// Last instant a full TTL sweep ran on `quic_flows` when at capacity.
+    last_quic_full_prune: Option<Duration>,
     /// Последний фоновый проход timeout-проверки.
     last_handshake_reap: Option<Duration>,
     /// Последний периодический maintenance-проход packet loop.
@@ -1006,6 +1052,7 @@ where
             held_count: 0,
             held_deadlines: BinaryHeap::new(),
             quic_flows: HashMap::new(),
+            last_quic_full_prune: None,
             last_handshake_reap: None,
             last_maintenance_prune: None,
             #[cfg(debug_assertions)]
@@ -1068,6 +1115,7 @@ where
             held_count: self.held_count,
             held_deadlines: self.held_deadlines,
             quic_flows: self.quic_flows,
+            last_quic_full_prune: self.last_quic_full_prune,
             last_handshake_reap: self.last_handshake_reap,
             last_maintenance_prune: self.last_maintenance_prune,
             #[cfg(debug_assertions)]
@@ -1308,6 +1356,7 @@ where
         self.flush_expired_held(now);
         self.prune_segmented_client_hellos(now);
         self.reap_expired_handshakes(now, observed_only);
+        self.last_quic_full_prune = Some(now);
         self.quic_flows
             .retain(|_, flow| now.saturating_sub(flow.last_seen) < QUIC_FLOW_TTL);
         self.direct_flows.retain(|_, sticky| sticky.until > now);
@@ -2318,6 +2367,7 @@ where
                         let outcome = Self::quic_outcome(
                             config,
                             &mut self.quic_flows,
+                            &mut self.last_quic_full_prune,
                             &view,
                             datagram.payload,
                             started,
@@ -3327,7 +3377,23 @@ where
             }
         };
 
-        if !self.deliver_udp_fakes(&fakes) {
+        let delivery = self.deliver_udp_fakes(&fakes);
+        match delivery {
+            // Record `last_faked_pn` whenever at least one decoy packet reached
+            // the sink (`All` or `Partial`) so retransmitting the same
+            // Initial stays direct instead of emitting another decoy burst.
+            UdpFakeDelivery::All | UdpFakeDelivery::Partial => {
+                if let Some((key, pn)) = outcome.dedup {
+                    if let Some(flow) = self.quic_flows.get_mut(&key) {
+                        flow.last_faked_pn = Some(pn);
+                    }
+                }
+            }
+            // Zero decoy packets left the sink (the first send failed), so keep
+            // `last_faked_pn` unset and allow a retransmission to retry.
+            UdpFakeDelivery::None => {}
+        }
+        if !matches!(delivery, UdpFakeDelivery::All) {
             return self.forward(packet);
         }
 
@@ -3401,40 +3467,59 @@ where
             self.increment_id(CounterId::UdpFailOpen, 1);
             return self.forward(packet);
         }
-        if !self.deliver_udp_fakes(&fakes) {
+        if !matches!(self.deliver_udp_fakes(&fakes), UdpFakeDelivery::All) {
             return self.forward(packet);
         }
         self.forward(packet)
     }
 
-    /// Sends a burst of UDP decoy packets; returns `false` after counting a fail-open abort.
-    fn deliver_udp_fakes(&mut self, fakes: &[OutPacket]) -> bool {
+    /// Sends a burst of UDP decoy packets, reporting whether all, some, or none reached the sink.
+    fn deliver_udp_fakes(&mut self, fakes: &[OutPacket]) -> UdpFakeDelivery {
+        let mut sent_any = false;
         for output in fakes {
             let address = output_address(output);
             match self.deliver_parts(&output.bytes, &address) {
-                Ok(()) => self.increment_id(CounterId::UdpFakeSent, 1),
+                Ok(()) => {
+                    self.increment_id(CounterId::UdpFakeSent, 1);
+                    sent_any = true;
+                }
                 Err(DeliveryError::Failed(_)) => {
                     self.increment_id(CounterId::SinkErrors, 1);
                     self.increment_id(CounterId::UdpFailOpen, 1);
-                    return false;
+                    return if sent_any {
+                        UdpFakeDelivery::Partial
+                    } else {
+                        UdpFakeDelivery::None
+                    };
                 }
                 Err(DeliveryError::Panicked) => {
                     self.increment_id(CounterId::UdpFailOpen, 1);
-                    return false;
+                    return if sent_any {
+                        UdpFakeDelivery::Partial
+                    } else {
+                        UdpFakeDelivery::None
+                    };
                 }
             }
         }
-        true
+        if sent_any {
+            UdpFakeDelivery::All
+        } else {
+            UdpFakeDelivery::None
+        }
     }
 
     /// Inspects one datagram for a decryptable, allowlisted QUIC Initial.
     ///
-    /// Fragments that do not yet yield an SNI are buffered per flow, so the
-    /// call mutates the bounded reassembly map. The captured datagram itself is
-    /// never modified.
+    /// Fragments that do not yet yield an SNI are buffered per flow, version,
+    /// and DCID, so the call mutates the bounded reassembly map. Deduplication
+    /// state (`last_faked_pn`) is only returned as a marker here and committed
+    /// by `process_quic` after at least one decoy packet reaches the sink. The
+    /// captured datagram itself is never modified.
     fn quic_outcome(
         config: &crate::decision::QuicPipelineConfig,
-        quic_flows: &mut HashMap<FlowKey, QuicReassembly>,
+        quic_flows: &mut HashMap<QuicFlowKey, QuicReassembly>,
+        last_quic_full_prune: &mut Option<Duration>,
         view: &PacketView<'_>,
         payload: &[u8],
         now: Duration,
@@ -3448,27 +3533,32 @@ where
         let Ok(initial) = parse_quic_initial(payload) else {
             return QuicOutcome::simple(QuicKind::NotInitial);
         };
-        let key = view.flow_key();
+        let Some(dcid) = QuicDcid::from_slice(&initial.dcid) else {
+            return QuicOutcome::simple(QuicKind::NotInitial);
+        };
+        let key = QuicFlowKey {
+            flow: view.flow_key(),
+            version: initial.version,
+            dcid,
+        };
         if let Some(sni) = initial.sni.as_deref() {
             // A full reassembly map must not cost the fake: without an entry
             // the flow simply cannot deduplicate its retransmissions.
-            let retransmission = Self::quic_flow(quic_flows, key, now)
+            let retransmission = Self::quic_flow(quic_flows, last_quic_full_prune, key, now)
                 .is_some_and(|flow| flow.last_faked_pn == Some(initial.packet_number));
             if retransmission {
                 return QuicOutcome::simple(QuicKind::Faked);
             }
-            let outcome = Self::quic_decision(config, view, sni);
+            let mut outcome = Self::quic_decision(config, view, sni);
             if matches!(outcome.kind, QuicKind::Fakes(_)) {
-                if let Some(flow) = quic_flows.get_mut(&key) {
-                    flow.last_faked_pn = Some(initial.packet_number);
-                }
+                outcome.dedup = Some((key, initial.packet_number));
             }
             return outcome;
         }
         // Chrome splits its ClientHello over several Initials, so the SNI is
         // often in a fragment that does not start at offset zero. Buffer the
         // fragments per flow and retry the name on every datagram.
-        let Some(entry) = Self::quic_flow(quic_flows, key, now) else {
+        let Some(entry) = Self::quic_flow(quic_flows, last_quic_full_prune, key, now) else {
             return QuicOutcome::simple(QuicKind::NoSni);
         };
         for fragment in &initial.crypto {
@@ -3489,25 +3579,32 @@ where
         // or the fake builder decide next.
         outcome.reassembled = true;
         if matches!(outcome.kind, QuicKind::Fakes(_)) {
-            if let Some(flow) = quic_flows.get_mut(&key) {
-                flow.last_faked_pn = Some(initial.packet_number);
-            }
+            outcome.dedup = Some((key, initial.packet_number));
         }
         outcome
     }
 
-    /// Returns the bounded reassembly entry for a flow, pruning expired ones.
+    /// Returns the bounded reassembly entry for a flow, pruning expired ones
+    /// at most once per `QUIC_FULL_PRUNE_INTERVAL` when at capacity.
     ///
-    /// Returns `None` when the map is full of live flows. The reassembly branch
+    /// Returns `None` when the map is full of live flows or when the full-prune
+    /// interval has not elapsed since the last full sweep. The reassembly branch
     /// then forwards the datagram without a fake; the direct-SNI branch still
     /// sends its own, because without an entry it has nothing to deduplicate
     /// against. Both are fail-open: the original is always delivered.
-    fn quic_flow(
-        quic_flows: &mut HashMap<FlowKey, QuicReassembly>,
-        key: FlowKey,
+    fn quic_flow<'a>(
+        quic_flows: &'a mut HashMap<QuicFlowKey, QuicReassembly>,
+        last_full_prune: &mut Option<Duration>,
+        key: QuicFlowKey,
         now: Duration,
-    ) -> Option<&mut QuicReassembly> {
+    ) -> Option<&'a mut QuicReassembly> {
         if !quic_flows.contains_key(&key) && quic_flows.len() >= MAX_QUIC_FLOWS {
+            if last_full_prune
+                .is_some_and(|last| now.saturating_sub(last) < QUIC_FULL_PRUNE_INTERVAL)
+            {
+                return None;
+            }
+            *last_full_prune = Some(now);
             let ttl = QUIC_FLOW_TTL;
             quic_flows.retain(|_, flow| now.saturating_sub(flow.last_seen) < ttl);
             if quic_flows.len() >= MAX_QUIC_FLOWS {
@@ -4239,8 +4336,16 @@ mod prune_tests {
         let prune_now = flow_ttl.max(QUIC_FLOW_TTL);
         let fresh_at = prune_now.saturating_sub(Duration::from_secs(1));
 
-        let expired_quic = test_flow(40_001, Protocol::Udp);
-        let live_quic = test_flow(40_002, Protocol::Udp);
+        let expired_quic = QuicFlowKey {
+            flow: test_flow(40_001, Protocol::Udp),
+            version: QUIC_VERSION_1,
+            dcid: QuicDcid::from_slice(&[1, 2, 3, 4]).expect("valid dcid"),
+        };
+        let live_quic = QuicFlowKey {
+            flow: test_flow(40_002, Protocol::Udp),
+            version: QUIC_VERSION_1,
+            dcid: QuicDcid::from_slice(&[5, 6, 7, 8]).expect("valid dcid"),
+        };
         pipeline
             .quic_flows
             .insert(expired_quic, QuicReassembly::new(Duration::ZERO));
@@ -4259,6 +4364,77 @@ mod prune_tests {
         assert!(pipeline.quic_flows.contains_key(&live_quic));
         assert!(!pipeline.direct_flows.contains_key(&expired_direct));
         assert!(pipeline.direct_flows.contains_key(&live_direct));
+    }
+
+    #[test]
+    fn quic_dcid_rejects_lengths_over_rfc_limit() {
+        assert!(QuicDcid::from_slice(&[]).is_some());
+        assert!(QuicDcid::from_slice(&[0xaa; 20]).is_some());
+        assert!(QuicDcid::from_slice(&[0xaa; 21]).is_none());
+        assert_ne!(
+            QuicDcid::from_slice(&[0u8; 1]),
+            QuicDcid::from_slice(&[0u8; 2])
+        );
+    }
+
+    #[test]
+    fn quic_flow_rate_limits_full_prune_when_at_capacity() {
+        let mut quic_flows = HashMap::new();
+        let mut last_full_prune = Some(Duration::from_secs(100));
+        for index in 0..MAX_QUIC_FLOWS {
+            let key = QuicFlowKey {
+                flow: test_flow(
+                    10_000 + u16::try_from(index).expect("fits u16"),
+                    Protocol::Udp,
+                ),
+                version: QUIC_VERSION_1,
+                dcid: QuicDcid::from_slice(&[1, 2, 3, 4]).expect("valid dcid"),
+            };
+            quic_flows.insert(key, QuicReassembly::new(Duration::ZERO));
+        }
+
+        let new_key = QuicFlowKey {
+            flow: test_flow(20_000, Protocol::Udp),
+            version: QUIC_VERSION_1,
+            dcid: QuicDcid::from_slice(&[9, 9, 9, 9]).expect("valid dcid"),
+        };
+
+        // Within QUIC_FULL_PRUNE_INTERVAL (100.5s - 100s < 1s): no full scan, fail-open None.
+        let before_interval = Duration::from_secs(100) + Duration::from_millis(500);
+        assert!(Pipeline::<
+            FakePacketSource,
+            FakePacketSink,
+            FakeClock,
+            FakeMetrics,
+            InMemoryResolver,
+            DirectController,
+        >::quic_flow(
+            &mut quic_flows,
+            &mut last_full_prune,
+            new_key,
+            before_interval
+        )
+        .is_none());
+        assert_eq!(quic_flows.len(), MAX_QUIC_FLOWS);
+
+        // After QUIC_FULL_PRUNE_INTERVAL (101s - 100s >= 1s): retains expired entries and admits.
+        let after_interval = Duration::from_secs(101);
+        assert!(Pipeline::<
+            FakePacketSource,
+            FakePacketSink,
+            FakeClock,
+            FakeMetrics,
+            InMemoryResolver,
+            DirectController,
+        >::quic_flow(
+            &mut quic_flows,
+            &mut last_full_prune,
+            new_key,
+            after_interval
+        )
+        .is_some());
+        assert_eq!(quic_flows.len(), 1);
+        assert_eq!(last_full_prune, Some(after_interval));
     }
 }
 

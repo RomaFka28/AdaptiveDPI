@@ -1,7 +1,7 @@
 //! Behaviour of the production `ServiceApp` behind the IPC dispatch layer.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -799,6 +799,8 @@ struct TestDataPathStatus {
     snapshot: Mutex<PolicySnapshot>,
     enabled_strategies: Mutex<Vec<String>>,
     selection: Arc<SelectionRuntime>,
+    fail_next_replace: Mutex<Option<String>>,
+    replace_calls: AtomicUsize,
 }
 
 impl TestDataPathStatus {
@@ -814,11 +816,23 @@ impl TestDataPathStatus {
             }),
             enabled_strategies: Mutex::new(enabled_strategies),
             selection: Arc::new(SelectionRuntime::new()),
+            fail_next_replace: Mutex::new(None),
+            replace_calls: AtomicUsize::new(0),
         }
     }
 
     fn selection(&self) -> Arc<SelectionRuntime> {
         Arc::clone(&self.selection)
+    }
+
+    #[cfg(windows)]
+    fn fail_next_replace(&self, message: impl Into<String>) {
+        *self.fail_next_replace.lock().expect("fail lock") = Some(message.into());
+    }
+
+    #[cfg(windows)]
+    fn replace_calls(&self) -> usize {
+        self.replace_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -877,6 +891,10 @@ impl DataPathStatus for TestDataPathStatus {
         policy: adpi_win::RuntimePolicy,
         version: Option<u64>,
     ) -> Result<(), String> {
+        self.replace_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(message) = self.fail_next_replace.lock().expect("fail lock").take() {
+            return Err(message);
+        }
         let mut snapshot = self.snapshot.lock().expect("snapshot lock");
         snapshot.version = version;
         snapshot.skipped_rules = policy.skipped_rules;
@@ -1362,6 +1380,130 @@ strategy_candidates = ["tls_multidisorder"]
         selection.active_override_for(&domain, Duration::from_secs(1)),
         Some(Decision::Apply(StrategyId::new("tls_multidisorder")))
     );
+
+    app.service_stop().expect("service stops");
+}
+
+#[cfg(windows)]
+#[test]
+fn config_apply_retries_replace_policy_when_pipeline_lags_after_policy_apply_failed() {
+    use adpi_ipc::ConfigCommand;
+
+    const INITIAL_STRATEGIES_CONFIG: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = false
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+"#;
+
+    const CANDIDATE_STRATEGIES_CONFIG: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = false
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+"#;
+
+    const CANDIDATE_DOMAINS_CONFIG: &str = r#"version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder"]
+"#;
+
+    let dir = TestConfigDir::new("config-apply-retry-lagging-pipeline");
+    let store = dir.open_store("active", INITIAL_DOMAINS_CONFIG, INITIAL_STRATEGIES_CONFIG);
+    let app = ServiceApp::new(None).with_config_store(store);
+    let status = attach_test_data_path(&app, vec!["tls_split".to_owned()]);
+    assert!(app.record_policy_snapshot_version(Some(1)));
+    app.service_start().expect("service starts");
+
+    let candidate_dir = dir.write_sources(
+        "candidate",
+        CANDIDATE_DOMAINS_CONFIG,
+        CANDIDATE_STRATEGIES_CONFIG,
+    );
+    let candidate_arg = candidate_dir.to_string_lossy().into_owned();
+
+    status.fail_next_replace("simulated packet thread swap failure");
+    let first_err = dispatch(
+        &app,
+        &request(
+            960,
+            Command::Config(ConfigCommand::Apply(candidate_arg.clone())),
+        ),
+    )
+    .result
+    .expect_err("first apply must fail with policy_apply_failed");
+    assert_eq!(first_err.code, "policy_apply_failed");
+    assert_eq!(status.replace_calls(), 1);
+    assert_eq!(status.policy_snapshot().version, Some(1));
+
+    let second_ok = dispatch(
+        &app,
+        &request(
+            961,
+            Command::Config(ConfigCommand::Apply(candidate_arg.clone())),
+        ),
+    )
+    .result
+    .expect("retry with identical config must recover lagging pipeline");
+    assert_eq!(second_ok["applied"], serde_json::json!(true));
+    assert_eq!(second_ok["old_version"], serde_json::json!(2));
+    assert_eq!(second_ok["new_version"], serde_json::json!(2));
+    assert_eq!(second_ok["snapshot_version"], serde_json::json!(2));
+    assert_eq!(status.replace_calls(), 2);
+    assert_eq!(status.policy_snapshot().version, Some(2));
+
+    let updated_status = dispatch(&app, &request(962, Command::Status))
+        .result
+        .expect("status after recovery succeeds");
+    assert_eq!(
+        updated_status["enabled_strategies"],
+        serde_json::json!(["tls_multidisorder"])
+    );
+    assert_eq!(updated_status["pipeline_version"], serde_json::json!(2));
+    assert_eq!(updated_status["applied"], serde_json::json!(true));
+
+    // A subsequent identical apply is now a true no-op because the live pipeline matches version 2.
+    let third_ok = dispatch(
+        &app,
+        &request(963, Command::Config(ConfigCommand::Apply(candidate_arg))),
+    )
+    .result
+    .expect("third apply remains a no-op once pipeline caught up");
+    assert_eq!(third_ok["applied"], serde_json::json!(true));
+    assert_eq!(status.replace_calls(), 2);
 
     app.service_stop().expect("service stops");
 }

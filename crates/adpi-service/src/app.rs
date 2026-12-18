@@ -2302,38 +2302,35 @@ impl App for ServiceApp {
                 #[cfg(windows)]
                 let pipeline_attached = match self.pipeline_report().pipeline {
                     "attached" => {
-                        let no_op = new_version == report.old_version.get();
                         match self.attached_status() {
-                            Some(status) if no_op => {
-                                status.clear_test_override();
-                                // An identical candidate leaves the store
-                                // version unchanged. There is no new snapshot
-                                // to publish; equal versions are never
-                                // accepted as a replace.
-                            }
                             Some(status) => {
+                                let no_op = new_version == report.old_version.get()
+                                    && status.policy_snapshot().version == Some(new_version);
                                 status.clear_test_override();
-                                // Lock order: data_path has already been
-                                // released; the control policy lock is taken
-                                // only here.
-                                match status.replace_policy(runtime_policy, Some(new_version)) {
-                                    Ok(()) => {
-                                        // A pending swap that the packet thread
-                                        // has not installed yet must not move
-                                        // the fallback version.
-                                        if status.policy_snapshot().version == Some(new_version) {
-                                            self.record_attached_snapshot_version(Some(
-                                                new_version,
+                                if !no_op {
+                                    // Lock order: data_path has already been
+                                    // released; the control policy lock is taken
+                                    // only here.
+                                    match status.replace_policy(runtime_policy, Some(new_version)) {
+                                        Ok(()) => {
+                                            // A pending swap that the packet thread
+                                            // has not installed yet must not move
+                                            // the fallback version.
+                                            if status.policy_snapshot().version == Some(new_version)
+                                            {
+                                                self.record_attached_snapshot_version(Some(
+                                                    new_version,
+                                                ));
+                                            }
+                                        }
+                                        Err(message) => {
+                                            swap_failure = Some(error(
+                                                "policy_apply_failed",
+                                                format!(
+                                                    "{message}; the configuration store advanced to version {new_version} but the live pipeline kept its previous policy"
+                                                ),
                                             ));
                                         }
-                                    }
-                                    Err(message) => {
-                                        swap_failure = Some(error(
-                                            "policy_apply_failed",
-                                            format!(
-                                                "{message}; the configuration store advanced to version {new_version} but the live pipeline kept its previous policy"
-                                            ),
-                                        ));
                                     }
                                 }
                             }

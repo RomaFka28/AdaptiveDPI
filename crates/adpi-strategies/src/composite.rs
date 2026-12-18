@@ -83,12 +83,6 @@ impl CompositeProfile {
     }
 }
 
-/// Применяет композицию или возвращает Direct.
-#[allow(dead_code)]
-pub(crate) fn apply(profile: &CompositeProfile, packet: &PacketView<'_>) -> TransformPlan {
-    apply_with_context(profile, packet, ApplyContext::default())
-}
-
 /// Применяет композицию с учётом контекста потока или возвращает Direct.
 ///
 /// Fake-шаг строится той же функцией, что и у `tls_fake_sni`: успешный шаг

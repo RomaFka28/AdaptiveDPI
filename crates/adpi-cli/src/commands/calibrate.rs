@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use adpi_config::{validate_bundle, ConfigBundle, DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE};
+use adpi_config::{
+    validate_bundle, ConfigBundle, ConfigError, DirectoryLock, DOMAINS_FILE, SERVICE_FILE,
+    STRATEGIES_FILE,
+};
 use adpi_ipc::proto::MAX_TEST_OVERRIDE_TTL_SECS;
 use adpi_ipc::{Command, ConfigCommand, IpcTransport, Request, PROTOCOL_VERSION};
 use adpi_win::doh;
@@ -559,6 +562,10 @@ pub(crate) fn run_with_interactive_deps(
             return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json))
         }
     };
+    let baseline_store_version = status_json
+        .get("config")
+        .and_then(|config| config.get("version"))
+        .and_then(Value::as_u64);
 
     if let Err(failure) = ensure_service_ready_for_calibration(&status_json) {
         return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json));
@@ -681,7 +688,13 @@ pub(crate) fn run_with_interactive_deps(
             return RunResult::ok(ExitCode::Ok, String::new());
         }
 
-        let apply = apply_calibration_results(target, &preview_report.targets, data_root, ipc);
+        let apply = apply_calibration_results(
+            target,
+            &preview_report.targets,
+            data_root,
+            ipc,
+            baseline_store_version,
+        );
         let mut summary_text = String::new();
         append_apply_summary(&mut summary_text, &apply);
         if let Err(error) = write_and_flush(writer, &summary_text) {
@@ -710,7 +723,13 @@ pub(crate) fn run_with_interactive_deps(
             notes: Vec::new(),
             error: None,
         },
-        ApplyMode::Apply => apply_calibration_results(target, &target_results, data_root, ipc),
+        ApplyMode::Apply => apply_calibration_results(
+            target,
+            &target_results,
+            data_root,
+            ipc,
+            baseline_store_version,
+        ),
         ApplyMode::Ask => unreachable!("ApplyMode::Ask handled above"),
     };
 
@@ -2165,11 +2184,222 @@ fn parse_toml_array_span(
     Err("unclosed strategy_candidates array in domains.toml".to_owned())
 }
 
+enum CasRollbackOutcome {
+    Restored,
+    Conflict(String),
+    Failed(String),
+}
+
+struct RollbackContext<'a> {
+    dir: &'a Path,
+    domains_path: &'a Path,
+    backup_path: &'a Path,
+    expected_patched: &'a str,
+    old_domains: &'a str,
+}
+
+fn is_pre_persist_apply_error(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_config"
+            | "config_locked"
+            | "config_unreadable"
+            | "config_io_error"
+            | "config_stale"
+            | "stale_state"
+            | "config_apply_unavailable"
+            | "config_store_unavailable"
+            | "config_path_required"
+            | "service_paused"
+            | "access_denied"
+            | "permission_denied"
+            | "unauthorized"
+            | "invalid_request"
+            | "unknown_command"
+            | "version_mismatch"
+    )
+}
+
+fn rollback_domains_if_unchanged(
+    dir: &Path,
+    domains_path: &Path,
+    expected_patched: &str,
+    old_domains: &str,
+) -> CasRollbackOutcome {
+    let lock = match DirectoryLock::acquire(dir) {
+        Ok(lock) => lock,
+        Err(ConfigError::Locked { .. }) => {
+            return CasRollbackOutcome::Conflict(
+                "каталог конфигурации заблокирован другим процессом во время отката".to_owned(),
+            );
+        }
+        Err(error) => {
+            return CasRollbackOutcome::Failed(format!(
+                "не удалось захватить блокировку каталога конфигурации для отката: {error}"
+            ));
+        }
+    };
+
+    let current = match fs::read(domains_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return CasRollbackOutcome::Failed(format!(
+                "не удалось перечитать {}: {error}",
+                domains_path.display()
+            ));
+        }
+    };
+
+    if current.as_slice() != expected_patched.as_bytes() {
+        return CasRollbackOutcome::Conflict(
+            "domains.toml был изменён другим процессом после записи; чужие правки не перезаписаны"
+                .to_owned(),
+        );
+    }
+
+    let result = match atomic_replace_file(dir, domains_path, old_domains.as_bytes()) {
+        Ok(()) => CasRollbackOutcome::Restored,
+        Err(error) => CasRollbackOutcome::Failed(format!(
+            "не удалось атомарно восстановить {}: {error}",
+            domains_path.display()
+        )),
+    };
+    drop(lock);
+    result
+}
+
+fn format_cas_failure_detail(
+    prefix: &str,
+    outcome: CasRollbackOutcome,
+    backup_path: &Path,
+) -> String {
+    match outcome {
+        CasRollbackOutcome::Restored => {
+            let _ = fs::remove_file(backup_path);
+            format!("{prefix}; domains.toml откачен к резервной копии")
+        }
+        CasRollbackOutcome::Conflict(reason) => format!(
+            "{prefix}; откат domains.toml отменён из-за конфликта ({reason}); резервная копия сохранена в {}",
+            backup_path.display()
+        ),
+        CasRollbackOutcome::Failed(reason) => format!(
+            "{prefix}; откат domains.toml не удался ({reason}); резервная копия сохранена в {}",
+            backup_path.display()
+        ),
+    }
+}
+
+fn handle_apply_failure(
+    failure: &CliFailure,
+    ctx: &RollbackContext<'_>,
+    ipc: &mut dyn CalibrateIpc,
+    baseline_store_version: Option<u64>,
+) -> String {
+    let code = failure.payload.code.as_str();
+    let base = format!(
+        "ConfigCommand::Apply завершился ошибкой ({})",
+        failure.payload.message
+    );
+
+    if is_pre_persist_apply_error(code) {
+        let outcome = rollback_domains_if_unchanged(
+            ctx.dir,
+            ctx.domains_path,
+            ctx.expected_patched,
+            ctx.old_domains,
+        );
+        return format_cas_failure_detail(&base, outcome, ctx.backup_path);
+    }
+
+    if code == "policy_apply_failed" {
+        return match rollback_domains_if_unchanged(
+            ctx.dir,
+            ctx.domains_path,
+            ctx.expected_patched,
+            ctx.old_domains,
+        ) {
+            CasRollbackOutcome::Restored => match ipc.apply_config(ctx.dir) {
+                Ok(_) => {
+                    let _ = fs::remove_file(ctx.backup_path);
+                    format!(
+                        "{base}; domains.toml и active.toml синхронизированы обратно к исходной конфигурации"
+                    )
+                }
+                Err(comp_err) if comp_err.payload.code == "policy_apply_failed" => {
+                    let _ = fs::remove_file(ctx.backup_path);
+                    format!(
+                        "{base}; domains.toml и active.toml возвращены к исходной конфигурации, но повторный ConfigCommand::Apply также вернул policy_apply_failed ({}) — проверьте состояние runtime policy или перезапустите службу",
+                        comp_err.payload.message
+                    )
+                }
+                Err(comp_err) => format!(
+                    "{base}; domains.toml откачен к исходной конфигурации, но компенсирующий ConfigCommand::Apply завершился ошибкой ({}: {}) — возможно расхождение domains.toml и active.toml; резервная копия сохранена в {}",
+                    comp_err.payload.code,
+                    comp_err.payload.message,
+                    ctx.backup_path.display()
+                ),
+            },
+            CasRollbackOutcome::Conflict(reason) => format!(
+                "{base}; active.toml уже продвинулся, но откат domains.toml отменён из-за конфликта ({reason}) — возможно расхождение domains.toml и active.toml; резервная копия сохранена в {}",
+                ctx.backup_path.display()
+            ),
+            CasRollbackOutcome::Failed(reason) => format!(
+                "{base}; active.toml уже продвинулся, но откат domains.toml не удался ({reason}) — возможно расхождение domains.toml и active.toml; резервная копия сохранена в {}",
+                ctx.backup_path.display()
+            ),
+        };
+    }
+
+    let status_result = ipc.status();
+    let after_store_version = status_result.as_ref().ok().and_then(|status| {
+        status
+            .get("config")
+            .and_then(|config| config.get("version"))
+            .and_then(Value::as_u64)
+    });
+
+    if let (Some(baseline), Some(after)) = (baseline_store_version, after_store_version) {
+        if after == baseline {
+            let outcome = rollback_domains_if_unchanged(
+                ctx.dir,
+                ctx.domains_path,
+                ctx.expected_patched,
+                ctx.old_domains,
+            );
+            return format_cas_failure_detail(
+                &format!("{base} (версия store {baseline} не изменилась)"),
+                outcome,
+                ctx.backup_path,
+            );
+        }
+        return format!(
+            "{base}; исход применения неопределён — версия store изменилась с {baseline} на {after}, поэтому domains.toml не перезаписан; резервная копия сохранена в {}; проверьте состояние через 'adpi-cli status' и при необходимости выполните 'adpi-cli config apply'",
+            ctx.backup_path.display()
+        );
+    }
+
+    let reason = match status_result {
+        Err(status_err) => format!(
+            "не удалось запросить статус службы ({})",
+            status_err.payload.message
+        ),
+        Ok(_) if baseline_store_version.is_none() => {
+            "базовая версия store до применения неизвестна".to_owned()
+        }
+        Ok(_) => "в ответе status отсутствует версия config.version".to_owned(),
+    };
+    format!(
+        "{base}; исход применения неопределён ({reason}), поэтому domains.toml не перезаписан; резервная копия сохранена в {}; проверьте состояние через 'adpi-cli status' и при необходимости выполните 'adpi-cli config apply'",
+        ctx.backup_path.display()
+    )
+}
+
 fn apply_calibration_results(
     target: &CalibrateTarget,
     results: &[TargetCalibration],
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
+    baseline_store_version: Option<u64>,
 ) -> ApplySummary {
     if !has_applicable_winners(results) {
         let notes = results
@@ -2213,6 +2443,31 @@ fn apply_calibration_results(
     };
 
     let dir_display = dir.display().to_string();
+    let dir_lock = match DirectoryLock::acquire(dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            let detail = match error {
+                ConfigError::Locked { .. } => format!(
+                    "каталог конфигурации {} заблокирован другим процессом ({error}); повторите попытку позже",
+                    dir.display()
+                ),
+                other => format!(
+                    "не удалось захватить блокировку каталога конфигурации {}: {other}",
+                    dir.display()
+                ),
+            };
+            return ApplySummary {
+                requested: true,
+                applied: false,
+                config_dir: Some(dir_display),
+                updated_patterns: Vec::new(),
+                added_patterns: Vec::new(),
+                notes: Vec::new(),
+                error: Some(detail),
+            };
+        }
+    };
+
     let domains_path = dir.join(DOMAINS_FILE);
     let service_path = dir.join(SERVICE_FILE);
     let strategies_path = dir.join(STRATEGIES_FILE);
@@ -2365,35 +2620,42 @@ fn apply_calibration_results(
         };
     }
 
+    // Освобождаем lock каталога до IPC-вызова, чтобы FileConfigStore::apply в службе не получил Locked.
+    drop(dir_lock);
+
     match ipc.apply_config(dir) {
-        Ok(_) => {
+        Ok(response) => {
             let _ = fs::remove_file(&backup_path);
+            let applied = response
+                .get("applied")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut notes = patched.notes;
+            if !applied {
+                notes.push(
+                    "изменения сохранены в конфигурации, но не применены к активному пакетному конвейеру (applied = false)"
+                        .to_owned(),
+                );
+            }
             ApplySummary {
                 requested: true,
-                applied: true,
+                applied,
                 config_dir: Some(dir_display),
                 updated_patterns: patched.updated_patterns,
                 added_patterns: patched.added_patterns,
-                notes: patched.notes,
+                notes,
                 error: None,
             }
         }
         Err(failure) => {
-            let rollback_result = atomic_replace_file(dir, &domains_path, old_domains.as_bytes());
-            let err_msg = match rollback_result {
-                Ok(()) => {
-                    let _ = fs::remove_file(&backup_path);
-                    format!(
-                        "ConfigCommand::Apply завершился ошибкой ({}); domains.toml откачен к резервной копии",
-                        failure.payload.message
-                    )
-                }
-                Err(rollback_err) => format!(
-                    "ConfigCommand::Apply завершился ошибкой ({}); откат domains.toml не удался ({rollback_err}); резервная копия сохранена в {}",
-                    failure.payload.message,
-                    backup_path.display()
-                ),
+            let ctx = RollbackContext {
+                dir,
+                domains_path: &domains_path,
+                backup_path: &backup_path,
+                expected_patched: &patched.content,
+                old_domains: &old_domains,
             };
+            let err_msg = handle_apply_failure(&failure, &ctx, ipc, baseline_store_version);
             ApplySummary {
                 requested: true,
                 applied: false,
@@ -2744,13 +3006,24 @@ kind = "split"
 split_positions = ["sni", "midsld"]
 "#;
 
+    enum MockApplyAction {
+        None,
+        HoldDirectoryLock,
+        OverwriteDomains(String),
+    }
+
     struct MockIpc {
         status_payload: Value,
+        status_outcomes: VecDeque<Result<Value, CliFailure>>,
         events: Vec<String>,
         active_override: Option<String>,
         fail_set_override: bool,
         apply_error: Option<CliFailure>,
+        apply_outcomes: VecDeque<Result<Value, CliFailure>>,
+        apply_actions: VecDeque<MockApplyAction>,
         apply_calls: usize,
+        applied_domains_snapshots: Vec<String>,
+        held_lock: Option<DirectoryLock>,
     }
 
     impl MockIpc {
@@ -2767,11 +3040,16 @@ split_positions = ["sni", "midsld"]
             }
             Self {
                 status_payload: status,
+                status_outcomes: VecDeque::new(),
                 events: Vec::new(),
                 active_override: None,
                 fail_set_override: false,
                 apply_error: None,
+                apply_outcomes: VecDeque::new(),
+                apply_actions: VecDeque::new(),
                 apply_calls: 0,
+                applied_domains_snapshots: Vec::new(),
+                held_lock: None,
             }
         }
     }
@@ -2779,6 +3057,9 @@ split_positions = ["sni", "midsld"]
     impl CalibrateIpc for MockIpc {
         fn status(&mut self) -> Result<Value, CliFailure> {
             self.events.push("status".to_owned());
+            if let Some(outcome) = self.status_outcomes.pop_front() {
+                return outcome;
+            }
             Ok(self.status_payload.clone())
         }
 
@@ -2810,6 +3091,29 @@ split_positions = ["sni", "midsld"]
         fn apply_config(&mut self, config_dir: &Path) -> Result<Value, CliFailure> {
             self.apply_calls += 1;
             self.events.push(format!("apply:{}", config_dir.display()));
+            if let Ok(domains) = fs::read_to_string(config_dir.join(DOMAINS_FILE)) {
+                self.applied_domains_snapshots.push(domains);
+            }
+            match self
+                .apply_actions
+                .pop_front()
+                .unwrap_or(MockApplyAction::None)
+            {
+                MockApplyAction::None => {}
+                MockApplyAction::HoldDirectoryLock => {
+                    let lock = DirectoryLock::acquire(config_dir).expect(
+                        "apply_calibration_results must release DirectoryLock before ipc.apply_config",
+                    );
+                    self.held_lock = Some(lock);
+                }
+                MockApplyAction::OverwriteDomains(content) => {
+                    fs::write(config_dir.join(DOMAINS_FILE), content)
+                        .expect("simulate concurrent domains.toml edit");
+                }
+            }
+            if let Some(outcome) = self.apply_outcomes.pop_front() {
+                return outcome;
+            }
             if let Some(err) = &self.apply_error {
                 return Err(CliFailure::new(
                     err.code,
@@ -3249,6 +3553,7 @@ strategy_candidates = [\"http_host_split\"]
             &[bad_target],
             Some(&dir),
             &mut ipc,
+            Some(1),
         );
         assert!(!summary_bad.applied);
         assert!(summary_bad.error.is_some());
@@ -3288,6 +3593,7 @@ strategy_candidates = [\"http_host_split\"]
             &[good_target],
             Some(&dir),
             &mut ipc,
+            Some(1),
         );
         assert!(!summary_err.applied);
         assert!(summary_err.error.as_deref().unwrap().contains("откачен"));
@@ -3730,7 +4036,7 @@ action = \"exclude\"
         let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
         ipc.apply_error = Some(CliFailure::new(
             ExitCode::Runtime,
-            "ipc_failed",
+            "config_apply_unavailable",
             "simulated apply failure",
         ));
         let mut prober = MockProber::new().with_control_ok();
@@ -3973,5 +4279,383 @@ strategy_candidates = # [fake comment bracket]
 ]
 ";
         assert!(scan_rule_spans(malformed_comment_bracket).is_err());
+    }
+
+    fn list_domain_backups(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with(&format!(".{DOMAINS_FILE}.")) && name.ends_with(".tmp")
+                    })
+            })
+            .collect()
+    }
+
+    fn sample_winning_target(domain: &str, winner: &str) -> TargetCalibration {
+        TargetCalibration {
+            service: None,
+            resolution: TargetResolution {
+                domain: domain.to_owned(),
+                dns_status: "match",
+                system_addresses: vec![],
+                system_sinkhole: false,
+                system_error: None,
+                doh_addresses: vec![],
+                doh_error: None,
+                target_ip: Some(Ipv4Addr::new(142, 250, 74, 14)),
+            },
+            direct_trial: None,
+            direct_accessible: false,
+            strategy_trials: Vec::new(),
+            winner: Some(winner.to_owned()),
+            winner_median_ms: Some(55),
+            note: "ok".to_owned(),
+        }
+    }
+
+    #[test]
+    fn apply_acquires_directory_lock_and_refuses_when_locked() {
+        let dir = temp_config_dir("dir-lock");
+        let original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(dir.join(DOMAINS_FILE), original).unwrap();
+
+        let target = CalibrateTarget::Domain("youtube.com".to_owned());
+        let results = [sample_winning_target("youtube.com", "tls_multidisorder")];
+
+        let held_lock = DirectoryLock::acquire(&dir).expect("acquire lock");
+        let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        let locked_summary =
+            apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+        assert!(!locked_summary.applied);
+        assert_eq!(ipc.apply_calls, 0);
+        assert!(
+            locked_summary
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("заблокирован")),
+            "{:?}",
+            locked_summary.error
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+            original
+        );
+        assert!(list_domain_backups(&dir).is_empty());
+
+        drop(held_lock);
+        let ok_summary =
+            apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+        assert!(ok_summary.applied, "{:?}", ok_summary.error);
+        assert!(ok_summary.error.is_none());
+        assert_eq!(ipc.apply_calls, 1);
+        assert!(list_domain_backups(&dir).is_empty());
+        assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
+            .unwrap()
+            .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_rollback_refuses_to_clobber_concurrent_domains_edit() {
+        let dir = temp_config_dir("cas-conflict");
+        let original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
+        let concurrent = "version = 1\n\n# external admin edit\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(dir.join(DOMAINS_FILE), original).unwrap();
+
+        let target = CalibrateTarget::Domain("youtube.com".to_owned());
+        let results = [sample_winning_target("youtube.com", "tls_multidisorder")];
+
+        // 1. Другой процесс изменил domains.toml между записью и откатом.
+        let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        ipc.apply_actions
+            .push_back(MockApplyAction::OverwriteDomains(concurrent.to_owned()));
+        ipc.apply_outcomes.push_back(Err(CliFailure::new(
+            ExitCode::Runtime,
+            "invalid_config",
+            "simulated validation rejection",
+        )));
+
+        let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+        assert!(!summary.applied);
+        let err = summary.error.expect("conflict error expected");
+        assert!(err.contains("конфликта"), "{err}");
+        assert!(err.contains("резервная копия сохранена"), "{err}");
+        assert_eq!(
+            fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+            concurrent
+        );
+        let backups = list_domain_backups(&dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
+        let _ = fs::remove_file(&backups[0]);
+
+        // 2. Блокировка каталога занята во время отката (также проверяет drop(dir_lock) до apply_config).
+        fs::write(dir.join(DOMAINS_FILE), original).unwrap();
+        let mut ipc_locked = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        ipc_locked
+            .apply_actions
+            .push_back(MockApplyAction::HoldDirectoryLock);
+        ipc_locked.apply_outcomes.push_back(Err(CliFailure::new(
+            ExitCode::Runtime,
+            "config_locked",
+            "simulated lock contention",
+        )));
+
+        let locked_summary =
+            apply_calibration_results(&target, &results, Some(&dir), &mut ipc_locked, Some(1));
+        assert!(!locked_summary.applied);
+        let locked_err = locked_summary.error.expect("lock conflict error expected");
+        assert!(locked_err.contains("конфликта"), "{locked_err}");
+        assert!(
+            locked_err.contains("резервная копия сохранена"),
+            "{locked_err}"
+        );
+        assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
+            .unwrap()
+            .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
+        assert_eq!(list_domain_backups(&dir).len(), 1);
+
+        drop(ipc_locked);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_reports_applied_false_when_service_returns_applied_false() {
+        let dir = temp_config_dir("applied-false");
+        let original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(dir.join(DOMAINS_FILE), original).unwrap();
+
+        let target = CalibrateTarget::Domain("youtube.com".to_owned());
+        let results = [sample_winning_target("youtube.com", "tls_multidisorder")];
+
+        let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        ipc.apply_outcomes.push_back(Ok(json!({
+            "applied": false,
+            "pipeline_attached": false,
+        })));
+
+        let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+        assert!(!summary.applied);
+        assert!(summary.error.is_none());
+        assert_eq!(summary.updated_patterns, vec!["youtube.com"]);
+        assert!(
+            summary
+                .notes
+                .iter()
+                .any(|note| note.contains("applied = false")),
+            "{:?}",
+            summary.notes
+        );
+        assert!(list_domain_backups(&dir).is_empty());
+        assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
+            .unwrap()
+            .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_handles_policy_apply_failed_with_compensating_resync() {
+        let dir = temp_config_dir("policy-apply-failed");
+        let original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(dir.join(DOMAINS_FILE), original).unwrap();
+
+        let target = CalibrateTarget::Domain("youtube.com".to_owned());
+        let results = [sample_winning_target("youtube.com", "tls_multidisorder")];
+
+        // 1. Компенсирующий apply_config успешен -> domains.toml и active.toml синхронизированы, backup удалён.
+        let mut ipc_ok = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        ipc_ok.apply_outcomes.push_back(Err(CliFailure::new(
+            ExitCode::Runtime,
+            "policy_apply_failed",
+            "live swap failed",
+        )));
+        ipc_ok
+            .apply_outcomes
+            .push_back(Ok(json!({ "applied": true })));
+
+        let summary_ok =
+            apply_calibration_results(&target, &results, Some(&dir), &mut ipc_ok, Some(1));
+        assert!(!summary_ok.applied);
+        assert_eq!(ipc_ok.apply_calls, 2);
+        assert_eq!(ipc_ok.applied_domains_snapshots.len(), 2);
+        assert!(ipc_ok.applied_domains_snapshots[0]
+            .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
+        assert_eq!(ipc_ok.applied_domains_snapshots[1], original);
+        assert_eq!(
+            fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+            original
+        );
+        assert!(list_domain_backups(&dir).is_empty());
+        let err_ok = summary_ok.error.expect("error expected");
+        assert!(err_ok.contains("синхронизированы"), "{err_ok}");
+
+        // 2. Компенсирующий apply_config также вернул policy_apply_failed -> active.toml уже откачен, backup удалён, есть предупреждение.
+        let mut ipc_double = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        ipc_double.apply_outcomes.push_back(Err(CliFailure::new(
+            ExitCode::Runtime,
+            "policy_apply_failed",
+            "first swap failed",
+        )));
+        ipc_double.apply_outcomes.push_back(Err(CliFailure::new(
+            ExitCode::Runtime,
+            "policy_apply_failed",
+            "second swap failed",
+        )));
+
+        let summary_double =
+            apply_calibration_results(&target, &results, Some(&dir), &mut ipc_double, Some(2));
+        assert!(!summary_double.applied);
+        assert_eq!(ipc_double.apply_calls, 2);
+        assert_eq!(
+            fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+            original
+        );
+        assert!(list_domain_backups(&dir).is_empty());
+        let err_double = summary_double.error.expect("error expected");
+        assert!(
+            err_double.contains("active.toml возвращены"),
+            "{err_double}"
+        );
+        assert!(err_double.contains("policy_apply_failed"), "{err_double}");
+
+        // 3. Компенсирующий apply_config упал до сохранения -> backup сохранён, предупреждение о расхождении.
+        let mut ipc_comp_err = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        ipc_comp_err.apply_outcomes.push_back(Err(CliFailure::new(
+            ExitCode::Runtime,
+            "policy_apply_failed",
+            "first swap failed",
+        )));
+        ipc_comp_err.apply_outcomes.push_back(Err(CliFailure::new(
+            ExitCode::Runtime,
+            "config_locked",
+            "compensating apply blocked",
+        )));
+
+        let summary_comp_err =
+            apply_calibration_results(&target, &results, Some(&dir), &mut ipc_comp_err, Some(3));
+        assert!(!summary_comp_err.applied);
+        assert_eq!(ipc_comp_err.apply_calls, 2);
+        assert_eq!(
+            fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+            original
+        );
+        assert_eq!(list_domain_backups(&dir).len(), 1);
+        let err_comp = summary_comp_err.error.expect("error expected");
+        assert!(err_comp.contains("расхождение"), "{err_comp}");
+        assert!(err_comp.contains("резервная копия сохранена"), "{err_comp}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_handles_indeterminate_ipc_error_by_checking_status_version() {
+        let dir = temp_config_dir("indeterminate-ipc");
+        let original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(dir.join(DOMAINS_FILE), original).unwrap();
+
+        let target = CalibrateTarget::Domain("youtube.com".to_owned());
+        let results = [sample_winning_target("youtube.com", "tls_multidisorder")];
+
+        // 1. Store version не изменился -> подтверждено, что store не продвинулся -> CAS-откат и удаление backup.
+        let mut ipc_unchanged = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        ipc_unchanged.status_outcomes.push_back(Ok(json!({
+            "config": { "storage": "file", "version": 3 }
+        })));
+        ipc_unchanged.apply_outcomes.push_back(Err(CliFailure::new(
+            ExitCode::Runtime,
+            "transport_timeout",
+            "timed out waiting for response",
+        )));
+
+        let summary_unchanged =
+            apply_calibration_results(&target, &results, Some(&dir), &mut ipc_unchanged, Some(3));
+        assert!(!summary_unchanged.applied);
+        assert_eq!(
+            fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+            original
+        );
+        assert!(list_domain_backups(&dir).is_empty());
+        let err_unchanged = summary_unchanged.error.expect("rollback error expected");
+        assert!(err_unchanged.contains("откачен"), "{err_unchanged}");
+
+        // 2. Store version продвинулся (3 -> 4) -> НЕ перезаписывать domains.toml, сохранить backup.
+        let mut ipc_advanced = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        ipc_advanced.status_outcomes.push_back(Ok(json!({
+            "config": { "storage": "file", "version": 4 }
+        })));
+        ipc_advanced.apply_outcomes.push_back(Err(CliFailure::new(
+            ExitCode::Runtime,
+            "transport_timeout",
+            "timed out waiting for response",
+        )));
+
+        let summary_advanced =
+            apply_calibration_results(&target, &results, Some(&dir), &mut ipc_advanced, Some(3));
+        assert!(!summary_advanced.applied);
+        assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
+            .unwrap()
+            .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
+        let backups_adv = list_domain_backups(&dir);
+        assert_eq!(backups_adv.len(), 1);
+        let err_adv = summary_advanced
+            .error
+            .expect("indeterminate error expected");
+        assert!(err_adv.contains("adpi-cli status"), "{err_adv}");
+        assert!(err_adv.contains("adpi-cli config apply"), "{err_adv}");
+        assert!(err_adv.contains("резервная копия сохранена"), "{err_adv}");
+        let _ = fs::remove_file(&backups_adv[0]);
+
+        // 3. Status недоступен после транспортной ошибки -> НЕ перезаписывать domains.toml, сохранить backup.
+        fs::write(dir.join(DOMAINS_FILE), original).unwrap();
+        let mut ipc_unreachable = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+        ipc_unreachable
+            .apply_outcomes
+            .push_back(Err(CliFailure::new(
+                ExitCode::Runtime,
+                "transport_closed",
+                "channel closed",
+            )));
+        ipc_unreachable
+            .status_outcomes
+            .push_back(Err(CliFailure::new(
+                ExitCode::Runtime,
+                "transport_closed",
+                "service unreachable",
+            )));
+
+        let summary_unreachable =
+            apply_calibration_results(&target, &results, Some(&dir), &mut ipc_unreachable, Some(3));
+        assert!(!summary_unreachable.applied);
+        assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
+            .unwrap()
+            .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
+        assert_eq!(list_domain_backups(&dir).len(), 1);
+        let err_unreach = summary_unreachable
+            .error
+            .expect("indeterminate error expected");
+        assert!(err_unreach.contains("adpi-cli status"), "{err_unreach}");
+        assert!(
+            err_unreach.contains("резервная копия сохранена"),
+            "{err_unreach}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
