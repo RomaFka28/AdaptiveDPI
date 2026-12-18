@@ -4486,3 +4486,389 @@ mod t2_auto_ttl_and_wssize_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod test_override_pipeline_tests {
+    use super::tests::generate;
+    use super::{
+        fix_ipv4_checksum, fix_tcp_checksum, Pipeline, PipelineConfig, PipelineStep,
+        HANDSHAKE_FAILURE_METRIC, MAX_CLIENT_HELLO_RETRANSMITS, TCP_FLAG_ACK, TCP_FLAG_RST,
+        TCP_FLAG_SYN, TLS_PORT,
+    };
+    use crate::resolver::InMemoryResolver;
+    use crate::rules::RuleKey;
+    use crate::selection::{SelectionPolicy, SelectionRuntime, SelectorController};
+    use crate::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+    use crate::traits::{Clock, Controller};
+    use adpi_model::{DomainName, FlowKey, PacketAddr, PacketRecord, Protocol, StrategyId};
+    use adpi_strategies::Strategy;
+    use std::collections::BTreeMap;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn test_flow(port: u16) -> FlowKey {
+        FlowKey::new(
+            IpAddr::V4(Ipv4Addr::from(generate::CLIENT_IP)),
+            IpAddr::V4(Ipv4Addr::from(generate::SERVER_IP)),
+            port,
+            TLS_PORT,
+            Protocol::Tcp,
+        )
+    }
+
+    fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
+        packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
+        fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+        fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
+        packet
+    }
+
+    fn inbound_tcp_with_ttl(client_port: u16, seq: u32, flags: u8, ttl: u8) -> PacketRecord {
+        let packet = generate::tcp_packet(TLS_PORT, seq, flags, b"");
+        let mut bytes = packet.bytes().to_vec();
+        bytes[8] = ttl;
+        bytes[20..22].copy_from_slice(&TLS_PORT.to_be_bytes());
+        bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
+        let source = bytes[12..16].to_vec();
+        let destination = bytes[16..20].to_vec();
+        bytes[12..16].copy_from_slice(&destination);
+        bytes[16..20].copy_from_slice(&source);
+        fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+        PacketRecord::new(bytes, PacketAddr::inbound())
+    }
+
+    #[test]
+    fn pipeline_test_override_apply_isolates_verdicts_health_and_selector_on_rst_retransmit_and_timeout(
+    ) {
+        let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+        let rule_key = RuleKey::domain(domain.clone());
+        let dst_ip = Ipv4Addr::from(generate::SERVER_IP);
+        let primary_id = StrategyId::new("split_primary");
+        let alt_id = StrategyId::new("split_alt");
+
+        let primary = Strategy::tls_record_split(primary_id.clone(), 24).expect("primary profile");
+        let alt = Strategy::tls_record_split(alt_id.clone(), 16).expect("alt profile");
+
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain.clone(), vec![primary_id.clone(), alt_id.clone()]);
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        runtime.set_auto_switch(true);
+        let controller = SelectorController::with_runtime(
+            SelectionPolicy::default(),
+            candidates,
+            Arc::clone(&runtime),
+        );
+
+        let clock = FakeClock::new();
+        let metrics = FakeMetrics::new();
+        let config = PipelineConfig {
+            strategies: vec![primary, alt].into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            clock.clone(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(controller);
+        let flow_ttl = pipeline.config.flow_ttl;
+
+        runtime.set_test_override(
+            domain.clone(),
+            Some(alt_id.clone()),
+            Duration::from_secs(15),
+        );
+
+        // Flows 1 & 2: SYN -> SYN-ACK (TTL=54) -> ClientHello (override Apply alt_id) ->
+        // MAX_CLIENT_HELLO_RETRANSMITS retransmits -> inbound injector-like RST (TTL=60).
+        let mut flows = Vec::new();
+        for port in [42_101_u16, 42_102_u16] {
+            let flow = test_flow(port);
+            let syn =
+                with_source_port(generate::tcp_packet(TLS_PORT, 100, TCP_FLAG_SYN, b""), port);
+            let synack = inbound_tcp_with_ttl(port, 1, TCP_FLAG_SYN | TCP_FLAG_ACK, 54);
+            let hello = with_source_port(
+                generate::tls_client_hello(generate::ALLOWED_HOST, 101),
+                port,
+            );
+
+            assert!(matches!(
+                pipeline.process(syn).expect("SYN"),
+                PipelineStep::Forwarded(_)
+            ));
+            assert!(matches!(
+                pipeline.process(synack).expect("SYN-ACK"),
+                PipelineStep::Forwarded(_)
+            ));
+            assert!(matches!(
+                pipeline.process(hello.clone()).expect("ClientHello"),
+                PipelineStep::Injected(_)
+            ));
+            assert!(pipeline.controller().is_override_flow(&flow));
+            let pending = pipeline
+                .pending_handshakes
+                .get(&flow)
+                .expect("pending handshake created for Apply");
+            assert_eq!(pending.strategy, alt_id);
+            assert!(!pending.observes);
+
+            for _ in 0..MAX_CLIENT_HELLO_RETRANSMITS {
+                clock.advance(Duration::from_millis(50));
+                assert!(matches!(
+                    pipeline.process(hello.clone()).expect("retransmit"),
+                    PipelineStep::Forwarded(_)
+                ));
+            }
+
+            clock.advance(Duration::from_millis(50));
+            let rst = inbound_tcp_with_ttl(port, 2, TCP_FLAG_RST, 60);
+            assert!(matches!(
+                pipeline.process(rst).expect("inbound RST"),
+                PipelineStep::Forwarded(_)
+            ));
+            flows.push(flow);
+        }
+
+        // Flow 3: override Apply followed by clear_test_override() BEFORE timeout reap.
+        let flow3_port = 42_103_u16;
+        let flow3 = test_flow(flow3_port);
+        let syn3 = with_source_port(
+            generate::tcp_packet(TLS_PORT, 200, TCP_FLAG_SYN, b""),
+            flow3_port,
+        );
+        let synack3 = inbound_tcp_with_ttl(flow3_port, 1, TCP_FLAG_SYN | TCP_FLAG_ACK, 54);
+        let hello3 = with_source_port(
+            generate::tls_client_hello(generate::ALLOWED_HOST, 201),
+            flow3_port,
+        );
+        assert!(matches!(
+            pipeline.process(syn3).expect("SYN 3"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(synack3).expect("SYN-ACK 3"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(hello3).expect("ClientHello 3"),
+            PipelineStep::Injected(_)
+        ));
+        assert!(pipeline.controller().is_override_flow(&flow3));
+        flows.push(flow3);
+
+        runtime.clear_test_override();
+        assert!(
+            pipeline.controller().is_override_flow(&flow3),
+            "flow decided under override stays isolated after clear_test_override()"
+        );
+
+        // Expire all pending override handshakes via reap_expired_handshakes -> Timeout path.
+        clock.advance(flow_ttl + Duration::from_secs(1));
+        let now = clock.now();
+        pipeline.reap_expired_handshakes(now, false);
+
+        for flow in &flows {
+            assert!(!pipeline.controller().is_override_flow(flow));
+            assert!(pipeline.verdicts.ban_for(flow).is_none());
+            assert!(!pipeline.verdicts.has_evidence(flow));
+            assert!(!pipeline.verdicts.is_recent_hello(flow, now));
+            assert!(pipeline.verdicts.reset_origin(flow).is_none());
+        }
+        assert!(!pipeline.verdicts.is_banned(&rule_key, dst_ip, &alt_id, now));
+        assert!(!pipeline
+            .verdicts
+            .is_banned(&rule_key, dst_ip, &primary_id, now));
+        assert!(!pipeline.verdicts.tcp_failing(dst_ip, now));
+
+        assert!(
+            pipeline.health.endpoint(&rule_key, dst_ip).is_none(),
+            "HealthLedger must not record Hello/RST/Retransmit/Timeout for override flows"
+        );
+        assert_eq!(metrics.counter("detect.injected_reset"), 0);
+        assert_eq!(metrics.counter("detect.tls_failing"), 0);
+        assert_eq!(metrics.counter("detect.throttled"), 0);
+        assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 0);
+
+        assert_eq!(
+            pipeline
+                .controller()
+                .global_breaker()
+                .failures_in_window(now),
+            0
+        );
+        assert!(pipeline.controller().domain_state(&domain).is_none());
+        assert!(runtime.status().domains.is_empty());
+
+        // Subsequent normal flow after clear_test_override() chooses the primary strategy.
+        let normal_port = 42_104_u16;
+        let normal_flow = test_flow(normal_port);
+        let normal_syn = with_source_port(
+            generate::tcp_packet(TLS_PORT, 300, TCP_FLAG_SYN, b""),
+            normal_port,
+        );
+        let normal_synack = inbound_tcp_with_ttl(normal_port, 1, TCP_FLAG_SYN | TCP_FLAG_ACK, 54);
+        let normal_hello = with_source_port(
+            generate::tls_client_hello(generate::ALLOWED_HOST, 301),
+            normal_port,
+        );
+        assert!(matches!(
+            pipeline.process(normal_syn).expect("normal SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(normal_synack).expect("normal SYN-ACK"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(normal_hello).expect("normal ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+
+        assert_eq!(
+            pipeline.controller().pinned_strategy(&normal_flow),
+            Some(primary_id.clone())
+        );
+        assert_eq!(
+            pipeline
+                .pending_handshakes
+                .get(&normal_flow)
+                .expect("normal pending handshake")
+                .strategy,
+            primary_id
+        );
+        let status = pipeline.controller().selection_status();
+        assert_eq!(status.domains.len(), 1);
+        assert_eq!(status.domains[0].active_strategy, Some(primary_id));
+        assert!(status.domains[0].quarantined.is_empty());
+        assert!(status.domains[0].would_switch.is_none());
+    }
+
+    #[test]
+    fn pipeline_test_override_direct_isolates_verdicts_health_and_preserves_primary_strategy() {
+        let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+        let rule_key = RuleKey::domain(domain.clone());
+        let dst_ip = Ipv4Addr::from(generate::SERVER_IP);
+        let primary_id = StrategyId::new("split_primary");
+        let primary = Strategy::tls_record_split(primary_id.clone(), 24).expect("primary profile");
+
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain.clone(), vec![primary_id.clone()]);
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        runtime.set_auto_switch(true);
+        let controller = SelectorController::with_runtime(
+            SelectionPolicy::default(),
+            candidates,
+            Arc::clone(&runtime),
+        );
+
+        let clock = FakeClock::new();
+        let metrics = FakeMetrics::new();
+        let config = PipelineConfig {
+            strategies: vec![primary].into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            clock.clone(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(controller);
+        let flow_ttl = pipeline.config.flow_ttl;
+
+        runtime.set_test_override(domain.clone(), None, Duration::from_secs(15));
+
+        let port = 42_201_u16;
+        let flow = test_flow(port);
+        let syn = with_source_port(generate::tcp_packet(TLS_PORT, 100, TCP_FLAG_SYN, b""), port);
+        let synack = inbound_tcp_with_ttl(port, 1, TCP_FLAG_SYN | TCP_FLAG_ACK, 54);
+        let hello = with_source_port(
+            generate::tls_client_hello(generate::ALLOWED_HOST, 101),
+            port,
+        );
+
+        assert!(matches!(
+            pipeline.process(syn).expect("SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(synack).expect("SYN-ACK"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline
+                .process(hello.clone())
+                .expect("Direct override ClientHello"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(pipeline.controller().is_override_flow(&flow));
+        assert!(!pipeline.pending_handshakes.contains_key(&flow));
+
+        for _ in 0..MAX_CLIENT_HELLO_RETRANSMITS {
+            clock.advance(Duration::from_millis(50));
+            assert!(matches!(
+                pipeline.process(hello.clone()).expect("retransmit"),
+                PipelineStep::Forwarded(_)
+            ));
+        }
+        clock.advance(Duration::from_millis(50));
+        let rst = inbound_tcp_with_ttl(port, 2, TCP_FLAG_RST, 60);
+        assert!(matches!(
+            pipeline.process(rst).expect("inbound RST"),
+            PipelineStep::Forwarded(_)
+        ));
+
+        runtime.clear_test_override();
+        clock.advance(flow_ttl + Duration::from_secs(1));
+        let now = clock.now();
+        pipeline.reap_expired_handshakes(now, false);
+
+        assert!(pipeline.verdicts.ban_for(&flow).is_none());
+        assert!(!pipeline.verdicts.has_evidence(&flow));
+        assert!(!pipeline.verdicts.is_recent_hello(&flow, now));
+        assert!(!pipeline
+            .verdicts
+            .is_banned(&rule_key, dst_ip, &primary_id, now));
+        assert!(pipeline.health.endpoint(&rule_key, dst_ip).is_none());
+        assert_eq!(metrics.counter("detect.injected_reset"), 0);
+        assert_eq!(metrics.counter("detect.tls_failing"), 0);
+        assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 0);
+
+        let normal_port = 42_202_u16;
+        let normal_flow = test_flow(normal_port);
+        let normal_syn = with_source_port(
+            generate::tcp_packet(TLS_PORT, 300, TCP_FLAG_SYN, b""),
+            normal_port,
+        );
+        let normal_synack = inbound_tcp_with_ttl(normal_port, 1, TCP_FLAG_SYN | TCP_FLAG_ACK, 54);
+        let normal_hello = with_source_port(
+            generate::tls_client_hello(generate::ALLOWED_HOST, 301),
+            normal_port,
+        );
+        assert!(matches!(
+            pipeline.process(normal_syn).expect("normal SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(normal_synack).expect("normal SYN-ACK"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(normal_hello).expect("normal ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+        assert_eq!(
+            pipeline.controller().pinned_strategy(&normal_flow),
+            Some(primary_id)
+        );
+    }
+}

@@ -2825,10 +2825,13 @@ mod tests {
     use super::{
         switch_delta, DomainTraffic, SelectionPolicy, SelectionRuntime, SelectionStatus,
         SelectionTraffic, Selector, SelectorController, TrafficAttribution,
+        OVERRIDE_FLOWS_CAPACITY,
     };
+    use crate::breaker::CircuitBreaker;
     use crate::domain_state::WouldSwitchReason;
+    use crate::learned::LearnedState;
     use crate::rules::RuleKey;
-    use crate::traits::Controller;
+    use crate::traits::{Controller, FlowProbeOwnership, HandshakeOutcome};
     use crate::verdicts::Verdict;
     use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
     use std::collections::BTreeMap;
@@ -3381,5 +3384,349 @@ mod tests {
             None,
             "override must expire when Instant::now() passes expires_at_instant"
         );
+    }
+
+    #[test]
+    fn test_override_controller_returns_strategy_and_direct_including_unlisted_domain() {
+        let allowed = DomainName::parse("example.com").expect("valid domain");
+        let allowed_sub = DomainName::parse("cdn.example.com").expect("valid subdomain");
+        let unlisted = DomainName::parse("unlisted.example.net").expect("valid unlisted domain");
+        let primary = StrategyId::new("tls_split");
+        let override_strategy = StrategyId::new("tls_fake_sni");
+
+        let mut candidates = BTreeMap::new();
+        candidates.insert(
+            allowed.clone(),
+            vec![primary.clone(), override_strategy.clone()],
+        );
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        let mut controller = SelectorController::with_runtime(
+            SelectionPolicy::default(),
+            candidates,
+            Arc::clone(&runtime),
+        );
+
+        runtime.set_test_override(
+            allowed.clone(),
+            Some(override_strategy.clone()),
+            Duration::from_secs(10),
+        );
+        let f1 = shadow_flow(41_001);
+        let f2 = shadow_flow(41_002);
+        assert_eq!(
+            controller.decide_at(&f1, Some(&allowed), Duration::from_secs(1)),
+            Decision::Apply(override_strategy.clone())
+        );
+        assert_eq!(
+            controller.decide_at(&f2, Some(&allowed_sub), Duration::from_secs(1)),
+            Decision::Apply(override_strategy.clone())
+        );
+        assert!(controller.is_override_flow(&f1));
+        assert!(controller.is_override_flow(&f2));
+
+        // Domain outside allowlist / rules must still receive overridden strategy.
+        runtime.set_test_override(
+            unlisted.clone(),
+            Some(override_strategy.clone()),
+            Duration::from_secs(10),
+        );
+        let f3 = shadow_flow(41_003);
+        assert_eq!(
+            controller.decide_at(&f3, Some(&unlisted), Duration::from_secs(2)),
+            Decision::Apply(override_strategy)
+        );
+        assert!(controller.is_override_flow(&f3));
+        assert!(
+            controller.domain_state(&unlisted).is_none(),
+            "override must not materialize DomainState for unlisted domain"
+        );
+
+        // Direct override (None) works both outside allowlist and on allowlisted domains.
+        runtime.set_test_override(unlisted.clone(), None, Duration::from_secs(10));
+        let f4 = shadow_flow(41_004);
+        assert_eq!(
+            controller.decide_at(&f4, Some(&unlisted), Duration::from_secs(3)),
+            Decision::Direct
+        );
+        assert!(controller.is_override_flow(&f4));
+
+        runtime.set_test_override(allowed.clone(), None, Duration::from_secs(10));
+        let f5 = shadow_flow(41_005);
+        assert_eq!(
+            controller.decide_at(&f5, Some(&allowed), Duration::from_secs(4)),
+            Decision::Direct
+        );
+        assert!(controller.is_override_flow(&f5));
+
+        runtime.clear_test_override();
+        let f6 = shadow_flow(41_006);
+        let f7 = shadow_flow(41_007);
+        assert_eq!(
+            controller.decide_at(&f6, Some(&unlisted), Duration::from_secs(5)),
+            Decision::Direct
+        );
+        assert_eq!(
+            controller.decide_at(&f7, Some(&allowed), Duration::from_secs(5)),
+            Decision::Apply(primary)
+        );
+    }
+
+    #[test]
+    fn test_override_consecutive_failures_do_not_trip_breakers_or_mutate_learned_rank() {
+        let allowed = DomainName::parse("example.com").expect("valid domain");
+        let unlisted = DomainName::parse("unlisted.example.net").expect("valid unlisted domain");
+        let primary = StrategyId::new("tls_split");
+        let alt = StrategyId::new("tls_fake_sni");
+
+        let mut candidates = BTreeMap::new();
+        candidates.insert(allowed.clone(), vec![primary.clone(), alt.clone()]);
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        runtime.set_auto_switch(true);
+        let mut controller = SelectorController::with_runtime(
+            SelectionPolicy::default(),
+            candidates,
+            Arc::clone(&runtime),
+        );
+
+        // Seed baseline normal observation so DomainState and RankSnapshot are non-empty.
+        let baseline_flow = shadow_flow(42_000);
+        assert_eq!(
+            controller.decide_at(&baseline_flow, Some(&allowed), Duration::from_secs(1)),
+            Decision::Apply(primary.clone())
+        );
+        controller.record_outcome(
+            &baseline_flow,
+            &allowed,
+            &primary,
+            HandshakeOutcome::Success,
+            Duration::from_millis(20),
+            Duration::from_secs(1) + Duration::from_millis(20),
+        );
+        controller.complete_flow(&baseline_flow);
+        controller.publish_rank();
+        let baseline_rank = runtime.rank_snapshot();
+        let baseline_learned = LearnedState::capture_observations(
+            &baseline_rank.entries,
+            77,
+            Duration::from_secs(2),
+            1_700_000_000_000,
+        );
+        assert_eq!(baseline_learned.entries.len(), 1);
+        assert_eq!(baseline_learned.entries[0].attempts, 1);
+        assert_eq!(baseline_learned.entries[0].successes, 1);
+
+        // 15 consecutive override failures across record_outcome, record_failure, and
+        // record_outcome_with_probe (exceeding both domain breaker=3 and global breaker=12).
+        runtime.set_test_override(
+            allowed.clone(),
+            Some(primary.clone()),
+            Duration::from_secs(30),
+        );
+        for idx in 0_u16..5 {
+            let flow = shadow_flow(42_100 + idx);
+            let now = Duration::from_secs(2 + u64::from(idx));
+            assert_eq!(
+                controller.decide_at(&flow, Some(&allowed), now),
+                Decision::Apply(primary.clone())
+            );
+            controller.record_outcome(
+                &flow,
+                &allowed,
+                &primary,
+                HandshakeOutcome::Reset,
+                Duration::from_millis(30),
+                now + Duration::from_millis(30),
+            );
+            controller.complete_flow(&flow);
+        }
+        for idx in 5_u16..10 {
+            let flow = shadow_flow(42_100 + idx);
+            let now = Duration::from_secs(2 + u64::from(idx));
+            assert_eq!(
+                controller.decide_at(&flow, Some(&allowed), now),
+                Decision::Apply(primary.clone())
+            );
+            controller.record_failure(
+                &flow,
+                &allowed,
+                &primary,
+                Duration::from_millis(40),
+                now + Duration::from_millis(40),
+            );
+            controller.complete_flow(&flow);
+        }
+
+        // Clear override BEFORE handshake completes for the next 5 flows: they were
+        // already recorded in override_flows and must stay isolated.
+        let mut pre_clear_flows = Vec::new();
+        for idx in 10_u16..15 {
+            let flow = shadow_flow(42_100 + idx);
+            let now = Duration::from_secs(2 + u64::from(idx));
+            assert_eq!(
+                controller.decide_at(&flow, Some(&allowed), now),
+                Decision::Apply(primary.clone())
+            );
+            pre_clear_flows.push((flow, now));
+        }
+
+        // Also record a failure for an unlisted domain under override before clearing.
+        runtime.set_test_override(unlisted.clone(), Some(alt.clone()), Duration::from_secs(30));
+        let unlisted_flow = shadow_flow(42_150);
+        assert_eq!(
+            controller.decide_at(&unlisted_flow, Some(&unlisted), Duration::from_secs(18)),
+            Decision::Apply(alt.clone())
+        );
+
+        runtime.clear_test_override();
+
+        for (flow, now) in pre_clear_flows {
+            assert!(
+                controller.is_override_flow(&flow),
+                "flow decided under override must remain marked after clear_test_override"
+            );
+            controller.record_outcome_with_probe(
+                &flow,
+                &allowed,
+                &primary,
+                HandshakeOutcome::Timeout,
+                Duration::from_secs(5),
+                now + Duration::from_secs(5),
+                FlowProbeOwnership::default(),
+            );
+            controller.complete_flow(&flow);
+            assert!(!controller.is_override_flow(&flow));
+        }
+
+        assert!(controller.is_override_flow(&unlisted_flow));
+        controller.record_outcome(
+            &unlisted_flow,
+            &unlisted,
+            &alt,
+            HandshakeOutcome::Reset,
+            Duration::from_millis(50),
+            Duration::from_secs(19),
+        );
+        controller.complete_flow(&unlisted_flow);
+
+        let check_now = Duration::from_secs(25);
+        let state = controller
+            .domain_state(&allowed)
+            .expect("baseline domain state remains present");
+        let breaker = state
+            .breaker(&primary)
+            .expect("primary candidate breaker exists");
+        assert_eq!(breaker.state(), CircuitBreaker::Closed);
+        assert_eq!(breaker.failures_in_window(check_now), 0);
+        let score = state.score(&primary).expect("primary score exists");
+        assert_eq!(score.attempts(), 1);
+        assert_eq!(score.successes(), 1);
+        assert_eq!(score.consecutive_failures(), 0);
+        assert_eq!(state.current(), Some(&primary));
+        assert_eq!(state.switch_budget().count(check_now), 0);
+        assert!(controller.domain_state(&unlisted).is_none());
+
+        let global = controller.global_breaker();
+        assert_eq!(global.state(), CircuitBreaker::Closed);
+        assert_eq!(global.failures_in_window(check_now), 0);
+
+        controller.publish_rank();
+        let after_rank = runtime.rank_snapshot();
+        assert_eq!(after_rank.entries, baseline_rank.entries);
+        let after_learned = LearnedState::capture_observations(
+            &after_rank.entries,
+            77,
+            Duration::from_secs(2),
+            1_700_000_000_000,
+        );
+        assert_eq!(after_learned.entries, baseline_learned.entries);
+
+        // Normal flow after override ends still gets the regular strategy without degradation.
+        let normal_after = shadow_flow(42_200);
+        assert!(!controller.is_override_flow(&normal_after));
+        assert_eq!(
+            controller.decide_at(&normal_after, Some(&allowed), check_now),
+            Decision::Apply(primary)
+        );
+    }
+
+    #[test]
+    fn test_override_complete_flow_clears_entry_and_capacity_evicts_oldest() {
+        let domain = DomainName::parse("example.com").expect("valid domain");
+        let strategy = StrategyId::new("tls_split");
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain.clone(), vec![strategy.clone()]);
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        let mut controller = SelectorController::with_runtime(
+            SelectionPolicy::default(),
+            candidates,
+            Arc::clone(&runtime),
+        );
+        runtime.set_test_override(
+            domain.clone(),
+            Some(strategy.clone()),
+            Duration::from_secs(60),
+        );
+
+        let single_flow = shadow_flow(43_000);
+        assert_eq!(
+            controller.decide_at(&single_flow, Some(&domain), Duration::from_secs(1)),
+            Decision::Apply(strategy.clone())
+        );
+        assert!(controller.is_override_flow(&single_flow));
+        controller.complete_flow(&single_flow);
+        assert!(
+            !controller.is_override_flow(&single_flow),
+            "complete_flow must remove flow from override_flows"
+        );
+
+        let mut oldest_flow = None;
+        for idx in 0..OVERRIDE_FLOWS_CAPACITY {
+            let port = 44_000_u16 + u16::try_from(idx).expect("port offset fits in u16");
+            let flow = shadow_flow(port);
+            if oldest_flow.is_none() {
+                oldest_flow = Some(flow);
+            }
+            let now = Duration::from_secs(10) + Duration::from_millis(idx as u64);
+            assert_eq!(
+                controller.decide_at(&flow, Some(&domain), now),
+                Decision::Apply(strategy.clone())
+            );
+        }
+        let oldest_flow = oldest_flow.expect("capacity > 0");
+        assert_eq!(
+            controller
+                .override_flows
+                .lock()
+                .expect("override_flows lock")
+                .len(),
+            OVERRIDE_FLOWS_CAPACITY
+        );
+        assert!(controller.is_override_flow(&oldest_flow));
+
+        let extra_flow =
+            shadow_flow(44_000 + u16::try_from(OVERRIDE_FLOWS_CAPACITY).expect("fits"));
+        let extra_now =
+            Duration::from_secs(10) + Duration::from_millis(OVERRIDE_FLOWS_CAPACITY as u64);
+        assert_eq!(
+            controller.decide_at(&extra_flow, Some(&domain), extra_now),
+            Decision::Apply(strategy)
+        );
+        assert_eq!(
+            controller
+                .override_flows
+                .lock()
+                .expect("override_flows lock")
+                .len(),
+            OVERRIDE_FLOWS_CAPACITY,
+            "override_flows must stay bounded at OVERRIDE_FLOWS_CAPACITY"
+        );
+        assert!(
+            !controller.is_override_flow(&oldest_flow),
+            "oldest override flow must be evicted when capacity is reached"
+        );
+        assert!(controller.is_override_flow(&extra_flow));
     }
 }

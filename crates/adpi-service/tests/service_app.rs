@@ -1,21 +1,23 @@
 //! Behaviour of the production `ServiceApp` behind the IPC dispatch layer.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use adpi_config::{FileConfigStore, SystemClock};
+use adpi_core::selection::SelectionRuntime;
 use adpi_ipc::{Command, DomainCommand, Request, PROTOCOL_VERSION};
-use adpi_model::{AuditCategory, AuditEvent};
+use adpi_model::{AuditCategory, AuditEvent, Decision, DomainName, StrategyId};
 use adpi_service::app::{dispatch, MaintenanceControl};
-use adpi_service::ServiceApp;
+use adpi_service::{DataPathOwner, DataPathStatus, ServiceApp};
 use adpi_win::audit::{
     AuditLogger, PrivacyPolicy, RollingFileLog, DEFAULT_LOG_FILE, DEFAULT_MAX_LOG_BYTES,
     LOG_TAIL_MAX_BYTES,
 };
 use adpi_win::doctor::{DoctorReport, DoctorVerdict, DriverCheck, ServiceCheck};
 use adpi_win::eventlog::MemoryEventLog;
-use adpi_win::Metrics;
+use adpi_win::{CloseOutcome, Metrics, PolicySnapshot, RuleCounts};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -714,4 +716,652 @@ fn status_reports_the_last_hosts_pin_pass() {
         "a disabled section still reports the names it carries"
     );
     assert_eq!(status["dns_pin"]["refresh_seconds"], serde_json::json!(600));
+}
+
+const TEST_SERVICE_CONFIG: &str = "version = 1\n";
+
+const MIXED_STRATEGIES_CONFIG: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+
+[[strategies]]
+id = "http_host_split"
+enabled = false
+risk = "low"
+cost = 15
+
+[strategies.parameters]
+split_offset = 1
+"#;
+
+const INITIAL_DOMAINS_CONFIG: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+
+struct TestConfigDir(PathBuf);
+
+impl TestConfigDir {
+    fn new(name: &str) -> Self {
+        Self(temp_dir(name))
+    }
+
+    fn write_sources(&self, name: &str, domains: &str, strategies: &str) -> PathBuf {
+        let directory = self.0.join(name);
+        std::fs::create_dir_all(&directory).expect("create config source directory");
+        std::fs::write(directory.join("service.toml"), TEST_SERVICE_CONFIG)
+            .expect("write service config");
+        std::fs::write(directory.join("domains.toml"), domains).expect("write domains config");
+        std::fs::write(directory.join("strategies.toml"), strategies)
+            .expect("write strategies config");
+        directory
+    }
+
+    fn open_store(&self, name: &str, domains: &str, strategies: &str) -> Arc<FileConfigStore> {
+        let directory = self.write_sources(name, domains, strategies);
+        Arc::new(
+            FileConfigStore::open(directory, Arc::new(SystemClock::new()))
+                .expect("open config store"),
+        )
+    }
+}
+
+impl Drop for TestConfigDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TestDataPathStatus {
+    open: AtomicBool,
+    paused: AtomicBool,
+    outcome: Mutex<Option<CloseOutcome>>,
+    snapshot: Mutex<PolicySnapshot>,
+    enabled_strategies: Mutex<Vec<String>>,
+    selection: Arc<SelectionRuntime>,
+}
+
+impl TestDataPathStatus {
+    fn new(enabled_strategies: Vec<String>) -> Self {
+        Self {
+            open: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+            snapshot: Mutex::new(PolicySnapshot {
+                version: None,
+                skipped_rules: Vec::new(),
+                rule_counts: RuleCounts::default(),
+            }),
+            enabled_strategies: Mutex::new(enabled_strategies),
+            selection: Arc::new(SelectionRuntime::new()),
+        }
+    }
+
+    fn selection(&self) -> Arc<SelectionRuntime> {
+        Arc::clone(&self.selection)
+    }
+}
+
+impl DataPathStatus for TestDataPathStatus {
+    fn is_failed(&self) -> bool {
+        false
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        *self.outcome.lock().expect("outcome lock")
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        if !self.is_open() {
+            return Err("the data path is stopped".to_owned());
+        }
+        self.paused.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        if !self.is_open() {
+            return Err("the data path is stopped".to_owned());
+        }
+        self.paused.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn close(&self) -> CloseOutcome {
+        if !self.open.swap(false, Ordering::SeqCst) {
+            return CloseOutcome::AlreadyClosed;
+        }
+        *self.outcome.lock().expect("outcome lock") = Some(CloseOutcome::Closed);
+        CloseOutcome::Closed
+    }
+
+    fn policy_snapshot(&self) -> PolicySnapshot {
+        self.snapshot.lock().expect("snapshot lock").clone()
+    }
+
+    fn set_policy_snapshot_version(&self, version: Option<u64>) {
+        self.snapshot.lock().expect("snapshot lock").version = version;
+    }
+
+    #[cfg(windows)]
+    fn replace_policy(
+        &self,
+        policy: adpi_win::RuntimePolicy,
+        version: Option<u64>,
+    ) -> Result<(), String> {
+        let mut snapshot = self.snapshot.lock().expect("snapshot lock");
+        snapshot.version = version;
+        snapshot.skipped_rules = policy.skipped_rules;
+        *self
+            .enabled_strategies
+            .lock()
+            .expect("enabled strategies lock") = policy
+            .pipeline
+            .strategies
+            .iter()
+            .map(|strategy| strategy.id.as_str().to_owned())
+            .collect();
+        Ok(())
+    }
+
+    fn set_test_override(&self, domain: &str, strategy: &str, ttl: Duration) -> Result<(), String> {
+        let parsed_domain = DomainName::parse(domain).map_err(|error| error.to_string())?;
+        let resolved_strategy = if strategy == "direct" {
+            None
+        } else {
+            let enabled = self
+                .enabled_strategies
+                .lock()
+                .expect("enabled strategies lock");
+            if !enabled.iter().any(|id| id == strategy) {
+                return Err(format!(
+                    "strategy '{strategy}' is not enabled in the active runtime policy"
+                ));
+            }
+            Some(StrategyId::new(strategy))
+        };
+        self.selection
+            .set_test_override(parsed_domain, resolved_strategy, ttl);
+        Ok(())
+    }
+
+    fn clear_test_override(&self) {
+        self.selection.clear_test_override();
+    }
+
+    fn enabled_strategies(&self) -> Vec<String> {
+        self.enabled_strategies
+            .lock()
+            .expect("enabled strategies lock")
+            .clone()
+    }
+}
+
+struct TestDataPathOwner {
+    status: Arc<TestDataPathStatus>,
+}
+
+impl DataPathOwner for TestDataPathOwner {
+    fn status(&self) -> Arc<dyn DataPathStatus> {
+        self.status.clone()
+    }
+
+    fn stop(&mut self) {
+        self.status.close();
+    }
+}
+
+fn attach_test_data_path(
+    app: &ServiceApp,
+    enabled_strategies: Vec<String>,
+) -> Arc<TestDataPathStatus> {
+    let status = Arc::new(TestDataPathStatus::new(enabled_strategies));
+    app.attach_owned_data_path(Box::new(TestDataPathOwner {
+        status: Arc::clone(&status),
+    }))
+    .expect("attach test data path");
+    status
+}
+
+#[test]
+fn status_reports_enabled_strategies_and_excludes_disabled() {
+    let bare = ServiceApp::new(None);
+    let bare_status = dispatch(&bare, &request(910, Command::Status))
+        .result
+        .expect("bare status succeeds");
+    assert_eq!(bare_status["enabled_strategies"], serde_json::json!([]));
+
+    let dir = TestConfigDir::new("enabled-strategies");
+    let store = dir.open_store("active", INITIAL_DOMAINS_CONFIG, MIXED_STRATEGIES_CONFIG);
+    let configured = ServiceApp::new(None).with_config_store(store);
+    let configured_status = dispatch(&configured, &request(911, Command::Status))
+        .result
+        .expect("configured status succeeds");
+    assert_eq!(
+        configured_status["enabled_strategies"],
+        serde_json::json!(["tls_split", "tls_multidisorder"]),
+        "status must report enabled strategies from config store and exclude disabled ones"
+    );
+
+    attach_test_data_path(&configured, vec!["tls_split".to_owned()]);
+    let attached_status = dispatch(&configured, &request(912, Command::Status))
+        .result
+        .expect("attached status succeeds");
+    assert_eq!(
+        attached_status["enabled_strategies"],
+        serde_json::json!(["tls_split"]),
+        "status must prefer active policy strategies from the attached data path"
+    );
+}
+
+#[test]
+fn set_and_clear_test_override_dispatch_validates_state_and_strategy() {
+    let unattached = ServiceApp::new(None);
+    unattached.service_start().expect("service starts");
+    let unavailable = dispatch(
+        &unattached,
+        &request(
+            920,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "direct".to_owned(),
+                ttl_secs: 5,
+            },
+        ),
+    )
+    .result
+    .expect_err("unattached data path rejects test override");
+    assert_eq!(unavailable.code, "test_override_unavailable");
+
+    let app = ServiceApp::new(None);
+    let status = attach_test_data_path(&app, vec!["tls_split".to_owned()]);
+    app.service_start().expect("service starts");
+    let selection = status.selection();
+    let domain = DomainName::parse("youtube.com").expect("valid domain");
+
+    let direct_response = dispatch(
+        &app,
+        &request(
+            921,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "direct".to_owned(),
+                ttl_secs: 5,
+            },
+        ),
+    )
+    .result
+    .expect("direct test override is accepted");
+    assert_eq!(direct_response["domain"], serde_json::json!("youtube.com"));
+    assert_eq!(direct_response["strategy"], serde_json::json!("direct"));
+    assert_eq!(direct_response["ttl_secs"], serde_json::json!(5));
+    assert_eq!(direct_response["active"], serde_json::json!(true));
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        Some(Decision::Direct)
+    );
+
+    let strategy_response = dispatch(
+        &app,
+        &request(
+            922,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "tls_split".to_owned(),
+                ttl_secs: 10,
+            },
+        ),
+    )
+    .result
+    .expect("enabled strategy test override is accepted");
+    assert_eq!(
+        strategy_response["strategy"],
+        serde_json::json!("tls_split")
+    );
+    assert_eq!(strategy_response["active"], serde_json::json!(true));
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        Some(Decision::Apply(StrategyId::new("tls_split")))
+    );
+
+    let disabled_err = dispatch(
+        &app,
+        &request(
+            923,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "tls_multidisorder".to_owned(),
+                ttl_secs: 5,
+            },
+        ),
+    )
+    .result
+    .expect_err("disabled strategy is rejected");
+    assert_eq!(disabled_err.code, "test_override_failed");
+
+    let unknown_err = dispatch(
+        &app,
+        &request(
+            924,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "nonexistent_strategy".to_owned(),
+                ttl_secs: 5,
+            },
+        ),
+    )
+    .result
+    .expect_err("nonexistent strategy is rejected");
+    assert_eq!(unknown_err.code, "test_override_failed");
+
+    let cleared = dispatch(&app, &request(925, Command::ClearTestOverride))
+        .result
+        .expect("clear test override succeeds");
+    assert_eq!(cleared["cleared"], serde_json::json!(true));
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        None
+    );
+
+    dispatch(&app, &request(926, Command::Pause))
+        .result
+        .expect("pause succeeds");
+    let paused_direct = dispatch(
+        &app,
+        &request(
+            927,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "direct".to_owned(),
+                ttl_secs: 5,
+            },
+        ),
+    )
+    .result
+    .expect_err("paused service rejects direct test override");
+    assert_eq!(paused_direct.code, "service_paused");
+
+    let paused_strategy = dispatch(
+        &app,
+        &request(
+            928,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "tls_split".to_owned(),
+                ttl_secs: 5,
+            },
+        ),
+    )
+    .result
+    .expect_err("paused service rejects strategy test override");
+    assert_eq!(paused_strategy.code, "service_paused");
+
+    dispatch(&app, &request(929, Command::Resume))
+        .result
+        .expect("resume succeeds");
+    dispatch(
+        &app,
+        &request(
+            930,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "tls_split".to_owned(),
+                ttl_secs: 5,
+            },
+        ),
+    )
+    .result
+    .expect("test override works again after resume");
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        Some(Decision::Apply(StrategyId::new("tls_split")))
+    );
+
+    app.service_stop().expect("service stops");
+}
+
+#[test]
+fn pause_automatically_clears_active_test_override() {
+    let app = ServiceApp::new(None);
+    let status = attach_test_data_path(&app, vec!["tls_split".to_owned()]);
+    app.service_start().expect("service starts");
+    let selection = status.selection();
+    let domain = DomainName::parse("youtube.com").expect("valid domain");
+
+    dispatch(
+        &app,
+        &request(
+            940,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "tls_split".to_owned(),
+                ttl_secs: 10,
+            },
+        ),
+    )
+    .result
+    .expect("test override set before IPC pause");
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        Some(Decision::Apply(StrategyId::new("tls_split")))
+    );
+
+    dispatch(&app, &request(941, Command::Pause))
+        .result
+        .expect("IPC pause succeeds");
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        None,
+        "Command::Pause must clear the active test override"
+    );
+
+    dispatch(&app, &request(942, Command::Resume))
+        .result
+        .expect("IPC resume succeeds");
+    dispatch(
+        &app,
+        &request(
+            943,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "direct".to_owned(),
+                ttl_secs: 10,
+            },
+        ),
+    )
+    .result
+    .expect("test override set before service_pause");
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        Some(Decision::Direct)
+    );
+
+    app.service_pause().expect("SCM pause succeeds");
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        None,
+        "service_pause / pause_data_path must clear the active test override"
+    );
+
+    app.service_stop().expect("service stops");
+}
+
+#[cfg(windows)]
+#[test]
+fn config_apply_automatically_clears_active_test_override_and_updates_enabled_strategies() {
+    use adpi_ipc::ConfigCommand;
+
+    const INITIAL_STRATEGIES_CONFIG: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = false
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+"#;
+
+    const CANDIDATE_STRATEGIES_CONFIG: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = false
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+"#;
+
+    const CANDIDATE_DOMAINS_CONFIG: &str = r#"version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder"]
+"#;
+
+    let dir = TestConfigDir::new("config-apply-override");
+    let store = dir.open_store("active", INITIAL_DOMAINS_CONFIG, INITIAL_STRATEGIES_CONFIG);
+    let app = ServiceApp::new(None).with_config_store(store);
+    let status = attach_test_data_path(&app, vec!["tls_split".to_owned()]);
+    app.service_start().expect("service starts");
+    let selection = status.selection();
+    let domain = DomainName::parse("youtube.com").expect("valid domain");
+
+    dispatch(
+        &app,
+        &request(
+            950,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "tls_split".to_owned(),
+                ttl_secs: 10,
+            },
+        ),
+    )
+    .result
+    .expect("test override set before config apply");
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        Some(Decision::Apply(StrategyId::new("tls_split")))
+    );
+
+    let candidate_dir = dir.write_sources(
+        "candidate",
+        CANDIDATE_DOMAINS_CONFIG,
+        CANDIDATE_STRATEGIES_CONFIG,
+    );
+    let apply_response = dispatch(
+        &app,
+        &request(
+            951,
+            Command::Config(ConfigCommand::Apply(
+                candidate_dir.to_string_lossy().into_owned(),
+            )),
+        ),
+    )
+    .result
+    .expect("config apply succeeds");
+    assert_eq!(apply_response["applied"], serde_json::json!(true));
+    assert_eq!(apply_response["snapshot_version"], serde_json::json!(2));
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        None,
+        "ConfigCommand::Apply must clear the active test override"
+    );
+
+    let updated_status = dispatch(&app, &request(952, Command::Status))
+        .result
+        .expect("status after config apply succeeds");
+    assert_eq!(
+        updated_status["enabled_strategies"],
+        serde_json::json!(["tls_multidisorder"]),
+        "status must reflect the new active policy enabled strategies"
+    );
+
+    let old_strategy_err = dispatch(
+        &app,
+        &request(
+            953,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "tls_split".to_owned(),
+                ttl_secs: 5,
+            },
+        ),
+    )
+    .result
+    .expect_err("newly disabled strategy must be rejected");
+    assert_eq!(old_strategy_err.code, "test_override_failed");
+
+    dispatch(
+        &app,
+        &request(
+            954,
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "tls_multidisorder".to_owned(),
+                ttl_secs: 5,
+            },
+        ),
+    )
+    .result
+    .expect("newly enabled strategy must be accepted");
+    assert_eq!(
+        selection.active_override_for(&domain, Duration::from_secs(1)),
+        Some(Decision::Apply(StrategyId::new("tls_multidisorder")))
+    );
+
+    app.service_stop().expect("service stops");
 }
