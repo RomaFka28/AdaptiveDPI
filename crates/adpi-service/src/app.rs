@@ -163,6 +163,18 @@ pub trait DataPathStatus: Send + Sync {
         }
     }
 
+    /// Читает последнюю опубликованную версию policy, включая ожидающую
+    /// подтверждения пакетным потоком.
+    ///
+    /// В отличие от [`DataPathStatus::policy_snapshot`], который возвращает
+    /// фактически установленную пакетным потоком версию (`active_version`), этот
+    /// метод отражает желаемую версию, уже переданную через
+    /// [`DataPathStatus::replace_policy`]. Реализации без разделения этих
+    /// состояний по умолчанию возвращают `policy_snapshot().version`.
+    fn published_policy_version(&self) -> Option<u64> {
+        self.policy_snapshot().version
+    }
+
     /// Version-only bookkeeping hook for an already active snapshot.
     ///
     /// Policy replacement goes through [`DataPathStatus::replace_policy`];
@@ -276,6 +288,10 @@ impl DataPathStatus for DataPathControl {
 
     fn policy_snapshot(&self) -> PolicySnapshot {
         DataPathControl::policy_snapshot(self)
+    }
+
+    fn published_policy_version(&self) -> Option<u64> {
+        DataPathControl::published_policy_version(self)
     }
 
     fn set_policy_snapshot_version(&self, version: Option<u64>) {
@@ -2305,7 +2321,7 @@ impl App for ServiceApp {
                         match self.attached_status() {
                             Some(status) => {
                                 let no_op = new_version == report.old_version.get()
-                                    && status.policy_snapshot().version == Some(new_version);
+                                    && status.published_policy_version() == Some(new_version);
                                 status.clear_test_override();
                                 if !no_op {
                                     // Lock order: data_path has already been

@@ -2815,14 +2815,16 @@ fn append_apply_summary(out: &mut String, apply: &ApplySummary) {
     if let Some(dir) = &apply.config_dir {
         out.push_str(&format!("  Каталог: {dir}\n"));
     }
-    out.push_str(&format!(
-        "  Статус: {}\n",
-        if apply.applied {
-            "domains.toml обновлён и применён через ConfigCommand::Apply"
-        } else {
-            "domains.toml не изменён"
-        }
-    ));
+    let status = if apply.applied {
+        "domains.toml обновлён и применён через ConfigCommand::Apply"
+    } else if apply.error.is_none()
+        && (!apply.updated_patterns.is_empty() || !apply.added_patterns.is_empty())
+    {
+        "изменения сохранены в domains.toml (не применены к активному конвейеру)"
+    } else {
+        "domains.toml не изменён"
+    };
+    out.push_str(&format!("  Статус: {status}\n"));
     if !apply.updated_patterns.is_empty() {
         out.push_str(&format!(
             "  Обновлены правила: {}\n",
@@ -4462,6 +4464,22 @@ strategy_candidates = # [fake comment bracket]
         assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
             .unwrap()
             .contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
+
+        let report = CalibrationReport {
+            control: ControlCheck {
+                domain: "example.com".to_owned(),
+                ok: true,
+                target_ip: None,
+                latency_ms: Some(12),
+                detail: "ok".to_owned(),
+            },
+            enabled_strategies: vec!["tls_multidisorder".to_owned(), "tls_fake_sni".to_owned()],
+            targets: results.to_vec(),
+            apply: summary,
+        };
+        let rendered = render_report(&report, OutputFormat::Text);
+        assert!(!rendered.contains("domains.toml не изменён"), "{rendered}");
+        assert!(rendered.contains("сохранены в domains.toml"), "{rendered}");
 
         let _ = fs::remove_dir_all(&dir);
     }

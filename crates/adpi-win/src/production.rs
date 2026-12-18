@@ -975,6 +975,19 @@ impl DataPathControl {
         }
     }
 
+    /// Returns the latest policy version published to the control port.
+    ///
+    /// Unlike [DataPathControl::policy_snapshot], whose `version` reflects the
+    /// snapshot already installed by the packet thread (`active_version`), this
+    /// returns the desired `version` recorded by [DataPathControl::replace_policy]
+    /// or initial attach bookkeeping. While an idle pipeline is still waiting to
+    /// acknowledge a swap, `published_policy_version()` is already updated even
+    /// though `policy_snapshot().version` remains on the previous version.
+    #[must_use]
+    pub fn published_policy_version(&self) -> Option<u64> {
+        self.policy.lock().version
+    }
+
     /// Publishes one TTL-bounded DNS observation for IP-only classification.
     ///
     /// The observation is passive evidence: it never overrides a Host or SNI

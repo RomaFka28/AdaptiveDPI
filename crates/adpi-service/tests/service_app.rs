@@ -792,14 +792,24 @@ impl Drop for TestConfigDir {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplaceAckMode {
+    Immediate,
+    PendingIdleAck,
+}
+
 struct TestDataPathStatus {
     open: AtomicBool,
     paused: AtomicBool,
     outcome: Mutex<Option<CloseOutcome>>,
+    published_version: Mutex<Option<u64>>,
     snapshot: Mutex<PolicySnapshot>,
     enabled_strategies: Mutex<Vec<String>>,
     selection: Arc<SelectionRuntime>,
     fail_next_replace: Mutex<Option<String>>,
+    #[cfg(windows)]
+    ack_mode: Mutex<ReplaceAckMode>,
     replace_calls: AtomicUsize,
 }
 
@@ -809,6 +819,7 @@ impl TestDataPathStatus {
             open: AtomicBool::new(true),
             paused: AtomicBool::new(false),
             outcome: Mutex::new(None),
+            published_version: Mutex::new(None),
             snapshot: Mutex::new(PolicySnapshot {
                 version: None,
                 skipped_rules: Vec::new(),
@@ -817,6 +828,8 @@ impl TestDataPathStatus {
             enabled_strategies: Mutex::new(enabled_strategies),
             selection: Arc::new(SelectionRuntime::new()),
             fail_next_replace: Mutex::new(None),
+            #[cfg(windows)]
+            ack_mode: Mutex::new(ReplaceAckMode::Immediate),
             replace_calls: AtomicUsize::new(0),
         }
     }
@@ -828,6 +841,11 @@ impl TestDataPathStatus {
     #[cfg(windows)]
     fn fail_next_replace(&self, message: impl Into<String>) {
         *self.fail_next_replace.lock().expect("fail lock") = Some(message.into());
+    }
+
+    #[cfg(windows)]
+    fn publish_without_ack(&self) {
+        *self.ack_mode.lock().expect("ack mode lock") = ReplaceAckMode::PendingIdleAck;
     }
 
     #[cfg(windows)]
@@ -881,7 +899,18 @@ impl DataPathStatus for TestDataPathStatus {
         self.snapshot.lock().expect("snapshot lock").clone()
     }
 
+    fn published_policy_version(&self) -> Option<u64> {
+        *self
+            .published_version
+            .lock()
+            .expect("published version lock")
+    }
+
     fn set_policy_snapshot_version(&self, version: Option<u64>) {
+        *self
+            .published_version
+            .lock()
+            .expect("published version lock") = version;
         self.snapshot.lock().expect("snapshot lock").version = version;
     }
 
@@ -895,6 +924,28 @@ impl DataPathStatus for TestDataPathStatus {
         if let Some(message) = self.fail_next_replace.lock().expect("fail lock").take() {
             return Err(message);
         }
+        let mut published = self
+            .published_version
+            .lock()
+            .expect("published version lock");
+        if let Some(current) = *published {
+            match version {
+                Some(requested) if requested > current => {}
+                _ => {
+                    return Err(
+                        "the policy snapshot is stale; a newer version is already desired"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        *published = version;
+        drop(published);
+
+        if *self.ack_mode.lock().expect("ack mode lock") == ReplaceAckMode::PendingIdleAck {
+            return Ok(());
+        }
+
         let mut snapshot = self.snapshot.lock().expect("snapshot lock");
         snapshot.version = version;
         snapshot.skipped_rules = policy.skipped_rules;
@@ -1504,6 +1555,114 @@ strategy_candidates = ["tls_multidisorder"]
     .expect("third apply remains a no-op once pipeline caught up");
     assert_eq!(third_ok["applied"], serde_json::json!(true));
     assert_eq!(status.replace_calls(), 2);
+
+    app.service_stop().expect("service stops");
+}
+
+#[cfg(windows)]
+#[test]
+fn config_apply_repeat_while_pending_idle_ack_is_idempotent_no_op() {
+    use adpi_ipc::ConfigCommand;
+
+    const INITIAL_STRATEGIES_CONFIG: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = false
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+"#;
+
+    const CANDIDATE_STRATEGIES_CONFIG: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = false
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+"#;
+
+    const CANDIDATE_DOMAINS_CONFIG: &str = r#"version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder"]
+"#;
+
+    let dir = TestConfigDir::new("config-apply-pending-idle-ack");
+    let store = dir.open_store("active", INITIAL_DOMAINS_CONFIG, INITIAL_STRATEGIES_CONFIG);
+    let app = ServiceApp::new(None).with_config_store(store);
+    let status = attach_test_data_path(&app, vec!["tls_split".to_owned()]);
+    assert!(app.record_policy_snapshot_version(Some(1)));
+    app.service_start().expect("service starts");
+
+    let candidate_dir = dir.write_sources(
+        "candidate",
+        CANDIDATE_DOMAINS_CONFIG,
+        CANDIDATE_STRATEGIES_CONFIG,
+    );
+    let candidate_arg = candidate_dir.to_string_lossy().into_owned();
+
+    status.publish_without_ack();
+    let first_ok = dispatch(
+        &app,
+        &request(
+            970,
+            Command::Config(ConfigCommand::Apply(candidate_arg.clone())),
+        ),
+    )
+    .result
+    .expect("first apply while idle succeeds with pending ack");
+    assert_eq!(first_ok["applied"], serde_json::json!(false));
+    assert_eq!(first_ok["old_version"], serde_json::json!(1));
+    assert_eq!(first_ok["new_version"], serde_json::json!(2));
+    assert_eq!(first_ok["store_version"], serde_json::json!(2));
+    assert_eq!(first_ok["snapshot_version"], serde_json::json!(1));
+    assert_eq!(status.replace_calls(), 1);
+    assert_eq!(status.published_policy_version(), Some(2));
+    assert_eq!(status.policy_snapshot().version, Some(1));
+
+    let second_ok = dispatch(
+        &app,
+        &request(971, Command::Config(ConfigCommand::Apply(candidate_arg))),
+    )
+    .result
+    .expect("repeat apply while idle ack is pending must be an idempotent no-op");
+    assert_eq!(second_ok["applied"], serde_json::json!(false));
+    assert_eq!(second_ok["old_version"], serde_json::json!(2));
+    assert_eq!(second_ok["new_version"], serde_json::json!(2));
+    assert_eq!(second_ok["store_version"], serde_json::json!(2));
+    assert_eq!(second_ok["snapshot_version"], serde_json::json!(1));
+    assert_eq!(status.replace_calls(), 1);
+    assert_eq!(status.published_policy_version(), Some(2));
+    assert_eq!(status.policy_snapshot().version, Some(1));
 
     app.service_stop().expect("service stops");
 }
