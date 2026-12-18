@@ -343,6 +343,52 @@ fn stage_timeout(cap: Duration, deadline: Option<Instant>) -> Duration {
     }
 }
 
+fn run_tcp_stage(
+    ip: Ipv4Addr,
+    deadline: Option<Instant>,
+) -> (TcpProbeStatus, Option<u64>, Option<String>) {
+    let tcp_timeout = stage_timeout(TCP_TIMEOUT, deadline);
+    if tcp_timeout.is_zero() {
+        return (
+            TcpProbeStatus::Skipped,
+            None,
+            Some("domain probe budget exhausted".to_owned()),
+        );
+    }
+    let addr = SocketAddr::from((ip, HTTPS_PORT));
+    let started = Instant::now();
+    match TcpStream::connect_timeout(&addr, tcp_timeout) {
+        Ok(_stream) => (
+            TcpProbeStatus::Ok,
+            Some(started.elapsed().as_millis() as u64),
+            None,
+        ),
+        Err(error) => (
+            classify_tcp_error(error.kind()),
+            Some(started.elapsed().as_millis() as u64),
+            Some(error.to_string()),
+        ),
+    }
+}
+
+fn run_tls_stage(domain: &str, deadline: Option<Instant>) -> (TlsProbeStatus, Option<u64>) {
+    let tls_timeout = stage_timeout(TLS_TIMEOUT, deadline);
+    if tls_timeout.is_zero() {
+        return (TlsProbeStatus::Skipped, None);
+    }
+    let started = Instant::now();
+    let ok = doh::probe_tls(domain, tls_timeout);
+    let elapsed = started.elapsed().as_millis() as u64;
+    (
+        if ok {
+            TlsProbeStatus::Ok
+        } else {
+            TlsProbeStatus::BlockedOrFailed
+        },
+        Some(elapsed),
+    )
+}
+
 fn probe_domain_stages(domain: &str, deadline: Option<Instant>) -> DomainProbe {
     // Stage 1: System DNS vs DoH.
     let system_raw = (domain, 0u16)
@@ -407,29 +453,7 @@ fn probe_domain_stages(domain: &str, deadline: Option<Instant>) -> DomainProbe {
     let (tcp_status, tcp_latency_ms, tcp_error) = if dns_status == "doh_nxdomain" {
         (TcpProbeStatus::Skipped, None, None)
     } else if let Some(ip) = target_ip {
-        let tcp_timeout = stage_timeout(TCP_TIMEOUT, deadline);
-        if tcp_timeout.is_zero() {
-            (
-                TcpProbeStatus::Timeout,
-                Some(0),
-                Some("domain probe budget exhausted".to_owned()),
-            )
-        } else {
-            let addr = SocketAddr::from((ip, HTTPS_PORT));
-            let started = Instant::now();
-            match TcpStream::connect_timeout(&addr, tcp_timeout) {
-                Ok(_stream) => (
-                    TcpProbeStatus::Ok,
-                    Some(started.elapsed().as_millis() as u64),
-                    None,
-                ),
-                Err(error) => (
-                    classify_tcp_error(error.kind()),
-                    Some(started.elapsed().as_millis() as u64),
-                    Some(error.to_string()),
-                ),
-            }
-        }
+        run_tcp_stage(ip, deadline)
     } else {
         (TcpProbeStatus::Skipped, None, None)
     };
@@ -439,22 +463,7 @@ fn probe_domain_stages(domain: &str, deadline: Option<Instant>) -> DomainProbe {
         && dns_status != "dns_blocked"
         && tcp_status == TcpProbeStatus::Ok
     {
-        let tls_timeout = stage_timeout(TLS_TIMEOUT, deadline);
-        if tls_timeout.is_zero() {
-            (TlsProbeStatus::BlockedOrFailed, Some(0))
-        } else {
-            let started = Instant::now();
-            let ok = doh::probe_tls(domain, tls_timeout);
-            let elapsed = started.elapsed().as_millis() as u64;
-            (
-                if ok {
-                    TlsProbeStatus::Ok
-                } else {
-                    TlsProbeStatus::BlockedOrFailed
-                },
-                Some(elapsed),
-            )
-        }
+        run_tls_stage(domain, deadline)
     } else {
         (TlsProbeStatus::Skipped, None)
     };
@@ -916,10 +925,10 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
     out.push('\n');
 
     out.push_str(&format!(
-        "{:<14} {:<13} {:<14} {:<20} {:<25} {:<13} {}\n",
+        "{:<14} {:<13} {:<14} {:<20} {:<28} {:<13} {}\n",
         "Домен", "Роль", "DNS/DoH", "TCP/443", "TLS/SNI", "Диагноз", "Стратегия"
     ));
-    out.push_str(&"-".repeat(112));
+    out.push_str(&"-".repeat(115));
     out.push('\n');
 
     for entry in &report.entries {
@@ -927,7 +936,7 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
         let tls = format_tls_cell(&entry.probe);
         let strategy = entry.strategy.as_deref().unwrap_or("-");
         out.push_str(&format!(
-            "{:<14} {:<13} {:<14} {:<20} {:<25} {:<13} {}\n",
+            "{:<14} {:<13} {:<14} {:<20} {:<28} {:<13} {}\n",
             entry.probe.domain,
             entry.role.label_ru(),
             entry.probe.dns_status,
@@ -1471,6 +1480,33 @@ mod tests {
         assert_eq!(
             info.strategies.get("youtube.com").map(String::as_str),
             Some("tls_multidisorder")
+        );
+    }
+
+    #[test]
+    fn exhausted_stage_budget_skips_tcp_and_tls_as_inconclusive() {
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        assert!(stage_timeout(TCP_TIMEOUT, Some(expired)).is_zero());
+        assert!(stage_timeout(TLS_TIMEOUT, Some(expired)).is_zero());
+
+        let (tcp_status, tcp_latency, tcp_error) =
+            run_tcp_stage(Ipv4Addr::new(93, 184, 216, 34), Some(expired));
+        assert_eq!(tcp_status, TcpProbeStatus::Skipped);
+        assert_eq!(tcp_latency, None);
+        assert_eq!(tcp_error.as_deref(), Some("domain probe budget exhausted"));
+        assert_eq!(
+            classify_diagnosis("match", &tcp_status, &TlsProbeStatus::Skipped).code,
+            "inconclusive"
+        );
+
+        let (tls_status, tls_latency) = run_tls_stage("example.com", Some(expired));
+        assert_eq!(tls_status, TlsProbeStatus::Skipped);
+        assert_eq!(tls_latency, None);
+        assert_eq!(
+            classify_diagnosis("match", &TcpProbeStatus::Ok, &tls_status).code,
+            "inconclusive"
         );
     }
 }
