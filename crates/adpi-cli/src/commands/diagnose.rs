@@ -1,22 +1,216 @@
-//! Read-only DPI detector (`adpi diagnose <domain>`).
+//! Read-only DPI detector (`adpi diagnose <domain>` and `adpi diagnose --suite`).
 //!
 //! Runs bounded, local-only probes (system DNS vs DoH, TCP connect on 443, and
 //! TLS/SNI HTTPS headers probe) and classifies the most likely interference
 //! layer without modifying system state or touching the packet pipeline.
 
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use adpi_ipc::proto::MAX_SELECTION_PAGE;
+use adpi_ipc::{Command, DomainCommand, IpcTransport, Request, PROTOCOL_VERSION};
+use adpi_win::doctor::{DoctorProbes, ServiceCheck, SystemProbes};
 use adpi_win::doh;
-use serde_json::json;
+use serde_json::{json, Value};
 
-use super::{dns_verdict, system_is_sinkhole, ExitCode, RunResult};
+use super::{dns_verdict, exchange, system_is_sinkhole, ExitCode, RunResult};
 
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_TIMEOUT: Duration = Duration::from_secs(3);
 const TLS_TIMEOUT: Duration = Duration::from_secs(5);
+const SUITE_DOMAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const SUITE_IPC_BUDGET: Duration = Duration::from_secs(2);
+const SUITE_MAX_SELECTION_PAGES: usize = 16;
 const HTTPS_PORT: u16 = 443;
+
+/// Формат вывода диагностического отчёта.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputFormat {
+    /// Человекочитаемый текстовый вывод.
+    Text,
+    /// Машинно-читаемый JSON.
+    Json,
+}
+
+/// Роль домена в наборе пакетной диагностики.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SuiteRole {
+    /// Контрольный чистый сайт для проверки базовой связности.
+    Control,
+    /// Ключевой целевой сервис.
+    Service,
+}
+
+impl SuiteRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Service => "service",
+        }
+    }
+
+    const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Control => "контрольный",
+            Self::Service => "сервис",
+        }
+    }
+}
+
+struct SuiteTarget {
+    domain: &'static str,
+    role: SuiteRole,
+}
+
+const SUITE_TARGETS: [SuiteTarget; 5] = [
+    SuiteTarget {
+        domain: "example.com",
+        role: SuiteRole::Control,
+    },
+    SuiteTarget {
+        domain: "youtube.com",
+        role: SuiteRole::Service,
+    },
+    SuiteTarget {
+        domain: "discord.com",
+        role: SuiteRole::Service,
+    },
+    SuiteTarget {
+        domain: "roblox.com",
+        role: SuiteRole::Service,
+    },
+    SuiteTarget {
+        domain: "x.com",
+        role: SuiteRole::Service,
+    },
+];
+
+/// Состояние службы AdaptiveDPI для сводки `diagnose --suite`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SuiteServiceState {
+    /// Служба запущена.
+    Running,
+    /// Служба на паузе (maintenance direct mode).
+    Paused,
+    /// Служба установлена, но остановлена.
+    Stopped,
+    /// Служба не установлена в SCM.
+    NotInstalled,
+    /// Состояние службы не удалось определить.
+    Unknown,
+}
+
+impl SuiteServiceState {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+            Self::NotInstalled => "not_installed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Running => "работает (running)",
+            Self::Paused => "пауза (paused)",
+            Self::Stopped => "остановлена (stopped)",
+            Self::NotInstalled => "не установлена (not_installed)",
+            Self::Unknown => "неизвестно (unknown)",
+        }
+    }
+}
+
+/// Снимок состояния службы и активных стратегий по доменам.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SuiteServiceInfo {
+    /// Состояние службы.
+    pub(crate) state: SuiteServiceState,
+    /// Состояние data-path pipeline, если служба ответила по IPC.
+    pub(crate) pipeline: Option<String>,
+    /// Удалось ли связаться со службой по IPC.
+    pub(crate) ipc_reachable: bool,
+    /// Дополнительное пояснение при недоступности IPC или SCM.
+    pub(crate) note: Option<String>,
+    /// Карта `domain -> active_strategy` из `Domains(ListSelection)` / `Status`.
+    pub(crate) strategies: BTreeMap<String, String>,
+}
+
+/// Сырой результат зондирования одного домена (DNS/DoH, TCP/443, TLS/SNI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DomainProbe {
+    /// Проверяемый домен.
+    pub(crate) domain: String,
+    /// Вердикт сравнения системного DNS и DoH.
+    pub(crate) dns_status: &'static str,
+    /// Адреса из системного резолвера.
+    pub(crate) system_addresses: Vec<String>,
+    /// Ошибка системного резолвера, если была.
+    pub(crate) system_error: Option<String>,
+    /// Признак sinkhole-ответа системного резолвера.
+    pub(crate) system_sinkhole: bool,
+    /// Адреса из DoH.
+    pub(crate) doh_addresses: Vec<String>,
+    /// Ошибка DoH, если была.
+    pub(crate) doh_error: Option<String>,
+    /// Выбранный IPv4-адрес для TCP/443-пробы.
+    pub(crate) target_ip: Option<Ipv4Addr>,
+    /// Результат TCP/443.
+    pub(crate) tcp_status: TcpProbeStatus,
+    /// Задержка TCP connect в миллисекундах.
+    pub(crate) tcp_latency_ms: Option<u64>,
+    /// Текст ошибки TCP connect, если была.
+    pub(crate) tcp_error: Option<String>,
+    /// Результат TLS/SNI-пробы.
+    pub(crate) tls_status: TlsProbeStatus,
+    /// Задержка TLS-пробы в миллисекундах.
+    pub(crate) tls_latency_ms: Option<u64>,
+    /// Итоговый вердикт классификатора.
+    pub(crate) verdict: DiagnosisVerdict,
+}
+
+/// Одна строка отчёта `diagnose --suite`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SuiteEntry {
+    /// Роль домена в наборе.
+    pub(crate) role: SuiteRole,
+    /// Результат сетевых проб домена.
+    pub(crate) probe: DomainProbe,
+    /// Текущая активная стратегия службы (если выбрана).
+    pub(crate) strategy: Option<String>,
+}
+
+/// Агрегированная сводка по набору целей.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SuiteSummary {
+    /// Общее число проверенных целей.
+    pub(crate) total: usize,
+    /// Число целей с вердиктом `ok`.
+    pub(crate) ok: usize,
+    /// Число целей с обнаруженной блокировкой (`dns_blocked`, `ip_blocked`, `sni_blocked`).
+    pub(crate) blocked: usize,
+    /// Число неопределённых проверок или `nxdomain`.
+    pub(crate) inconclusive: usize,
+    /// Доступен ли контрольный сайт (`example.com`).
+    pub(crate) control_ok: bool,
+    /// Итоговый заголовок-резюме на русском.
+    pub(crate) headline_ru: String,
+}
+
+/// Полный агрегированный отчёт пакетной диагностики.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SuiteReport {
+    /// Информация о службе и выбранных стратегиях.
+    pub(crate) service: SuiteServiceInfo,
+    /// Результаты по всем доменам набора.
+    pub(crate) entries: Vec<SuiteEntry>,
+    /// Итоговая сводка.
+    pub(crate) summary: SuiteSummary,
+}
 
 /// Outcome of the TCP port-443 reachability check.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,8 +336,14 @@ fn classify_tcp_error(kind: ErrorKind) -> TcpProbeStatus {
     }
 }
 
-/// Runs the read-only DPI diagnostic pipeline for `domain`.
-pub(crate) fn run(domain: &str, json_output: bool) -> RunResult {
+fn stage_timeout(cap: Duration, deadline: Option<Instant>) -> Duration {
+    match deadline {
+        Some(limit) => cap.min(limit.saturating_duration_since(Instant::now())),
+        None => cap,
+    }
+}
+
+fn probe_domain_stages(domain: &str, deadline: Option<Instant>) -> DomainProbe {
     // Stage 1: System DNS vs DoH.
     let system_raw = (domain, 0u16)
         .to_socket_addrs()
@@ -170,7 +370,7 @@ pub(crate) fn run(domain: &str, json_output: bool) -> RunResult {
     let system_sinkhole = system_ipv4
         .as_ref()
         .is_ok_and(|values| system_is_sinkhole(values));
-    let doh_answer = doh::query_a(domain, DOH_TIMEOUT);
+    let doh_answer = doh::query_a(domain, stage_timeout(DOH_TIMEOUT, deadline));
 
     let system_addresses = system_ipv4.clone().unwrap_or_default();
     let mut doh_addresses: Vec<String> = doh_answer
@@ -207,19 +407,28 @@ pub(crate) fn run(domain: &str, json_output: bool) -> RunResult {
     let (tcp_status, tcp_latency_ms, tcp_error) = if dns_status == "doh_nxdomain" {
         (TcpProbeStatus::Skipped, None, None)
     } else if let Some(ip) = target_ip {
-        let addr = SocketAddr::from((ip, HTTPS_PORT));
-        let started = Instant::now();
-        match TcpStream::connect_timeout(&addr, TCP_TIMEOUT) {
-            Ok(_stream) => (
-                TcpProbeStatus::Ok,
-                Some(started.elapsed().as_millis() as u64),
-                None,
-            ),
-            Err(error) => (
-                classify_tcp_error(error.kind()),
-                Some(started.elapsed().as_millis() as u64),
-                Some(error.to_string()),
-            ),
+        let tcp_timeout = stage_timeout(TCP_TIMEOUT, deadline);
+        if tcp_timeout.is_zero() {
+            (
+                TcpProbeStatus::Timeout,
+                Some(0),
+                Some("domain probe budget exhausted".to_owned()),
+            )
+        } else {
+            let addr = SocketAddr::from((ip, HTTPS_PORT));
+            let started = Instant::now();
+            match TcpStream::connect_timeout(&addr, tcp_timeout) {
+                Ok(_stream) => (
+                    TcpProbeStatus::Ok,
+                    Some(started.elapsed().as_millis() as u64),
+                    None,
+                ),
+                Err(error) => (
+                    classify_tcp_error(error.kind()),
+                    Some(started.elapsed().as_millis() as u64),
+                    Some(error.to_string()),
+                ),
+            }
         }
     } else {
         (TcpProbeStatus::Skipped, None, None)
@@ -230,44 +439,530 @@ pub(crate) fn run(domain: &str, json_output: bool) -> RunResult {
         && dns_status != "dns_blocked"
         && tcp_status == TcpProbeStatus::Ok
     {
-        let started = Instant::now();
-        let ok = doh::probe_tls(domain, TLS_TIMEOUT);
-        let elapsed = started.elapsed().as_millis() as u64;
-        (
-            if ok {
-                TlsProbeStatus::Ok
-            } else {
-                TlsProbeStatus::BlockedOrFailed
-            },
-            Some(elapsed),
-        )
+        let tls_timeout = stage_timeout(TLS_TIMEOUT, deadline);
+        if tls_timeout.is_zero() {
+            (TlsProbeStatus::BlockedOrFailed, Some(0))
+        } else {
+            let started = Instant::now();
+            let ok = doh::probe_tls(domain, tls_timeout);
+            let elapsed = started.elapsed().as_millis() as u64;
+            (
+                if ok {
+                    TlsProbeStatus::Ok
+                } else {
+                    TlsProbeStatus::BlockedOrFailed
+                },
+                Some(elapsed),
+            )
+        }
     } else {
         (TlsProbeStatus::Skipped, None)
     };
 
-    // Stage 4: Classify overall verdict and render.
+    // Stage 4: Classify overall verdict.
     let verdict = classify_diagnosis(dns_status, &tcp_status, &tls_status);
     let system_error = system_ipv4.err();
     let doh_error = doh_answer.as_ref().err().map(ToString::to_string);
 
-    let output = render_output(
-        domain,
+    DomainProbe {
+        domain: domain.to_owned(),
         dns_status,
-        &system_addresses,
-        system_error.as_deref(),
+        system_addresses,
+        system_error,
         system_sinkhole,
-        &doh_addresses,
-        doh_error.as_deref(),
+        doh_addresses,
+        doh_error,
         target_ip,
-        &tcp_status,
+        tcp_status,
         tcp_latency_ms,
-        tcp_error.as_deref(),
-        &tls_status,
+        tcp_error,
+        tls_status,
         tls_latency_ms,
-        &verdict,
+        verdict,
+    }
+}
+
+fn probe_domain_bounded(domain: &str, timeout: Duration) -> DomainProbe {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let target = domain.to_owned();
+    let deadline = Instant::now() + timeout;
+    std::thread::spawn(move || {
+        let probe = probe_domain_stages(&target, Some(deadline));
+        let _ = tx.send(probe);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(probe) => probe,
+        Err(_) => {
+            let dns_status = "inconclusive";
+            let tcp_status = TcpProbeStatus::Skipped;
+            let tls_status = TlsProbeStatus::Skipped;
+            let verdict = classify_diagnosis(dns_status, &tcp_status, &tls_status);
+            let message = format!("domain probe timed out after {}s", timeout.as_secs());
+            DomainProbe {
+                domain: domain.to_owned(),
+                dns_status,
+                system_addresses: Vec::new(),
+                system_error: Some(message.clone()),
+                system_sinkhole: false,
+                doh_addresses: Vec::new(),
+                doh_error: Some(message),
+                target_ip: None,
+                tcp_status,
+                tcp_latency_ms: None,
+                tcp_error: None,
+                tls_status,
+                tls_latency_ms: None,
+                verdict,
+            }
+        }
+    }
+}
+
+/// Runs the read-only DPI diagnostic pipeline for `domain`.
+pub(crate) fn run(domain: &str, json_output: bool) -> RunResult {
+    let probe = probe_domain_stages(domain, None);
+    let output = render_output(
+        &probe.domain,
+        probe.dns_status,
+        &probe.system_addresses,
+        probe.system_error.as_deref(),
+        probe.system_sinkhole,
+        &probe.doh_addresses,
+        probe.doh_error.as_deref(),
+        probe.target_ip,
+        &probe.tcp_status,
+        probe.tcp_latency_ms,
+        probe.tcp_error.as_deref(),
+        &probe.tls_status,
+        probe.tls_latency_ms,
+        &probe.verdict,
         json_output,
     );
     RunResult::ok(ExitCode::Ok, output)
+}
+
+/// Выполняет пакетную диагностику `adpi diagnose --suite` с best-effort IPC-опросом.
+pub(crate) fn run_suite(
+    format: OutputFormat,
+    transport: &mut dyn IpcTransport,
+    budget: Duration,
+) -> RunResult {
+    let service = collect_service_info(Some(transport), budget, || {
+        SystemProbes::discover().service()
+    });
+    run_suite_with_probes(format, service, |domain| {
+        probe_domain_bounded(domain, SUITE_DOMAIN_TIMEOUT)
+    })
+}
+
+/// Выполняет пакетную диагностику на переданном снимке службы и функции зондирования.
+pub(crate) fn run_suite_with_probes(
+    format: OutputFormat,
+    service: SuiteServiceInfo,
+    mut probe_fn: impl FnMut(&str) -> DomainProbe,
+) -> RunResult {
+    let mut probes = Vec::with_capacity(SUITE_TARGETS.len());
+    for target in SUITE_TARGETS {
+        probes.push((target.role, probe_fn(target.domain)));
+    }
+    let report = build_suite_report(service, probes);
+    RunResult::ok(ExitCode::Ok, render_suite_output(&report, format))
+}
+
+fn map_scm_service_state(check: ServiceCheck) -> (SuiteServiceState, Option<String>) {
+    match check {
+        ServiceCheck::Running => (SuiteServiceState::Running, None),
+        ServiceCheck::Paused => (SuiteServiceState::Paused, None),
+        ServiceCheck::Stopped => (SuiteServiceState::Stopped, None),
+        ServiceCheck::NotInstalled => (SuiteServiceState::NotInstalled, None),
+        ServiceCheck::AccessDenied => (
+            SuiteServiceState::Unknown,
+            Some("нет прав на чтение состояния службы в SCM".to_owned()),
+        ),
+        ServiceCheck::Unknown => (SuiteServiceState::Unknown, None),
+    }
+}
+
+fn parse_ipc_service_state(value: &Value) -> SuiteServiceState {
+    if value.get("paused").and_then(Value::as_bool) == Some(true) {
+        return SuiteServiceState::Paused;
+    }
+    match value.get("state").and_then(Value::as_str) {
+        Some("running") => SuiteServiceState::Running,
+        Some("paused") => SuiteServiceState::Paused,
+        Some("stopped") => SuiteServiceState::Stopped,
+        Some(_) => SuiteServiceState::Unknown,
+        None => SuiteServiceState::Running,
+    }
+}
+
+fn insert_strategy_rows(items: &[Value], strategies: &mut BTreeMap<String, String>) {
+    for entry in items {
+        let Some(domain) = entry.get("domain").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(strategy) = entry
+            .get("active_strategy")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        strategies.insert(domain.to_ascii_lowercase(), strategy.to_owned());
+    }
+}
+
+/// Best-effort опрос службы через IPC (`Status` + `Domains(ListSelection)`)
+/// с fallback на локальный SCM-зонд без ошибок при остановленной/отсутствующей службе.
+pub(crate) fn collect_service_info(
+    transport: Option<&mut dyn IpcTransport>,
+    budget: Duration,
+    scm_probe: impl FnOnce() -> ServiceCheck,
+) -> SuiteServiceInfo {
+    let mut strategies = BTreeMap::new();
+    let Some(transport) = transport else {
+        let (state, note) = map_scm_service_state(scm_probe());
+        return SuiteServiceInfo {
+            state,
+            pipeline: None,
+            ipc_reachable: false,
+            note,
+            strategies,
+        };
+    };
+
+    let ipc_budget = budget.min(SUITE_IPC_BUDGET);
+    let status_request = Request {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        command: Command::Status,
+    };
+    let status_deadline = Instant::now() + ipc_budget;
+    let status_value = match exchange(&status_request, transport, status_deadline, ipc_budget) {
+        Ok(value) => value,
+        Err(failure) => {
+            let (state, scm_note) = map_scm_service_state(scm_probe());
+            let note = match state {
+                SuiteServiceState::Stopped | SuiteServiceState::NotInstalled => None,
+                _ if failure.payload.code == "transport_closed" => {
+                    scm_note.or_else(|| Some("IPC-канал службы недоступен".to_owned()))
+                }
+                _ => scm_note.or(Some(failure.payload.message)),
+            };
+            return SuiteServiceInfo {
+                state,
+                pipeline: None,
+                ipc_reachable: false,
+                note,
+                strategies,
+            };
+        }
+    };
+
+    let state = parse_ipc_service_state(&status_value);
+    let pipeline = status_value
+        .get("pipeline")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    if let Some(domains) = status_value
+        .get("selection")
+        .and_then(|selection| selection.get("domains"))
+        .and_then(Value::as_array)
+    {
+        insert_strategy_rows(domains, &mut strategies);
+    }
+
+    let mut offset = 0_u32;
+    let mut request_id = 2_u64;
+    for _ in 0..SUITE_MAX_SELECTION_PAGES {
+        let selection_request = Request {
+            version: PROTOCOL_VERSION,
+            request_id,
+            command: Command::Domains(DomainCommand::ListSelection {
+                offset,
+                limit: MAX_SELECTION_PAGE,
+            }),
+        };
+        request_id = request_id.saturating_add(1);
+        let page_deadline = Instant::now() + ipc_budget;
+        let Ok(page) = exchange(&selection_request, transport, page_deadline, ipc_budget) else {
+            break;
+        };
+        if let Some(entries) = page.get("entries").and_then(Value::as_array) {
+            insert_strategy_rows(entries, &mut strategies);
+        }
+        let Some(next) = page
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            break;
+        };
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+
+    SuiteServiceInfo {
+        state,
+        pipeline,
+        ipc_reachable: true,
+        note: None,
+        strategies,
+    }
+}
+
+/// Агрегирует результаты проб и снимок службы в [`SuiteReport`].
+#[must_use]
+pub(crate) fn build_suite_report(
+    service: SuiteServiceInfo,
+    probes: Vec<(SuiteRole, DomainProbe)>,
+) -> SuiteReport {
+    let mut entries = Vec::with_capacity(probes.len());
+    let mut ok = 0_usize;
+    let mut blocked = 0_usize;
+    let mut inconclusive = 0_usize;
+    let mut any_control = false;
+    let mut control_ok = true;
+
+    for (role, probe) in probes {
+        if role == SuiteRole::Control {
+            any_control = true;
+            if probe.verdict.code != "ok" {
+                control_ok = false;
+            }
+        }
+        match probe.verdict.code {
+            "ok" => ok += 1,
+            "dns_blocked" | "ip_blocked" | "sni_blocked" => blocked += 1,
+            _ => inconclusive += 1,
+        }
+        let strategy = service
+            .strategies
+            .get(&probe.domain.to_ascii_lowercase())
+            .cloned();
+        entries.push(SuiteEntry {
+            role,
+            probe,
+            strategy,
+        });
+    }
+
+    if !any_control {
+        control_ok = false;
+    }
+    let total = entries.len();
+    let headline_ru = if !control_ok {
+        "контрольный сайт недоступен — возможна общая проблема с сетью или DNS".to_owned()
+    } else if blocked == 0 && inconclusive == 0 {
+        "все проверенные сервисы доступны без признаков блокировки".to_owned()
+    } else if blocked > 0 {
+        match service.state {
+            SuiteServiceState::Running => format!(
+                "контрольный сайт доступен; обнаружены блокировки: {blocked} из {total} (проверьте правила/стратегии)"
+            ),
+            SuiteServiceState::Paused => format!(
+                "контрольный сайт доступен; обнаружены блокировки: {blocked} из {total} (служба на паузе)"
+            ),
+            SuiteServiceState::Stopped | SuiteServiceState::NotInstalled => format!(
+                "контрольный сайт доступен; обнаружены блокировки: {blocked} из {total} (служба не запущена)"
+            ),
+            SuiteServiceState::Unknown => {
+                format!("контрольный сайт доступен; обнаружены блокировки: {blocked} из {total}")
+            }
+        }
+    } else {
+        format!(
+            "контрольный сайт доступен; явных блокировок не найдено, неопределённых проверок: {inconclusive}"
+        )
+    };
+
+    SuiteReport {
+        service,
+        entries,
+        summary: SuiteSummary {
+            total,
+            ok,
+            blocked,
+            inconclusive,
+            control_ok,
+            headline_ru,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_to_json(
+    domain: &str,
+    dns_status: &str,
+    system_addresses: &[String],
+    system_error: Option<&str>,
+    system_sinkhole: bool,
+    doh_addresses: &[String],
+    doh_error: Option<&str>,
+    target_ip: Option<Ipv4Addr>,
+    tcp_status: &TcpProbeStatus,
+    tcp_latency_ms: Option<u64>,
+    tcp_error: Option<&str>,
+    tls_status: &TlsProbeStatus,
+    tls_latency_ms: Option<u64>,
+    verdict: &DiagnosisVerdict,
+) -> Value {
+    json!({
+        "domain": domain,
+        "dns": {
+            "verdict": dns_status,
+            "system_addresses": system_addresses,
+            "system_error": system_error,
+            "system_sinkhole": system_sinkhole,
+            "doh_addresses": doh_addresses,
+            "doh_error": doh_error,
+        },
+        "tcp": {
+            "status": tcp_status.as_str(),
+            "target": target_ip.map(|ip| format!("{ip}:{HTTPS_PORT}")),
+            "latency_ms": tcp_latency_ms,
+            "error": tcp_error,
+        },
+        "tls": {
+            "status": tls_status.as_str(),
+            "latency_ms": tls_latency_ms,
+        },
+        "verdict": verdict.code,
+        "hint": verdict.hint,
+    })
+}
+
+fn format_tcp_cell(probe: &DomainProbe) -> String {
+    match probe.tcp_latency_ms {
+        Some(ms) => format!("{} ({ms} ms)", probe.tcp_status.as_str()),
+        None => probe.tcp_status.as_str().to_owned(),
+    }
+}
+
+fn format_tls_cell(probe: &DomainProbe) -> String {
+    match probe.tls_latency_ms {
+        Some(ms) => format!("{} ({ms} ms)", probe.tls_status.as_str()),
+        None => probe.tls_status.as_str().to_owned(),
+    }
+}
+
+/// Рендерит отчёт пакетной диагностики в русский табличный вывод или JSON.
+#[must_use]
+pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
+        let entries: Vec<Value> = report
+            .entries
+            .iter()
+            .map(|entry| {
+                let mut item = probe_to_json(
+                    &entry.probe.domain,
+                    entry.probe.dns_status,
+                    &entry.probe.system_addresses,
+                    entry.probe.system_error.as_deref(),
+                    entry.probe.system_sinkhole,
+                    &entry.probe.doh_addresses,
+                    entry.probe.doh_error.as_deref(),
+                    entry.probe.target_ip,
+                    &entry.probe.tcp_status,
+                    entry.probe.tcp_latency_ms,
+                    entry.probe.tcp_error.as_deref(),
+                    &entry.probe.tls_status,
+                    entry.probe.tls_latency_ms,
+                    &entry.probe.verdict,
+                );
+                item["role"] = json!(entry.role.as_str());
+                item["strategy"] = json!(entry.strategy);
+                item
+            })
+            .collect();
+        return json!({
+            "service": {
+                "state": report.service.state.as_str(),
+                "pipeline": report.service.pipeline,
+                "ipc_reachable": report.service.ipc_reachable,
+                "note": report.service.note,
+            },
+            "entries": entries,
+            "summary": {
+                "total": report.summary.total,
+                "ok": report.summary.ok,
+                "blocked": report.summary.blocked,
+                "inconclusive": report.summary.inconclusive,
+                "control_ok": report.summary.control_ok,
+                "headline": report.summary.headline_ru,
+            },
+        })
+        .to_string();
+    }
+
+    let mut out = String::new();
+    out.push_str("Пакетная диагностика AdaptiveDPI (diagnose --suite)\n");
+    out.push_str(&format!("Служба: {}", report.service.state.label_ru()));
+    if let Some(pipeline) = &report.service.pipeline {
+        out.push_str(&format!(", pipeline={pipeline}"));
+    }
+    let ipc_label = if report.service.ipc_reachable {
+        "доступен"
+    } else {
+        "недоступен"
+    };
+    out.push_str(&format!(", IPC={ipc_label}"));
+    if let Some(note) = &report.service.note {
+        out.push_str(&format!(" ({note})"));
+    }
+    out.push('\n');
+    out.push('\n');
+
+    out.push_str(&format!(
+        "{:<14} {:<13} {:<14} {:<20} {:<25} {:<13} {}\n",
+        "Домен", "Роль", "DNS/DoH", "TCP/443", "TLS/SNI", "Диагноз", "Стратегия"
+    ));
+    out.push_str(&"-".repeat(112));
+    out.push('\n');
+
+    for entry in &report.entries {
+        let tcp = format_tcp_cell(&entry.probe);
+        let tls = format_tls_cell(&entry.probe);
+        let strategy = entry.strategy.as_deref().unwrap_or("-");
+        out.push_str(&format!(
+            "{:<14} {:<13} {:<14} {:<20} {:<25} {:<13} {}\n",
+            entry.probe.domain,
+            entry.role.label_ru(),
+            entry.probe.dns_status,
+            tcp,
+            tls,
+            entry.probe.verdict.code,
+            strategy,
+        ));
+    }
+
+    out.push('\n');
+    out.push_str(&format!(
+        "Итого: всего {} | доступно {} | заблокировано {} | неопределено {}\n",
+        report.summary.total,
+        report.summary.ok,
+        report.summary.blocked,
+        report.summary.inconclusive
+    ));
+    out.push_str(&format!("Вывод: {}\n", report.summary.headline_ru));
+
+    let non_ok: Vec<&SuiteEntry> = report
+        .entries
+        .iter()
+        .filter(|entry| entry.probe.verdict.code != "ok")
+        .collect();
+    if !non_ok.is_empty() {
+        out.push_str("Детали:\n");
+        for entry in non_ok {
+            out.push_str(&format!(
+                "  - {} ({}): {}\n",
+                entry.probe.domain, entry.probe.verdict.code, entry.probe.verdict.hint
+            ));
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,29 +984,22 @@ fn render_output(
     json_output: bool,
 ) -> String {
     if json_output {
-        return json!({
-            "domain": domain,
-            "dns": {
-                "verdict": dns_status,
-                "system_addresses": system_addresses,
-                "system_error": system_error,
-                "system_sinkhole": system_sinkhole,
-                "doh_addresses": doh_addresses,
-                "doh_error": doh_error,
-            },
-            "tcp": {
-                "status": tcp_status.as_str(),
-                "target": target_ip.map(|ip| format!("{ip}:{HTTPS_PORT}")),
-                "latency_ms": tcp_latency_ms,
-                "error": tcp_error,
-            },
-            "tls": {
-                "status": tls_status.as_str(),
-                "latency_ms": tls_latency_ms,
-            },
-            "verdict": verdict.code,
-            "hint": verdict.hint,
-        })
+        return probe_to_json(
+            domain,
+            dns_status,
+            system_addresses,
+            system_error,
+            system_sinkhole,
+            doh_addresses,
+            doh_error,
+            target_ip,
+            tcp_status,
+            tcp_latency_ms,
+            tcp_error,
+            tls_status,
+            tls_latency_ms,
+            verdict,
+        )
         .to_string();
     }
 
@@ -467,5 +1155,322 @@ mod tests {
         assert!(crate::parse(["adpi", "diagnose", "1.1.1.1"]).is_err());
         assert!(crate::parse(["adpi", "diagnose", "*.example.com"]).is_err());
         assert!(crate::parse(["adpi", "diagnose"]).is_err());
+    }
+
+    fn mock_probe(
+        domain: &str,
+        dns_status: &'static str,
+        tcp_status: TcpProbeStatus,
+        tls_status: TlsProbeStatus,
+    ) -> DomainProbe {
+        let verdict = classify_diagnosis(dns_status, &tcp_status, &tls_status);
+        let tcp_latency_ms = match tcp_status {
+            TcpProbeStatus::Skipped => None,
+            _ => Some(18),
+        };
+        let tls_latency_ms = match tls_status {
+            TlsProbeStatus::Skipped => None,
+            _ => Some(45),
+        };
+        DomainProbe {
+            domain: domain.to_owned(),
+            dns_status,
+            system_addresses: vec!["93.184.216.34".to_owned()],
+            system_error: None,
+            system_sinkhole: dns_status == "dns_blocked",
+            doh_addresses: vec!["93.184.216.34".to_owned()],
+            doh_error: None,
+            target_ip: Some(Ipv4Addr::new(93, 184, 216, 34)),
+            tcp_status,
+            tcp_latency_ms,
+            tcp_error: None,
+            tls_status,
+            tls_latency_ms,
+            verdict,
+        }
+    }
+
+    struct StubTransport {
+        responses: std::collections::VecDeque<Vec<u8>>,
+        sent_commands: Vec<Command>,
+    }
+
+    impl StubTransport {
+        fn new(responses: Vec<adpi_ipc::Response>) -> Self {
+            let frames = responses
+                .into_iter()
+                .map(|response| {
+                    let json = response.to_json().expect("encode response");
+                    adpi_ipc::encode_frame(json.as_bytes()).expect("encode frame")
+                })
+                .collect();
+            Self {
+                responses: frames,
+                sent_commands: Vec::new(),
+            }
+        }
+    }
+
+    impl IpcTransport for StubTransport {
+        fn send_frame(&mut self, frame: &[u8]) -> Result<(), adpi_ipc::ProtocolError> {
+            let payload = adpi_ipc::decode_frame(frame)?;
+            let text = std::str::from_utf8(payload).expect("utf8");
+            let request = Request::from_json(text)?;
+            self.sent_commands.push(request.command);
+            Ok(())
+        }
+
+        fn recv_frame(&mut self) -> Result<adpi_ipc::RecvFrame, adpi_ipc::ProtocolError> {
+            match self.responses.pop_front() {
+                Some(frame) => Ok(adpi_ipc::RecvFrame::Frame(frame)),
+                None => Ok(adpi_ipc::RecvFrame::Closed),
+            }
+        }
+
+        fn close(&mut self) {
+            self.responses.clear();
+        }
+    }
+
+    #[test]
+    fn suite_targets_include_control_and_key_services() {
+        assert_eq!(SUITE_TARGETS.len(), 5);
+        assert_eq!(SUITE_TARGETS[0].domain, "example.com");
+        assert_eq!(SUITE_TARGETS[0].role, SuiteRole::Control);
+        let services: Vec<&str> = SUITE_TARGETS
+            .iter()
+            .filter(|target| target.role == SuiteRole::Service)
+            .map(|target| target.domain)
+            .collect();
+        assert_eq!(
+            services,
+            vec!["youtube.com", "discord.com", "roblox.com", "x.com"]
+        );
+    }
+
+    #[test]
+    fn suite_aggregates_and_renders_russian_table_and_json() {
+        let mut strategies = BTreeMap::new();
+        strategies.insert("youtube.com".to_owned(), "tls_multidisorder".to_owned());
+        strategies.insert("discord.com".to_owned(), "tls_fake_sni".to_owned());
+        let service = SuiteServiceInfo {
+            state: SuiteServiceState::Running,
+            pipeline: Some("attached".to_owned()),
+            ipc_reachable: true,
+            note: None,
+            strategies,
+        };
+
+        let make_probe = |domain: &str| match domain {
+            "example.com" => mock_probe(domain, "match", TcpProbeStatus::Ok, TlsProbeStatus::Ok),
+            "youtube.com" => mock_probe(
+                domain,
+                "match",
+                TcpProbeStatus::Ok,
+                TlsProbeStatus::BlockedOrFailed,
+            ),
+            "discord.com" => mock_probe(
+                domain,
+                "dns_blocked",
+                TcpProbeStatus::Skipped,
+                TlsProbeStatus::Skipped,
+            ),
+            "roblox.com" => mock_probe(
+                domain,
+                "match",
+                TcpProbeStatus::Timeout,
+                TlsProbeStatus::Skipped,
+            ),
+            _ => mock_probe(
+                domain,
+                "inconclusive",
+                TcpProbeStatus::Skipped,
+                TlsProbeStatus::Skipped,
+            ),
+        };
+
+        let text_res = run_suite_with_probes(OutputFormat::Text, service.clone(), make_probe);
+        assert_eq!(text_res.code, ExitCode::Ok);
+        assert!(text_res.stdout.contains("работает (running)"));
+        assert!(text_res.stdout.contains("pipeline=attached"));
+        assert!(text_res.stdout.contains("IPC=доступен"));
+        assert!(text_res.stdout.contains("example.com"));
+        assert!(text_res.stdout.contains("youtube.com"));
+        assert!(text_res.stdout.contains("tls_multidisorder"));
+        assert!(text_res.stdout.contains("tls_fake_sni"));
+        assert!(text_res.stdout.contains("sni_blocked"));
+        assert!(text_res.stdout.contains("dns_blocked"));
+        assert!(text_res.stdout.contains("ip_blocked"));
+        assert!(text_res
+            .stdout
+            .contains("Итого: всего 5 | доступно 1 | заблокировано 3 | неопределено 1"));
+        assert!(!text_res.stdout.contains("direct"));
+
+        let json_res = run_suite_with_probes(OutputFormat::Json, service, make_probe);
+        assert_eq!(json_res.code, ExitCode::Ok);
+        let parsed: Value = serde_json::from_str(&json_res.stdout).expect("valid suite json");
+        assert_eq!(parsed["service"]["state"], "running");
+        assert_eq!(parsed["service"]["pipeline"], "attached");
+        assert_eq!(parsed["service"]["ipc_reachable"], true);
+        assert_eq!(parsed["summary"]["total"], 5);
+        assert_eq!(parsed["summary"]["ok"], 1);
+        assert_eq!(parsed["summary"]["blocked"], 3);
+        assert_eq!(parsed["summary"]["inconclusive"], 1);
+        assert_eq!(parsed["summary"]["control_ok"], true);
+        let entries = parsed["entries"].as_array().expect("entries array");
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0]["domain"], "example.com");
+        assert_eq!(entries[0]["role"], "control");
+        assert!(entries[0]["strategy"].is_null());
+        assert_eq!(entries[1]["domain"], "youtube.com");
+        assert_eq!(entries[1]["role"], "service");
+        assert_eq!(entries[1]["verdict"], "sni_blocked");
+        assert_eq!(entries[1]["strategy"], "tls_multidisorder");
+    }
+
+    #[test]
+    fn suite_reports_control_failure_when_example_com_is_blocked() {
+        let service = SuiteServiceInfo {
+            state: SuiteServiceState::Stopped,
+            pipeline: None,
+            ipc_reachable: false,
+            note: None,
+            strategies: BTreeMap::new(),
+        };
+        let report = build_suite_report(
+            service,
+            vec![
+                (
+                    SuiteRole::Control,
+                    mock_probe(
+                        "example.com",
+                        "match",
+                        TcpProbeStatus::Timeout,
+                        TlsProbeStatus::Skipped,
+                    ),
+                ),
+                (
+                    SuiteRole::Service,
+                    mock_probe(
+                        "youtube.com",
+                        "match",
+                        TcpProbeStatus::Ok,
+                        TlsProbeStatus::Ok,
+                    ),
+                ),
+            ],
+        );
+        assert!(!report.summary.control_ok);
+        assert!(report
+            .summary
+            .headline_ru
+            .contains("контрольный сайт недоступен"));
+    }
+
+    #[test]
+    fn collect_service_info_falls_back_to_scm_when_ipc_is_closed() {
+        let cases = [
+            (ServiceCheck::Running, SuiteServiceState::Running),
+            (ServiceCheck::Paused, SuiteServiceState::Paused),
+            (ServiceCheck::Stopped, SuiteServiceState::Stopped),
+            (ServiceCheck::NotInstalled, SuiteServiceState::NotInstalled),
+            (ServiceCheck::AccessDenied, SuiteServiceState::Unknown),
+            (ServiceCheck::Unknown, SuiteServiceState::Unknown),
+        ];
+        for (scm, expected) in cases {
+            let (mut transport, _server) = adpi_ipc::transport::MemoryTransport::pair();
+            transport.close();
+            let info = collect_service_info(Some(&mut transport), Duration::from_secs(1), || scm);
+            assert_eq!(info.state, expected);
+            assert!(!info.ipc_reachable);
+            assert!(info.strategies.is_empty());
+        }
+    }
+
+    #[test]
+    fn collect_service_info_reads_status_and_paginated_selection_from_ipc() {
+        let status_resp = adpi_ipc::Response::success(
+            1,
+            json!({
+                "state": "running",
+                "paused": false,
+                "pipeline": "attached",
+                "selection": {
+                    "domains": [
+                        {"domain": "x.com", "active_strategy": "tls_fake_sni"}
+                    ]
+                }
+            }),
+        );
+        let page1 = adpi_ipc::Response::success(
+            2,
+            json!({
+                "next_offset": 1,
+                "entries": [
+                    {"domain": "youtube.com", "active_strategy": null},
+                    {"domain": "youtube.com", "active_strategy": "tls_multidisorder"}
+                ]
+            }),
+        );
+        let page2 = adpi_ipc::Response::success(
+            3,
+            json!({
+                "next_offset": null,
+                "entries": [
+                    {"domain": "discord.com", "active_strategy": "tls_fake_sni"}
+                ]
+            }),
+        );
+        let mut transport = StubTransport::new(vec![status_resp, page1, page2]);
+
+        let info = collect_service_info(Some(&mut transport), Duration::from_secs(2), || {
+            ServiceCheck::Unknown
+        });
+        assert_eq!(info.state, SuiteServiceState::Running);
+        assert_eq!(info.pipeline.as_deref(), Some("attached"));
+        assert!(info.ipc_reachable);
+        assert_eq!(
+            info.strategies.get("youtube.com").map(String::as_str),
+            Some("tls_multidisorder")
+        );
+        assert_eq!(
+            info.strategies.get("discord.com").map(String::as_str),
+            Some("tls_fake_sni")
+        );
+        assert_eq!(
+            info.strategies.get("x.com").map(String::as_str),
+            Some("tls_fake_sni")
+        );
+        assert_eq!(transport.sent_commands.len(), 3);
+    }
+
+    #[test]
+    fn collect_service_info_keeps_status_when_list_selection_fails() {
+        let status_resp = adpi_ipc::Response::success(
+            1,
+            json!({
+                "state": "paused",
+                "paused": true,
+                "pipeline": "control_only",
+                "selection": {
+                    "domains": [
+                        {"domain": "youtube.com", "active_strategy": "tls_multidisorder"}
+                    ]
+                }
+            }),
+        );
+        let sel_err = adpi_ipc::Response::error(2, "access_denied", "forbidden");
+        let mut transport = StubTransport::new(vec![status_resp, sel_err]);
+
+        let info = collect_service_info(Some(&mut transport), Duration::from_secs(2), || {
+            ServiceCheck::Unknown
+        });
+        assert_eq!(info.state, SuiteServiceState::Paused);
+        assert_eq!(info.pipeline.as_deref(), Some("control_only"));
+        assert!(info.ipc_reachable);
+        assert_eq!(
+            info.strategies.get("youtube.com").map(String::as_str),
+            Some("tls_multidisorder")
+        );
     }
 }

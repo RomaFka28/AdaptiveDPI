@@ -33,6 +33,7 @@ fn help_separates_available_and_unavailable_commands() {
         "start",
         "stop",
         "uninstall",
+        "diagnose --suite",
     ] {
         assert!(
             has_command(available, command),
@@ -285,4 +286,26 @@ fn doctor_uses_ipc_by_default_and_local_only_when_requested() {
     assert!(parse(["adpi", "status", "--local"]).is_err());
     assert!(parse(["adpi", "doctor", "--local", "--local"]).is_err());
     assert!(render_help().contains("doctor --local"));
+}
+
+#[test]
+fn diagnose_suite_parsing_accepts_json_in_any_order_and_rejects_domain() {
+    let plain = parse(["adpi", "diagnose", "--suite"]).expect("suite parses");
+    assert_eq!(plain.command, CliCommand::DiagnoseSuite);
+    assert!(!plain.json);
+
+    let suite_json = parse(["adpi", "diagnose", "--suite", "--json"]).expect("suite --json parses");
+    assert_eq!(suite_json.command, CliCommand::DiagnoseSuite);
+    assert!(suite_json.json);
+
+    let json_suite =
+        parse(["adpi", "diagnose", "--json", "--suite"]).expect("--json --suite parses");
+    assert_eq!(json_suite.command, CliCommand::DiagnoseSuite);
+    assert!(json_suite.json);
+
+    assert!(parse(["adpi", "diagnose", "example.com", "--suite"]).is_err());
+    assert!(parse(["adpi", "diagnose", "--suite", "example.com"]).is_err());
+    assert!(parse(["adpi", "diagnose", "--suite", "--suite"]).is_err());
+    assert!(parse(["adpi", "diagnose", "--suite", "--local"]).is_err());
+    assert!(plain.to_request().is_err());
 }

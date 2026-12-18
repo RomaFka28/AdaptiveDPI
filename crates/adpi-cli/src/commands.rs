@@ -205,6 +205,8 @@ pub enum CliCommand {
     DnsCheck(String),
     /// Read-only диагностика DPI (DNS, TCP/443, TLS/SNI) для домена.
     Diagnose(String),
+    /// Read-only пакетная диагностика DPI для контрольного сайта и ключевых сервисов.
+    DiagnoseSuite,
     /// Применить конфигурацию через сервис.
     ConfigApply(String),
     /// Показать домены.
@@ -315,12 +317,21 @@ where
             CliCommand::DnsCheck(validate_exact_domain(&rest[1])?)
         }
         "diagnose" if rest.len() == 1 => {
-            if rest[0].parse::<std::net::IpAddr>().is_ok() {
-                return Err(CliError::Usage(
-                    "diagnose expects a DNS name, not an IP literal".to_owned(),
-                ));
+            if rest[0] == "--suite" {
+                CliCommand::DiagnoseSuite
+            } else {
+                if rest[0].parse::<std::net::IpAddr>().is_ok() {
+                    return Err(CliError::Usage(
+                        "diagnose expects a DNS name, not an IP literal".to_owned(),
+                    ));
+                }
+                CliCommand::Diagnose(validate_exact_domain(&rest[0])?)
             }
-            CliCommand::Diagnose(validate_exact_domain(&rest[0])?)
+        }
+        "diagnose" if rest.len() >= 2 && rest.iter().any(|arg| arg == "--suite") => {
+            return Err(CliError::Usage(
+                "diagnose --suite does not accept a domain or extra arguments".to_owned(),
+            ));
         }
         "domains" if rest.first().map(String::as_str) == Some("list") => {
             let flags = &rest[1..];
@@ -675,6 +686,7 @@ pub fn render_help() -> String {
                              mismatch means answer sets differ (CDN/round-robin),
                              not necessarily a block
   diagnose <domain>          read-only DPI detector (DNS vs DoH, TCP/443, TLS/SNI)
+  diagnose --suite           read-only DPI suite across control and key services
 
   domains list
   domains list --selection [--offset N] [--limit N]
@@ -736,6 +748,7 @@ impl Cli {
             | CliCommand::ConfigApply(_)
             | CliCommand::DnsCheck(_)
             | CliCommand::Diagnose(_)
+            | CliCommand::DiagnoseSuite
             | CliCommand::Help => {
                 return Err(CliError::Usage(
                     "command requires local validation or has no IPC request".to_owned(),
@@ -851,6 +864,14 @@ pub fn run_with_streams_timeout(
     }
     if let CliCommand::Diagnose(domain) = &cli.command {
         return diagnose::run(domain, cli.json);
+    }
+    if matches!(&cli.command, CliCommand::DiagnoseSuite) {
+        let format = if cli.json {
+            diagnose::OutputFormat::Json
+        } else {
+            diagnose::OutputFormat::Text
+        };
+        return diagnose::run_suite(format, transport, budget);
     }
 
     if let CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) = &cli.command {

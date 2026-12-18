@@ -132,6 +132,7 @@ fn requires_ipc(cli: &Cli) -> bool {
                 | CliCommand::ConfigValidate(_)
                 | CliCommand::DnsCheck(_)
                 | CliCommand::Diagnose(_)
+                | CliCommand::DiagnoseSuite
                 | CliCommand::Install
                 | CliCommand::Start
                 | CliCommand::Stop
@@ -157,6 +158,22 @@ fn run_cli(cli: &Cli) -> RunResult {
                 "service commands are available only on Windows",
             );
         }
+    }
+
+    if matches!(&cli.command, CliCommand::DiagnoseSuite) {
+        #[cfg(windows)]
+        {
+            let program_data = std::env::var_os("ProgramData").map(std::path::PathBuf::from);
+            let explicit = std::env::var(adpi_service::owner::OWNER_SID_ENV).ok();
+            if let Ok(mut transport) =
+                adpi_cli::owner_transport(program_data.as_deref(), explicit.as_deref())
+            {
+                return run_with_streams(cli, &mut transport);
+            }
+        }
+        let (mut transport, _server) = MemoryTransport::pair();
+        transport.close();
+        return run_with_streams(cli, &mut transport);
     }
 
     if requires_ipc(cli) {
@@ -223,6 +240,8 @@ mod tests {
             vec!["adpi", "uninstall"],
             vec!["adpi", "doctor", "--local"],
             vec!["adpi", "diagnose", "example.com"],
+            vec!["adpi", "diagnose", "--suite"],
+            vec!["adpi", "diagnose", "--suite", "--json"],
         ] {
             let cli = parse(args).expect("command parses");
             assert!(!requires_ipc(&cli), "{:?} must stay local", cli.command);
