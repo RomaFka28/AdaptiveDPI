@@ -634,6 +634,58 @@ fn a_conflicting_complete_initial_cannot_bypass_reassembly() {
 }
 
 #[test]
+fn conflicting_repeats_in_one_initial_with_sni_stay_direct() {
+    let hello = client_hello("blocked.example", 40);
+    let mut conflicting = hello[..32].to_vec();
+    conflicting[12] ^= 1;
+    let rejected = udp_packet(
+        QUIC_PORT,
+        &initial_with_pn(&[(0, &hello[..8]), (0, &hello), (0, &conflicting)], 1),
+    );
+    let matching = udp_packet(
+        QUIC_PORT,
+        &initial_with_pn(&[(0, &hello[..8]), (0, &hello), (0, &hello[..32])], 2),
+    );
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 1),
+        vec![rejected.clone(), matching],
+        FakePacketSink::new(),
+    );
+    assert_eq!(
+        pipeline.run_next().expect("conflicting frames"),
+        PipelineStep::Forwarded(rejected)
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    pipeline.run_next().expect("matching prefixes");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+}
+
+#[test]
+fn conflicting_repeats_in_one_initial_do_not_seed_reassembly() {
+    let hello = client_hello("blocked.example", 40);
+    let middle = &hello[70..118];
+    let mut conflicting = middle[..16].to_vec();
+    conflicting[12] ^= 1;
+    let rejected = udp_packet(
+        QUIC_PORT,
+        &initial_with_pn(&[(70, &middle[..8]), (70, middle), (70, &conflicting)], 1),
+    );
+    let (head, matching) = split_initial_pair_with_pn("blocked.example", 2);
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 1),
+        vec![rejected, head, matching],
+        FakePacketSink::new(),
+    );
+    pipeline.run_next().expect("conflicting frames");
+    pipeline.run_next().expect("head with middle still missing");
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    pipeline.run_next().expect("matching middle completes prefix");
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+}
+
+#[test]
 fn reassembly_converges_when_the_middle_arrives_first() {
     let (first, second) = split_initial_pair("blocked.example");
     let (mut pipeline, metrics) = pipeline_with_packets(

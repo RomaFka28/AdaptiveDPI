@@ -721,6 +721,23 @@ impl QuicReassembly {
         })
     }
 
+    fn has_conflicting_repeats(fragments: &[QuicCryptoFragment]) -> bool {
+        if fragments.len() < 2 {
+            return false;
+        }
+
+        let mut prefixes = BTreeMap::<u64, &[u8]>::new();
+        for fragment in fragments {
+            let longest = prefixes.entry(fragment.offset).or_default();
+            if fragment.data.starts_with(longest) {
+                *longest = &fragment.data;
+            } else if !longest.starts_with(&fragment.data) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Rebuilds the contiguous prefix that starts at offset zero.
     fn prefix(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -3547,6 +3564,9 @@ where
         let Ok(initial) = parse_quic_initial(payload) else {
             return QuicOutcome::simple(QuicKind::NotInitial);
         };
+        if QuicReassembly::has_conflicting_repeats(&initial.crypto) {
+            return QuicOutcome::simple(QuicKind::NoSni);
+        }
         let Some(dcid) = QuicDcid::from_slice(&initial.dcid) else {
             return QuicOutcome::simple(QuicKind::NotInitial);
         };
