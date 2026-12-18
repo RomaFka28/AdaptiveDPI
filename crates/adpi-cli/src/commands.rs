@@ -1,5 +1,6 @@
 //! CLI parser, IPC mapping and safe lifecycle plans.
 
+mod calibrate;
 mod diagnose;
 pub mod service;
 pub mod update;
@@ -136,6 +137,7 @@ impl RunResult {
 }
 
 /// Ошибка выполнения с машинно-читаемым кодом.
+#[derive(Debug)]
 struct CliFailure {
     code: ExitCode,
     payload: ErrorPayload,
@@ -207,6 +209,15 @@ pub enum CliCommand {
     Diagnose(String),
     /// Read-only пакетная диагностика DPI для контрольного сайта и ключевых сервисов.
     DiagnoseSuite,
+    /// Активная автокалибровка стратегий обхода DPI.
+    Calibrate {
+        /// Имя сервиса (`youtube`, `discord`, `roblox`, `x`, `all`), если задан `--service`.
+        service: Option<String>,
+        /// Конкретный точный домен, если задан `--domain`.
+        domain: Option<String>,
+        /// Применить найденную стратегию в `domains.toml` и перезагрузить конфиг.
+        apply: bool,
+    },
     /// Применить конфигурацию через сервис.
     ConfigApply(String),
     /// Показать домены.
@@ -333,6 +344,7 @@ where
                 "diagnose --suite does not accept a domain or extra arguments".to_owned(),
             ));
         }
+        "calibrate" => parse_calibrate(rest)?,
         "domains" if rest.first().map(String::as_str) == Some("list") => {
             let flags = &rest[1..];
             if flags.is_empty() {
@@ -432,6 +444,76 @@ where
         command,
         json,
         local,
+    })
+}
+
+fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
+    let mut service: Option<String> = None;
+    let mut domain: Option<String> = None;
+    let mut apply = false;
+    let mut index = 0_usize;
+
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--service" => {
+                if service.is_some() {
+                    return Err(CliError::Usage("duplicate --service flag".to_owned()));
+                }
+                if index + 1 >= rest.len() || rest[index + 1].starts_with("--") {
+                    return Err(CliError::Usage(
+                        "--service requires a value (youtube|discord|roblox|x|all)".to_owned(),
+                    ));
+                }
+                let parsed =
+                    calibrate::CalibrateService::parse_arg(&rest[index + 1]).ok_or_else(|| {
+                        CliError::Usage(format!(
+                            "invalid --service value: {} (expected youtube|discord|roblox|x|all)",
+                            rest[index + 1]
+                        ))
+                    })?;
+                service = Some(parsed.as_str().to_owned());
+                index += 2;
+            }
+            "--domain" => {
+                if domain.is_some() {
+                    return Err(CliError::Usage("duplicate --domain flag".to_owned()));
+                }
+                if index + 1 >= rest.len() || rest[index + 1].starts_with("--") {
+                    return Err(CliError::Usage("--domain requires a host name".to_owned()));
+                }
+                if rest[index + 1].parse::<std::net::IpAddr>().is_ok() {
+                    return Err(CliError::Usage(
+                        "calibrate --domain expects a DNS name, not an IP literal".to_owned(),
+                    ));
+                }
+                domain = Some(validate_exact_domain(&rest[index + 1])?);
+                index += 2;
+            }
+            "--apply" => {
+                if apply {
+                    return Err(CliError::Usage("duplicate --apply flag".to_owned()));
+                }
+                apply = true;
+                index += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected calibrate argument: {other}"
+                )));
+            }
+        }
+    }
+
+    if service.is_some() && domain.is_some() {
+        return Err(CliError::Usage(
+            "--service and --domain cannot be combined".to_owned(),
+        ));
+    }
+
+    Ok(CliCommand::Calibrate {
+        service,
+        domain,
+        apply,
     })
 }
 
@@ -687,6 +769,8 @@ pub fn render_help() -> String {
                              not necessarily a block
   diagnose <domain>          read-only DPI detector (DNS vs DoH, TCP/443, TLS/SNI)
   diagnose --suite           read-only DPI suite across control and key services
+  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply]
+                             active strategy calibration via SetTestOverride; --apply updates domains.toml
 
   domains list
   domains list --selection [--offset N] [--limit N]
@@ -711,7 +795,7 @@ Service management (local; no IPC):
   uninstall                  stop and remove only the recorded AdaptiveDPI install
 
 Elevation:
-  Mutating commands (install, start, stop, uninstall, config apply,
+  Mutating commands (install, start, stop, uninstall, config apply, calibrate,
   domains add/remove, pause, resume, auto-switch enable/disable, shutdown)
   require administrator rights.
   IPC mutating commands also require the IPC client to be a member of Administrators.
@@ -749,6 +833,7 @@ impl Cli {
             | CliCommand::DnsCheck(_)
             | CliCommand::Diagnose(_)
             | CliCommand::DiagnoseSuite
+            | CliCommand::Calibrate { .. }
             | CliCommand::Help => {
                 return Err(CliError::Usage(
                     "command requires local validation or has no IPC request".to_owned(),
@@ -872,6 +957,43 @@ pub fn run_with_streams_timeout(
             diagnose::OutputFormat::Text
         };
         return diagnose::run_suite(format, transport, budget);
+    }
+    if let CliCommand::Calibrate {
+        service,
+        domain,
+        apply,
+    } = &cli.command
+    {
+        let target = match (service.as_deref(), domain.as_deref()) {
+            (Some(name), None) => {
+                let svc = calibrate::CalibrateService::parse_arg(name)
+                    .unwrap_or(calibrate::CalibrateService::All);
+                calibrate::CalibrateTarget::Service(svc)
+            }
+            (None, Some(host)) => calibrate::CalibrateTarget::Domain(host.to_owned()),
+            (None, None) => calibrate::CalibrateTarget::Service(calibrate::CalibrateService::All),
+            (Some(_), Some(_)) => {
+                return RunResult::failed(
+                    ExitCode::Usage,
+                    error_output(
+                        cli.json,
+                        "usage",
+                        "--service and --domain cannot be combined",
+                    ),
+                );
+            }
+        };
+        let format = if cli.json {
+            diagnose::OutputFormat::Json
+        } else {
+            diagnose::OutputFormat::Text
+        };
+        let apply_mode = if *apply {
+            calibrate::ApplyMode::Apply
+        } else {
+            calibrate::ApplyMode::DryRun
+        };
+        return calibrate::run(&target, apply_mode, format, transport, budget);
     }
 
     if let CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) = &cli.command {

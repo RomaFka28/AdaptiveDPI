@@ -221,6 +221,8 @@ mod tests {
             vec!["adpi", "pause"],
             vec!["adpi", "resume"],
             vec!["adpi", "probe", "example.com"],
+            vec!["adpi", "calibrate"],
+            vec!["adpi", "calibrate", "--service", "youtube", "--apply"],
             vec!["adpi", "log-tail"],
             vec!["adpi", "shutdown"],
         ] {

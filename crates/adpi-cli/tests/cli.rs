@@ -34,6 +34,7 @@ fn help_separates_available_and_unavailable_commands() {
         "stop",
         "uninstall",
         "diagnose --suite",
+        "calibrate",
     ] {
         assert!(
             has_command(available, command),
@@ -308,4 +309,91 @@ fn diagnose_suite_parsing_accepts_json_in_any_order_and_rejects_domain() {
     assert!(parse(["adpi", "diagnose", "--suite", "--suite"]).is_err());
     assert!(parse(["adpi", "diagnose", "--suite", "--local"]).is_err());
     assert!(plain.to_request().is_err());
+}
+
+#[test]
+fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
+    let default_cmd = parse(["adpi", "calibrate"]).expect("default calibrate parses");
+    assert_eq!(
+        default_cmd.command,
+        CliCommand::Calibrate {
+            service: None,
+            domain: None,
+            apply: false,
+        }
+    );
+    assert!(!default_cmd.json);
+    assert!(default_cmd.to_request().is_err());
+
+    let service_apply_json = parse([
+        "adpi",
+        "calibrate",
+        "--service",
+        "YouTube",
+        "--apply",
+        "--json",
+    ])
+    .expect("service calibrate parses");
+    assert!(service_apply_json.json);
+    assert_eq!(
+        service_apply_json.command,
+        CliCommand::Calibrate {
+            service: Some("youtube".to_owned()),
+            domain: None,
+            apply: true,
+        }
+    );
+
+    let domain_cmd =
+        parse(["adpi", "calibrate", "--json", "--domain", "Example.COM."]).expect("domain parses");
+    assert!(domain_cmd.json);
+    assert_eq!(
+        domain_cmd.command,
+        CliCommand::Calibrate {
+            service: None,
+            domain: Some("example.com".to_owned()),
+            apply: false,
+        }
+    );
+
+    for bad in [
+        vec![
+            "adpi",
+            "calibrate",
+            "--service",
+            "youtube",
+            "--domain",
+            "youtube.com",
+        ],
+        vec!["adpi", "calibrate", "--service", "unknown"],
+        vec!["adpi", "calibrate", "--service"],
+        vec!["adpi", "calibrate", "--domain"],
+        vec!["adpi", "calibrate", "--domain", "1.1.1.1"],
+        vec!["adpi", "calibrate", "--domain", "*.youtube.com"],
+        vec![
+            "adpi",
+            "calibrate",
+            "--service",
+            "x",
+            "--service",
+            "discord",
+        ],
+        vec![
+            "adpi",
+            "calibrate",
+            "--domain",
+            "a.com",
+            "--domain",
+            "b.com",
+        ],
+        vec!["adpi", "calibrate", "--apply", "--apply"],
+        vec!["adpi", "calibrate", "--local"],
+        vec!["adpi", "calibrate", "youtube.com"],
+    ] {
+        assert!(parse(bad.clone()).is_err(), "{bad:?} must fail parsing");
+    }
+
+    let help = render_help();
+    assert!(help.contains("calibrate"), "{help}");
+    assert!(help.contains("probe_unavailable"), "{help}");
 }
