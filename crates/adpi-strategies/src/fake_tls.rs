@@ -17,7 +17,7 @@ use adpi_packet::{
 use crate::plan::{self, OutPacket, TcpOverrides, TransformPlan};
 use crate::split_position::TlsSplitPosition;
 use crate::tls_record_split::{client_hello_record, TlsRecordSplitProfile};
-use crate::ProfileError;
+use crate::{ApplyContext, ProfileError};
 
 /// TCP option kind «end of option list».
 const TCP_OPTION_EOL: u8 = 0;
@@ -29,6 +29,17 @@ const TCP_OPTION_TIMESTAMP: u8 = 8;
 const TCP_OPTION_MD5: u8 = 19;
 /// Maximum TCP option area length with a 20-byte header.
 const MAX_TCP_OPTIONS_LEN: usize = 40;
+
+/// Параметры адаптивного расчёта TTL (`auto_ttl`) от дистанции до сервера.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoTtl {
+    /// Запас в хопах, вычитаемый из оценённого расстояния до сервера (`1..=16`).
+    pub delta: u8,
+    /// Нижняя граница вычисленного TTL (`1..=16`).
+    pub min: u8,
+    /// Верхняя граница вычисленного TTL (`1..=MAX_AUTO_TTL`).
+    pub max: u8,
+}
 
 /// Полный набор проверенных параметров fake TLS.
 ///
@@ -77,6 +88,8 @@ pub struct FakeTlsOptions {
     ///
     /// DPI видит сегмент, а сервер молча отбрасывает его как битый.
     pub badsum: bool,
+    /// Настройки адаптивного TTL (`None` — использовать статический `ttl`).
+    pub auto_ttl: Option<AutoTtl>,
 }
 
 /// Проверенные параметры fake TLS.
@@ -101,6 +114,7 @@ pub struct FakeTlsProfile {
     ack_offset: i32,
     ip_id_zero: bool,
     badsum: bool,
+    auto_ttl: Option<AutoTtl>,
 }
 
 impl FakeTlsProfile {
@@ -118,6 +132,12 @@ impl FakeTlsProfile {
     /// увидело промежуточное оборудование, и при этом она обычно не доходит
     /// до сервера.
     pub const MAX_TTL: u8 = 8;
+
+    /// Максимальный допустимый TTL при использовании `auto_ttl`.
+    pub const MAX_AUTO_TTL: u8 = 32;
+
+    /// Максимальный допустимый запас `delta` в `auto_ttl`.
+    pub const MAX_AUTO_TTL_DELTA: u8 = 16;
 
     /// Сколько копий поддельного сегмента отправить.
     ///
@@ -197,6 +217,7 @@ impl FakeTlsProfile {
             ack_offset: 0,
             ip_id_zero: false,
             badsum: false,
+            auto_ttl: None,
         })
     }
 
@@ -234,6 +255,7 @@ impl FakeTlsProfile {
             ack_offset: 0,
             ip_id_zero: false,
             badsum: false,
+            auto_ttl: None,
         })
     }
 
@@ -279,6 +301,15 @@ impl FakeTlsProfile {
         if options.ack_offset.unsigned_abs() > Self::MAX_ACK_OFFSET {
             return Err(ProfileError::AckOffsetTooLarge);
         }
+        if let Some(cfg) = options.auto_ttl {
+            if !(1..=Self::MAX_AUTO_TTL_DELTA).contains(&cfg.delta)
+                || !(1..=16).contains(&cfg.min)
+                || !(1..=Self::MAX_AUTO_TTL).contains(&cfg.max)
+                || cfg.min > cfg.max
+            {
+                return Err(ProfileError::InvalidAutoTtl);
+            }
+        }
         options
             .split_positions
             .sort_by_key(|position| position.name());
@@ -301,6 +332,7 @@ impl FakeTlsProfile {
             ack_offset: options.ack_offset,
             ip_id_zero: options.ip_id_zero,
             badsum: options.badsum,
+            auto_ttl: options.auto_ttl,
         })
     }
 
@@ -324,6 +356,7 @@ impl FakeTlsProfile {
             ack_offset: 0,
             ip_id_zero: false,
             badsum: false,
+            auto_ttl: None,
         }
     }
 
@@ -445,15 +478,45 @@ impl FakeTlsProfile {
     pub const fn badsum(&self) -> bool {
         self.badsum
     }
+
+    /// Возвращает параметры адаптивного TTL, если они заданы.
+    #[must_use]
+    pub const fn auto_ttl(&self) -> Option<AutoTtl> {
+        self.auto_ttl
+    }
+
+    /// Вычисляет эффективный TTL поддельного пакета для контекста потока.
+    fn resolve_ttl(&self, ctx: ApplyContext) -> u8 {
+        match (self.auto_ttl, ctx.server_hops) {
+            (Some(cfg), Some(h)) if h > 1 => h
+                .saturating_sub(cfg.delta)
+                .clamp(cfg.min, cfg.max)
+                .min(h - 1),
+            _ => self.ttl,
+        }
+    }
 }
 
 /// Собирает синтетические пакеты-приманки для одного ClientHello.
 ///
 /// Возвращает `None`, если пакет не подходит под профиль или не удалось собрать
 /// хотя бы одну подделку (вызывающий должен перейти в Direct).
+#[allow(dead_code)]
 pub(crate) fn build_fakes(
     profile: &FakeTlsProfile,
     packet: &PacketView<'_>,
+) -> Option<Vec<OutPacket>> {
+    build_fakes_with_context(profile, packet, ApplyContext::default())
+}
+
+/// Собирает синтетические пакеты-приманки с учётом контекста потока.
+///
+/// Возвращает `None`, если пакет не подходит под профиль или не удалось собрать
+/// хотя бы одну подделку (вызывающий должен перейти в Direct).
+pub(crate) fn build_fakes_with_context(
+    profile: &FakeTlsProfile,
+    packet: &PacketView<'_>,
+    ctx: ApplyContext,
 ) -> Option<Vec<OutPacket>> {
     let tcp = packet.tcp()?;
     if plan::has_control_flags(tcp.header.flags) {
@@ -483,6 +546,7 @@ pub(crate) fn build_fakes(
     // and shared by every copy: the bytes stay identical, the hash does not run
     // once per fake.
     let seed = packet_seed(packet);
+    let ttl = profile.resolve_ttl(ctx);
     let mut fake_packets = Vec::with_capacity(usize::from(profile.repeats()));
     for copy in 0..profile.repeats() {
         let random = if profile.rnd() {
@@ -520,7 +584,7 @@ pub(crate) fn build_fakes(
             FakeTcpOptions::Unrepresentable => return None,
         };
         let overrides = TcpOverrides {
-            ttl: Some(profile.ttl()),
+            ttl: Some(ttl),
             ip_id_zero: profile.ip_id_zero(),
             badsum: profile.badsum(),
             ack,
@@ -546,8 +610,18 @@ pub(crate) fn build_fakes(
 }
 
 /// Применяет fake TLS или возвращает Direct.
+#[allow(dead_code)]
 pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> TransformPlan {
-    let Some(fake_packets) = build_fakes(profile, packet) else {
+    apply_with_context(profile, packet, ApplyContext::default())
+}
+
+/// Применяет fake TLS с учётом контекста потока или возвращает Direct.
+pub(crate) fn apply_with_context(
+    profile: &FakeTlsProfile,
+    packet: &PacketView<'_>,
+    ctx: ApplyContext,
+) -> TransformPlan {
+    let Some(fake_packets) = build_fakes_with_context(profile, packet, ctx) else {
         return TransformPlan::direct_view(packet);
     };
 
@@ -886,5 +960,86 @@ mod tests {
         let ws_padded = [3_u8, 3, 1, TCP_OPTION_NOP, TCP_OPTION_NOP];
         let out_padded = append_md5_option(&ws_padded, digest).expect("fits with MD5 option");
         assert_eq!(out_padded, out);
+    }
+
+    fn base_options(auto_ttl: Option<AutoTtl>) -> FakeTlsOptions {
+        FakeTlsOptions {
+            sni: DomainName::parse("decoy.example").expect("domain"),
+            ttl: 3,
+            repeats: 1,
+            seq_offset: 0,
+            split_at: 0,
+            split_positions: Vec::new(),
+            disorder: false,
+            seqovl: 0,
+            rnd: false,
+            dupsid: false,
+            rndsni: Vec::new(),
+            tcp_md5: false,
+            tcp_ts_up: false,
+            ack_offset: 0,
+            ip_id_zero: false,
+            badsum: false,
+            auto_ttl,
+        }
+    }
+
+    #[test]
+    fn resolve_ttl_respects_boundaries_and_server_hops_invariant() {
+        let profile = FakeTlsProfile::with_options(base_options(Some(AutoTtl {
+            delta: 2,
+            min: 5,
+            max: 12,
+        })))
+        .expect("valid auto_ttl");
+        assert_eq!(
+            profile.resolve_ttl(ApplyContext {
+                server_hops: None,
+                injector_hops: None,
+            }),
+            3
+        );
+        assert_eq!(
+            profile.resolve_ttl(ApplyContext {
+                server_hops: Some(1),
+                injector_hops: None,
+            }),
+            3
+        );
+        assert_eq!(
+            profile.resolve_ttl(ApplyContext {
+                server_hops: Some(2),
+                injector_hops: None,
+            }),
+            1
+        );
+
+        let standard = FakeTlsProfile::with_options(base_options(Some(AutoTtl {
+            delta: 2,
+            min: 2,
+            max: 12,
+        })))
+        .expect("valid auto_ttl");
+        assert_eq!(
+            standard.resolve_ttl(ApplyContext {
+                server_hops: Some(14),
+                injector_hops: None,
+            }),
+            12
+        );
+
+        let high_max = FakeTlsProfile::with_options(base_options(Some(AutoTtl {
+            delta: 2,
+            min: 2,
+            max: 32,
+        })))
+        .expect("valid auto_ttl");
+        assert_eq!(
+            high_max.resolve_ttl(ApplyContext {
+                server_hops: Some(40),
+                injector_hops: None,
+            }),
+            32
+        );
     }
 }

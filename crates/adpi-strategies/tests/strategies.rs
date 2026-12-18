@@ -6,8 +6,9 @@ use adpi_packet::{
     tcp_checksum, PacketView, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
 use adpi_strategies::{
-    CompositeProfile, FakeTlsOptions, FakeTlsProfile, OutPacketKind, ProfileError, Strategy,
-    StrategyProfile, TcpSplitProfile, TlsRecordSplitProfile, TlsSplitPosition, TransformPlan,
+    ApplyContext, AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile, OutPacketKind,
+    ProfileError, Strategy, StrategyProfile, TcpSplitProfile, TlsRecordSplitProfile,
+    TlsSplitPosition, TransformPlan,
 };
 
 const SRC_IP: [u8; 4] = [203, 0, 113, 10];
@@ -272,6 +273,7 @@ fn fake_options(sni: &str) -> FakeTlsOptions {
         ack_offset: 0,
         ip_id_zero: false,
         badsum: false,
+        auto_ttl: None,
     }
 }
 
@@ -1685,6 +1687,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             ack_offset: 0,
             ip_id_zero: false,
             badsum: false,
+            auto_ttl: None,
         }),
         Err(ProfileError::SplitConflict)
     );
@@ -1706,6 +1709,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             ack_offset: 65_536,
             ip_id_zero: false,
             badsum: false,
+            auto_ttl: None,
         }),
         Err(ProfileError::AckOffsetTooLarge)
     );
@@ -2116,6 +2120,7 @@ fn composite_fake_profile(sni: &str) -> FakeTlsProfile {
         ack_offset: -5,
         ip_id_zero: false,
         badsum: false,
+        auto_ttl: None,
     })
     .expect("valid fake step")
 }
@@ -2166,6 +2171,7 @@ fn composite_fake_and_split_is_byte_identical_to_tls_fake_sni() {
         ack_offset: -5,
         ip_id_zero: false,
         badsum: false,
+        auto_ttl: None,
     });
     let split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MID_SLD])
         .expect("pos")
@@ -2242,6 +2248,7 @@ fn composite_fake_only_matches_the_flat_fake() {
         ack_offset: -5,
         ip_id_zero: false,
         badsum: false,
+        auto_ttl: None,
     });
     let composite = composite_strategy(Some(composite_fake_profile("www.google.com")), None);
 
@@ -2568,4 +2575,188 @@ fn badsum_uses_the_ipv4_header_length_with_options() {
         .filter(|index| good_bytes[*index] != bad_bytes[*index])
         .collect();
     assert_eq!(changed, vec![header_len + 16]);
+}
+
+#[test]
+fn fake_tls_rejects_invalid_auto_ttl_parameters() {
+    let invalid_cases = [
+        AutoTtl {
+            delta: 0,
+            min: 2,
+            max: 12,
+        },
+        AutoTtl {
+            delta: 17,
+            min: 2,
+            max: 12,
+        },
+        AutoTtl {
+            delta: 2,
+            min: 0,
+            max: 12,
+        },
+        AutoTtl {
+            delta: 2,
+            min: 17,
+            max: 20,
+        },
+        AutoTtl {
+            delta: 2,
+            min: 6,
+            max: 5,
+        },
+        AutoTtl {
+            delta: 2,
+            min: 2,
+            max: 33,
+        },
+    ];
+
+    for cfg in invalid_cases {
+        let mut options = fake_options("decoy.example");
+        options.auto_ttl = Some(cfg);
+        assert_eq!(
+            FakeTlsProfile::with_options(options),
+            Err(ProfileError::InvalidAutoTtl),
+            "invalid auto_ttl {cfg:?} must be rejected"
+        );
+    }
+
+    let mut min_valid = fake_options("decoy.example");
+    min_valid.auto_ttl = Some(AutoTtl {
+        delta: 1,
+        min: 1,
+        max: 1,
+    });
+    assert!(FakeTlsProfile::with_options(min_valid).is_ok());
+
+    let mut max_valid = fake_options("decoy.example");
+    max_valid.auto_ttl = Some(AutoTtl {
+        delta: FakeTlsProfile::MAX_AUTO_TTL_DELTA,
+        min: 16,
+        max: FakeTlsProfile::MAX_AUTO_TTL,
+    });
+    let profile = FakeTlsProfile::with_options(max_valid).expect("upper bounds are valid");
+    assert_eq!(
+        profile.auto_ttl(),
+        Some(AutoTtl {
+            delta: 16,
+            min: 16,
+            max: 32,
+        })
+    );
+}
+
+#[test]
+fn apply_with_context_sets_resolved_ttl_on_fake_packets() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let addr = outbound_addr();
+    let packet = PacketView::parse(&bytes, &addr).expect("packet parses");
+
+    let mut options = fake_options("decoy.example");
+    options.ttl = 3;
+    options.repeats = 2;
+    options.auto_ttl = Some(AutoTtl {
+        delta: 2,
+        min: 2,
+        max: 12,
+    });
+    let strategy = fake_tls_with_options(options);
+
+    let cases = [(None, 3_u8), (Some(1), 3_u8), (Some(14), 12_u8)];
+    for (server_hops, expected_ttl) in cases {
+        let plan = strategy.apply_with_context(
+            &packet,
+            ApplyContext {
+                server_hops,
+                injector_hops: None,
+            },
+        );
+        assert_eq!(plan.fake_packets.len(), 2);
+        for fake in &plan.fake_packets {
+            let parsed = PacketView::parse(&fake.bytes, &addr).expect("fake parses");
+            assert_eq!(parsed.ipv4().ttl, expected_ttl);
+            assert_eq!(fake.bytes[8], expected_ttl);
+            assert_valid_checksums(&fake.bytes);
+        }
+    }
+
+    let mut clamped_options = fake_options("decoy.example");
+    clamped_options.ttl = 3;
+    clamped_options.auto_ttl = Some(AutoTtl {
+        delta: 2,
+        min: 5,
+        max: 12,
+    });
+    let clamped_plan = fake_tls_with_options(clamped_options).apply_with_context(
+        &packet,
+        ApplyContext {
+            server_hops: Some(2),
+            injector_hops: None,
+        },
+    );
+    assert_eq!(clamped_plan.fake_packets[0].bytes[8], 1);
+
+    let mut high_options = fake_options("decoy.example");
+    high_options.ttl = 3;
+    high_options.auto_ttl = Some(AutoTtl {
+        delta: 2,
+        min: 2,
+        max: 32,
+    });
+    let high_plan = fake_tls_with_options(high_options).apply_with_context(
+        &packet,
+        ApplyContext {
+            server_hops: Some(40),
+            injector_hops: None,
+        },
+    );
+    assert_eq!(high_plan.fake_packets[0].bytes[8], 32);
+}
+
+#[test]
+fn composite_apply_with_context_sets_resolved_ttl_on_fake_packets() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let addr = outbound_addr();
+    let packet = PacketView::parse(&bytes, &addr).expect("packet parses");
+
+    let mut options = fake_options("decoy.example");
+    options.ttl = 3;
+    options.repeats = 2;
+    options.auto_ttl = Some(AutoTtl {
+        delta: 2,
+        min: 2,
+        max: 32,
+    });
+    let fake_profile = FakeTlsProfile::with_options(options).expect("valid fake profile");
+    let split_profile = TlsRecordSplitProfile::new(1).expect("valid split profile");
+
+    for composite in [
+        composite_strategy(Some(fake_profile.clone()), None),
+        composite_strategy(Some(fake_profile), Some(split_profile)),
+    ] {
+        let fallback = composite.apply_with_context(&packet, ApplyContext::default());
+        assert_eq!(fallback.fake_packets.len(), 2);
+        for fake in &fallback.fake_packets {
+            assert_eq!(fake.bytes[8], 3);
+            assert_valid_checksums(&fake.bytes);
+        }
+
+        let resolved = composite.apply_with_context(
+            &packet,
+            ApplyContext {
+                server_hops: Some(40),
+                injector_hops: Some(6),
+            },
+        );
+        assert_eq!(resolved.fake_packets.len(), 2);
+        for fake in &resolved.fake_packets {
+            let parsed = PacketView::parse(&fake.bytes, &addr).expect("fake parses");
+            assert_eq!(parsed.ipv4().ttl, 32);
+            assert_eq!(fake.bytes[8], 32);
+            assert_valid_checksums(&fake.bytes);
+        }
+    }
 }

@@ -12,7 +12,7 @@ use adpi_packet::PacketView;
 use crate::fake_tls::{self, FakeTlsProfile};
 use crate::plan::TransformPlan;
 use crate::tls_record_split::{self, TlsRecordSplitProfile};
-use crate::ProfileError;
+use crate::{ApplyContext, ProfileError};
 
 /// Проверенная композиция одного или двух шагов.
 ///
@@ -84,18 +84,28 @@ impl CompositeProfile {
 }
 
 /// Применяет композицию или возвращает Direct.
+#[allow(dead_code)]
+pub(crate) fn apply(profile: &CompositeProfile, packet: &PacketView<'_>) -> TransformPlan {
+    apply_with_context(profile, packet, ApplyContext::default())
+}
+
+/// Применяет композицию с учётом контекста потока или возвращает Direct.
 ///
 /// Fake-шаг строится той же функцией, что и у `tls_fake_sni`: успешный шаг
 /// всегда даёт хотя бы одну подделку (`repeats >= 1`), поэтому пустой список
 /// подделок означает ошибку синтетического пакета и весь план уходит в Direct,
 /// как у плоского профиля. Split-шаг заменяет outputs; его fail-open оставляет
 /// исходные байты, но не отбрасывает уже собранные подделки.
-pub(crate) fn apply(profile: &CompositeProfile, packet: &PacketView<'_>) -> TransformPlan {
+pub(crate) fn apply_with_context(
+    profile: &CompositeProfile,
+    packet: &PacketView<'_>,
+    ctx: ApplyContext,
+) -> TransformPlan {
     match (profile.fake(), profile.split()) {
-        (Some(fake), None) => fake_tls::apply(fake, packet),
+        (Some(fake), None) => fake_tls::apply_with_context(fake, packet, ctx),
         (None, Some(split)) => tls_record_split::apply(split, packet),
         (Some(fake), Some(split)) => {
-            let Some(fake_packets) = fake_tls::build_fakes(fake, packet) else {
+            let Some(fake_packets) = fake_tls::build_fakes_with_context(fake, packet, ctx) else {
                 return TransformPlan::direct_view(packet);
             };
             let mut plan = tls_record_split::apply(split, packet);

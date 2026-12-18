@@ -28,7 +28,7 @@ use adpi_model::{PacketAddr, StrategyId};
 use adpi_packet::PacketView;
 
 pub use composite::CompositeProfile;
-pub use fake_tls::{FakeTlsOptions, FakeTlsProfile};
+pub use fake_tls::{AutoTtl, FakeTlsOptions, FakeTlsProfile};
 pub use plan::{OutPacket, OutPacketKind, TransformPlan};
 pub use quic_fake::QuicFakeProfile;
 pub use split_position::TlsSplitPosition;
@@ -74,6 +74,8 @@ pub enum ProfileError {
     EmptyComposite,
     /// Fake-шаг несёт параметры реального split.
     FakeStepHasSplit,
+    /// Параметры адаптивного TTL (`auto_ttl`) выходят за допустимые границы.
+    InvalidAutoTtl,
 }
 
 impl fmt::Display for ProfileError {
@@ -101,12 +103,22 @@ impl fmt::Display for ProfileError {
             Self::FakeStepHasSplit => {
                 "the fake step must not carry split parameters; add a split step instead"
             }
+            Self::InvalidAutoTtl => "auto_ttl parameters are out of valid bounds",
         };
         f.write_str(message)
     }
 }
 
 impl std::error::Error for ProfileError {}
+
+/// Контекст применения стратегии для конкретного соединения.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ApplyContext {
+    /// Оценённая дистанция до сервера в хопах (если известна).
+    pub server_hops: Option<u8>,
+    /// Оценённая дистанция до инжектора/DPI в хопах (если известна).
+    pub injector_hops: Option<u8>,
+}
 
 /// Профиль стратегии с уже проверенными параметрами.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,6 +281,15 @@ impl Strategy {
     /// пакет или impostor-пакет дают Direct.
     #[must_use]
     pub fn apply(&self, packet: &PacketView<'_>) -> TransformPlan {
+        self.apply_with_context(packet, ApplyContext::default())
+    }
+
+    /// Применяет стратегию к разобранному пакету с учётом контекста потока.
+    ///
+    /// Никогда не паникует и не возвращает пустой план: неподдерживаемый
+    /// пакет или impostor-пакет дают Direct.
+    #[must_use]
+    pub fn apply_with_context(&self, packet: &PacketView<'_>, ctx: ApplyContext) -> TransformPlan {
         if packet.addr().impostor {
             return TransformPlan::direct_view(packet);
         }
@@ -276,8 +297,10 @@ impl Strategy {
             StrategyProfile::Direct => direct::apply(packet),
             StrategyProfile::TlsRecordSplit(profile) => tls_record_split::apply(profile, packet),
             StrategyProfile::TcpSplit(profile) => tcp_split::apply(profile, packet),
-            StrategyProfile::FakeTls(profile) => fake_tls::apply(profile, packet),
-            StrategyProfile::Composite(profile) => composite::apply(profile, packet),
+            StrategyProfile::FakeTls(profile) => fake_tls::apply_with_context(profile, packet, ctx),
+            StrategyProfile::Composite(profile) => {
+                composite::apply_with_context(profile, packet, ctx)
+            }
         };
         match self.window_size {
             Some(window) => wssize::clamp_plan(plan, window),
