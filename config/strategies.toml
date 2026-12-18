@@ -96,3 +96,72 @@ cost = 15
 
 [strategies.parameters]
 split_offset = 1
+
+[[strategies]]
+id = "tls_fake_badsum"
+enabled = true
+risk = "medium"
+cost = 25
+
+[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 8
+repeats = 2
+seq_offset = 1000
+badsum = true
+
+[[strategies.steps]]
+kind = "split"
+split_positions = ["sni", "midsld"]
+
+[[strategies]]
+id = "tls_fake_md5"
+enabled = true
+risk = "medium"
+cost = 25
+
+[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 8
+repeats = 2
+seq_offset = 1000
+tcp_md5 = true
+
+[[strategies.steps]]
+kind = "split"
+split_positions = ["sni", "midsld"]
+
+[[strategies]]
+id = "tls_split_wssize"
+enabled = true
+risk = "low"
+cost = 18
+window_size = 2
+
+[[strategies.steps]]
+kind = "split"
+split_positions = ["sni", "midsld"]
+disorder = true
+
+# Профиль для адаптивного TTL будет включён в v1.1.1+ (параметры auto_ttl_* не входят в схему v1.0.6):
+# [[strategies]]
+# id = "tls_fake_autottl"
+# enabled = true
+# risk = "medium"
+# cost = 25
+#
+# [[strategies.steps]]
+# kind = "fake"
+# fake_host = "www.google.com"
+# ttl = 8
+# repeats = 2
+# seq_offset = 1000
+# auto_ttl_delta = 2
+# auto_ttl_min = 2
+# auto_ttl_max = 12
+#
+# [[strategies.steps]]
+# kind = "split"
+# split_positions = ["sni", "midsld"]

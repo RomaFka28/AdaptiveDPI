@@ -9,6 +9,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use adpi_config::{
+    ConfigStore, DomainsFile, FileConfigStore, SystemClock, ACTIVE_FILE_NAME, DOMAINS_FILE,
+    SERVICE_FILE, STRATEGIES_FILE,
+};
 use adpi_service::update::{
     apply_update, classify_asset, sha256, validate_release_transport_url, AssetKind,
     AttestationStatement, AttestationTrust, FailClosedTrust, HttpRequest, HttpResponse,
@@ -1658,4 +1662,383 @@ fn manifest_asset_without_size_is_rejected() {
         "unexpected error: {error}"
     );
     assert!(client.transport().downloaded().is_empty());
+}
+
+#[test]
+fn data_root_update_preserves_user_domain_priorities_and_rolls_back() {
+    let root = temp_dir("domain-priority-install");
+    let data = temp_dir("domain-priority-data");
+    let staged = temp_dir("domain-priority-staged");
+
+    let user_service = "version = 1\n";
+    let user_domains = "\
+version = 1
+
+[[rules]]
+pattern = \"youtube.com\"
+action = \"allow\"
+strategy_candidates = [\"tls_fake_badsum\", \"tls_multidisorder\"]
+
+[[rules]]
+pattern = \"discord.com\"
+action = \"allow\"
+strategy_candidates = [\"tls_multidisorder\", \"tls_fake_sni\"]
+
+[[rules]]
+pattern = \"x.com\"
+action = \"allow\"
+strategy_candidates = [\"removed_strategy\", \"tls_fake_sni\"]
+
+[[rules]]
+pattern = \"roblox.com\"
+action = \"allow\"
+strategy_candidates = [\"disabled_strategy\", \"tls_fake_sni\"]
+";
+    let old_strategies = "\
+version = 1
+
+[[strategies]]
+id = \"tls_multidisorder\"
+enabled = true
+risk = \"low\"
+cost = 10
+
+[strategies.parameters]
+split_positions = [\"sni\"]
+disorder = true
+
+[[strategies]]
+id = \"tls_fake_sni\"
+enabled = true
+risk = \"medium\"
+cost = 20
+
+[strategies.parameters]
+fake_host = \"www.google.com\"
+ttl = 8
+split_offset = 1
+
+[[strategies]]
+id = \"tls_fake_badsum\"
+enabled = true
+risk = \"medium\"
+cost = 25
+
+[[strategies.steps]]
+kind = \"fake\"
+fake_host = \"www.google.com\"
+ttl = 8
+badsum = true
+
+[[strategies.steps]]
+kind = \"split\"
+split_positions = [\"sni\"]
+
+[[strategies]]
+id = \"removed_strategy\"
+enabled = true
+risk = \"low\"
+cost = 12
+
+[[strategies.steps]]
+kind = \"split\"
+split_positions = [\"sni\"]
+disorder = false
+
+[[strategies]]
+id = \"disabled_strategy\"
+enabled = true
+risk = \"low\"
+cost = 12
+
+[[strategies.steps]]
+kind = \"split\"
+split_positions = [\"sni\"]
+disorder = false
+";
+    fs::write(data.join(SERVICE_FILE), user_service).unwrap();
+    fs::write(data.join(DOMAINS_FILE), user_domains).unwrap();
+    fs::write(data.join(STRATEGIES_FILE), old_strategies).unwrap();
+
+    let release_domains = b"\
+version = 1
+
+[[rules]]
+pattern = \"youtube.com\"
+action = \"allow\"
+strategy_candidates = [\"tls_multidisorder\", \"tls_fake_sni\"]
+
+[[rules]]
+pattern = \"discord.com\"
+action = \"allow\"
+strategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]
+
+[[rules]]
+pattern = \"x.com\"
+action = \"allow\"
+strategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]
+
+[[rules]]
+pattern = \"roblox.com\"
+action = \"allow\"
+strategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]
+";
+    let release_strategies = b"\
+version = 1
+
+[[strategies]]
+id = \"tls_multidisorder\"
+enabled = true
+risk = \"low\"
+cost = 10
+
+[strategies.parameters]
+split_positions = [\"sni\"]
+disorder = true
+
+[[strategies]]
+id = \"tls_fake_sni\"
+enabled = true
+risk = \"medium\"
+cost = 20
+
+[strategies.parameters]
+fake_host = \"www.google.com\"
+ttl = 8
+split_offset = 1
+
+[[strategies]]
+id = \"tls_fake_badsum\"
+enabled = true
+risk = \"medium\"
+cost = 25
+
+[[strategies.steps]]
+kind = \"fake\"
+fake_host = \"www.google.com\"
+ttl = 8
+badsum = true
+
+[[strategies.steps]]
+kind = \"split\"
+split_positions = [\"sni\"]
+
+[[strategies]]
+id = \"disabled_strategy\"
+enabled = false
+risk = \"low\"
+cost = 12
+
+[[strategies.steps]]
+kind = \"split\"
+split_positions = [\"sni\"]
+disorder = false
+";
+    let assets: [(&str, &[u8]); 5] = [
+        ("adpi-cli.exe", b"new-cli"),
+        ("adpi-service.exe", b"new-svc"),
+        (SERVICE_FILE, b"version = 1\n"),
+        (DOMAINS_FILE, release_domains),
+        (STRATEGIES_FILE, release_strategies),
+    ];
+    for (name, bytes) in assets {
+        fs::write(staged.join(name), bytes).unwrap();
+    }
+    let plan = verified_plan(
+        ReleaseVersion::new(0, 1, 0),
+        ReleaseVersion::new(0, 2, 0),
+        &staged,
+        &assets,
+    );
+
+    let mut installer = InstallRoot::new(&root).with_data_root(&data);
+    installer.install(&plan).expect("data_root update succeeds");
+
+    let updated_raw = fs::read_to_string(data.join(DOMAINS_FILE)).unwrap();
+    let updated: DomainsFile = toml::from_str(&updated_raw).unwrap();
+    let candidates_of = |pattern: &str| -> Vec<String> {
+        updated
+            .rules
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap()
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        candidates_of("youtube.com"),
+        vec!["tls_fake_badsum", "tls_multidisorder", "tls_fake_sni"]
+    );
+    assert_eq!(
+        candidates_of("discord.com"),
+        vec!["tls_multidisorder", "tls_fake_sni"]
+    );
+    assert_eq!(
+        candidates_of("x.com"),
+        vec!["tls_fake_sni", "tls_multidisorder"]
+    );
+    assert_eq!(
+        candidates_of("roblox.com"),
+        vec!["tls_fake_sni", "tls_multidisorder"]
+    );
+
+    installer.restore().expect("rollback succeeds");
+    assert_eq!(
+        fs::read_to_string(data.join(DOMAINS_FILE)).unwrap(),
+        user_domains
+    );
+    assert_eq!(
+        fs::read_to_string(data.join(STRATEGIES_FILE)).unwrap(),
+        old_strategies
+    );
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(data);
+    let _ = fs::remove_dir_all(staged);
+}
+
+#[test]
+fn data_root_update_preserves_domain_priority_from_active_toml_and_rolls_back_on_error() {
+    let root = temp_dir("domain-active-install");
+    let data = temp_dir("domain-active-data");
+    let staged = temp_dir("domain-active-staged");
+    let bad_staged = temp_dir("domain-active-bad-staged");
+
+    let user_service = "version = 1\n";
+    let old_domains = "\
+version = 1
+
+[[rules]]
+pattern = \"youtube.com\"
+action = \"allow\"
+strategy_candidates = [\"tls_multidisorder\", \"tls_fake_sni\"]
+";
+    let old_strategies = "\
+version = 1
+
+[[strategies]]
+id = \"tls_multidisorder\"
+enabled = true
+risk = \"low\"
+cost = 10
+
+[strategies.parameters]
+split_positions = [\"sni\"]
+disorder = true
+
+[[strategies]]
+id = \"tls_fake_sni\"
+enabled = true
+risk = \"medium\"
+cost = 20
+
+[strategies.parameters]
+fake_host = \"www.google.com\"
+ttl = 8
+split_offset = 1
+";
+    fs::write(data.join(SERVICE_FILE), user_service).unwrap();
+    fs::write(data.join(DOMAINS_FILE), old_domains).unwrap();
+    fs::write(data.join(STRATEGIES_FILE), old_strategies).unwrap();
+
+    // Persist a user priority override into active.toml while domains.toml keeps the old default.
+    let store = FileConfigStore::open(&data, std::sync::Arc::new(SystemClock::new())).unwrap();
+    let mut active_bundle = store.current().as_ref().clone();
+    active_bundle.domains[0].strategy_candidates.reverse();
+    store.apply(active_bundle).unwrap();
+    assert!(data.join(ACTIVE_FILE_NAME).is_file());
+    let pre_active = fs::read_to_string(data.join(ACTIVE_FILE_NAME)).unwrap();
+
+    // An invalid bundle must fail pre-validation before modifying data_root.
+    let invalid_domains = b"\
+version = 1
+
+[[rules]]
+pattern = \"youtube.com\"
+action = \"allow\"
+strategy_candidates = [\"tls_multidisorder\", \"missing_strategy\"]
+";
+    let bad_assets: [(&str, &[u8]); 5] = [
+        ("adpi-cli.exe", b"new-cli"),
+        ("adpi-service.exe", b"new-svc"),
+        (SERVICE_FILE, b"version = 1\n"),
+        (DOMAINS_FILE, invalid_domains),
+        (STRATEGIES_FILE, old_strategies.as_bytes()),
+    ];
+    for (name, bytes) in bad_assets {
+        fs::write(bad_staged.join(name), bytes).unwrap();
+    }
+    let bad_plan = verified_plan(
+        ReleaseVersion::new(0, 1, 0),
+        ReleaseVersion::new(0, 2, 0),
+        &bad_staged,
+        &bad_assets,
+    );
+    let mut bad_installer = InstallRoot::new(&root).with_data_root(&data);
+    assert!(bad_installer.install(&bad_plan).is_err());
+    drop(bad_installer);
+    assert_eq!(
+        fs::read_to_string(data.join(DOMAINS_FILE)).unwrap(),
+        old_domains
+    );
+    assert_eq!(
+        fs::read_to_string(data.join(ACTIVE_FILE_NAME)).unwrap(),
+        pre_active
+    );
+
+    // A valid release keeps the active.toml #0 priority and supports full rollback.
+    let release_domains = b"\
+version = 1
+
+[[rules]]
+pattern = \"youtube.com\"
+action = \"allow\"
+strategy_candidates = [\"tls_multidisorder\", \"tls_fake_sni\"]
+";
+    let good_assets: [(&str, &[u8]); 5] = [
+        ("adpi-cli.exe", b"new-cli"),
+        ("adpi-service.exe", b"new-svc"),
+        (SERVICE_FILE, b"version = 1\n"),
+        (DOMAINS_FILE, release_domains),
+        (STRATEGIES_FILE, old_strategies.as_bytes()),
+    ];
+    for (name, bytes) in good_assets {
+        fs::write(staged.join(name), bytes).unwrap();
+    }
+    let good_plan = verified_plan(
+        ReleaseVersion::new(0, 1, 0),
+        ReleaseVersion::new(0, 2, 0),
+        &staged,
+        &good_assets,
+    );
+    let mut installer = InstallRoot::new(&root).with_data_root(&data);
+    installer
+        .install(&good_plan)
+        .expect("data_root update succeeds");
+
+    let reloaded = FileConfigStore::open(&data, std::sync::Arc::new(SystemClock::new())).unwrap();
+    let current = reloaded.current();
+    let active_candidates: Vec<&str> = current.domains[0]
+        .strategy_candidates
+        .iter()
+        .map(|id| id.as_str())
+        .collect();
+    assert_eq!(active_candidates, vec!["tls_fake_sni", "tls_multidisorder"]);
+
+    installer.restore().expect("rollback succeeds");
+    assert_eq!(
+        fs::read_to_string(data.join(DOMAINS_FILE)).unwrap(),
+        old_domains
+    );
+    assert_eq!(
+        fs::read_to_string(data.join(ACTIVE_FILE_NAME)).unwrap(),
+        pre_active
+    );
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(data);
+    let _ = fs::remove_dir_all(staged);
+    let _ = fs::remove_dir_all(bad_staged);
 }

@@ -2766,3 +2766,110 @@ fn auto_ttl_parameters_validate_in_flat_and_typed_fake_profiles() {
         assert_issue(&error, code, field);
     }
 }
+
+#[test]
+fn shipped_strategies_use_only_v1_0_6_schema_and_include_orthogonal_profiles() {
+    let strategies_path = workspace_root().join("config").join("strategies.toml");
+    let raw = std::fs::read_to_string(&strategies_path).expect("shipped strategies.toml reads");
+    let parsed: adpi_config::StrategiesFile =
+        toml::from_str(&raw).expect("shipped strategies.toml parses");
+    assert_eq!(parsed.version, SCHEMA_VERSION);
+
+    let bundle =
+        ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
+    validate_bundle(&bundle).expect("shipped config validates");
+
+    // Ensure no active profile in config/strategies.toml uses post-v1.0.6 parameters.
+    for strategy in &bundle.strategies {
+        for key in ["auto_ttl_delta", "auto_ttl_min", "auto_ttl_max"] {
+            assert!(
+                !strategy.parameters.contains_key(key),
+                "active strategy {} must not set {key} in shipped config",
+                strategy.id
+            );
+            if let Some(steps) = &strategy.steps {
+                for step in steps {
+                    assert!(
+                        !step.parameters.contains_key(key),
+                        "active strategy {} step {} must not set {key} in shipped config",
+                        strategy.id,
+                        step.kind
+                    );
+                }
+            }
+        }
+    }
+
+    assert!(
+        !bundle
+            .strategies
+            .iter()
+            .any(|strategy| strategy.id.as_str() == "tls_fake_autottl"),
+        "tls_fake_autottl must remain commented out in shipped config until v1.1.1+"
+    );
+    assert!(
+        raw.lines()
+            .any(|line| line.trim_start().starts_with('#') && line.contains("tls_fake_autottl")),
+        "shipped strategies.toml should keep commented tls_fake_autottl reference"
+    );
+
+    let badsum = bundle
+        .strategies
+        .iter()
+        .find(|strategy| strategy.id.as_str() == "tls_fake_badsum")
+        .expect("tls_fake_badsum must be shipped");
+    assert!(badsum.enabled);
+    assert_eq!(badsum.risk, adpi_config::RiskLevel::Medium);
+    assert_eq!(badsum.cost, 25);
+    let badsum_steps = badsum.steps.as_ref().expect("tls_fake_badsum uses steps");
+    assert_eq!(badsum_steps.len(), 2);
+    assert_eq!(badsum_steps[0].kind, "fake");
+    assert_eq!(
+        badsum_steps[0]
+            .parameters
+            .get("badsum")
+            .and_then(toml::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(badsum_steps[1].kind, "split");
+
+    let md5 = bundle
+        .strategies
+        .iter()
+        .find(|strategy| strategy.id.as_str() == "tls_fake_md5")
+        .expect("tls_fake_md5 must be shipped");
+    assert!(md5.enabled);
+    assert_eq!(md5.risk, adpi_config::RiskLevel::Medium);
+    assert_eq!(md5.cost, 25);
+    let md5_steps = md5.steps.as_ref().expect("tls_fake_md5 uses steps");
+    assert_eq!(md5_steps.len(), 2);
+    assert_eq!(md5_steps[0].kind, "fake");
+    assert_eq!(
+        md5_steps[0]
+            .parameters
+            .get("tcp_md5")
+            .and_then(toml::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(md5_steps[1].kind, "split");
+
+    let wssize = bundle
+        .strategies
+        .iter()
+        .find(|strategy| strategy.id.as_str() == "tls_split_wssize")
+        .expect("tls_split_wssize must be shipped");
+    assert!(wssize.enabled);
+    assert_eq!(wssize.risk, adpi_config::RiskLevel::Low);
+    assert_eq!(wssize.cost, 18);
+    assert_eq!(wssize.window_size, Some(2));
+    let wssize_steps = wssize.steps.as_ref().expect("tls_split_wssize uses steps");
+    assert_eq!(wssize_steps.len(), 1);
+    assert_eq!(wssize_steps[0].kind, "split");
+    assert_eq!(
+        wssize_steps[0]
+            .parameters
+            .get("disorder")
+            .and_then(toml::Value::as_bool),
+        Some(true)
+    );
+}

@@ -52,9 +52,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
-    migrate_service_toml, validate_bundle, ConfigBundle, ConfigStore, DirectoryLock, DomainsFile,
-    FileConfigStore, StrategiesFile, SystemClock, ACTIVE_FILE_NAME, DOMAINS_FILE, SCHEMA_VERSION,
-    SERVICE_FILE, STRATEGIES_FILE,
+    migrate_service_toml, validate_bundle, ConfigBundle, ConfigStore, DirectoryLock, DomainRule,
+    DomainsFile, FileConfigStore, RuleAction, StrategiesFile, SystemClock, ACTIVE_FILE_NAME,
+    DOMAINS_FILE, SCHEMA_VERSION, SERVICE_FILE, STRATEGIES_FILE,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -3083,6 +3083,117 @@ fn merge_release_dns_pin_hosts(
     Ok(Some(encoded))
 }
 
+fn load_existing_domain_rules(data_root: &Path) -> Result<Vec<DomainRule>, UpdateError> {
+    let active_path = data_root.join(ACTIVE_FILE_NAME);
+    if active_path.is_file() {
+        let store =
+            FileConfigStore::open(data_root, Arc::new(SystemClock::new())).map_err(|error| {
+                UpdateError::Host(format!("cannot read {ACTIVE_FILE_NAME}: {error}"))
+            })?;
+        return Ok(store.current().domains.clone());
+    }
+    let domains_path = data_root.join(DOMAINS_FILE);
+    if domains_path.is_file() {
+        let existing =
+            fs::read_to_string(&domains_path).map_err(|source| io_error(&domains_path, source))?;
+        let parsed: DomainsFile = toml::from_str(&existing)
+            .map_err(|error| UpdateError::Parse(format!("existing {DOMAINS_FILE}: {error}")))?;
+        return Ok(parsed.rules);
+    }
+    Ok(Vec::new())
+}
+
+fn merge_release_domain_priorities(
+    existing_rules: &[DomainRule],
+    release_domains_text: &str,
+    effective_strategies_text: &str,
+) -> Result<Option<String>, UpdateError> {
+    if existing_rules.is_empty() {
+        return Ok(None);
+    }
+
+    let mut release_domains: DomainsFile = toml::from_str(release_domains_text)
+        .map_err(|error| UpdateError::Parse(format!("release {DOMAINS_FILE}: {error}")))?;
+    let strategies_file: StrategiesFile = toml::from_str(effective_strategies_text)
+        .map_err(|error| UpdateError::Parse(format!("effective {STRATEGIES_FILE}: {error}")))?;
+
+    let enabled_strategies: BTreeSet<&str> = strategies_file
+        .strategies
+        .iter()
+        .filter(|strategy| strategy.enabled)
+        .map(|strategy| strategy.id.as_str())
+        .collect();
+
+    let mut user_first_by_pattern: BTreeMap<&str, &adpi_model::StrategyId> = BTreeMap::new();
+    for rule in existing_rules {
+        if rule.action != RuleAction::Allow {
+            continue;
+        }
+        if let Some(first) = rule.strategy_candidates.first() {
+            user_first_by_pattern
+                .entry(rule.pattern.as_str())
+                .or_insert(first);
+        }
+    }
+
+    if user_first_by_pattern.is_empty() {
+        return Ok(None);
+    }
+
+    let mut changed_indices: Vec<usize> = Vec::new();
+    for (index, rule) in release_domains.rules.iter_mut().enumerate() {
+        if rule.action != RuleAction::Allow {
+            continue;
+        }
+        let Some(&user_first) = user_first_by_pattern.get(rule.pattern.as_str()) else {
+            continue;
+        };
+        if !enabled_strategies.contains(user_first.as_str()) {
+            continue;
+        }
+        if rule.strategy_candidates.first() == Some(user_first) {
+            continue;
+        }
+        let mut updated = Vec::with_capacity(rule.strategy_candidates.len() + 1);
+        updated.push(user_first.clone());
+        for candidate in rule.strategy_candidates.drain(..) {
+            if &candidate != user_first {
+                updated.push(candidate);
+            }
+        }
+        rule.strategy_candidates = updated;
+        changed_indices.push(index);
+    }
+
+    if changed_indices.is_empty() {
+        return Ok(None);
+    }
+
+    let mut table: toml::Table = toml::from_str(release_domains_text)
+        .map_err(|error| UpdateError::Parse(format!("release {DOMAINS_FILE}: {error}")))?;
+    if let Some(rules_array) = table.get_mut("rules").and_then(toml::Value::as_array_mut) {
+        if rules_array.len() == release_domains.rules.len() {
+            for index in changed_indices {
+                if let Some(rule_table) = rules_array[index].as_table_mut() {
+                    let values = release_domains.rules[index]
+                        .strategy_candidates
+                        .iter()
+                        .map(|id| toml::Value::String(id.as_str().to_owned()))
+                        .collect();
+                    rule_table.insert("strategy_candidates".to_owned(), toml::Value::Array(values));
+                }
+            }
+            let encoded = toml::to_string_pretty(&table)
+                .map_err(|error| UpdateError::Parse(error.to_string()))?;
+            return Ok(Some(encoded));
+        }
+    }
+
+    let encoded = toml::to_string_pretty(&release_domains)
+        .map_err(|error| UpdateError::Parse(error.to_string()))?;
+    Ok(Some(encoded))
+}
+
 fn prepare_data_root_update(
     data_root: &Path,
     config_assets: &BTreeMap<String, Vec<u8>>,
@@ -3136,21 +3247,29 @@ fn prepare_data_root_update(
         }
     }
 
-    let effective_domains = if let Some(release_bytes) = config_assets.get(DOMAINS_FILE) {
-        let text = document_text(DOMAINS_FILE, release_bytes)?.to_owned();
-        writes.push((DOMAINS_FILE.to_owned(), release_bytes.clone()));
-        text
-    } else {
-        let path = data_root.join(DOMAINS_FILE);
-        fs::read_to_string(&path).map_err(|source| io_error(&path, source))?
-    };
-
     let effective_strategies = if let Some(release_bytes) = config_assets.get(STRATEGIES_FILE) {
         let text = document_text(STRATEGIES_FILE, release_bytes)?.to_owned();
         writes.push((STRATEGIES_FILE.to_owned(), release_bytes.clone()));
         text
     } else {
         let path = data_root.join(STRATEGIES_FILE);
+        fs::read_to_string(&path).map_err(|source| io_error(&path, source))?
+    };
+
+    let effective_domains = if let Some(release_bytes) = config_assets.get(DOMAINS_FILE) {
+        let release_text = document_text(DOMAINS_FILE, release_bytes)?;
+        let existing_rules = load_existing_domain_rules(data_root)?;
+        if let Some(merged) =
+            merge_release_domain_priorities(&existing_rules, release_text, &effective_strategies)?
+        {
+            writes.push((DOMAINS_FILE.to_owned(), merged.as_bytes().to_vec()));
+            merged
+        } else {
+            writes.push((DOMAINS_FILE.to_owned(), release_bytes.clone()));
+            release_text.to_owned()
+        }
+    } else {
+        let path = data_root.join(DOMAINS_FILE);
         fs::read_to_string(&path).map_err(|source| io_error(&path, source))?
     };
 
