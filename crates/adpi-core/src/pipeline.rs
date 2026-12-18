@@ -3582,6 +3582,14 @@ where
         let Some(entry) = Self::quic_flow(quic_flows, last_quic_full_prune, key, now) else {
             return QuicOutcome::simple(QuicKind::NoSni);
         };
+        // A conflicting repeat cannot use an SNI from previously accepted bytes.
+        if initial
+            .crypto
+            .iter()
+            .any(|fragment| entry.conflicts_with(fragment))
+        {
+            return QuicOutcome::simple(QuicKind::NoSni);
+        }
         for fragment in &initial.crypto {
             entry.insert(fragment);
         }

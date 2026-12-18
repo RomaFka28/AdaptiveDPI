@@ -782,6 +782,46 @@ fn a_new_attempt_after_sixty_seconds_is_faked_again() {
 }
 
 #[test]
+fn a_conflicting_middle_repeat_does_not_reuse_the_reassembled_sni() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let hello = client_hello("blocked.example", 40);
+    let mut conflicting_bytes = hello[70..118].to_vec();
+    conflicting_bytes[0] ^= 1;
+    let conflicting = udp_packet(
+        QUIC_PORT,
+        &initial_with_pn(&[(70, &conflicting_bytes)], 2),
+    );
+    let matching = udp_packet(QUIC_PORT, &initial_with_pn(&[(70, &hello[70..118])], 2));
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 1),
+        vec![
+            first,
+            second,
+            conflicting.clone(),
+            matching.clone(),
+            matching,
+        ],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    pipeline.run_next().expect("middle completes the prefix");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(
+        pipeline.run_next().expect("conflicting middle"),
+        PipelineStep::Forwarded(conflicting)
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+
+    pipeline.run_next().expect("matching middle with fresh PN");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 2);
+    pipeline.run_next().expect("matching middle with repeated PN");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+}
+
+#[test]
 fn a_new_reassembled_attempt_gets_its_own_fake_burst() {
     let (first, second) = split_initial_pair_with_pn("blocked.example", 1);
     let (retry_first, retry_second) = split_initial_pair_with_pn("blocked.example", 2);
