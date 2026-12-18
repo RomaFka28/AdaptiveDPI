@@ -30,7 +30,7 @@ use adpi_win::{Scm, ServiceControlError, ServiceState};
 
 use crate::payload::{embedded_payload, extract_and_verify_in, TempPayload};
 use crate::shortcuts;
-use crate::status::{pipeline_attached, service_state};
+use crate::status::{pipeline_attached, service_state, status_document, STATUS_TIMEOUT};
 use crate::{data_root, install_root, service_dir, SetupFailure, CLI_EXE, SERVICE_EXE, SETUP_EXE};
 
 /// Configuration documents the installer copies into the data root.
@@ -206,7 +206,7 @@ fn ensure_service_stopped(service_dir: &Path, payload_dir: &Path) -> Result<(), 
     } else {
         payload_dir.join(CLI_EXE)
     };
-    let state = capture_status(&probe)
+    let state = status_document(&probe, Instant::now() + STATUS_TIMEOUT)
         .and_then(|document| service_state(&document))
         .or_else(scm_state_name);
     ensure_service_stopped_with(state.as_deref(), || {
@@ -586,27 +586,19 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<(), SetupFailure> {
     Ok(())
 }
 
-fn capture_status(cli: &Path) -> Option<String> {
-    let output = Command::new(cli).args(["status", "--json"]).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
-}
-
 /// Polls the service until the bypass pipeline is attached or the budget ends.
 fn wait_for_pipeline(cli: &Path) -> Result<bool, SetupFailure> {
     let deadline = Instant::now() + START_TIMEOUT;
-    loop {
-        if capture_status(cli).is_some_and(|document| pipeline_attached(&document)) {
+    while Instant::now() < deadline {
+        if status_document(cli, deadline).is_some_and(|document| pipeline_attached(&document))
+            && Instant::now() < deadline
+        {
             return Ok(true);
         }
-        if Instant::now() >= deadline {
-            println!("Служба запущена, но обход пока не подключился.");
-            return Ok(false);
-        }
-        std::thread::sleep(POLL_INTERVAL);
+        std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }
+    println!("Служба запущена, но обход пока не подключился.");
+    Ok(false)
 }
 
 fn register_front_end(setup_exe: &Path) -> Result<(), SetupFailure> {

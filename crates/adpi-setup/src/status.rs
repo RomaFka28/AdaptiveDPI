@@ -2,13 +2,16 @@
 //! small console menu that starts and stops the service through the same CLI.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adpi_win::installer_windows::system_powershell;
 use serde_json::Value;
+use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
 use crate::payload::{
     embedded_payload, extract_and_verify, extract_and_verify_in, SetupError, TempPayload,
@@ -17,6 +20,9 @@ use crate::{data_root, install_root, service_dir, SetupFailure, CLI_EXE, SERVICE
 
 /// Delay between a menu action and the re-rendered status.
 const MENU_ACTION_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_STATUS_BYTES: usize = 1024 * 1024;
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Renders the machine status document as plain Russian lines.
 ///
@@ -359,7 +365,7 @@ fn display_version() -> String {
 
 fn render_once(cli: &Path) {
     let service_toml = read_service_toml();
-    match status_document(cli) {
+    match status_document(cli, Instant::now() + STATUS_TIMEOUT) {
         Some(document) => match render_status_with_config(&document, service_toml.as_deref()) {
             Ok(text) => print!("{text}"),
             Err(error) => println!("{error}"),
@@ -384,12 +390,77 @@ fn render_once(cli: &Path) {
     }
 }
 
-fn status_document(cli: &Path) -> Option<String> {
-    let output = Command::new(cli).args(["status", "--json"]).output().ok()?;
-    if !output.status.success() {
+pub(crate) fn status_document(cli: &Path, deadline: Instant) -> Option<String> {
+    capture_status(Command::new(cli).args(["status", "--json"]), deadline)
+}
+
+fn capture_status(command: &mut Command, deadline: Instant) -> Option<String> {
+    if Instant::now() >= deadline {
         return None;
     }
-    String::from_utf8(output.stdout).ok()
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut document = Vec::new();
+    let mut buffer = [0; 8192];
+    let result = (|| {
+        let mut stdout = child.stdout.take()?;
+        while Instant::now() < deadline {
+            let exit_status = child.try_wait().ok()?;
+            let available = pending_stdout_bytes(&stdout).ok()?;
+            if available > 0 {
+                if available > MAX_STATUS_BYTES - document.len() {
+                    return None;
+                }
+                let count = available.min(buffer.len());
+                stdout.read_exact(&mut buffer[..count]).ok()?;
+                document.extend_from_slice(&buffer[..count]);
+            } else if let Some(exit_status) = exit_status {
+                if exit_status.success() && Instant::now() < deadline {
+                    return String::from_utf8(document).ok();
+                }
+                return None;
+            } else {
+                std::thread::sleep(
+                    STATUS_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+        }
+        None
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+// Inspect the pipe without blocking on the child or an inherited write handle.
+#[allow(unsafe_code)]
+fn pending_stdout_bytes(stdout: &std::process::ChildStdout) -> io::Result<usize> {
+    let mut available = 0;
+    // SAFETY: stdout owns a live pipe handle, and available is writable.
+    let ok = unsafe {
+        PeekNamedPipe(
+            stdout.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_BROKEN_PIPE as i32) {
+            return Err(error);
+        }
+    }
+    Ok(available as usize)
 }
 
 /// The CLI the status window drives, kept alive together with its payload.
@@ -531,11 +602,51 @@ fn sync_root_binaries(install_root: &Path) -> Result<(), SetupFailure> {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
 
     use super::{
-        calibrate_menu_args, diagnose_suite_menu_args, parse_menu_choice, render_main_menu_items,
-        render_status_with_config, sync_root_binaries, MenuChoice,
+        calibrate_menu_args, capture_status, diagnose_suite_menu_args, parse_menu_choice,
+        pipeline_attached, render_main_menu_items, render_status_with_config, sync_root_binaries,
+        system_powershell, MenuChoice, MAX_STATUS_BYTES,
     };
+
+    fn status_stub(script: &str) -> Command {
+        let mut command = Command::new(system_powershell().expect("system PowerShell").powershell);
+        command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        command
+    }
+
+    #[test]
+    fn capture_accepts_prompt_status_and_rejects_late_status() {
+        let reply = "[Console]::Write('{!pipeline!:!attached!}'.Replace('!', [char]34))";
+        let document = capture_status(
+            &mut status_stub(reply),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .expect("prompt status");
+        assert!(pipeline_attached(&document));
+
+        let started = Instant::now();
+        let late_reply = format!("Start-Sleep -Seconds 15; {reply}");
+        assert!(capture_status(
+            &mut status_stub(&late_reply),
+            started + Duration::from_secs(2),
+        )
+        .is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn capture_rejects_oversized_stdout() {
+        let deadline = || Instant::now() + Duration::from_secs(10);
+        let reply = format!("[Console]::Write('a' * {MAX_STATUS_BYTES})");
+        let document =
+            capture_status(&mut status_stub(&reply), deadline()).expect("bounded output");
+        assert_eq!(document.len(), MAX_STATUS_BYTES);
+        let oversized = format!("[Console]::Write('a' * {})", MAX_STATUS_BYTES + 1);
+        assert!(capture_status(&mut status_stub(&oversized), deadline(),).is_none());
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
