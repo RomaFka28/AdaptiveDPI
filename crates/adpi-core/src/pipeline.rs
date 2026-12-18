@@ -2377,7 +2377,9 @@ where
                 .flows
                 .lookup(&flow, started)
                 .is_some_and(|entry| entry.has_payload());
+            let is_override = self.is_override_flow(&flow);
             if self.config.drop_injected_rst
+                && !is_override
                 && relevant_port
                 && matches!(evidence, Some(InboundEvidence::Reset))
                 && matches!(flow.dst_ip, IpAddr::V4(_))
@@ -2396,7 +2398,7 @@ where
             if let Some(mss) = mss {
                 self.observe_inbound_mss(&flow, mss, started);
             }
-            if relevant_port {
+            if relevant_port && !is_override {
                 if flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST | TCP_FLAG_FIN)
                     == (TCP_FLAG_SYN | TCP_FLAG_ACK)
                 {
@@ -2529,13 +2531,15 @@ where
                     );
                 }
             }
-            if flags & TCP_FLAG_RST != 0 {
-                self.traffic.on_rst(flow);
-            } else if flags & TCP_FLAG_FIN != 0 {
-                self.traffic.on_fin(flow, true, started);
-            }
-            if let Some(evidence) = evidence {
-                self.record_inbound_evidence(flow, evidence, started);
+            if !is_override {
+                if flags & TCP_FLAG_RST != 0 {
+                    self.traffic.on_rst(flow);
+                } else if flags & TCP_FLAG_FIN != 0 {
+                    self.traffic.on_fin(flow, true, started);
+                }
+                if let Some(evidence) = evidence {
+                    self.record_inbound_evidence(flow, evidence, started);
+                }
             }
             return result;
         }
@@ -2558,7 +2562,8 @@ where
             return self.forward(packet);
         }
         self.maybe_reap_handshakes(started);
-        if key.dst_port == TLS_PORT && !payload.is_empty() {
+        let is_override = self.is_override_flow(&key);
+        if !is_override && key.dst_port == TLS_PORT && !payload.is_empty() {
             if matches!(key.dst_ip, IpAddr::V4(_)) {
                 if self.traffic.on_client_payload(key, payload, started)
                     == crate::traffic::ClientTraffic::Missing
@@ -2577,7 +2582,7 @@ where
                 self.traffic.on_loss(TrafficAttribution::Ipv6);
             }
         }
-        if tcp.header.is_syn() {
+        if !is_override && tcp.header.is_syn() {
             // Сбрасываем привязку ledger до любой ветки, включая interrupt_hold.
             self.observe_health(
                 TcpObservation::Syn {
@@ -2595,7 +2600,7 @@ where
                 }
             }
         }
-        if key.dst_port == TLS_PORT && matches!(key.dst_ip, IpAddr::V4(_)) {
+        if !is_override && key.dst_port == TLS_PORT && matches!(key.dst_ip, IpAddr::V4(_)) {
             // TLS 1.3 шифрует всё после ServerHello, поэтому Finished тоже
             // приходит record type 23; preconnect/0-RTT отсекает ServerHello.
             if payload
@@ -2621,7 +2626,8 @@ where
             }
         }
         let close_flags = tcp.header.flags & (TCP_FLAG_FIN | TCP_FLAG_RST);
-        let abort_observes = close_flags != 0
+        let abort_observes = !is_override
+            && close_flags != 0
             && self
                 .pending_handshakes
                 .get(&key)
@@ -2630,12 +2636,17 @@ where
             self.observe_health(TcpObservation::ClientAbort { flow: key }, started);
         }
         if close_flags != 0 {
-            if close_flags & TCP_FLAG_RST != 0 {
-                self.traffic.on_rst(key);
+            if is_override {
+                self.pending_handshakes.remove(&key);
+                self.complete_flow(&key);
             } else {
-                self.traffic.on_fin(key, false, started);
+                if close_flags & TCP_FLAG_RST != 0 {
+                    self.traffic.on_rst(key);
+                } else {
+                    self.traffic.on_fin(key, false, started);
+                }
+                self.observe_close_verdicts(key, close_flags, abort_observes, started);
             }
-            self.observe_close_verdicts(key, close_flags, abort_observes, started);
         }
         // B9/B13: удержанный поток не классифицируется. Контрольный флаг или
         // истёкший дедлайн сначала выталкивают удержание в FIFO.
@@ -3160,13 +3171,18 @@ where
         } else {
             ClientHelloId::from_segment(seq, payload, packet.addr.timestamp)
         };
+        let is_override = self.is_override_flow(&key);
         // Capture probe ownership while the pin is still alive: a Timeout may
         // be published after the selector's pin TTL released it.
-        let probe_ownership = catch_unwind(AssertUnwindSafe(|| {
-            self.controller.flow_probe_ownership(&key)
-        }))
-        .unwrap_or_default();
-        if key.dst_port == TLS_PORT {
+        let probe_ownership = if is_override {
+            FlowProbeOwnership::default()
+        } else {
+            catch_unwind(AssertUnwindSafe(|| {
+                self.controller.flow_probe_ownership(&key)
+            }))
+            .unwrap_or_default()
+        };
+        if key.dst_port == TLS_PORT && !is_override {
             self.observe_health(
                 TcpObservation::Hello {
                     flow: key,
@@ -3188,7 +3204,7 @@ where
                 started,
                 rule_key,
                 strategy_id.clone(),
-                key.dst_port == TLS_PORT,
+                key.dst_port == TLS_PORT && !is_override,
                 client_hello,
                 probe_ownership,
             ),
@@ -3969,6 +3985,10 @@ where
         }));
     }
 
+    fn is_override_flow(&self, flow: &FlowKey) -> bool {
+        catch_unwind(AssertUnwindSafe(|| self.controller.is_override_flow(flow))).unwrap_or(false)
+    }
+
     /// Горячий путь: счётчик по идентификатору, без поиска по строке.
     ///
     /// Политика catch_unwind та же, что у [`Self::increment`]: паника sink'а
@@ -4177,6 +4197,10 @@ impl Controller for DirectController {
     }
 
     fn observe(&self, _event: &AuditEvent) {}
+
+    fn is_override_flow(&self, _flow: &FlowKey) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

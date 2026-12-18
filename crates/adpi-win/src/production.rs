@@ -117,7 +117,8 @@ use adpi_config::{
 use adpi_core::learned::LearnedSeed;
 use adpi_core::rules::{DomainExclusion, RuleCandidates, RuleIndex};
 use adpi_core::selection::{
-    SelectionPolicy, SelectionRuntime, SelectionStatus, SelectorController,
+    SelectionPolicy, SelectionRuntime, SelectionStatus, SelectorController, MAX_TEST_OVERRIDE_TTL,
+    MIN_TEST_OVERRIDE_TTL,
 };
 use adpi_core::{
     BreakerConfig, Clock, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig,
@@ -249,6 +250,11 @@ pub enum DataPathError {
     /// The caller's version was not the one that became active; it must not be
     /// reported as applied.
     Superseded,
+    /// The data path is in maintenance direct mode; test overrides are rejected.
+    Paused,
+    /// The test override request was rejected due to invalid domain, strategy,
+    /// or TTL.
+    InvalidTestOverride(String),
 }
 
 impl fmt::Display for DataPathError {
@@ -268,6 +274,10 @@ impl fmt::Display for DataPathError {
             Self::Superseded => {
                 f.write_str("the policy snapshot was superseded by a newer installation")
             }
+            Self::Paused => f.write_str("the data path is paused in maintenance direct mode"),
+            Self::InvalidTestOverride(message) => {
+                write!(f, "invalid test override: {message}")
+            }
         }
     }
 }
@@ -282,7 +292,9 @@ impl std::error::Error for DataPathError {
             | Self::CloseFailed
             | Self::Stopped
             | Self::StaleVersion
-            | Self::Superseded => None,
+            | Self::Superseded
+            | Self::Paused
+            | Self::InvalidTestOverride(_) => None,
         }
     }
 }
@@ -877,7 +889,9 @@ impl DataPathControl {
     /// Returns [DataPathError::Stopped] when the data path already stopped
     /// normally.
     pub fn pause(&self) -> Result<(), DataPathError> {
-        self.state.pause()
+        self.state.pause()?;
+        self.clear_test_override();
+        Ok(())
     }
 
     /// Leaves maintenance direct mode.
@@ -1030,6 +1044,89 @@ impl DataPathControl {
         Ok(())
     }
 
+    /// Sets a temporary calibration strategy override for one domain.
+    ///
+    /// Validates that the data path is open and not paused, `ttl` is within
+    /// `1..=15` seconds, `domain` is a valid host name, and `strategy` is
+    /// either `"direct"` or an enabled strategy in the active runtime policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataPathError::CloseFailed`] on a fatally degraded data path,
+    /// [`DataPathError::Stopped`] when closed/stopped, [`DataPathError::Paused`]
+    /// during maintenance mode, or [`DataPathError::InvalidTestOverride`] for
+    /// invalid domain, TTL, or disabled/unknown strategy.
+    pub fn set_test_override(
+        &self,
+        domain: &str,
+        strategy: &str,
+        ttl: Duration,
+    ) -> Result<(), DataPathError> {
+        if self.state.is_failed() {
+            return Err(DataPathError::CloseFailed);
+        }
+        if self.state.is_stopping() || !self.is_open() {
+            return Err(DataPathError::Stopped);
+        }
+        if self.state.is_paused() {
+            return Err(DataPathError::Paused);
+        }
+        let parsed_domain = DomainName::parse(domain)
+            .map_err(|error| DataPathError::InvalidTestOverride(error.to_string()))?;
+        if ttl < MIN_TEST_OVERRIDE_TTL || ttl > MAX_TEST_OVERRIDE_TTL {
+            return Err(DataPathError::InvalidTestOverride(format!(
+                "test override TTL must be {}..={} seconds",
+                MIN_TEST_OVERRIDE_TTL.as_secs(),
+                MAX_TEST_OVERRIDE_TTL.as_secs()
+            )));
+        }
+        let resolved_strategy = if strategy == "direct" {
+            let live = self.policy.lock();
+            if live.thread_ended {
+                return Err(DataPathError::Stopped);
+            }
+            None
+        } else {
+            let id = StrategyId::new(strategy);
+            let live = self.policy.lock();
+            if live.thread_ended {
+                return Err(DataPathError::Stopped);
+            }
+            if live.policy.pipeline.strategies.get(&id).is_none() {
+                return Err(DataPathError::InvalidTestOverride(format!(
+                    "strategy '{strategy}' is not enabled in the active runtime policy"
+                )));
+            }
+            Some(id)
+        };
+        self.policy
+            .selection
+            .set_test_override(parsed_domain, resolved_strategy, ttl);
+        if self.state.is_paused() {
+            self.clear_test_override();
+            return Err(DataPathError::Paused);
+        }
+        Ok(())
+    }
+
+    /// Clears any active calibration test override.
+    pub fn clear_test_override(&self) {
+        self.policy.selection.clear_test_override();
+    }
+
+    /// Returns the enabled strategy IDs from the desired runtime policy.
+    #[must_use]
+    pub fn enabled_strategies(&self) -> Vec<String> {
+        self.policy
+            .lock()
+            .policy
+            .pipeline
+            .strategies
+            .iter()
+            .map(|strategy| strategy.id.as_str().to_owned())
+            .collect()
+    }
+
     /// Replaces policy, version and skipped rules as one atomic snapshot.
     ///
     /// The desired snapshot is published under the single live-policy lock, so
@@ -1084,6 +1181,7 @@ impl DataPathControl {
             live.generation = live.generation.wrapping_add(1);
             live.generation
         };
+        self.clear_test_override();
         self.policy.changed.notify_all();
         // Publication is complete before the waiter is counted. Tests use the
         // counter to stop/fail the data path only after this point.
@@ -1229,6 +1327,7 @@ impl DataPathControl {
     /// owns the thread through [DataPath] should use [DataPath::stop] instead,
     /// which also joins and releases the loader.
     pub fn close(&self) -> CloseOutcome {
+        self.clear_test_override();
         self.state.close()
     }
 }
@@ -1330,6 +1429,7 @@ impl<L> DataPath<L> {
     /// caller must terminate the process (docs/spec.md 6.3). A later stop never
     /// frees the module, even if its own close call would return AlreadyClosed.
     pub fn stop(&mut self) {
+        self.control.clear_test_override();
         self.control.state.mark_stopping();
         // Contract hardening: a panicking adapter must not unwind the caller.
         // The handle state is unknown, so the data path is fatal and the
@@ -1715,6 +1815,7 @@ fn apply_pending_policy<Source, Sink, E>(
         .inner_mut()
         .replace_rules(policy.selection, rules, now);
     live.mark_applied(generation, version, skipped_rules, rule_counts);
+    live.selection.clear_test_override();
 }
 
 mod policy;
@@ -1803,3 +1904,146 @@ impl AdapterHandle for SinkAdapter {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod test_override_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct OpenTestHandle {
+        open: AtomicBool,
+    }
+
+    impl OpenTestHandle {
+        fn open() -> Self {
+            Self {
+                open: AtomicBool::new(true),
+            }
+        }
+    }
+
+    impl AdapterHandle for OpenTestHandle {
+        fn close(&self) -> CloseOutcome {
+            self.open.store(false, Ordering::SeqCst);
+            CloseOutcome::Closed
+        }
+
+        fn is_open(&self) -> bool {
+            self.open.load(Ordering::SeqCst)
+        }
+    }
+
+    fn policy_with_strategy(id: &str) -> RuntimePolicy {
+        let strategy = Strategy::tls_record_split(StrategyId::new(id), 5).expect("valid strategy");
+        RuntimePolicy {
+            pipeline: PipelineConfig {
+                strategies: vec![strategy].into(),
+                ..PipelineConfig::default()
+            },
+            selection: SelectionPolicy::default(),
+            candidates: BTreeMap::new(),
+            rule_index: RuleIndex::default(),
+            skipped_rules: Vec::new(),
+            quic: None,
+        }
+    }
+
+    fn control_with_policy(policy: RuntimePolicy) -> (DataPathControl, Arc<LivePolicyState>) {
+        let state = Arc::new(DataPathState::new(
+            Arc::new(OpenTestHandle::open()),
+            LocalMetrics::new(),
+        ));
+        let live = Arc::new(LivePolicyState::new(policy));
+        let control = DataPathControl {
+            state,
+            policy: Arc::clone(&live),
+            resolver: SharedDnsCache::default(),
+        };
+        (control, live)
+    }
+
+    #[test]
+    fn test_override_validates_state_strategy_and_clears_on_pause_stop_and_replace() {
+        let policy = policy_with_strategy("tls_split");
+        let (control, live) = control_with_policy(policy.clone());
+        let domain = DomainName::parse("youtube.com").expect("valid");
+        assert_eq!(control.enabled_strategies(), vec!["tls_split".to_owned()]);
+
+        control
+            .set_test_override("youtube.com", "tls_split", Duration::from_secs(10))
+            .expect("enabled strategy accepted");
+        assert_eq!(
+            live.selection
+                .active_override_for(&domain, Duration::from_secs(1)),
+            Some(adpi_model::Decision::Apply(StrategyId::new("tls_split")))
+        );
+
+        assert!(matches!(
+            control.set_test_override("youtube.com", "disabled_strat", Duration::from_secs(10)),
+            Err(DataPathError::InvalidTestOverride(_))
+        ));
+        assert!(matches!(
+            control.set_test_override("youtube.com", "direct", Duration::from_secs(0)),
+            Err(DataPathError::InvalidTestOverride(_))
+        ));
+        assert!(matches!(
+            control.set_test_override("youtube.com", "direct", Duration::from_secs(16)),
+            Err(DataPathError::InvalidTestOverride(_))
+        ));
+
+        control.pause().expect("pause succeeds");
+        assert_eq!(
+            live.selection
+                .active_override_for(&domain, Duration::from_secs(1)),
+            None,
+            "pause must clear active test override"
+        );
+        assert!(matches!(
+            control.set_test_override("youtube.com", "direct", Duration::from_secs(5)),
+            Err(DataPathError::Paused)
+        ));
+
+        control.resume().expect("resume succeeds");
+        control
+            .set_test_override("youtube.com", "direct", Duration::from_secs(5))
+            .expect("direct accepted after resume");
+        assert_eq!(
+            live.selection
+                .active_override_for(&domain, Duration::from_secs(1)),
+            Some(adpi_model::Decision::Direct)
+        );
+
+        // replace_policy must clear any active override even before packet-thread ack.
+        let replacement = policy_with_strategy("tls_fake_sni");
+        let _ = control.replace_policy(replacement, Some(2));
+        assert_eq!(
+            live.selection
+                .active_override_for(&domain, Duration::from_secs(1)),
+            None,
+            "replace_policy must clear active test override"
+        );
+
+        // DataPath::stop clears active override and rejects further overrides.
+        let (stop_control, stop_live) = control_with_policy(policy);
+        stop_control
+            .set_test_override("youtube.com", "tls_split", Duration::from_secs(5))
+            .expect("set before stop");
+        let mut datapath: DataPath<()> = DataPath {
+            control: stop_control.clone(),
+            handle: None,
+            thread: None,
+        };
+        datapath.stop();
+        assert_eq!(
+            stop_live
+                .selection
+                .active_override_for(&domain, Duration::from_secs(1)),
+            None,
+            "DataPath::stop must clear active test override"
+        );
+        assert!(matches!(
+            stop_control.set_test_override("youtube.com", "direct", Duration::from_secs(5)),
+            Err(DataPathError::Stopped)
+        ));
+    }
+}

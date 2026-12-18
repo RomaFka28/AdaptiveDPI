@@ -21,6 +21,7 @@ use adpi_config::{
     ConfigError, ConfigStore, ConfigWarning, DnsPinConfig, FileConfigStore, RuleAction,
     ServiceConfig,
 };
+use adpi_ipc::proto::{MAX_TEST_OVERRIDE_TTL_SECS, MIN_TEST_OVERRIDE_TTL_SECS};
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
     MAX_FRAME_SIZE, PROTOCOL_VERSION,
@@ -90,6 +91,8 @@ pub fn command_requires_admin(command: &Command) -> bool {
             | Command::Pause
             | Command::Resume
             | Command::AutoSwitch { .. }
+            | Command::SetTestOverride { .. }
+            | Command::ClearTestOverride
             | Command::Shutdown
     )
 }
@@ -209,6 +212,24 @@ pub trait DataPathStatus: Send + Sync {
     fn set_auto_switch(&self, _enabled: bool) -> Result<(), String> {
         Err("this data path has no adaptive selector".to_owned())
     }
+
+    /// Sets a temporary calibration strategy override for a single domain.
+    fn set_test_override(
+        &self,
+        _domain: &str,
+        _strategy: &str,
+        _ttl: Duration,
+    ) -> Result<(), String> {
+        Err("this data path does not support test overrides".to_owned())
+    }
+
+    /// Clears any active calibration test override.
+    fn clear_test_override(&self) {}
+
+    /// Returns enabled strategy identifiers from the active policy.
+    fn enabled_strategies(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]
@@ -297,6 +318,19 @@ impl DataPathStatus for DataPathControl {
 
     fn set_auto_switch(&self, enabled: bool) -> Result<(), String> {
         DataPathControl::set_auto_switch(self, enabled).map_err(|error| error.to_string())
+    }
+
+    fn set_test_override(&self, domain: &str, strategy: &str, ttl: Duration) -> Result<(), String> {
+        DataPathControl::set_test_override(self, domain, strategy, ttl)
+            .map_err(|error| error.to_string())
+    }
+
+    fn clear_test_override(&self) {
+        DataPathControl::clear_test_override(self);
+    }
+
+    fn enabled_strategies(&self) -> Vec<String> {
+        DataPathControl::enabled_strategies(self)
     }
 }
 
@@ -411,6 +445,10 @@ pub trait App: Send + Sync {
     fn auto_switch(&self, enabled: bool) -> AppResult;
     /// Проверяет стратегию домена.
     fn probe(&self, domain: &str) -> AppResult;
+    /// Временно переопределяет стратегию для одного домена.
+    fn set_test_override(&self, domain: &str, strategy: &str, ttl_secs: u64) -> AppResult;
+    /// Сбрасывает активный тестовый override.
+    fn clear_test_override(&self) -> AppResult;
     /// Возвращает последние строки локального лога.
     fn log_tail(&self, lines: u32) -> AppResult;
     /// Запрашивает терминальную остановку.
@@ -630,6 +668,12 @@ pub fn dispatch_for(app: &dyn App, request: &Request, authority: Authority) -> R
         Command::Resume => app.resume(),
         Command::AutoSwitch { enabled } => app.auto_switch(*enabled),
         Command::Probe(domain) => app.probe(domain),
+        Command::SetTestOverride {
+            domain,
+            strategy,
+            ttl_secs,
+        } => app.set_test_override(domain, strategy, *ttl_secs),
+        Command::ClearTestOverride => app.clear_test_override(),
         Command::LogTail { lines } => app.log_tail(*lines),
         Command::Shutdown => app.shutdown(),
     };
@@ -790,6 +834,21 @@ impl App for FakeApp {
             return Err(error("probe_failed", "domain is excluded by policy"));
         }
         Ok(json!({ "domain": domain, "strategy": "direct" }))
+    }
+
+    fn set_test_override(&self, domain: &str, strategy: &str, ttl_secs: u64) -> AppResult {
+        self.record(format!("set_test_override:{domain}:{strategy}:{ttl_secs}"));
+        Ok(json!({
+            "domain": domain,
+            "strategy": strategy,
+            "ttl_secs": ttl_secs,
+            "active": true,
+        }))
+    }
+
+    fn clear_test_override(&self) -> AppResult {
+        self.record("clear_test_override");
+        Ok(json!({ "cleared": true }))
     }
 
     fn log_tail(&self, lines: u32) -> AppResult {
@@ -1787,6 +1846,7 @@ impl ServiceApp {
         // without recording an outcome. DataPathState::close would then record
         // AlreadyClosed and hide the fatal no-outcome state.
         let fatal_before = data_path_fatal(attached.status.as_ref());
+        attached.status.clear_test_override();
         let control_only = attached.control_only;
         let had_owner = attached.owner.is_some();
         if let Some(mut owner) = attached.owner.take() {
@@ -1826,6 +1886,7 @@ impl ServiceApp {
         let Some(attached) = guard.as_ref() else {
             return Ok(false);
         };
+        attached.status.clear_test_override();
         attached
             .status
             .pause()
@@ -1882,6 +1943,25 @@ impl ServiceApp {
         }
     }
 
+    fn enabled_strategies(&self) -> Vec<String> {
+        if let Some(status) = self.attached_status() {
+            let strategies = status.enabled_strategies();
+            if !strategies.is_empty() {
+                return strategies;
+            }
+        }
+        match &self.config_store {
+            Some(store) => store
+                .current()
+                .strategies
+                .iter()
+                .filter(|strategy| strategy.enabled)
+                .map(|strategy| strategy.id.as_str().to_owned())
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
     fn status_json(&self) -> Value {
         let paused;
         let state = {
@@ -1915,6 +1995,7 @@ impl ServiceApp {
             "skipped_rules_truncated": skipped_rules.truncated,
             "rule_counts": rule_counts_json(report.rule_counts),
             "selection": report.selection.as_ref().map(SelectionView::to_json),
+            "enabled_strategies": self.enabled_strategies(),
             "learning": self.learning_status_json(),
             "metrics": {
                 "scope": scope,
@@ -2223,13 +2304,15 @@ impl App for ServiceApp {
                     "attached" => {
                         let no_op = new_version == report.old_version.get();
                         match self.attached_status() {
-                            Some(_) if no_op => {
+                            Some(status) if no_op => {
+                                status.clear_test_override();
                                 // An identical candidate leaves the store
                                 // version unchanged. There is no new snapshot
                                 // to publish; equal versions are never
                                 // accepted as a replace.
                             }
                             Some(status) => {
+                                status.clear_test_override();
                                 // Lock order: data_path has already been
                                 // released; the control policy lock is taken
                                 // only here.
@@ -2379,6 +2462,9 @@ impl App for ServiceApp {
                 .map_err(|message| error("service_state", message))?,
             None => self.service_pause().map_err(Self::lifecycle_error)?,
         }
+        if let Some(status) = self.attached_status() {
+            status.clear_test_override();
+        }
         Ok(self.status_with_maintenance(scope))
     }
 
@@ -2446,6 +2532,67 @@ impl App for ServiceApp {
             )
         };
         Err(error("probe_unavailable", message))
+    }
+
+    fn set_test_override(&self, domain: &str, strategy: &str, ttl_secs: u64) -> AppResult {
+        let domain = DomainName::parse(domain)
+            .map_err(|error| self::error("invalid_domain", error.to_string()))?;
+        if !(MIN_TEST_OVERRIDE_TTL_SECS..=MAX_TEST_OVERRIDE_TTL_SECS).contains(&ttl_secs) {
+            return Err(error(
+                "invalid_test_override",
+                format!(
+                    "test override ttl_secs must be {MIN_TEST_OVERRIDE_TTL_SECS}..={MAX_TEST_OVERRIDE_TTL_SECS}"
+                ),
+            ));
+        }
+        let report = self.pipeline_report();
+        if report.pipeline != "attached" || report.fatal {
+            return Err(error(
+                "test_override_unavailable",
+                "test override can be set only while a healthy data path is attached",
+            ));
+        }
+        if self.maintenance_active() {
+            return Err(error(
+                "service_paused",
+                "test override is rejected while the service is paused",
+            ));
+        }
+        let status = self.attached_status().ok_or_else(|| {
+            error(
+                "test_override_unavailable",
+                "the attached data path does not support test overrides",
+            )
+        })?;
+        if status.is_paused() {
+            return Err(error(
+                "service_paused",
+                "test override is rejected while the data path is paused",
+            ));
+        }
+        status
+            .set_test_override(domain.as_str(), strategy, Duration::from_secs(ttl_secs))
+            .map_err(|message| error("test_override_failed", message))?;
+        self.record(format!(
+            "set-test-override domain={} strategy={} ttl_secs={}",
+            domain.as_str(),
+            strategy,
+            ttl_secs
+        ));
+        Ok(json!({
+            "domain": domain.as_str(),
+            "strategy": strategy,
+            "ttl_secs": ttl_secs,
+            "active": true,
+        }))
+    }
+
+    fn clear_test_override(&self) -> AppResult {
+        if let Some(status) = self.attached_status() {
+            status.clear_test_override();
+        }
+        self.record("clear-test-override");
+        Ok(json!({ "cleared": true }))
     }
 
     fn log_tail(&self, lines: u32) -> AppResult {

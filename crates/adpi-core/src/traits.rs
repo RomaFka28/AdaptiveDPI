@@ -258,6 +258,14 @@ pub trait Controller {
     /// Завершает pin потока после handshake.
     fn complete_flow(&mut self, _flow: &FlowKey) {}
 
+    /// Возвращает true, если поток сейчас обслуживается под тестовым override.
+    ///
+    /// Используется pipeline для изоляции калибровочных соединений от
+    /// `ConnectionVerdicts`, пассивных health-наблюдений и адаптивного обучения.
+    fn is_override_flow(&self, _flow: &FlowKey) -> bool {
+        false
+    }
+
     /// Запоминает IP-вердикты (TcpFailing, Intercepted) для гейта смены.
     ///
     /// Pipeline вызывает метод перед решением для IPv4-адреса. Default

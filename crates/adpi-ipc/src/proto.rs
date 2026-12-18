@@ -14,6 +14,10 @@ pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_LOG_TAIL_LINES: u32 = 10_000;
 /// Максимальное число строк на страницу selection-export.
 pub const MAX_SELECTION_PAGE: u32 = 64;
+/// Минимальный TTL тестового override в секундах.
+pub const MIN_TEST_OVERRIDE_TTL_SECS: u64 = 1;
+/// Максимальный TTL тестового override в секундах.
+pub const MAX_TEST_OVERRIDE_TTL_SECS: u64 = 15;
 
 /// Default selection page size when the request omits it.
 const fn default_selection_limit() -> u32 {
@@ -86,6 +90,19 @@ pub enum Command {
         /// Максимальное число последних строк.
         lines: u32,
     },
+    /// Временно переопределяет стратегию для одного домена (для калибровки).
+    #[serde(rename = "set-test-override")]
+    SetTestOverride {
+        /// Домен, к которому применяется тестовая стратегия.
+        domain: String,
+        /// Идентификатор стратегии или `"direct"`.
+        strategy: String,
+        /// Время жизни override в секундах (`1..=15`).
+        ttl_secs: u64,
+    },
+    /// Сбрасывает активный тестовый override.
+    #[serde(rename = "clear-test-override")]
+    ClearTestOverride,
     /// Остановить сервис.
     Shutdown,
 }
@@ -100,6 +117,7 @@ impl Command {
                 "doctor" => Ok(Self::Doctor),
                 "pause" => Ok(Self::Pause),
                 "resume" => Ok(Self::Resume),
+                "clear-test-override" => Ok(Self::ClearTestOverride),
                 "shutdown" => Ok(Self::Shutdown),
                 _ => Err(ProtocolError::UnknownCommand),
             },
@@ -123,6 +141,13 @@ impl Command {
                     "auto-switch" => AutoSwitchWire::deserialize(value)
                         .map(|wire| Self::AutoSwitch {
                             enabled: wire.enabled,
+                        })
+                        .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
+                    "set-test-override" => SetTestOverrideWire::deserialize(value)
+                        .map(|wire| Self::SetTestOverride {
+                            domain: wire.domain,
+                            strategy: wire.strategy,
+                            ttl_secs: wire.ttl_secs,
                         })
                         .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
                     _ => Err(ProtocolError::UnknownCommand),
@@ -153,6 +178,29 @@ struct LogTailWire {
 #[derive(Deserialize)]
 struct AutoSwitchWire {
     enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct SetTestOverrideWire {
+    domain: String,
+    strategy: String,
+    ttl_secs: u64,
+}
+
+fn is_valid_domain_name(input: &str) -> bool {
+    let trimmed = input.strip_suffix('.').unwrap_or(input);
+    if trimmed.is_empty() || !trimmed.is_ascii() || trimmed.len() > 253 {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
 }
 
 /// Запрос CLI к сервису.
@@ -203,6 +251,28 @@ impl TryFrom<RequestWire> for Request {
                 return Err(ProtocolError::InvalidCommandShape(format!(
                     "selection limit must be 1..={MAX_SELECTION_PAGE}"
                 )));
+            }
+        }
+        if let Command::SetTestOverride {
+            ref domain,
+            ref strategy,
+            ttl_secs,
+        } = command
+        {
+            if !(MIN_TEST_OVERRIDE_TTL_SECS..=MAX_TEST_OVERRIDE_TTL_SECS).contains(&ttl_secs) {
+                return Err(ProtocolError::InvalidCommandShape(format!(
+                    "test override ttl_secs must be {MIN_TEST_OVERRIDE_TTL_SECS}..={MAX_TEST_OVERRIDE_TTL_SECS}"
+                )));
+            }
+            if !is_valid_domain_name(domain) {
+                return Err(ProtocolError::InvalidCommandShape(
+                    "test override domain must be a valid DNS host name".to_owned(),
+                ));
+            }
+            if strategy.trim().is_empty() {
+                return Err(ProtocolError::InvalidCommandShape(
+                    "test override strategy must not be empty".to_owned(),
+                ));
             }
         }
         Ok(Self {

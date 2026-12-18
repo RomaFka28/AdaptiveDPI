@@ -1,7 +1,8 @@
 //! Тесты версии, команд и корреляции IPC.
 
 use adpi_ipc::proto::{
-    Command, ProtocolError, Request, Response, MAX_LOG_TAIL_LINES, PROTOCOL_VERSION,
+    Command, ProtocolError, Request, Response, MAX_LOG_TAIL_LINES, MAX_TEST_OVERRIDE_TTL_SECS,
+    MIN_TEST_OVERRIDE_TTL_SECS, PROTOCOL_VERSION,
 };
 
 #[test]
@@ -28,6 +29,12 @@ fn request_round_trips_every_command() {
         Command::AutoSwitch { enabled: false },
         Command::Probe("example.com".to_owned()),
         Command::LogTail { lines: 100 },
+        Command::SetTestOverride {
+            domain: "youtube.com".to_owned(),
+            strategy: "tls_split".to_owned(),
+            ttl_secs: 10,
+        },
+        Command::ClearTestOverride,
         Command::Shutdown,
     ];
 
@@ -179,5 +186,70 @@ fn log_tail_line_count_is_bounded() {
     assert!(matches!(
         Request::from_json(&json),
         Err(ProtocolError::LimitExceeded { .. })
+    ));
+}
+
+#[test]
+fn test_override_wire_shape_and_bounds_preserve_protocol_v2() {
+    assert_eq!(PROTOCOL_VERSION, 2);
+
+    let set_json = r#"{"version":2,"request_id":7,"command":{"set-test-override":{"domain":"youtube.com","strategy":"tls_split","ttl_secs":10}}}"#;
+    let decoded = Request::from_json(set_json).expect("valid set-test-override decodes");
+    assert_eq!(
+        decoded.command,
+        Command::SetTestOverride {
+            domain: "youtube.com".to_owned(),
+            strategy: "tls_split".to_owned(),
+            ttl_secs: 10,
+        }
+    );
+    assert_eq!(decoded.to_json().expect("encodes"), set_json);
+
+    let clear_json = r#"{"version":2,"request_id":8,"command":"clear-test-override"}"#;
+    let clear_decoded = Request::from_json(clear_json).expect("clear-test-override decodes");
+    assert_eq!(clear_decoded.command, Command::ClearTestOverride);
+    assert_eq!(clear_decoded.to_json().expect("encodes"), clear_json);
+
+    for boundary in [MIN_TEST_OVERRIDE_TTL_SECS, MAX_TEST_OVERRIDE_TTL_SECS] {
+        let valid = format!(
+            r#"{{"version":2,"request_id":9,"command":{{"set-test-override":{{"domain":"www.youtube.com.","strategy":"direct","ttl_secs":{boundary}}}}}}}"#
+        );
+        assert!(
+            Request::from_json(&valid).is_ok(),
+            "ttl {boundary} must be valid"
+        );
+    }
+
+    for invalid_ttl in [0_u64, MAX_TEST_OVERRIDE_TTL_SECS + 1] {
+        let invalid = format!(
+            r#"{{"version":2,"request_id":10,"command":{{"set-test-override":{{"domain":"youtube.com","strategy":"direct","ttl_secs":{invalid_ttl}}}}}}}"#
+        );
+        assert!(
+            matches!(
+                Request::from_json(&invalid),
+                Err(ProtocolError::InvalidCommandShape(_))
+            ),
+            "ttl {invalid_ttl} must be rejected"
+        );
+    }
+
+    for bad_domain in ["", "bad host", "-bad.example", "a..b", "example.com/path"] {
+        let invalid = format!(
+            r#"{{"version":2,"request_id":11,"command":{{"set-test-override":{{"domain":{},"strategy":"direct","ttl_secs":5}}}}}}"#,
+            serde_json::to_string(bad_domain).expect("json string")
+        );
+        assert!(
+            matches!(
+                Request::from_json(&invalid),
+                Err(ProtocolError::InvalidCommandShape(_))
+            ),
+            "domain {bad_domain:?} must be rejected"
+        );
+    }
+
+    let empty_strategy = r#"{"version":2,"request_id":12,"command":{"set-test-override":{"domain":"youtube.com","strategy":"   ","ttl_secs":5}}}"#;
+    assert!(matches!(
+        Request::from_json(empty_strategy),
+        Err(ProtocolError::InvalidCommandShape(_))
     ));
 }

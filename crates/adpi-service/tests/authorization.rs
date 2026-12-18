@@ -22,6 +22,12 @@ fn mutating() -> Vec<Command> {
         Command::Pause,
         Command::Resume,
         Command::AutoSwitch { enabled: true },
+        Command::SetTestOverride {
+            domain: "youtube.com".to_owned(),
+            strategy: "tls_split".to_owned(),
+            ttl_secs: 10,
+        },
+        Command::ClearTestOverride,
         Command::Shutdown,
     ]
 }
@@ -152,6 +158,12 @@ mod identity_policy {
             Command::Pause,
             Command::Resume,
             Command::AutoSwitch { enabled: false },
+            Command::SetTestOverride {
+                domain: "youtube.com".to_owned(),
+                strategy: "direct".to_owned(),
+                ttl_secs: 5,
+            },
+            Command::ClearTestOverride,
             Command::Shutdown,
         ]
     }

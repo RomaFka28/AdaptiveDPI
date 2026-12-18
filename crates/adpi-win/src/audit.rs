@@ -1075,6 +1075,10 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
         self.inner.complete_flow(flow);
     }
 
+    fn is_override_flow(&self, flow: &FlowKey) -> bool {
+        self.inner.is_override_flow(flow)
+    }
+
     fn record_success(
         &mut self,
         flow: &FlowKey,

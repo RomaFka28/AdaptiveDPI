@@ -57,7 +57,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 
@@ -134,6 +134,18 @@ pub const DEFAULT_PIN_TTL: Duration = Duration::from_secs(120);
 
 /// Ёмкость карты состояний доменов по умолчанию.
 pub const DEFAULT_DOMAIN_CAPACITY: usize = 4_096;
+
+/// Минимальный TTL тестового override (калибровка).
+pub const MIN_TEST_OVERRIDE_TTL: Duration = Duration::from_secs(1);
+
+/// Максимальный TTL тестового override (калибровка).
+pub const MAX_TEST_OVERRIDE_TTL: Duration = Duration::from_secs(15);
+
+/// Ограничение числа активных потоков, отмеченных тестовым override.
+const OVERRIDE_FLOWS_CAPACITY: usize = 1_024;
+
+/// Максимальное время жизни записи в `override_flows` при потере FIN/RST.
+const OVERRIDE_FLOW_TTL: Duration = Duration::from_secs(120);
 
 /// TTL состояния домена по умолчанию.
 ///
@@ -475,6 +487,38 @@ struct IpVerdictState {
     observed_at: Duration,
 }
 
+/// Временное переопределение стратегии для одного домена при калибровке.
+///
+/// Истекает по двум независимым границам: `expires_at_instant` гарантирует
+/// жёсткий настенный потолок в production (даже при простое), а
+/// `first_clock + ttl` обеспечивает детерминированное истечение в unit-тестах
+/// с `FakeClock`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TestOverride {
+    domain: DomainName,
+    strategy: Option<StrategyId>,
+    ttl: Duration,
+    expires_at_instant: Instant,
+    first_clock: Option<Duration>,
+}
+
+/// Проверяет совпадение домена с тестовым override.
+///
+/// Семантика: override для `target` совпадает с точным именем `target` и с
+/// любым его строгим поддоменом по границе DNS-метки (`youtube.com` совпадает с
+/// `youtube.com` и `www.youtube.com`, но не с `myyoutube.com`; `www.youtube.com`
+/// не совпадает с `youtube.com`).
+fn override_matches_domain(target: &DomainName, candidate: &DomainName) -> bool {
+    let target_str = target.as_str();
+    let candidate_str = candidate.as_str();
+    if candidate_str == target_str {
+        return true;
+    }
+    candidate_str.len() > target_str.len()
+        && candidate_str.ends_with(target_str)
+        && candidate_str.as_bytes()[candidate_str.len() - target_str.len() - 1] == b'.'
+}
+
 /// Потокобезопасный снимок выбора, разделяемый data path и control plane.
 ///
 /// Селектор живёт в packet thread и не является Send; контроллер публикует
@@ -492,6 +536,8 @@ pub struct SelectionRuntime {
     rank: Mutex<RankSnapshot>,
     /// Last traffic summary published by the packet thread.
     traffic: Mutex<SelectionTraffic>,
+    /// Активный тестовый override калибровки, задаваемый control plane.
+    test_override: Mutex<Option<TestOverride>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,7 +561,78 @@ impl SelectionRuntime {
             published: Mutex::new(PublishedSelection::default()),
             rank: Mutex::new(RankSnapshot::default()),
             traffic: Mutex::new(SelectionTraffic::default()),
+            test_override: Mutex::new(None),
         }
+    }
+
+    /// Устанавливает временный тестовый override стратегии для домена.
+    ///
+    /// `strategy = None` означает `"direct"`, `Some(id)` — принудительное
+    /// применение указанной стратегии в обход allowlist, `DomainState` и
+    /// breaker'ов. Override совпадает с точным `domain` и его строгими
+    /// поддоменами (`youtube.com` -> `youtube.com`, `www.youtube.com`).
+    ///
+    /// Нулевой `ttl` сбрасывает override; ненулевой ограничивается сверху
+    /// [`MAX_TEST_OVERRIDE_TTL`].
+    pub fn set_test_override(
+        &self,
+        domain: DomainName,
+        strategy: Option<StrategyId>,
+        ttl: Duration,
+    ) {
+        let mut guard = self
+            .test_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ttl.is_zero() {
+            *guard = None;
+            return;
+        }
+        let ttl = ttl.min(MAX_TEST_OVERRIDE_TTL);
+        *guard = Some(TestOverride {
+            domain,
+            strategy,
+            ttl,
+            expires_at_instant: Instant::now() + ttl,
+            first_clock: None,
+        });
+    }
+
+    /// Сбрасывает активный тестовый override, если он установлен.
+    pub fn clear_test_override(&self) {
+        *self
+            .test_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Возвращает решение активного тестового override для `domain` на момент `now`.
+    ///
+    /// Если TTL истёк по `Instant::now()` или по `first_clock + ttl`, override
+    /// автоматически удаляется и метод возвращает `None`.
+    #[must_use]
+    pub fn active_override_for(&self, domain: &DomainName, now: Duration) -> Option<Decision> {
+        let mut guard = self
+            .test_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = guard.as_mut()?;
+        if Instant::now() >= active.expires_at_instant {
+            *guard = None;
+            return None;
+        }
+        let first_clock = *active.first_clock.get_or_insert(now);
+        if now.saturating_sub(first_clock) >= active.ttl {
+            *guard = None;
+            return None;
+        }
+        if !override_matches_domain(&active.domain, domain) {
+            return None;
+        }
+        Some(match &active.strategy {
+            Some(id) => Decision::Apply(id.clone()),
+            None => Decision::Direct,
+        })
     }
 
     /// Возвращает текущее состояние административного переключателя.
@@ -1929,6 +2046,11 @@ pub struct SelectorController {
     last_now: Mutex<Option<Duration>>,
     /// Когда последний раз публиковался снимок ранга.
     rank_publish_at: Mutex<Option<Duration>>,
+    /// Потоки, принявшие решение под активным `TestOverride`.
+    ///
+    /// Защищает от записи исходов калибровки в `DomainState`, `global` breaker
+    /// и `LearnedState`, даже если override сброшен до завершения handshake.
+    override_flows: Mutex<HashMap<FlowKey, Duration>>,
     runtime: Arc<SelectionRuntime>,
 }
 
@@ -2047,6 +2169,7 @@ impl SelectorController {
             candidates: Mutex::new(candidates),
             last_now: Mutex::new(None),
             rank_publish_at: Mutex::new(None),
+            override_flows: Mutex::new(HashMap::new()),
             runtime,
         }
     }
@@ -2321,6 +2444,33 @@ impl SelectorController {
         let Some(domain) = domain else {
             return Decision::Direct;
         };
+        if let Some(override_decision) = self.runtime.active_override_for(domain, now) {
+            let mut flows = self
+                .override_flows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            flows.retain(|_, seen_at| now.saturating_sub(*seen_at) < OVERRIDE_FLOW_TTL);
+            if !flows.contains_key(flow) && flows.len() >= OVERRIDE_FLOWS_CAPACITY {
+                if let Some((oldest, _)) = flows
+                    .iter()
+                    .min_by_key(|(_, seen_at)| *seen_at)
+                    .map(|(key, at)| (*key, *at))
+                {
+                    flows.remove(&oldest);
+                }
+            }
+            flows.insert(*flow, now);
+            return override_decision;
+        }
+        {
+            let mut flows = self
+                .override_flows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !flows.is_empty() {
+                flows.remove(flow);
+            }
+        }
         let key = RuleKey::domain(domain.clone());
         let candidates = self
             .candidates
@@ -2440,20 +2590,53 @@ impl Controller for SelectorController {
     }
 
     fn complete_flow(&mut self, flow: &FlowKey) {
+        {
+            let mut flows = self
+                .override_flows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !flows.is_empty() {
+                flows.remove(flow);
+            }
+        }
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete_handshake(flow);
     }
 
+    fn is_override_flow(&self, flow: &FlowKey) -> bool {
+        let now = *self
+            .last_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut flows = self
+            .override_flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(&seen_at) = flows.get(flow) else {
+            return false;
+        };
+        if let Some(now) = now {
+            if now.saturating_sub(seen_at) >= OVERRIDE_FLOW_TTL {
+                flows.remove(flow);
+                return false;
+            }
+        }
+        true
+    }
+
     fn record_success(
         &mut self,
-        _flow: &FlowKey,
+        flow: &FlowKey,
         domain: &DomainName,
         strategy: &StrategyId,
         latency: Duration,
         now: Duration,
     ) {
+        if self.is_override_flow(flow) {
+            return;
+        }
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2468,6 +2651,9 @@ impl Controller for SelectorController {
         latency: Duration,
         now: Duration,
     ) {
+        if self.is_override_flow(flow) {
+            return;
+        }
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2497,6 +2683,9 @@ impl Controller for SelectorController {
         latency: Duration,
         now: Duration,
     ) {
+        if self.is_override_flow(flow) {
+            return;
+        }
         let ownership = self.flow_probe_ownership(flow);
         self.record_outcome_with_probe(flow, domain, strategy, outcome, latency, now, ownership);
     }
@@ -2517,7 +2706,7 @@ impl Controller for SelectorController {
     #[allow(clippy::too_many_arguments)]
     fn record_outcome_with_probe(
         &mut self,
-        _flow: &FlowKey,
+        flow: &FlowKey,
         domain: &DomainName,
         strategy: &StrategyId,
         outcome: HandshakeOutcome,
@@ -2525,6 +2714,9 @@ impl Controller for SelectorController {
         now: Duration,
         ownership: FlowProbeOwnership,
     ) {
+        if self.is_override_flow(flow) {
+            return;
+        }
         if self.auto_switch() {
             self.selector
                 .lock()
@@ -2562,7 +2754,7 @@ impl Controller for SelectorController {
     #[allow(clippy::too_many_arguments)]
     fn record_outcome_for_key_with_probe(
         &mut self,
-        _flow: &FlowKey,
+        flow: &FlowKey,
         key: &RuleKey,
         strategy: &StrategyId,
         outcome: HandshakeOutcome,
@@ -2570,6 +2762,9 @@ impl Controller for SelectorController {
         now: Duration,
         ownership: FlowProbeOwnership,
     ) {
+        if self.is_override_flow(flow) {
+            return;
+        }
         if self.auto_switch() {
             self.selector
                 .lock()
@@ -3107,5 +3302,84 @@ mod tests {
             "clearing a blocked IP must remove the entry rather than leaving (false, false)"
         );
         assert!(!selector.ip_blocked(ip_b, Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn test_override_matches_exact_and_subdomains_only() {
+        let apex = DomainName::parse("youtube.com").expect("valid");
+        let www = DomainName::parse("www.youtube.com").expect("valid");
+        let lookalike = DomainName::parse("myyoutube.com").expect("valid");
+        let runtime = SelectionRuntime::new();
+
+        runtime.set_test_override(
+            apex.clone(),
+            Some(StrategyId::new("tls_split")),
+            Duration::from_secs(10),
+        );
+        assert_eq!(
+            runtime.active_override_for(&apex, Duration::from_secs(1)),
+            Some(Decision::Apply(StrategyId::new("tls_split")))
+        );
+        assert_eq!(
+            runtime.active_override_for(&www, Duration::from_secs(1)),
+            Some(Decision::Apply(StrategyId::new("tls_split")))
+        );
+        assert_eq!(
+            runtime.active_override_for(&lookalike, Duration::from_secs(1)),
+            None
+        );
+
+        runtime.set_test_override(www.clone(), None, Duration::from_secs(10));
+        assert_eq!(
+            runtime.active_override_for(&www, Duration::from_secs(1)),
+            Some(Decision::Direct)
+        );
+        assert_eq!(
+            runtime.active_override_for(&apex, Duration::from_secs(1)),
+            None,
+            "subdomain override must not match parent apex"
+        );
+    }
+
+    #[test]
+    fn test_override_expires_by_clock_and_by_instant() {
+        let domain = DomainName::parse("youtube.com").expect("valid");
+        let runtime = SelectionRuntime::new();
+
+        runtime.set_test_override(
+            domain.clone(),
+            Some(StrategyId::new("tls_fake_sni")),
+            Duration::from_secs(5),
+        );
+        assert!(runtime
+            .active_override_for(&domain, Duration::from_secs(100))
+            .is_some());
+        assert!(runtime
+            .active_override_for(&domain, Duration::from_secs(104))
+            .is_some());
+        assert_eq!(
+            runtime.active_override_for(&domain, Duration::from_secs(105)),
+            None,
+            "override must expire deterministically once first_clock + ttl elapses"
+        );
+
+        runtime.set_test_override(
+            domain.clone(),
+            Some(StrategyId::new("tls_fake_sni")),
+            Duration::from_secs(10),
+        );
+        {
+            let mut guard = runtime
+                .test_override
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let active = guard.as_mut().expect("override active");
+            active.expires_at_instant = std::time::Instant::now() - Duration::from_millis(1);
+        }
+        assert_eq!(
+            runtime.active_override_for(&domain, Duration::from_secs(100)),
+            None,
+            "override must expire when Instant::now() passes expires_at_instant"
+        );
     }
 }
