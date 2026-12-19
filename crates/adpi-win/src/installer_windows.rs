@@ -40,9 +40,9 @@ pub use crate::installer::{
 };
 
 pub use crate::owner_file::MAX_OWNER_SID_BYTES;
-pub use path::validate_local_filesystem_path;
 #[cfg(debug_assertions)]
 pub use path::validate_local_path_with_drive_type_for_test;
+pub use path::{system_program_data_directory, validate_local_filesystem_path};
 pub use sha256::{sha256_bytes_hex, sha256_file_hex};
 pub use trust_anchor::{
     parse_windivert_trust_anchor, pinned_windivert_trust_anchor, WindivertTrustAnchor,

@@ -1,15 +1,44 @@
 //! Local path validation: rejecting non-local namespaces and reparse points.
 
-use std::os::windows::fs::MetadataExt;
+use std::ffi::OsString;
+use std::os::windows::{ffi::OsStringExt, fs::MetadataExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::WindowsProgramming::{
     DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN,
 };
+use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
 
 use super::io_error;
 use crate::service_manager::ServiceControlError;
+
+/// Resolves Windows' shared ProgramData folder through the Shell.
+#[must_use]
+pub fn system_program_data_directory() -> Option<PathBuf> {
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: The folder ID is valid and raw is a writable output slot.
+    let status =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut raw) };
+    let path = if status == 0 && !raw.is_null() {
+        // SAFETY: On success, the Shell returns an allocated NUL-terminated
+        // UTF-16 string that is valid until CoTaskMemFree.
+        let path = unsafe {
+            let mut len = 0;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            OsString::from_wide(std::slice::from_raw_parts(raw, len))
+        };
+        Some(PathBuf::from(path))
+    } else {
+        None
+    };
+    // SAFETY: The output is null or a Shell allocation, including on failure.
+    unsafe { CoTaskMemFree(raw.cast()) };
+    path
+}
 
 /// Resolves a root that may hold stages and rejects every reparse form.
 ///

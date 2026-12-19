@@ -194,10 +194,8 @@ fn run_cli(cli: &Cli) -> RunResult {
                 };
             let result = run_with_streams(cli, &mut transport);
             if transport.missing_pipe_on_connect() {
-                if let (CliCommand::ConfigApply(path), Some(program_data)) =
-                    (&cli.command, program_data.as_deref())
-                {
-                    if let Some(result) = apply_stopped_config(cli, path.as_ref(), program_data) {
+                if let CliCommand::ConfigApply(path) = &cli.command {
+                    if let Some(result) = apply_stopped_config(cli, path.as_ref()) {
                         return result;
                     }
                 }
@@ -218,34 +216,31 @@ fn run_cli(cli: &Cli) -> RunResult {
 }
 
 #[cfg(windows)]
-fn apply_stopped_config(
-    cli: &Cli,
-    supplied: &std::path::Path,
-    program_data: &std::path::Path,
-) -> Option<RunResult> {
+fn offline_config_directory(supplied: &std::path::Path) -> Option<std::path::PathBuf> {
+    use adpi_win::installer_windows::{
+        system_program_data_directory, validate_local_filesystem_path,
+    };
+    let supplied = std::env::current_dir().ok()?.join(supplied);
+    let installed = system_program_data_directory()?.join("AdaptiveDPI");
+    validate_local_filesystem_path(&supplied, "config apply path").ok()?;
+    validate_local_filesystem_path(&installed, "installed data root").ok()?;
+    let installed = std::fs::canonicalize(installed).ok()?;
+    (std::fs::canonicalize(supplied).ok()? == installed).then_some(installed)
+}
+
+#[cfg(windows)]
+fn apply_stopped_config(cli: &Cli, supplied: &std::path::Path) -> Option<RunResult> {
     use adpi_config::{
         schema::validate_local_config_path, FileConfigStore, SystemClock, ACTIVE_FILE_NAME,
         LOCK_FILE_NAME,
     };
     use adpi_win::{
-        installer_windows::{validate_ancestor_path, validate_local_filesystem_path},
-        service_manager_windows::WindowsScm,
-        Scm, ServiceControl, ServiceState,
+        installer_windows::validate_ancestor_path, service_manager_windows::WindowsScm, Scm,
+        ServiceControl, ServiceState,
     };
-    use std::{fs, sync::Arc};
+    use std::sync::Arc;
 
-    let supplied = std::env::current_dir().ok()?.join(supplied);
-    let installed = program_data.join("AdaptiveDPI");
-    if validate_local_filesystem_path(&supplied, "config apply path").is_err()
-        || validate_local_filesystem_path(&installed, "installed data root").is_err()
-    {
-        return None;
-    }
-    let installed = fs::canonicalize(installed).ok()?;
-    if fs::canonicalize(&supplied).ok()? != installed {
-        return None;
-    }
-
+    let installed = offline_config_directory(supplied)?;
     let scm = WindowsScm::new().ok()?;
     let service = ServiceControl::new(&scm);
     if !matches!(service.status(), Ok(ServiceState::Stopped)) {
@@ -317,6 +312,48 @@ fn apply_stopped_config(
 mod tests {
     use super::requires_ipc;
     use adpi_cli::parse;
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_config_rejects_spoofed_program_data() {
+        const CHILD: &str = "ADPI_TEST_SPOOFED_PROGRAM_DATA";
+        if std::env::var_os(CHILD).is_some() {
+            let spoofed = std::path::PathBuf::from(std::env::var_os("ProgramData").unwrap())
+                .join("AdaptiveDPI");
+            assert!(spoofed.is_dir());
+            assert_ne!(
+                adpi_win::installer_windows::system_program_data_directory()
+                    .expect("Windows resolves the shared ProgramData folder")
+                    .join("AdaptiveDPI"),
+                spoofed
+            );
+            assert!(super::offline_config_directory(&spoofed).is_none());
+            return;
+        }
+
+        let fake_program_data =
+            std::env::temp_dir().join(format!("adpi-program-data-{}", std::process::id()));
+        std::fs::create_dir(&fake_program_data).unwrap();
+        let spoofed = fake_program_data.join("AdaptiveDPI");
+        std::fs::create_dir(&spoofed).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::offline_config_rejects_spoofed_program_data",
+            ])
+            .env(CHILD, "1")
+            .env("ProgramData", &fake_program_data)
+            .output();
+        std::fs::remove_dir(&spoofed).unwrap();
+        std::fs::remove_dir(&fake_program_data).unwrap();
+        let output = output.unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn remote_commands_require_the_named_pipe() {
