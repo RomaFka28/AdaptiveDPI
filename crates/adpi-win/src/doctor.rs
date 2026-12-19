@@ -30,6 +30,16 @@ pub const SERVICE_NAME: &str = "AdaptiveDPI";
 pub const WINDIVERT_SERVICE_NAME: &str = "WinDivert";
 /// Имя standalone-процесса winws.
 pub const WINWS_PROCESS: &str = "winws.exe";
+/// Имя standalone-процесса winws2.
+pub const WINWS2_PROCESS: &str = "winws2.exe";
+/// Имя standalone-процесса GoodbyeDPI.
+pub const GOODBYEDPI_PROCESS: &str = "goodbyedpi.exe";
+/// Имя standalone-процесса ByeDPI (`ciadpi.exe`).
+pub const CIADPI_PROCESS: &str = "ciadpi.exe";
+/// Имя standalone-процесса SpoofDPI.
+pub const SPOOFDPI_PROCESS: &str = "spoofdpi.exe";
+/// Системное имя службы Base Filtering Engine (Windows Filtering Platform).
+pub const BFE_SERVICE_NAME: &str = "BFE";
 
 /// Статус одной проверки.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -210,11 +220,16 @@ impl DriverCheck {
 }
 
 /// Классификация найденного конфликтующего компонента.
-#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConflictMatch {
     /// Служба zapret.
     Zapret,
+    /// Служба GoodbyeDPI.
+    GoodbyeDpi,
+    /// Служба ByeDPI (`ciadpi`).
+    CiaDpi,
+    /// Служба SpoofDPI.
+    SpoofDpi,
     /// Чужая служба WinDivert, не каноническая.
     ForeignWinDivert,
 }
@@ -223,16 +238,67 @@ enum ConflictMatch {
 ///
 /// Каноническая служба [`WINDIVERT_SERVICE_NAME`] — это драйвер, который
 /// использует сам AdaptiveDPI, поэтому конфликтом она не считается.
-#[cfg(windows)]
 fn conflict_match(name: &str) -> Option<ConflictMatch> {
     let lower = name.to_ascii_lowercase();
     if lower.contains("zapret") {
         Some(ConflictMatch::Zapret)
+    } else if lower.contains("goodbyedpi") {
+        Some(ConflictMatch::GoodbyeDpi)
+    } else if lower.contains("ciadpi") || lower.contains("byedpi") {
+        Some(ConflictMatch::CiaDpi)
+    } else if lower.contains("spoofdpi") {
+        Some(ConflictMatch::SpoofDpi)
     } else if lower.contains("windivert") && !lower.eq_ignore_ascii_case(WINDIVERT_SERVICE_NAME) {
         Some(ConflictMatch::ForeignWinDivert)
     } else {
         None
     }
+}
+
+/// Собирает [`ConflictReport`] из уже полученных списков служб и процессов.
+///
+/// Чистая функция без обращений к SCM или ToolHelp: используется и
+/// production-пробами, и синтетическими unit-тестами.
+#[must_use]
+pub fn classify_conflicts(service_names: &[String], processes: &[(String, u32)]) -> ConflictReport {
+    let mut report = ConflictReport::checked();
+    for name in service_names {
+        match conflict_match(name) {
+            Some(ConflictMatch::Zapret) if report.zapret_service.is_none() => {
+                report.zapret_service = Some(name.clone());
+            }
+            Some(ConflictMatch::GoodbyeDpi) if report.goodbyedpi_service.is_none() => {
+                report.goodbyedpi_service = Some(name.clone());
+            }
+            Some(ConflictMatch::CiaDpi) if report.ciadpi_service.is_none() => {
+                report.ciadpi_service = Some(name.clone());
+            }
+            Some(ConflictMatch::SpoofDpi) if report.spoofdpi_service.is_none() => {
+                report.spoofdpi_service = Some(name.clone());
+            }
+            Some(ConflictMatch::ForeignWinDivert) if report.windivert_service.is_none() => {
+                report.windivert_service = Some(name.clone());
+            }
+            _ => {}
+        }
+    }
+    for (exe, pid) in processes {
+        if exe.eq_ignore_ascii_case(WINWS_PROCESS) && report.standalone_winws.is_none() {
+            report.standalone_winws = Some(*pid);
+        } else if exe.eq_ignore_ascii_case(WINWS2_PROCESS) && report.standalone_winws2.is_none() {
+            report.standalone_winws2 = Some(*pid);
+        } else if exe.eq_ignore_ascii_case(GOODBYEDPI_PROCESS)
+            && report.standalone_goodbyedpi.is_none()
+        {
+            report.standalone_goodbyedpi = Some(*pid);
+        } else if exe.eq_ignore_ascii_case(CIADPI_PROCESS) && report.standalone_ciadpi.is_none() {
+            report.standalone_ciadpi = Some(*pid);
+        } else if exe.eq_ignore_ascii_case(SPOOFDPI_PROCESS) && report.standalone_spoofdpi.is_none()
+        {
+            report.standalone_spoofdpi = Some(*pid);
+        }
+    }
+    report
 }
 
 /// Переводит состояние SCM в наблюдение doctor.
@@ -277,10 +343,20 @@ pub fn probe_installed_driver() -> DriverCheck {
     probes.driver()
 }
 
-/// Проверяет конфликтующие службы/процессы (`zapret`, `winws`, сторонний `WinDivert`).
+/// Проверяет конфликтующие службы/процессы (`zapret`, `winws`, `winws2`,
+/// `goodbyedpi`, `ciadpi`/ByeDPI, `spoofdpi`, сторонний `WinDivert`).
 #[must_use]
 pub fn probe_conflicts() -> ConflictReport {
     SystemProbes::discover().conflicts()
+}
+
+/// Проверяет состояние службы `BFE` (Base Filtering Engine).
+#[must_use]
+pub fn probe_bfe() -> ServiceCheck {
+    #[cfg(windows)]
+    return windows_probe::service_state(BFE_SERVICE_NAME);
+    #[cfg(not(windows))]
+    ServiceCheck::Unknown
 }
 
 /// Собирает наблюдение fail-open из состояния службы и ёмкости очереди.
@@ -481,6 +557,27 @@ pub struct ConflictReport {
     pub standalone_winws: Option<u32>,
     /// Имя чужой службы WinDivert, если найдена.
     pub windivert_service: Option<String>,
+    /// PID отдельного процесса winws2, если найден.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_winws2: Option<u32>,
+    /// Имя запущенной службы GoodbyeDPI, если найдена.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goodbyedpi_service: Option<String>,
+    /// PID отдельного процесса GoodbyeDPI, если найден.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_goodbyedpi: Option<u32>,
+    /// Имя запущенной службы ByeDPI (`ciadpi`), если найдена.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciadpi_service: Option<String>,
+    /// PID отдельного процесса ByeDPI (`ciadpi`), если найден.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_ciadpi: Option<u32>,
+    /// Имя запущенной службы SpoofDPI, если найдена.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoofdpi_service: Option<String>,
+    /// PID отдельного процесса SpoofDPI, если найден.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_spoofdpi: Option<u32>,
 }
 
 impl ConflictReport {
@@ -498,6 +595,13 @@ impl ConflictReport {
     pub fn detected(&self) -> bool {
         self.zapret_service.is_some()
             || self.standalone_winws.is_some()
+            || self.standalone_winws2.is_some()
+            || self.goodbyedpi_service.is_some()
+            || self.standalone_goodbyedpi.is_some()
+            || self.ciadpi_service.is_some()
+            || self.standalone_ciadpi.is_some()
+            || self.spoofdpi_service.is_some()
+            || self.standalone_spoofdpi.is_some()
             || self.windivert_service.is_some()
     }
 
@@ -528,6 +632,27 @@ impl ConflictReport {
         }
         if let Some(pid) = self.standalone_winws {
             parts.push(format!("standalone winws process {pid} is running"));
+        }
+        if let Some(pid) = self.standalone_winws2 {
+            parts.push(format!("standalone winws2 process {pid} is running"));
+        }
+        if let Some(service) = &self.goodbyedpi_service {
+            parts.push(format!("goodbyedpi service \"{service}\" is running"));
+        }
+        if let Some(pid) = self.standalone_goodbyedpi {
+            parts.push(format!("standalone goodbyedpi process {pid} is running"));
+        }
+        if let Some(service) = &self.ciadpi_service {
+            parts.push(format!("ciadpi service \"{service}\" is running"));
+        }
+        if let Some(pid) = self.standalone_ciadpi {
+            parts.push(format!("standalone ciadpi process {pid} is running"));
+        }
+        if let Some(service) = &self.spoofdpi_service {
+            parts.push(format!("spoofdpi service \"{service}\" is running"));
+        }
+        if let Some(pid) = self.standalone_spoofdpi {
+            parts.push(format!("standalone spoofdpi process {pid} is running"));
         }
         if let Some(service) = &self.windivert_service {
             parts.push(format!(
@@ -661,8 +786,11 @@ pub struct DoctorReport {
     pub driver: DriverCheck,
     /// Результат проверки конфигурации.
     pub config: ConfigCheck,
-    /// Конфликты с zapret, winws и чужим WinDivert.
+    /// Конфликты с zapret, winws, winws2, goodbyedpi, ciadpi, spoofdpi и чужим WinDivert.
     pub conflicts: ConflictReport,
+    /// Состояние службы `BFE` (Base Filtering Engine), когда выполнялась проверка.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bfe: Option<ServiceCheck>,
     /// Состояние fail-open.
     pub fail_open: FailOpenCheck,
     /// Активная стратегия и причина последней смены, когда data path прикреплён.
@@ -687,6 +815,18 @@ impl DoctorReport {
         }
     }
 
+    /// Evaluates the Base Filtering Engine (`BFE`) service state.
+    #[must_use]
+    pub fn bfe_status(&self) -> CheckStatus {
+        match self.bfe {
+            Some(ServiceCheck::Running) | None => CheckStatus::Ok,
+            Some(ServiceCheck::Stopped | ServiceCheck::NotInstalled) => CheckStatus::Error,
+            Some(ServiceCheck::Paused | ServiceCheck::AccessDenied | ServiceCheck::Unknown) => {
+                CheckStatus::Warning
+            }
+        }
+    }
+
     /// Возвращает итог по худшему статусу проверок.
     #[must_use]
     pub fn verdict(&self) -> DoctorVerdict {
@@ -696,6 +836,7 @@ impl DoctorReport {
             self.driver.status(),
             self.config.status(),
             self.conflicts.status(),
+            self.bfe_status(),
             self.fail_open.status(),
         ];
         if statuses.contains(&CheckStatus::Error) {
@@ -731,6 +872,10 @@ pub trait DoctorProbes {
     fn config(&self) -> ConfigObservation;
     /// Ищет конфликтующие службы и процессы.
     fn conflicts(&self) -> ConflictReport;
+    /// Наблюдает состояние службы `BFE` (Base Filtering Engine), когда доступно.
+    fn bfe(&self) -> Option<ServiceCheck> {
+        None
+    }
     /// Наблюдает состояние fail-open по уже собранным наблюдениям.
     ///
     /// Служба и ёмкость очереди передаются аргументами: doctor опрашивает их
@@ -752,6 +897,7 @@ pub fn run(probes: &dyn DoctorProbes) -> DoctorReport {
         driver: probes.driver(),
         config: config.check,
         conflicts: probes.conflicts(),
+        bfe: probes.bfe(),
         fail_open: probes.fail_open(service, config.queue_capacity),
         selection: None,
     }
@@ -768,6 +914,7 @@ pub struct StaticProbes {
     driver: DriverCheck,
     config: ConfigCheck,
     conflicts: ConflictReport,
+    bfe: Option<ServiceCheck>,
     fail_open: FailOpenCheck,
 }
 
@@ -789,8 +936,16 @@ impl StaticProbes {
             driver,
             config,
             conflicts,
+            bfe: None,
             fail_open,
         }
+    }
+
+    /// Заменяет наблюдение службы `BFE`.
+    #[must_use]
+    pub fn with_bfe(mut self, bfe: ServiceCheck) -> Self {
+        self.bfe = Some(bfe);
+        self
     }
 
     /// Заменяет наблюдение службы.
@@ -847,6 +1002,10 @@ impl DoctorProbes for StaticProbes {
 
     fn conflicts(&self) -> ConflictReport {
         self.conflicts.clone()
+    }
+
+    fn bfe(&self) -> Option<ServiceCheck> {
+        self.bfe
     }
 
     fn fail_open(&self, _service: ServiceCheck, _queue_capacity: Option<u32>) -> FailOpenCheck {
@@ -958,6 +1117,10 @@ impl DoctorProbes for SystemProbes {
         #[cfg(not(windows))]
         let conflicts = ConflictReport::default();
         conflicts
+    }
+
+    fn bfe(&self) -> Option<ServiceCheck> {
+        Some(probe_bfe())
     }
 
     fn fail_open(&self, service: ServiceCheck, queue_capacity: Option<u32>) -> FailOpenCheck {
@@ -1174,8 +1337,8 @@ mod windows_probe {
     };
 
     use super::{
-        conflict_match, driver_file_state, service_check_from_state, ConflictMatch, ConflictReport,
-        DriverCheck, ServiceCheck, WINDIVERT_SERVICE_NAME, WINWS_PROCESS,
+        classify_conflicts, driver_file_state, service_check_from_state, ConflictReport,
+        DriverCheck, ServiceCheck, WINDIVERT_SERVICE_NAME,
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1276,24 +1439,11 @@ mod windows_probe {
         let Some(names) = active_service_names() else {
             return ConflictReport::default();
         };
-        let Ok(winws) = find_winws() else {
+        let Ok(processes) = list_processes() else {
             return ConflictReport::default();
         };
 
-        let mut report = ConflictReport::checked();
-        for name in names {
-            match conflict_match(&name) {
-                Some(ConflictMatch::Zapret) if report.zapret_service.is_none() => {
-                    report.zapret_service = Some(name);
-                }
-                Some(ConflictMatch::ForeignWinDivert) if report.windivert_service.is_none() => {
-                    report.windivert_service = Some(name);
-                }
-                _ => {}
-            }
-        }
-        report.standalone_winws = winws;
-        report
+        classify_conflicts(&names, &processes)
     }
 
     fn open_sc_manager(access: u32) -> Result<*mut c_void, ServiceCheck> {
@@ -1384,7 +1534,7 @@ mod windows_probe {
             .collect()
     }
 
-    fn find_winws() -> Result<Option<u32>, ()> {
+    fn list_processes() -> Result<Vec<(String, u32)>, ()> {
         // SAFETY: снимок создаётся только для чтения списка процессов.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
@@ -1396,7 +1546,7 @@ mod windows_probe {
             ..PROCESSENTRY32W::default()
         };
 
-        let mut found = None;
+        let mut processes = Vec::new();
         // SAFETY: структура инициализирована, dwSize задан, снимок валиден.
         let mut more = unsafe { Process32FirstW(snapshot, &mut entry) };
         while more != 0 {
@@ -1406,17 +1556,14 @@ mod windows_probe {
                 .position(|&unit| unit == 0)
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if name.eq_ignore_ascii_case(WINWS_PROCESS) {
-                found = Some(entry.th32ProcessID);
-                break;
-            }
+            processes.push((name, entry.th32ProcessID));
             // SAFETY: снимок и структура те же, что и для первого вызова.
             more = unsafe { Process32NextW(snapshot, &mut entry) };
         }
 
         // SAFETY: снимок получен выше и больше не используется.
         unsafe { CloseHandle(snapshot) };
-        Ok(found)
+        Ok(processes)
     }
 
     fn signature_state(path: &Path) -> SignatureState {
@@ -1859,6 +2006,7 @@ mod tests {
             zapret_service: Some("zapret".to_owned()),
             standalone_winws: Some(11),
             windivert_service: Some("WinDivert".to_owned()),
+            ..ConflictReport::default()
         };
 
         assert_eq!(report.status(), CheckStatus::Error);
@@ -1921,5 +2069,96 @@ mod tests {
             fallback,
             PathBuf::from(r"C:\Program Files\AdaptiveDPI\WinDivert64.sys")
         );
+    }
+
+    #[test]
+    fn legacy_conflict_and_doctor_json_deserialize_with_defaults() {
+        let legacy_conflicts = r#"{
+            "checked": true,
+            "zapret_service": null,
+            "standalone_winws": 1234,
+            "windivert_service": null
+        }"#;
+        let parsed_conflicts: ConflictReport =
+            serde_json::from_str(legacy_conflicts).expect("legacy ConflictReport must parse");
+        assert!(parsed_conflicts.checked);
+        assert_eq!(parsed_conflicts.standalone_winws, Some(1234));
+        assert_eq!(parsed_conflicts.standalone_winws2, None);
+        assert_eq!(parsed_conflicts.goodbyedpi_service, None);
+        assert_eq!(parsed_conflicts.standalone_goodbyedpi, None);
+        assert_eq!(parsed_conflicts.ciadpi_service, None);
+        assert_eq!(parsed_conflicts.standalone_ciadpi, None);
+        assert_eq!(parsed_conflicts.spoofdpi_service, None);
+        assert_eq!(parsed_conflicts.standalone_spoofdpi, None);
+        assert_eq!(parsed_conflicts.status(), CheckStatus::Warning);
+
+        let legacy_doctor = r#"{
+            "service": { "state": "running" },
+            "driver": { "state": "ready", "major": 2, "minor": 2 },
+            "config": { "state": "valid" },
+            "conflicts": {
+                "checked": true,
+                "zapret_service": null,
+                "standalone_winws": null,
+                "windivert_service": null
+            },
+            "fail_open": { "state": "ready", "queue_capacity": 4096 }
+        }"#;
+        let parsed_doctor: DoctorReport =
+            serde_json::from_str(legacy_doctor).expect("legacy DoctorReport must parse");
+        assert_eq!(parsed_doctor.bfe, None);
+        assert_eq!(parsed_doctor.bfe_status(), CheckStatus::Ok);
+        assert_eq!(parsed_doctor.verdict(), DoctorVerdict::Healthy);
+    }
+
+    #[test]
+    fn synthetic_conflicts_detect_new_processes_and_services_without_os() {
+        let services = vec![
+            "GoodbyeDPI".to_owned(),
+            "ByeDpiSvc".to_owned(),
+            "SpoofDPI".to_owned(),
+        ];
+        let processes = vec![
+            ("winws2.exe".to_owned(), 2001),
+            ("GoodbyeDPI.EXE".to_owned(), 2002),
+            ("ciadpi.exe".to_owned(), 2003),
+            ("spoofdpi.exe".to_owned(), 2004),
+        ];
+        let report = classify_conflicts(&services, &processes);
+        assert!(report.checked);
+        assert!(report.detected());
+        assert_eq!(report.status(), CheckStatus::Warning);
+        assert_eq!(report.standalone_winws2, Some(2001));
+        assert_eq!(report.goodbyedpi_service.as_deref(), Some("GoodbyeDPI"));
+        assert_eq!(report.standalone_goodbyedpi, Some(2002));
+        assert_eq!(report.ciadpi_service.as_deref(), Some("ByeDpiSvc"));
+        assert_eq!(report.standalone_ciadpi, Some(2003));
+        assert_eq!(report.spoofdpi_service.as_deref(), Some("SpoofDPI"));
+        assert_eq!(report.standalone_spoofdpi, Some(2004));
+
+        let summary = report.summary();
+        assert!(summary.contains("winws2"), "{summary}");
+        assert!(summary.contains("goodbyedpi"), "{summary}");
+        assert!(summary.contains("ciadpi"), "{summary}");
+        assert!(summary.contains("spoofdpi"), "{summary}");
+    }
+
+    #[test]
+    fn synthetic_bfe_states_drive_doctor_verdict_without_os() {
+        let running = run(&healthy_probes().with_bfe(ServiceCheck::Running));
+        assert_eq!(running.bfe_status(), CheckStatus::Ok);
+        assert_eq!(running.verdict(), DoctorVerdict::Healthy);
+
+        let stopped = run(&healthy_probes().with_bfe(ServiceCheck::Stopped));
+        assert_eq!(stopped.bfe_status(), CheckStatus::Error);
+        assert_eq!(stopped.verdict(), DoctorVerdict::Failed);
+
+        let missing = run(&healthy_probes().with_bfe(ServiceCheck::NotInstalled));
+        assert_eq!(missing.bfe_status(), CheckStatus::Error);
+        assert_eq!(missing.verdict(), DoctorVerdict::Failed);
+
+        let unknown = run(&healthy_probes().with_bfe(ServiceCheck::Unknown));
+        assert_eq!(unknown.bfe_status(), CheckStatus::Warning);
+        assert_eq!(unknown.verdict(), DoctorVerdict::Degraded);
     }
 }

@@ -31,6 +31,13 @@ pub fn render_text(report: &DoctorReport) -> String {
     ] {
         text.push_str(&format!("{label}: {status} ({summary})\n"));
     }
+    if let Some(bfe) = report.bfe {
+        text.push_str(&format!(
+            "bfe: {} ({})\n",
+            report.bfe_status(),
+            bfe.summary()
+        ));
+    }
     if let Some(mode) = report.service_start_mode {
         text.push_str(&format!(
             "service start mode: {} ({})\n",

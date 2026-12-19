@@ -6,12 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use adpi_config::{ConfigStore, DomainRule, FileConfigStore, RuleAction, SystemClock};
 use adpi_ipc::proto::MAX_SELECTION_PAGE;
 use adpi_ipc::{Command, DomainCommand, IpcTransport, Request, PROTOCOL_VERSION};
+use adpi_model::DomainName;
 use adpi_win::doctor::{DoctorProbes, ServiceCheck, SystemProbes};
 use adpi_win::doh;
 use serde_json::{json, Value};
@@ -171,6 +173,79 @@ pub(crate) struct DomainProbe {
     pub(crate) tls_latency_ms: Option<u64>,
     /// Итоговый вердикт классификатора.
     pub(crate) verdict: DiagnosisVerdict,
+    /// Предупреждение о возможной IPv6-утечке в обход `allow`-правила.
+    pub(crate) ipv6_bypass_leak: bool,
+}
+
+/// Возвращает `true`, если `ip` является глобально маршрутизируемым IPv6-адресом.
+///
+/// Исключает: unspecified (`::`), loopback (`::1`), link-local (`fe80::/10`),
+/// ULA (`fc00::/7`), IPv4-mapped (`::ffff:0:0/96`), multicast (`ff00::/8`) и
+/// documentation (`2001:db8::/32`).
+#[must_use]
+pub(crate) fn is_globally_routable_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return false;
+    }
+    let s = ip.segments();
+    let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+    let is_ula = (s[0] & 0xfe00) == 0xfc00;
+    let is_ipv4_mapped =
+        s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff;
+    let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+    !(is_link_local || is_ula || is_ipv4_mapped || is_documentation)
+}
+
+/// Возвращает `true`, когда одновременно выполнены три условия `ipv6_bypass_leak`:
+/// 1) домен покрыт активным `allow`-правилом;
+/// 2) захват IPv6 выключен (`filter.ipv6 == false`);
+/// 3) локальный резолвер вернул хотя бы один глобально маршрутизируемый AAAA.
+#[must_use]
+pub(crate) fn detect_ipv6_bypass_leak(
+    covered_by_allow_rule: bool,
+    filter_ipv6: bool,
+    system_ipv6_addresses: &[Ipv6Addr],
+) -> bool {
+    covered_by_allow_rule
+        && !filter_ipv6
+        && system_ipv6_addresses
+            .iter()
+            .copied()
+            .any(is_globally_routable_ipv6)
+}
+
+#[derive(Clone, Debug)]
+struct LocalPolicySnapshot {
+    filter_ipv6: bool,
+    rules: Vec<DomainRule>,
+}
+
+impl LocalPolicySnapshot {
+    fn load_best_effort() -> Option<Self> {
+        let config_dir = SystemProbes::discover().config_dir().to_path_buf();
+        let store = FileConfigStore::open(&config_dir, Arc::new(SystemClock::new())).ok()?;
+        let current = store.current();
+        Some(Self {
+            filter_ipv6: current.service.filter.ipv6,
+            rules: current.domains.clone(),
+        })
+    }
+
+    fn covers_allow_rule(&self, domain: &str) -> bool {
+        let Ok(parsed) = DomainName::parse(domain) else {
+            return false;
+        };
+        let excluded = self
+            .rules
+            .iter()
+            .any(|rule| rule.action == RuleAction::Exclude && rule.matches(&parsed));
+        if excluded {
+            return false;
+        }
+        self.rules
+            .iter()
+            .any(|rule| rule.action == RuleAction::Allow && rule.matches(&parsed))
+    }
 }
 
 /// Одна строка отчёта `diagnose --suite`.
@@ -389,7 +464,11 @@ fn run_tls_stage(domain: &str, deadline: Option<Instant>) -> (TlsProbeStatus, Op
     )
 }
 
-fn probe_domain_stages(domain: &str, deadline: Option<Instant>) -> DomainProbe {
+fn probe_domain_stages(
+    domain: &str,
+    deadline: Option<Instant>,
+    policy: Option<&LocalPolicySnapshot>,
+) -> DomainProbe {
     // Stage 1: System DNS vs DoH.
     let system_raw = (domain, 0u16)
         .to_socket_addrs()
@@ -401,11 +480,17 @@ fn probe_domain_stages(domain: &str, deadline: Option<Instant>) -> DomainProbe {
             values
         })
         .map_err(|error| error.to_string());
-    let system_had_ipv6 = system_raw.as_ref().ok().is_some_and(|values| {
-        values
-            .iter()
-            .any(|value| value.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()))
-    });
+    let system_ipv6: Vec<Ipv6Addr> = system_raw
+        .as_ref()
+        .ok()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.parse::<Ipv6Addr>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let system_had_ipv6 = !system_ipv6.is_empty();
     let system_ipv4 = system_raw.map(|values| {
         values
             .into_iter()
@@ -413,6 +498,13 @@ fn probe_domain_stages(domain: &str, deadline: Option<Instant>) -> DomainProbe {
             .collect::<Vec<_>>()
     });
     let ipv6_only = system_had_ipv6 && system_ipv4.as_ref().is_ok_and(Vec::is_empty);
+    let ipv6_bypass_leak = policy.is_some_and(|snapshot| {
+        detect_ipv6_bypass_leak(
+            snapshot.covers_allow_rule(domain),
+            snapshot.filter_ipv6,
+            &system_ipv6,
+        )
+    });
     let system_sinkhole = system_ipv4
         .as_ref()
         .is_ok_and(|values| system_is_sinkhole(values));
@@ -488,15 +580,20 @@ fn probe_domain_stages(domain: &str, deadline: Option<Instant>) -> DomainProbe {
         tls_status,
         tls_latency_ms,
         verdict,
+        ipv6_bypass_leak,
     }
 }
 
-fn probe_domain_bounded(domain: &str, timeout: Duration) -> DomainProbe {
+fn probe_domain_bounded(
+    domain: &str,
+    timeout: Duration,
+    policy: Option<LocalPolicySnapshot>,
+) -> DomainProbe {
     let (tx, rx) = mpsc::sync_channel(1);
     let target = domain.to_owned();
     let deadline = Instant::now() + timeout;
     std::thread::spawn(move || {
-        let probe = probe_domain_stages(&target, Some(deadline));
+        let probe = probe_domain_stages(&target, Some(deadline), policy.as_ref());
         let _ = tx.send(probe);
     });
     match rx.recv_timeout(timeout) {
@@ -522,6 +619,7 @@ fn probe_domain_bounded(domain: &str, timeout: Duration) -> DomainProbe {
                 tls_status,
                 tls_latency_ms: None,
                 verdict,
+                ipv6_bypass_leak: false,
             }
         }
     }
@@ -529,7 +627,8 @@ fn probe_domain_bounded(domain: &str, timeout: Duration) -> DomainProbe {
 
 /// Runs the read-only DPI diagnostic pipeline for `domain`.
 pub(crate) fn run(domain: &str, json_output: bool) -> RunResult {
-    let probe = probe_domain_stages(domain, None);
+    let policy = LocalPolicySnapshot::load_best_effort();
+    let probe = probe_domain_stages(domain, None, policy.as_ref());
     let output = render_output(
         &probe.domain,
         probe.dns_status,
@@ -545,6 +644,7 @@ pub(crate) fn run(domain: &str, json_output: bool) -> RunResult {
         &probe.tls_status,
         probe.tls_latency_ms,
         &probe.verdict,
+        probe.ipv6_bypass_leak,
         json_output,
     );
     RunResult::ok(ExitCode::Ok, output)
@@ -559,8 +659,9 @@ pub(crate) fn run_suite(
     let service = collect_service_info(Some(transport), budget, || {
         SystemProbes::discover().service()
     });
+    let policy = LocalPolicySnapshot::load_best_effort();
     run_suite_with_probes(format, service, |domain| {
-        probe_domain_bounded(domain, SUITE_DOMAIN_TIMEOUT)
+        probe_domain_bounded(domain, SUITE_DOMAIN_TIMEOUT, policy.clone())
     })
 }
 
@@ -817,6 +918,7 @@ fn probe_to_json(
     tls_status: &TlsProbeStatus,
     tls_latency_ms: Option<u64>,
     verdict: &DiagnosisVerdict,
+    ipv6_bypass_leak: bool,
 ) -> Value {
     json!({
         "domain": domain,
@@ -840,6 +942,7 @@ fn probe_to_json(
         },
         "verdict": verdict.code,
         "hint": verdict.hint,
+        "ipv6_bypass_leak": ipv6_bypass_leak,
     })
 }
 
@@ -880,6 +983,7 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
                     &entry.probe.tls_status,
                     entry.probe.tls_latency_ms,
                     &entry.probe.verdict,
+                    entry.probe.ipv6_bypass_leak,
                 );
                 item["role"] = json!(entry.role.as_str());
                 item["strategy"] = json!(entry.strategy);
@@ -960,15 +1064,23 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
     let non_ok: Vec<&SuiteEntry> = report
         .entries
         .iter()
-        .filter(|entry| entry.probe.verdict.code != "ok")
+        .filter(|entry| entry.probe.verdict.code != "ok" || entry.probe.ipv6_bypass_leak)
         .collect();
     if !non_ok.is_empty() {
         out.push_str("Детали:\n");
         for entry in non_ok {
-            out.push_str(&format!(
-                "  - {} ({}): {}\n",
-                entry.probe.domain, entry.probe.verdict.code, entry.probe.verdict.hint
-            ));
+            if entry.probe.verdict.code != "ok" {
+                out.push_str(&format!(
+                    "  - {} ({}): {}\n",
+                    entry.probe.domain, entry.probe.verdict.code, entry.probe.verdict.hint
+                ));
+            }
+            if entry.probe.ipv6_bypass_leak {
+                out.push_str(&format!(
+                    "  - {} (ipv6_bypass_leak): домен в allowlist, filter.ipv6=false, локальный DNS вернул глобально маршрутизируемый AAAA\n",
+                    entry.probe.domain
+                ));
+            }
         }
     }
     out
@@ -990,6 +1102,7 @@ fn render_output(
     tls_status: &TlsProbeStatus,
     tls_latency_ms: Option<u64>,
     verdict: &DiagnosisVerdict,
+    ipv6_bypass_leak: bool,
     json_output: bool,
 ) -> String {
     if json_output {
@@ -1008,6 +1121,7 @@ fn render_output(
             tls_status,
             tls_latency_ms,
             verdict,
+            ipv6_bypass_leak,
         )
         .to_string();
     }
@@ -1039,8 +1153,14 @@ fn render_output(
         .map(|ms| format!(" ({ms} ms)"))
         .unwrap_or_default();
 
+    let warning_line = if ipv6_bypass_leak {
+        "warning: ipv6_bypass_leak (domain is in allowlist, filter.ipv6=false, and local DNS returned a globally routable AAAA address)\n"
+    } else {
+        ""
+    };
+
     format!(
-        "domain: {domain}\ndns: {dns_status} (system: {sys_text}; doh: {doh_text})\ntcp: {}{tcp_detail}\ntls: {}{tls_detail}\nverdict: {}\nhint: {}\n",
+        "domain: {domain}\ndns: {dns_status} (system: {sys_text}; doh: {doh_text})\ntcp: {}{tcp_detail}\ntls: {}{tls_detail}\nverdict: {}\nhint: {}\n{warning_line}",
         tcp_status.as_str(),
         tls_status.as_str(),
         verdict.code,
@@ -1122,6 +1242,7 @@ mod tests {
             Some(400),
             &verdict,
             false,
+            false,
         );
         assert!(text.contains("domain: example.com"));
         assert!(text.contains("tcp: ok (93.184.216.34:443, 25 ms)"));
@@ -1143,6 +1264,7 @@ mod tests {
             &TlsProbeStatus::BlockedOrFailed,
             Some(400),
             &verdict,
+            false,
             true,
         );
         let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
@@ -1196,6 +1318,7 @@ mod tests {
             tls_status,
             tls_latency_ms,
             verdict,
+            ipv6_bypass_leak: false,
         }
     }
 
@@ -1508,5 +1631,98 @@ mod tests {
             classify_diagnosis("match", &TcpProbeStatus::Ok, &tls_status).code,
             "inconclusive"
         );
+    }
+
+    #[test]
+    fn ipv6_bypass_leak_triggers_for_global_aaaa_when_allowed_and_ipv6_disabled() {
+        let global: Ipv6Addr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        let google: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+        assert!(is_globally_routable_ipv6(global));
+        assert!(is_globally_routable_ipv6(google));
+        assert!(detect_ipv6_bypass_leak(true, false, &[global]));
+        assert!(detect_ipv6_bypass_leak(
+            true,
+            false,
+            &[Ipv6Addr::LOCALHOST, google]
+        ));
+    }
+
+    #[test]
+    fn ipv6_bypass_leak_ignores_non_global_aaaa_addresses() {
+        let non_global = [
+            "::",                   // unspecified
+            "::1",                  // loopback
+            "fe80::1",              // link-local
+            "febf::1234",           // link-local upper edge (fe80::/10)
+            "fc00::1",              // ULA
+            "fd12:3456:789a::1",    // ULA
+            "::ffff:93.184.216.34", // IPv4-mapped
+            "ff02::1",              // multicast
+            "2001:db8::1",          // documentation (RFC 3849)
+        ];
+        for raw in non_global {
+            let ip: Ipv6Addr = raw.parse().expect("valid ipv6 literal");
+            assert!(!is_globally_routable_ipv6(ip), "must exclude {raw}");
+            assert!(
+                !detect_ipv6_bypass_leak(true, false, &[ip]),
+                "must not leak on {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_bypass_leak_requires_allow_rule_and_disabled_ipv6_filter() {
+        let global: Ipv6Addr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        // Domain not in allowlist.
+        assert!(!detect_ipv6_bypass_leak(false, false, &[global]));
+        // filter.ipv6 = true.
+        assert!(!detect_ipv6_bypass_leak(true, true, &[global]));
+        // Neither.
+        assert!(!detect_ipv6_bypass_leak(false, true, &[global]));
+    }
+
+    #[test]
+    fn ipv6_bypass_leak_is_rendered_in_text_and_json_output() {
+        let verdict = classify_diagnosis("match", &TcpProbeStatus::Ok, &TlsProbeStatus::Ok);
+        let text = render_output(
+            "youtube.com",
+            "match",
+            &["142.250.185.78".to_owned()],
+            None,
+            false,
+            &["142.250.185.78".to_owned()],
+            None,
+            Some(Ipv4Addr::new(142, 250, 185, 78)),
+            &TcpProbeStatus::Ok,
+            Some(12),
+            None,
+            &TlsProbeStatus::Ok,
+            Some(30),
+            &verdict,
+            true,
+            false,
+        );
+        assert!(text.contains("ipv6_bypass_leak"), "{text}");
+
+        let raw_json = render_output(
+            "youtube.com",
+            "match",
+            &["142.250.185.78".to_owned()],
+            None,
+            false,
+            &["142.250.185.78".to_owned()],
+            None,
+            Some(Ipv4Addr::new(142, 250, 185, 78)),
+            &TcpProbeStatus::Ok,
+            Some(12),
+            None,
+            &TlsProbeStatus::Ok,
+            Some(30),
+            &verdict,
+            true,
+            true,
+        );
+        let parsed: Value = serde_json::from_str(&raw_json).expect("valid json");
+        assert_eq!(parsed["ipv6_bypass_leak"], Value::Bool(true));
     }
 }

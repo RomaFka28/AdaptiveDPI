@@ -1271,6 +1271,7 @@ impl ServiceApp {
             driver,
             config,
             conflicts,
+            bfe: None,
             fail_open,
             selection,
         };
