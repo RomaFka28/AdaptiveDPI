@@ -161,10 +161,13 @@ without a VPN, proxy, or third-party servers.
 
 - `service.toml` — фильтр трафика, очередь, лимиты, breaker;
 - `domains.toml` — правила доменов: точное имя, `*.suffix` и IPv4 CIDR;
+- `domains.user.toml` — пользовательские правила доменов (сохраняются при обновлениях);
 - `strategies.toml` — каталог стратегий обхода и их параметры.
 
-Изменения политики применяются командой `adpi-cli config apply`. Если меняется
-фильтр WinDivert или длина очереди, служба попросит перезапуск
+Изменения политики применяются командой `adpi-cli config apply` (или через подменю
+`[S] Настройки` в `adpi-setup`). При остановленной службе `config apply` для
+`%ProgramData%\AdaptiveDPI` использует offline fallback. Если меняется фильтр
+WinDivert или длина очереди, служба попросит перезапуск
 (`capture.restart_required`).
 
 ### Ручная установка без установщика
@@ -230,6 +233,7 @@ WinDivert в репозиторий не входит. Нужен официал
 | `log-tail [lines]` | хвост журнала службы |
 | `shutdown` | запрос выключения службы |
 | `install` / `start` / `stop` / `uninstall` | управление установкой (ручной путь, см. выше) |
+| `autostart status\|enable\|disable` | управление отложенным автозапуском службы (`Delayed Auto-Start` ↔ `Demand`, administrator) |
 | `update` / `update --check` | подписанное обновление с GitHub; `--check` — только проверка без установки |
 | `--json` | вывод одним JSON-документом (общий флаг) |
 | `--help` | справка по командам |

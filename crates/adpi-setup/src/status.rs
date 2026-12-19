@@ -202,10 +202,11 @@ enum MenuChoice {
     Uninstall,
     DiagnoseSuite,
     Calibrate,
+    Settings,
     Exit,
 }
 
-/// Returns the rendered `[1]..[9]` and `[0]` lines for the main menu.
+/// Returns the rendered `[1]..[9]`, `[S]` and `[0]` lines for the main menu.
 fn render_main_menu_items() -> &'static str {
     concat!(
         "[1] Включить службу\n",
@@ -217,6 +218,7 @@ fn render_main_menu_items() -> &'static str {
         "[7] Удалить AdaptiveDPI\n",
         "[8] Диагностика сервисов\n",
         "[9] Подобрать стратегии (калибровка)\n",
+        "[S] Настройки\n",
         "[0] Закрыть\n",
     )
 }
@@ -233,9 +235,247 @@ fn parse_menu_choice(input: &str) -> Option<MenuChoice> {
         "7" => Some(MenuChoice::Uninstall),
         "8" => Some(MenuChoice::DiagnoseSuite),
         "9" => Some(MenuChoice::Calibrate),
+        "s" | "S" => Some(MenuChoice::Settings),
         "0" => Some(MenuChoice::Exit),
         _ => None,
     }
+}
+
+/// Selection parsed from the `[S] Настройки` submenu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsChoice {
+    ToggleAutostart,
+    ToggleVoice,
+    ApplyDomains,
+    Back,
+}
+
+/// Returns the rendered `[1]..[3]` and `[0]` lines for the settings submenu.
+fn render_settings_menu_items(
+    autostart_enabled: Option<bool>,
+    voice_enabled: Option<bool>,
+) -> String {
+    let autostart_state = match autostart_enabled {
+        Some(true) => "включён (Delayed Auto-Start)",
+        Some(false) => "выключен (Demand)",
+        None => "неизвестно",
+    };
+    let voice_state = match voice_enabled {
+        Some(true) => "включён",
+        Some(false) => "выключен",
+        None => "неизвестно",
+    };
+    format!(
+        "[1] Автозапуск с Windows: {autostart_state}\n\
+         [2] Голосовой/игровой UDP-контур ([voice]): {voice_state}\n\
+         [3] Применить пользовательские домены\n\
+         [0] Назад\n"
+    )
+}
+
+/// Parses a settings-submenu input line into the corresponding [SettingsChoice].
+fn parse_settings_choice(input: &str) -> Option<SettingsChoice> {
+    match input.trim() {
+        "1" => Some(SettingsChoice::ToggleAutostart),
+        "2" => Some(SettingsChoice::ToggleVoice),
+        "3" => Some(SettingsChoice::ApplyDomains),
+        "0" => Some(SettingsChoice::Back),
+        _ => None,
+    }
+}
+
+fn parse_autostart_enabled_from_json(raw: &str) -> Option<bool> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    value.get("enabled")?.as_bool()
+}
+
+fn setup_invalid_data(message: impl Into<String>) -> SetupError {
+    SetupError::Io(io::Error::new(io::ErrorKind::InvalidData, message.into()))
+}
+
+/// Checks the 4-way `[filter]` / `[voice]` invariant matching
+/// `adpi-config::validate::{validate_quic, validate_voice}`.
+fn validate_voice_toml_invariants(doc: &toml::Value) -> Result<(), SetupError> {
+    let root = doc
+        .as_table()
+        .ok_or_else(|| setup_invalid_data("service.toml должен быть TOML-таблицей"))?;
+    let filter = root
+        .get("filter")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| setup_invalid_data("В service.toml отсутствует секция [filter]"))?;
+
+    let ipv4 = filter
+        .get("ipv4")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    let ipv6 = filter
+        .get("ipv6")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let udp = filter
+        .get("udp")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let quic = filter
+        .get("quic")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+
+    let voice = root.get("voice").and_then(toml::Value::as_table);
+    let voice_enabled = voice
+        .and_then(|table| table.get("enabled"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+
+    if udp && !quic && !voice_enabled {
+        return Err(setup_invalid_data(
+            "filter.udp = true требует filter.quic = true или voice.enabled = true",
+        ));
+    }
+    if quic && !udp {
+        return Err(setup_invalid_data(
+            "filter.quic = true требует filter.udp = true",
+        ));
+    }
+    if voice_enabled && !udp {
+        return Err(setup_invalid_data(
+            "voice.enabled = true требует filter.udp = true",
+        ));
+    }
+    if voice_enabled && (!ipv4 || ipv6) {
+        return Err(setup_invalid_data(
+            "voice.enabled = true требует IPv4-only захват (ipv4 = true, ipv6 = false)",
+        ));
+    }
+    if voice_enabled {
+        let fake = voice
+            .and_then(|table| table.get("fake"))
+            .and_then(toml::Value::as_table)
+            .ok_or_else(|| {
+                setup_invalid_data("voice.enabled = true требует секцию [voice.fake]")
+            })?;
+        let ttl = fake
+            .get("ttl")
+            .and_then(toml::Value::as_integer)
+            .ok_or_else(|| setup_invalid_data("В [voice.fake] отсутствует целочисленный ttl"))?;
+        let repeats = fake
+            .get("repeats")
+            .and_then(toml::Value::as_integer)
+            .ok_or_else(|| {
+                setup_invalid_data("В [voice.fake] отсутствует целочисленный repeats")
+            })?;
+        if !(0..=16).contains(&ttl) {
+            return Err(setup_invalid_data(
+                "voice.fake.ttl вне допустимого диапазона",
+            ));
+        }
+        if !(1..=16).contains(&repeats) {
+            return Err(setup_invalid_data(
+                "voice.fake.repeats вне допустимого диапазона",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Toggles the `[voice]` UDP contour inside `service.toml` while preserving the
+/// 4-way `[filter]` / `[voice]` invariant enforced by `adpi-config`.
+pub(crate) fn toggle_voice_in_service_toml(raw: &str, enable: bool) -> Result<String, SetupError> {
+    let mut doc: toml::Value = toml::from_str(raw)
+        .map_err(|error| setup_invalid_data(format!("Некорректный service.toml: {error}")))?;
+    let root = doc
+        .as_table_mut()
+        .ok_or_else(|| setup_invalid_data("service.toml должен быть TOML-таблицей"))?;
+
+    let quic_enabled = {
+        let filter = root
+            .get_mut("filter")
+            .and_then(toml::Value::as_table_mut)
+            .ok_or_else(|| setup_invalid_data("В service.toml отсутствует секция [filter]"))?;
+        let ipv4 = filter
+            .get("ipv4")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(true);
+        let ipv6 = filter
+            .get("ipv6")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        if enable && (!ipv4 || ipv6) {
+            return Err(setup_invalid_data(
+                "Нельзя включить [voice]: требуется IPv4-only захват (ipv4 = true, ipv6 = false)",
+            ));
+        }
+        match filter.get("quic") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| setup_invalid_data("filter.quic должен быть булевым"))?,
+        }
+    };
+
+    if enable {
+        if let Some(filter) = root.get_mut("filter").and_then(toml::Value::as_table_mut) {
+            filter.insert("udp".to_owned(), toml::Value::Boolean(true));
+        }
+        let voice = root
+            .entry("voice".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+            .as_table_mut()
+            .ok_or_else(|| setup_invalid_data("Секция [voice] должна быть таблицей"))?;
+        voice.insert("enabled".to_owned(), toml::Value::Boolean(true));
+        let mut fake = toml::map::Map::new();
+        fake.insert("ttl".to_owned(), toml::Value::Integer(0));
+        fake.insert("repeats".to_owned(), toml::Value::Integer(6));
+        voice.insert("fake".to_owned(), toml::Value::Table(fake));
+    } else {
+        let voice = root
+            .entry("voice".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+            .as_table_mut()
+            .ok_or_else(|| setup_invalid_data("Секция [voice] должна быть таблицей"))?;
+        voice.insert("enabled".to_owned(), toml::Value::Boolean(false));
+        voice.remove("fake");
+        if !quic_enabled {
+            if let Some(filter) = root.get_mut("filter").and_then(toml::Value::as_table_mut) {
+                filter.insert("udp".to_owned(), toml::Value::Boolean(false));
+            }
+        }
+    }
+
+    validate_voice_toml_invariants(&doc)?;
+    let serialized = toml::to_string_pretty(&doc).map_err(|error| {
+        setup_invalid_data(format!("Не удалось сериализовать service.toml: {error}"))
+    })?;
+    let reparsed: toml::Value = toml::from_str(&serialized).map_err(|error| {
+        setup_invalid_data(format!("Повторный разбор service.toml не удался: {error}"))
+    })?;
+    validate_voice_toml_invariants(&reparsed)?;
+    Ok(serialized)
+}
+
+/// Atomically writes `content` to `path` via a temp file and rename in the same directory.
+fn write_file_atomic(path: &Path, content: &str) -> Result<(), SetupError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| setup_invalid_data("Не удалось определить каталог service.toml"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("service.toml");
+    let tmp_path = parent.join(format!("{file_name}.tmp.{}", std::process::id()));
+    let write_result = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SetupError::Io(error));
+    }
+    Ok(())
 }
 
 /// Returns the `adpi-cli` arguments for menu item `[8]` (`diagnose --suite`).
@@ -302,7 +542,119 @@ pub fn run_menu() -> Result<(), SetupFailure> {
                 source.run_calibrate_interactive();
                 pause_before_redraw();
             }
+            Some(MenuChoice::Settings) => run_settings_menu(&source),
             Some(MenuChoice::Exit) => return Ok(()),
+            None => {}
+        }
+    }
+}
+
+fn query_autostart_enabled(cli: &Path) -> Option<bool> {
+    let raw = capture_status(
+        Command::new(cli).args(["autostart", "status", "--json"]),
+        Instant::now() + STATUS_TIMEOUT,
+    )?;
+    parse_autostart_enabled_from_json(&raw)
+}
+
+fn run_settings_menu(source: &CliSource) {
+    loop {
+        clear_screen();
+        println!("AdaptiveDPI v{} — настройки", display_version());
+        println!();
+        let autostart_enabled = query_autostart_enabled(source.path());
+        let voice_enabled = read_service_toml()
+            .as_deref()
+            .and_then(parse_voice_enabled_from_toml);
+        print!(
+            "{}",
+            render_settings_menu_items(autostart_enabled, voice_enabled)
+        );
+        print!("Выбор: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        match parse_settings_choice(&line) {
+            Some(SettingsChoice::ToggleAutostart) => {
+                let target = if autostart_enabled == Some(true) {
+                    "disable"
+                } else {
+                    "enable"
+                };
+                let _ = source.run_inherited(&["autostart", target], "изменение автозапуска");
+                pause_before_redraw();
+            }
+            Some(SettingsChoice::ToggleVoice) => {
+                let enable = voice_enabled != Some(true);
+                let data_dir = match data_root() {
+                    Ok(dir) => dir,
+                    Err(error) => {
+                        println!("{error}");
+                        pause_before_redraw();
+                        continue;
+                    }
+                };
+                let service_toml_path = data_dir.join("service.toml");
+                let raw = match fs::read_to_string(&service_toml_path) {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        println!("Не удалось прочитать service.toml: {error}");
+                        pause_before_redraw();
+                        continue;
+                    }
+                };
+                let updated = match toggle_voice_in_service_toml(&raw, enable) {
+                    Ok(updated) => updated,
+                    Err(error) => {
+                        println!("Не удалось обновить [voice]: {error}");
+                        pause_before_redraw();
+                        continue;
+                    }
+                };
+                if let Err(error) = write_file_atomic(&service_toml_path, &updated) {
+                    println!("Не удалось сохранить service.toml: {error}");
+                    pause_before_redraw();
+                    continue;
+                }
+                let was_running = status_document(source.path(), Instant::now() + STATUS_TIMEOUT)
+                    .as_deref()
+                    .and_then(service_state)
+                    .as_deref()
+                    == Some("running");
+                let data_dir_str = data_dir.to_string_lossy();
+                let applied = source.run_inherited(
+                    &["config", "apply", &data_dir_str],
+                    "применение конфигурации",
+                );
+                if applied && was_running {
+                    println!("Перезапуск службы для применения фильтра захвата...");
+                    source.run_action("stop");
+                    std::thread::sleep(MENU_ACTION_DELAY);
+                    source.run_action("start");
+                    std::thread::sleep(MENU_ACTION_DELAY);
+                }
+                pause_before_redraw();
+            }
+            Some(SettingsChoice::ApplyDomains) => {
+                let data_dir = match data_root() {
+                    Ok(dir) => dir,
+                    Err(error) => {
+                        println!("{error}");
+                        pause_before_redraw();
+                        continue;
+                    }
+                };
+                let data_dir_str = data_dir.to_string_lossy();
+                let _ = source.run_inherited(
+                    &["config", "apply", &data_dir_str],
+                    "применение пользовательских доменов",
+                );
+                pause_before_redraw();
+            }
+            Some(SettingsChoice::Back) => return,
             None => {}
         }
     }
@@ -606,9 +958,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        calibrate_menu_args, capture_status, diagnose_suite_menu_args, parse_menu_choice,
-        pipeline_attached, render_main_menu_items, render_status_with_config, sync_root_binaries,
-        system_powershell, MenuChoice, MAX_STATUS_BYTES,
+        calibrate_menu_args, capture_status, diagnose_suite_menu_args,
+        parse_autostart_enabled_from_json, parse_menu_choice, parse_settings_choice,
+        pipeline_attached, render_main_menu_items, render_settings_menu_items,
+        render_status_with_config, sync_root_binaries, system_powershell,
+        toggle_voice_in_service_toml, validate_voice_toml_invariants, MenuChoice, SettingsChoice,
+        MAX_STATUS_BYTES,
     };
 
     fn status_stub(script: &str) -> Command {
@@ -794,6 +1149,7 @@ mod tests {
             "[7] Удалить AdaptiveDPI",
             "[8] Диагностика сервисов",
             "[9] Подобрать стратегии (калибровка)",
+            "[S] Настройки",
             "[0] Закрыть",
         ];
         let actual_lines: Vec<&str> = menu.lines().collect();
@@ -816,12 +1172,139 @@ mod tests {
         );
         assert_eq!(parse_menu_choice("9"), Some(MenuChoice::Calibrate));
         assert_eq!(parse_menu_choice(" 9\n"), Some(MenuChoice::Calibrate));
+        assert_eq!(parse_menu_choice("s"), Some(MenuChoice::Settings));
+        assert_eq!(parse_menu_choice("S"), Some(MenuChoice::Settings));
+        assert_eq!(parse_menu_choice(" s \r\n"), Some(MenuChoice::Settings));
         assert_eq!(parse_menu_choice("0"), Some(MenuChoice::Exit));
 
         assert_eq!(parse_menu_choice(""), None);
         assert_eq!(parse_menu_choice("10"), None);
         assert_eq!(parse_menu_choice("-1"), None);
         assert_eq!(parse_menu_choice("diagnose"), None);
+    }
+
+    #[test]
+    fn settings_menu_renders_and_parses_choices() {
+        let menu = render_settings_menu_items(Some(true), Some(false));
+        let lines: Vec<&str> = menu.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("[1] Автозапуск с Windows"));
+        assert!(lines[0].contains("Delayed Auto-Start"));
+        assert!(lines[1].contains("[2] Голосовой/игровой UDP-контур"));
+        assert!(lines[1].contains("выключен"));
+        assert_eq!(lines[2], "[3] Применить пользовательские домены");
+        assert_eq!(lines[3], "[0] Назад");
+
+        assert_eq!(
+            parse_settings_choice("1"),
+            Some(SettingsChoice::ToggleAutostart)
+        );
+        assert_eq!(
+            parse_settings_choice(" 2\r\n"),
+            Some(SettingsChoice::ToggleVoice)
+        );
+        assert_eq!(
+            parse_settings_choice("3"),
+            Some(SettingsChoice::ApplyDomains)
+        );
+        assert_eq!(parse_settings_choice("0"), Some(SettingsChoice::Back));
+        assert_eq!(parse_settings_choice("s"), None);
+        assert_eq!(parse_settings_choice(""), None);
+    }
+
+    #[test]
+    fn parse_autostart_enabled_reads_json_flag() {
+        assert_eq!(
+            parse_autostart_enabled_from_json(r#"{"start_mode":"delayed-auto","enabled":true}"#),
+            Some(true)
+        );
+        assert_eq!(
+            parse_autostart_enabled_from_json(r#"{"start_mode":"demand","enabled":false}"#),
+            Some(false)
+        );
+        assert_eq!(parse_autostart_enabled_from_json("not json"), None);
+    }
+
+    #[test]
+    fn toggle_voice_in_service_toml_respects_four_way_invariant() {
+        let base_quic_off = r#"
+version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = true
+quic = false
+
+[voice]
+enabled = true
+
+[voice.fake]
+ttl = 0
+repeats = 6
+"#;
+        let disabled = toggle_voice_in_service_toml(base_quic_off, false).expect("disable voice");
+        let parsed: toml::Value = toml::from_str(&disabled).expect("valid toml");
+        validate_voice_toml_invariants(&parsed).expect("invariant holds");
+        assert_eq!(parsed["filter"]["udp"].as_bool(), Some(false));
+        assert_eq!(parsed["voice"]["enabled"].as_bool(), Some(false));
+        assert!(parsed["voice"].get("fake").is_none());
+
+        let reenabled = toggle_voice_in_service_toml(&disabled, true).expect("enable voice");
+        let parsed: toml::Value = toml::from_str(&reenabled).expect("valid toml");
+        validate_voice_toml_invariants(&parsed).expect("invariant holds");
+        assert_eq!(parsed["filter"]["udp"].as_bool(), Some(true));
+        assert_eq!(parsed["voice"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["voice"]["fake"]["ttl"].as_integer(), Some(0));
+        assert_eq!(parsed["voice"]["fake"]["repeats"].as_integer(), Some(6));
+
+        let base_quic_on = r#"
+version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = true
+quic = true
+
+[quic]
+enabled = true
+
+[voice]
+enabled = true
+
+[voice.fake]
+ttl = 0
+repeats = 6
+"#;
+        let disabled_with_quic =
+            toggle_voice_in_service_toml(base_quic_on, false).expect("disable voice with quic");
+        let parsed: toml::Value = toml::from_str(&disabled_with_quic).expect("valid toml");
+        validate_voice_toml_invariants(&parsed).expect("invariant holds");
+        assert_eq!(
+            parsed["filter"]["udp"].as_bool(),
+            Some(true),
+            "filter.udp must stay true when filter.quic is true"
+        );
+        assert_eq!(parsed["voice"]["enabled"].as_bool(), Some(false));
+        assert!(parsed["voice"].get("fake").is_none());
+
+        let ipv6_on = r#"
+version = 1
+
+[filter]
+ipv4 = true
+ipv6 = true
+tcp = true
+udp = false
+quic = false
+"#;
+        assert!(
+            toggle_voice_in_service_toml(ipv6_on, true).is_err(),
+            "voice must fail closed when ipv6 = true"
+        );
     }
 
     #[test]

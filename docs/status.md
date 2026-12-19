@@ -58,6 +58,16 @@ AdaptiveDPI выпускается как готовый продукт с ус�
   `adpi-cli diagnose <domain>` или `adpi-cli diagnose --suite`, а для активного
   подбора стратегий — `adpi-cli calibrate [--apply|--ask-apply]`.
 
+## Фазы 1–3 (post-v1.1.1, в разработке)
+
+- **Автозапуск службы (`adpi-cli autostart status|enable|disable [--json]`):** управление режимом запуска Windows SCM (`Delayed Auto-Start` ↔ `Demand`).
+- **Пользовательские домены (`domains.user.toml`):** сохраняются при обновлениях конфигурации; `adpi-cli config apply` работает и при остановленной службе через offline fallback (привязка к `%ProgramData%\AdaptiveDPI`).
+- **Калибровка Stage 2 (16 КБ TSPU probe):** дополнительная проба тела ответа объёмом 16 КБ с WinHTTP fail-open; редиректы, короткие не-2xx и пустые тела считаются `inconclusive`.
+- **Расширенная диагностика:** детектор `ipv6_bypass_leak`, расширенный `ConflictReport` и проверка службы `BFE`.
+- **DoH IP bootstrap:** резервные IP-адреса `1.1.1.1` / `1.0.0.1` с распределением `RequestBudget` и сохранением пустого `NOERROR` поверх последующих ненулевых пустых ответов.
+- **Подменю `[S] Настройки` в `adpi-setup`:** переключение автозапуска, безопасное переключение `[voice]` с соблюдением 4-стороннего инварианта `adpi-config` (атомарная запись, `config apply`, автоперезапуск при запущенной службе) и применение пользовательских доменов.
+- **Регрессионные тесты ML-KEM / GREASE ECH:** проверка многосегментного TLS 1.3 `ClientHello` (>1460 байт с `X25519MLKEM768` `0x11ec` и `GREASE ECH` `0xfe0d`) через `SegmentedClientHello` на всех композитных профилях (`tls_fake_sni`, `tls_multidisorder`, `tls_fake_badsum`, `tls_fake_md5`, `tls_split_wssize`, `tls_fake_autottl`).
+
 ## Новое в 1.1.0
 
 Релиз 1.1.0 прошёл итоговые проверки (cargo fmt --all -- --check, cargo clippy --workspace --all-targets --locked -- -D warnings, полный нативный cargo test --workspace --locked) и финальный директорский гейт Carbon Checkpoint 2 (APPROVED); отдельное живое WinDivert-окно для v1.1.0 не выполнялось:

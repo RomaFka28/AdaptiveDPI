@@ -564,6 +564,396 @@ fn composite_fake_and_split_reassembled_client_hello_has_both_steps() {
     assert_eq!(parts[1].2, 0x18, "PSH stays on the final piece");
 }
 
+/// Builds a TLS 1.3 ClientHello larger than 1460 bytes containing SNI,
+/// supported_versions (TLS 1.3), an `X25519MLKEM768` (0x11ec) key_share, and
+/// a GREASE ECH (0xfe0d) extension.
+fn mlkem_grease_ech_client_hello(sni: &str) -> Vec<u8> {
+    let mut extensions = Vec::new();
+
+    // server_name (0x0000)
+    let sni_bytes = sni.as_bytes();
+    let sni_entry_len = 1 + 2 + sni_bytes.len();
+    let sni_ext_len = 2 + sni_entry_len;
+    extensions.extend_from_slice(&0x0000_u16.to_be_bytes());
+    extensions.extend_from_slice(
+        &u16::try_from(sni_ext_len)
+            .expect("sni ext len")
+            .to_be_bytes(),
+    );
+    extensions.extend_from_slice(
+        &u16::try_from(sni_entry_len)
+            .expect("sni list len")
+            .to_be_bytes(),
+    );
+    extensions.push(0x00); // host_name
+    extensions.extend_from_slice(
+        &u16::try_from(sni_bytes.len())
+            .expect("sni len")
+            .to_be_bytes(),
+    );
+    extensions.extend_from_slice(sni_bytes);
+
+    // supported_versions (0x002b): TLS 1.3 (0x0304)
+    extensions.extend_from_slice(&0x002b_u16.to_be_bytes());
+    extensions.extend_from_slice(&3_u16.to_be_bytes());
+    extensions.push(2);
+    extensions.extend_from_slice(&0x0304_u16.to_be_bytes());
+
+    // key_share (0x0033): X25519MLKEM768 (0x11ec) = 1184 (ML-KEM-768) + 32 (X25519) = 1216 bytes
+    let key_exchange_len = 1216_usize;
+    let entry_len = 2 + 2 + key_exchange_len;
+    let key_share_ext_len = 2 + entry_len;
+    extensions.extend_from_slice(&0x0033_u16.to_be_bytes());
+    extensions.extend_from_slice(
+        &u16::try_from(key_share_ext_len)
+            .expect("key_share ext len")
+            .to_be_bytes(),
+    );
+    extensions.extend_from_slice(
+        &u16::try_from(entry_len)
+            .expect("key_share list len")
+            .to_be_bytes(),
+    );
+    extensions.extend_from_slice(&0x11ec_u16.to_be_bytes());
+    extensions.extend_from_slice(
+        &u16::try_from(key_exchange_len)
+            .expect("key_exchange len")
+            .to_be_bytes(),
+    );
+    extensions.resize(extensions.len() + key_exchange_len, 0x42);
+
+    // GREASE ECH (0xfe0d): outer ClientHello
+    let ech_enc = [0xaa_u8; 32];
+    let ech_payload = [0x55_u8; 224];
+    let ech_ext_len = 1 + 4 + 1 + 2 + ech_enc.len() + 2 + ech_payload.len();
+    extensions.extend_from_slice(&0xfe0d_u16.to_be_bytes());
+    extensions.extend_from_slice(
+        &u16::try_from(ech_ext_len)
+            .expect("ech ext len")
+            .to_be_bytes(),
+    );
+    extensions.push(0x00); // outer
+    extensions.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // HKDF-SHA256 / AES-128-GCM
+    extensions.push(0x7f); // config_id
+    extensions.extend_from_slice(&u16::try_from(ech_enc.len()).expect("enc len").to_be_bytes());
+    extensions.extend_from_slice(&ech_enc);
+    extensions.extend_from_slice(
+        &u16::try_from(ech_payload.len())
+            .expect("payload len")
+            .to_be_bytes(),
+    );
+    extensions.extend_from_slice(&ech_payload);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&0x0303_u16.to_be_bytes()); // legacy_version
+    body.extend_from_slice(&[0x11_u8; 32]); // random
+    body.push(0); // legacy_session_id len
+    body.extend_from_slice(&4_u16.to_be_bytes()); // cipher_suites len
+    body.extend_from_slice(&[0x13, 0x01, 0x13, 0x02]);
+    body.push(1); // compression_methods len
+    body.push(0); // null compression
+    body.extend_from_slice(
+        &u16::try_from(extensions.len())
+            .expect("exts len")
+            .to_be_bytes(),
+    );
+    body.extend_from_slice(&extensions);
+
+    let mut handshake = Vec::with_capacity(4 + body.len());
+    handshake.push(0x01); // ClientHello
+    let body_len = body.len();
+    handshake.push(u8::try_from((body_len >> 16) & 0xff).expect("hs len hi"));
+    handshake.push(u8::try_from((body_len >> 8) & 0xff).expect("hs len mid"));
+    handshake.push(u8::try_from(body_len & 0xff).expect("hs len lo"));
+    handshake.extend_from_slice(&body);
+
+    let mut record = Vec::with_capacity(5 + handshake.len());
+    record.extend_from_slice(&[0x16, 0x03, 0x01]);
+    record.extend_from_slice(
+        &u16::try_from(handshake.len())
+            .expect("record len")
+            .to_be_bytes(),
+    );
+    record.extend_from_slice(&handshake);
+    record
+}
+
+fn assert_packet_checksums(bytes: &[u8], addr: &PacketAddr, expect_bad_tcp_checksum: bool) {
+    let view = PacketView::parse(bytes, addr).expect("emitted packet parses");
+    let ipv4 = view.ipv4();
+    assert_eq!(
+        usize::from(ipv4.total_len),
+        bytes.len(),
+        "IPv4 total_len must match buffer length"
+    );
+    let expected_ip = adpi_packet::ipv4_header_checksum(bytes).expect("ipv4 checksum");
+    assert_eq!(
+        u16::from_be_bytes([bytes[10], bytes[11]]),
+        expected_ip,
+        "IPv4 header checksum must be valid"
+    );
+    let tcp_offset = usize::from(ipv4.header_len);
+    let actual_tcp = u16::from_be_bytes([bytes[tcp_offset + 16], bytes[tcp_offset + 17]]);
+    let expected_tcp = adpi_packet::tcp_checksum(bytes).expect("tcp checksum");
+    if expect_bad_tcp_checksum {
+        assert_ne!(
+            actual_tcp, expected_tcp,
+            "badsum fake must corrupt TCP checksum"
+        );
+    } else {
+        assert_eq!(actual_tcp, expected_tcp, "TCP checksum must be valid");
+    }
+}
+
+#[test]
+fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
+    use adpi_strategies::{
+        ApplyContext, AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile,
+        TlsRecordSplitProfile, TlsSplitPosition,
+    };
+
+    let hello = mlkem_grease_ech_client_hello(generate::ALLOWED_HOST);
+    assert!(
+        hello.len() > 1460,
+        "ML-KEM + GREASE ECH ClientHello must exceed single-MSS segment: len={}",
+        hello.len()
+    );
+    let first_cut = 1400_usize;
+    assert!(first_cut <= 1460);
+    assert!(hello.len() - first_cut <= 1460);
+
+    let info = adpi_packet::client_hello_info(&hello).expect("ClientHello parses");
+    let extracted_sni = std::str::from_utf8(
+        &hello[info.host_name_offset..info.host_name_offset + info.host_name_len],
+    )
+    .expect("utf8 SNI");
+    assert_eq!(
+        extracted_sni,
+        generate::ALLOWED_HOST,
+        "SNI must be extracted from full ML-KEM + GREASE ECH ClientHello"
+    );
+
+    let fake_host = adpi_model::DomainName::parse("www.google.com").expect("valid fake domain");
+    let base_fake = || FakeTlsOptions {
+        sni: fake_host.clone(),
+        ttl: 8,
+        repeats: 2,
+        seq_offset: 1000,
+        split_at: 0,
+        split_positions: Vec::new(),
+        disorder: false,
+        seqovl: 0,
+        rnd: false,
+        dupsid: false,
+        rndsni: Vec::new(),
+        tcp_md5: false,
+        tcp_ts_up: false,
+        ack_offset: 0,
+        ip_id_zero: false,
+        badsum: false,
+        auto_ttl: None,
+    };
+    let sni_midsld_split = |disorder: bool| {
+        TlsRecordSplitProfile::with_positions(vec![
+            TlsSplitPosition::SNI,
+            TlsSplitPosition::MID_SLD,
+        ])
+        .expect("valid positions")
+        .with_desync(disorder, 0)
+        .expect("valid desync")
+    };
+
+    let profiles: Vec<(&str, Strategy, bool, bool, bool)> = vec![
+        (
+            "tls_fake_sni",
+            Strategy::new(
+                StrategyId::new("tls_fake_sni"),
+                StrategyProfile::Composite(
+                    CompositeProfile::new(
+                        Some(FakeTlsProfile::with_options(base_fake()).expect("fake")),
+                        Some(TlsRecordSplitProfile::new(1).expect("split")),
+                    )
+                    .expect("composite"),
+                ),
+            ),
+            true,
+            false,
+            false,
+        ),
+        (
+            "tls_multidisorder",
+            Strategy::new(
+                StrategyId::new("tls_multidisorder"),
+                StrategyProfile::Composite(
+                    CompositeProfile::new(None, Some(sni_midsld_split(true))).expect("composite"),
+                ),
+            ),
+            false,
+            false,
+            true,
+        ),
+        (
+            "tls_fake_badsum",
+            Strategy::new(
+                StrategyId::new("tls_fake_badsum"),
+                StrategyProfile::Composite(
+                    CompositeProfile::new(
+                        Some(
+                            FakeTlsProfile::with_options(FakeTlsOptions {
+                                badsum: true,
+                                ..base_fake()
+                            })
+                            .expect("fake"),
+                        ),
+                        Some(sni_midsld_split(false)),
+                    )
+                    .expect("composite"),
+                ),
+            ),
+            true,
+            true,
+            false,
+        ),
+        (
+            "tls_fake_md5",
+            Strategy::new(
+                StrategyId::new("tls_fake_md5"),
+                StrategyProfile::Composite(
+                    CompositeProfile::new(
+                        Some(
+                            FakeTlsProfile::with_options(FakeTlsOptions {
+                                tcp_md5: true,
+                                ..base_fake()
+                            })
+                            .expect("fake"),
+                        ),
+                        Some(sni_midsld_split(false)),
+                    )
+                    .expect("composite"),
+                ),
+            ),
+            true,
+            false,
+            false,
+        ),
+        (
+            "tls_split_wssize",
+            Strategy::new(
+                StrategyId::new("tls_split_wssize"),
+                StrategyProfile::Composite(
+                    CompositeProfile::new(None, Some(sni_midsld_split(true))).expect("composite"),
+                ),
+            )
+            .with_window_size(Some(2)),
+            false,
+            false,
+            true,
+        ),
+        (
+            "tls_fake_autottl",
+            Strategy::new(
+                StrategyId::new("tls_fake_autottl"),
+                StrategyProfile::Composite(
+                    CompositeProfile::new(
+                        Some(
+                            FakeTlsProfile::with_options(FakeTlsOptions {
+                                auto_ttl: Some(AutoTtl {
+                                    delta: 2,
+                                    min: 2,
+                                    max: 12,
+                                }),
+                                ..base_fake()
+                            })
+                            .expect("fake"),
+                        ),
+                        Some(sni_midsld_split(false)),
+                    )
+                    .expect("composite"),
+                ),
+            ),
+            true,
+            false,
+            false,
+        ),
+    ];
+
+    let origin = 100_u32;
+    let ctx = ApplyContext {
+        server_hops: Some(10),
+        injector_hops: None,
+    };
+
+    for (index, (name, strategy, expect_fakes, expect_badsum, expect_disorder)) in
+        profiles.into_iter().enumerate()
+    {
+        let port = 42_000_u16 + u16::try_from(index).expect("index fits u16");
+        let flow = key_with_client_port(port);
+        let mut pipeline = empty_pipeline();
+        seed_reassembly(
+            &mut pipeline,
+            flow,
+            origin,
+            &[&hello[..first_cut], &hello[first_cut..]],
+            &[0x10, 0x18],
+        );
+
+        let (plan, tail_bytes) = pipeline
+            .held_release_plan_with_context(&flow, &strategy, DEFAULT_MSS, ctx)
+            .unwrap_or_else(|| panic!("{name}: expected release plan"));
+        assert_eq!(tail_bytes, 0, "{name}: no tail expected");
+
+        if expect_fakes {
+            assert_eq!(plan.fake_packets.len(), 2, "{name}: expected 2 fakes");
+            for fake in &plan.fake_packets {
+                assert!(fake.impostor, "{name}: fake must be marked impostor");
+                assert_eq!(fake.kind, OutPacketKind::Fake, "{name}: fake kind");
+                assert_packet_checksums(&fake.bytes, &fake.address, expect_badsum);
+                if name == "tls_fake_autottl" {
+                    let fake_view =
+                        PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+                    assert_eq!(
+                        fake_view.ipv4().ttl,
+                        8,
+                        "{name}: auto_ttl(10, delta=2) == 8"
+                    );
+                }
+            }
+        } else {
+            assert!(plan.fake_packets.is_empty(), "{name}: no fakes expected");
+        }
+
+        for output in &plan.outputs {
+            assert_packet_checksums(&output.bytes, &output.address, false);
+            if name == "tls_split_wssize" {
+                let win_off = usize::from(output.bytes[0] & 0x0f) * 4 + 14;
+                assert_eq!(
+                    u16::from_be_bytes([output.bytes[win_off], output.bytes[win_off + 1]]),
+                    2,
+                    "{name}: TCP window size must be clamped to 2"
+                );
+            }
+        }
+
+        let mut segments = release_segments(&plan);
+        assert!(segments.len() >= 2, "{name}: expected split outputs");
+        if expect_disorder {
+            segments.sort_by_key(|(seq, _, _, _)| *seq);
+        }
+        let mut expected_seq = origin;
+        let mut wire = Vec::new();
+        for (seq, payload, _, _) in segments {
+            assert_eq!(seq, expected_seq, "{name}: contiguous TCP sequence");
+            expected_seq =
+                expected_seq.wrapping_add(u32::try_from(payload.len()).expect("payload fits u32"));
+            wire.extend_from_slice(&payload);
+        }
+        assert_eq!(
+            wire, hello,
+            "{name}: reassembled payload must match original"
+        );
+    }
+}
+
 #[test]
 fn oldest_held_tie_breaks_by_flow_key() {
     let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
