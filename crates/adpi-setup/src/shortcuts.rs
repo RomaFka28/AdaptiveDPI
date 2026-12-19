@@ -855,16 +855,19 @@ mod tests {
             "cyrillic uninstall shortcut missing"
         );
 
+        let expected_exe = std::fs::canonicalize(&fake_exe).expect("canonicalize fake_exe");
+        let expected_dir = std::fs::canonicalize(&target_dir).expect("canonicalize target_dir");
+
         let (target, args, workdir) =
             super::com_shortcut::read_shortcut_com(&uninstall_lnk).expect("read uninstall .lnk");
         assert_eq!(
-            target.to_lowercase(),
-            fake_exe.to_string_lossy().to_lowercase()
+            std::fs::canonicalize(Path::new(&target)).expect("canonicalize target"),
+            expected_exe
         );
         assert_eq!(args, "--uninstall");
         assert_eq!(
-            workdir.to_lowercase(),
-            target_dir.to_string_lossy().to_lowercase()
+            std::fs::canonicalize(Path::new(&workdir)).expect("canonicalize workdir"),
+            expected_dir
         );
 
         // Also test a shortcut whose filename contains characters outside CP1251/CP1252.
@@ -875,13 +878,13 @@ mod tests {
         let (target2, args2, workdir2) =
             super::com_shortcut::read_shortcut_com(&non_acp_lnk).expect("read non-ACP .lnk");
         assert_eq!(
-            target2.to_lowercase(),
-            fake_exe.to_string_lossy().to_lowercase()
+            std::fs::canonicalize(Path::new(&target2)).expect("canonicalize target2"),
+            expected_exe
         );
         assert_eq!(args2, "");
         assert_eq!(
-            workdir2.to_lowercase(),
-            target_dir.to_string_lossy().to_lowercase()
+            std::fs::canonicalize(Path::new(&workdir2)).expect("canonicalize workdir2"),
+            expected_dir
         );
     }
 
