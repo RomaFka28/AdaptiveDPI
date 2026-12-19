@@ -1,4 +1,23 @@
-# Release notes — 1.1.1
+# Release notes — 1.1.2
+
+## 1.1.2 (2026-12-19)
+
+- **Автозапуск службы (`adpi-cli autostart status|enable|disable [--json]`):** opt-in переключение режима запуска через Windows SCM (`Delayed Auto-Start` ↔ `Demand`). В `service.toml` / `active.toml` сохраняется `limits.start_mode = "demand"`, поэтому откат на `v1.1.1` полностью безопасен; `reinstall` сохраняет текущий SCM start type, а `doctor` отображает реальный режим запуска без ложного `UnsafeStartMode`.
+- **Пользовательские домены (`domains.user.toml`) и offline `config apply`:** опциональный `domains.user.toml` в `%ProgramData%\AdaptiveDPI` имеет приоритет над релизным `domains.toml`, не затирается при OTA-обновлениях и учитывается в лимите 2 МиБ, pre-validation апдейтера, `calibrate` и `uninstall`. Команда `adpi-cli config apply <data_root>` работает и при остановленной службе через локальный offline fallback.
+- **Калибровка Stage 2 (16 КБ TSPU probe) и декомпозиция `calibrate`:** файл `calibrate.rs` разбит на модули `calibrate/{mod,probe,apply,report,tests}.rs`; команда `probe <domain>` скрыта из основного `--help` с сохранением `probe_unavailable`. Добавлена Stage 2 проверка тела ответа через WinHTTP (`NO_PROXY`, потолок 24 КБ, `SetTestOverride` на точный хост Stage 2 URL) с критерием отказа только на `2xx` mid-body `RST`/`timeout` до `min(content_length, 20 КБ)`, трактовкой `3xx`/коротких `>=400`/`204`/`bytes_read == 0` как `inconclusive`, fail-open `stage2_schannel_inconclusive` и явной меткой `"Stage 2 отказ"` в текстовом отчёте.
+- **Расширенная диагностика (`diagnose` и `doctor`):** добавлен детектор `ipv6_bypass_leak` (allow-правило + `filter.ipv6 = false` + глобально маршрутизируемый AAAA). В `doctor` расширен `ConflictReport` (`winws2.exe`, `goodbyedpi.exe`, `ciadpi.exe`, `spoofdpi.exe`) и добавлена проверка службы `BFE` (включая IPC `ServiceApp::doctor()`); все новые поля обратно совместимы (`#[serde(default)]`).
+- **DoH IP bootstrap:** цепочка fallback расширена до `dns.google` → `cloudflare-dns.com` → `1.1.1.1` → `1.0.0.1` (без `8.8.8.8`) с нарезкой `RequestBudget` и приоритетом пустого `NOERROR` поверх последующих ненулевых пустых ответов (`SERVFAIL`).
+- **Подменю `[S] Настройки` в `adpi-setup` и тесты ML-KEM / GREASE ECH:** добавлено меню `[S]` (автозапуск SCM, переключение `[voice]` с 4-сторонним инвариантом `adpi-config`, границами `ttl 0..=255`/`repeats 1..=8`, атомарной записью `{file_name}.tmp-{pid}`, откатом при ошибке `config apply` и автоперезапуском службы, а также применение `domains.user.toml`). Добавлен регрессионный тест многосегментного TLS 1.3 `ClientHello` >1460 байт (`X25519MLKEM768` + `GREASE ECH`) на всех 6 композитных профилях.
+- **Совместимость:** `SCHEMA_VERSION = 1` и `PROTOCOL_VERSION = 2` не менялись; зависимости `Cargo.toml`/`Cargo.lock` не добавлялись.
+
+### English summary
+
+- **Opt-in SCM autostart (`adpi-cli autostart status|enable|disable [--json]`):** toggles Windows SCM `Delayed Auto-Start` vs `Demand` while keeping `limits.start_mode = "demand"` in TOML for seamless `v1.1.1` rollback; preserved across `reinstall` and reported accurately by `doctor`.
+- **User domains (`domains.user.toml`) & offline `config apply`:** optional `domains.user.toml` overrides release rules, survives OTA updates, respects the 2 MiB source cap, and is cleaned up on uninstall; `adpi-cli config apply <data_root>` supports stopped-service offline updates under `DirectoryLock`.
+- **Calibration Stage 2 (16 KiB TSPU probe) & refactor:** split `calibrate.rs` into focused modules and hid `probe` from `--help` (retaining `probe_unavailable`). Added WinHTTP Stage 2 probing (`NO_PROXY`, 24 KiB cap, exact Stage 2 host override), demoting only on `2xx` mid-body `RST`/timeout, treating redirects/short errors/empty bodies as `inconclusive`, preserving Stage 1 winner on all-inconclusive SChannel errors (`stage2_schannel_inconclusive`), and showing `"Stage 2 отказ"` in text reports.
+- **Extended diagnostics:** added `ipv6_bypass_leak` in `diagnose`; added `winws2.exe`, `goodbyedpi.exe`, `ciadpi.exe`, `spoofdpi.exe`, and `BFE` checks in `doctor` (including IPC `ServiceApp::doctor()`) with `#[serde(default)]` compatibility.
+- **DoH IP bootstrap:** added `1.1.1.1` / `1.0.0.1` fallback tier with `RequestBudget` per-attempt slicing and preserved empty `NOERROR` over subsequent non-zero empty responses.
+- **`[S] Settings` submenu & ML-KEM/GREASE ECH tests:** added `adpi-setup` settings submenu (autostart, `[voice]` 4-way invariant toggle with rollback and restart, apply user domains) and multi-segment >1460-byte `X25519MLKEM768` + `GREASE ECH` regression tests across all 6 composite profiles. `SCHEMA_VERSION = 1` and `PROTOCOL_VERSION = 2` unchanged.
 
 ## 1.1.1 (2026-12-19)
 
