@@ -2,11 +2,13 @@
 //!
 //! The opt-in resolver needs current addresses for a small allowlist when the
 //! system resolver is poisoned. This module performs a GET against `dns.google`
-//! (with `edns_client_subnet=0.0.0.0/0`) and falls back to `cloudflare-dns.com`
-//! when the primary lookup fails or returns no A records (outside NXDOMAIN),
-//! using a fixed JSON accept header: no redirects, no cookies, no
-//! authentication and a hard body cap. Every failure is a `DohError`; the
-//! caller must then fail open with the original DNS query.
+//! (with `edns_client_subnet=0.0.0.0/0`) and falls back to `cloudflare-dns.com`,
+//! `1.1.1.1` and `1.0.0.1` when the preceding lookup fails or returns no A
+//! records (outside NXDOMAIN), using a fixed JSON accept header: no redirects,
+//! no cookies, no authentication and a hard body cap. Each attempt receives a
+//! capped slice of the shared request deadline so a stalled primary endpoint
+//! leaves budget for fallbacks. Every failure is a `DohError`; the caller must
+//! then fail open with the original DNS query.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -36,6 +38,12 @@ pub const DOH_PATH: &str = "/resolve";
 pub const DOH_FALLBACK_HOST: &str = "cloudflare-dns.com";
 /// Fallback DoH JSON path prefix.
 pub const DOH_FALLBACK_PATH: &str = "/dns-query";
+/// Primary DoH IP-bootstrap endpoint host (valid IP SAN, no redirects).
+pub const DOH_BOOTSTRAP_PRIMARY_IP: &str = "1.1.1.1";
+/// Secondary DoH IP-bootstrap endpoint host (valid IP SAN, no redirects).
+pub const DOH_BOOTSTRAP_SECONDARY_IP: &str = "1.0.0.1";
+/// Minimum per-attempt timeout floor when sufficient budget remains.
+const MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(100);
 /// Maximum JSON body accepted from one response.
 pub const DOH_MAX_BODY_BYTES: usize = 64 * 1024;
 /// Default per-phase WinHTTP timeout.
@@ -98,15 +106,15 @@ pub struct DohAnswer {
 }
 
 /// Resolves an IPv4 address list through `dns.google`, falling back to
-/// `cloudflare-dns.com` when the primary lookup fails or returns no A records
-/// (excluding `NXDOMAIN`).
+/// `cloudflare-dns.com`, `1.1.1.1` and `1.0.0.1` when preceding lookups fail
+/// or return no A records (excluding `NXDOMAIN`).
 ///
 /// # Errors
 ///
 /// Returns `DohError` for an invalid name, zero timeout, WinHTTP failure,
-/// non-200 status, oversized body or malformed JSON when both endpoints fail.
+/// non-200 status, oversized body or malformed JSON when all endpoints fail.
 pub fn query_a(name: &str, timeout: Duration) -> Result<DohAnswer, DohError> {
-    query_a_with(name, timeout, https_get)
+    resolve_with_fetcher(name, timeout, https_get)
 }
 
 fn google_query_path(name: &str) -> String {
@@ -117,38 +125,54 @@ fn cloudflare_query_path(name: &str) -> String {
     format!("{DOH_FALLBACK_PATH}?name={name}&type=A")
 }
 
-fn query_a_with(
+fn resolve_with_fetcher(
     name: &str,
     timeout: Duration,
-    fetch: impl Fn(&str, &str, Duration) -> Result<Vec<u8>, DohError>,
+    mut fetch: impl FnMut(&str, &str, Duration) -> Result<Vec<u8>, DohError>,
 ) -> Result<DohAnswer, DohError> {
     let name = normalize_name(name)?;
     if timeout.is_zero() {
         return Err(DohError::InvalidTimeout);
     }
 
+    let google_path = google_query_path(&name);
+    let cloudflare_path = cloudflare_query_path(&name);
+    let endpoints = [
+        (DOH_HOST, google_path.as_str()),
+        (DOH_FALLBACK_HOST, cloudflare_path.as_str()),
+        (DOH_BOOTSTRAP_PRIMARY_IP, cloudflare_path.as_str()),
+        (DOH_BOOTSTRAP_SECONDARY_IP, cloudflare_path.as_str()),
+    ];
+
     let budget = RequestBudget::from_timeout(timeout);
-    let primary =
-        fetch(DOH_HOST, &google_query_path(&name), timeout).and_then(|body| parse_json(&body));
-    if matches!(&primary, Ok(answer) if !answer.addresses.is_empty() || answer.status == 3) {
-        return primary;
+    let mut last_empty: Option<DohAnswer> = None;
+    let mut last_error: Option<DohError> = None;
+
+    for (idx, &(host, path)) in endpoints.iter().enumerate() {
+        let remaining_attempts = endpoints.len() - idx;
+        let Ok(attempt_timeout) = budget.attempt_timeout(remaining_attempts) else {
+            return match last_empty {
+                Some(answer) => Ok(answer),
+                None => Err(DohError::Timeout),
+            };
+        };
+
+        match fetch(host, path, attempt_timeout).and_then(|body| parse_json(&body)) {
+            Ok(answer) if !answer.addresses.is_empty() || answer.status == 3 => {
+                return Ok(answer);
+            }
+            Ok(answer) => {
+                last_empty = Some(answer);
+            }
+            Err(err) => {
+                last_error = Some(err);
+            }
+        }
     }
 
-    let Ok(remaining) = budget.remaining() else {
-        return match primary {
-            Ok(primary_answer) => Ok(primary_answer),
-            Err(_) => Err(DohError::Timeout),
-        };
-    };
-
-    let fallback = fetch(DOH_FALLBACK_HOST, &cloudflare_query_path(&name), remaining)
-        .and_then(|body| parse_json(&body));
-    match (primary, fallback) {
-        (Ok(_), Ok(fb_answer)) if !fb_answer.addresses.is_empty() => Ok(fb_answer),
-        (Ok(primary_answer), _) => Ok(primary_answer),
-        (Err(_), Ok(fb_answer)) => Ok(fb_answer),
-        // Surface the primary error when both endpoints fail.
-        (Err(primary_err), Err(_)) => Err(primary_err),
+    match last_empty {
+        Some(answer) => Ok(answer),
+        None => Err(last_error.unwrap_or(DohError::Timeout)),
     }
 }
 
@@ -224,6 +248,20 @@ struct RequestBudget {
     deadline: Option<Instant>,
 }
 
+/// Splits `remaining` across `remaining_attempts` with a 100ms floor (never
+/// exceeding `remaining`). Returns `None` when no budget or attempts remain.
+fn per_attempt_timeout(remaining: Duration, remaining_attempts: usize) -> Option<Duration> {
+    if remaining.is_zero() || remaining_attempts == 0 {
+        return None;
+    }
+    if remaining == Duration::MAX || remaining_attempts == 1 {
+        return Some(remaining);
+    }
+    let divisor = u32::try_from(remaining_attempts).unwrap_or(u32::MAX);
+    let share = remaining / divisor;
+    Some(share.max(MIN_ATTEMPT_TIMEOUT).min(remaining))
+}
+
 impl RequestBudget {
     fn from_timeout(timeout: Duration) -> Self {
         Self {
@@ -239,6 +277,11 @@ impl RequestBudget {
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
             .ok_or(DohError::Timeout)
+    }
+
+    fn attempt_timeout(&self, remaining_attempts: usize) -> Result<Duration, DohError> {
+        let remaining = self.remaining()?;
+        per_attempt_timeout(remaining, remaining_attempts).ok_or(DohError::Timeout)
     }
 
     fn remaining_ms(&self) -> Result<i32, DohError> {
@@ -834,18 +877,17 @@ mod tests {
 
     #[test]
     fn primary_a_records_do_not_call_fallback() {
-        use std::cell::RefCell;
-
-        let calls = RefCell::new(Vec::new());
-        let answer = query_a_with("Example.COM.", Duration::from_secs(2), |host, path, _| {
-            calls.borrow_mut().push((host.to_owned(), path.to_owned()));
-            Ok(br#"{"Status":0,"Answer":[{"type":1,"TTL":60,"data":"192.0.2.10"}]}"#.to_vec())
-        })
-        .expect("primary A record answer");
+        let mut calls = Vec::new();
+        let answer =
+            resolve_with_fetcher("Example.COM.", Duration::from_secs(2), |host, path, _| {
+                calls.push((host.to_owned(), path.to_owned()));
+                Ok(br#"{"Status":0,"Answer":[{"type":1,"TTL":60,"data":"192.0.2.10"}]}"#.to_vec())
+            })
+            .expect("primary A record answer");
 
         assert_eq!(answer.addresses, vec![Ipv4Addr::new(192, 0, 2, 10)]);
         assert_eq!(
-            calls.into_inner(),
+            calls,
             vec![(
                 DOH_HOST.to_owned(),
                 "/resolve?name=example.com&type=A&edns_client_subnet=0.0.0.0/0".to_owned(),
@@ -855,14 +897,12 @@ mod tests {
 
     #[test]
     fn primary_nxdomain_does_not_call_fallback() {
-        use std::cell::RefCell;
-
-        let calls = RefCell::new(Vec::new());
-        let answer = query_a_with(
+        let mut calls = Vec::new();
+        let answer = resolve_with_fetcher(
             "missing.example",
             Duration::from_secs(2),
             |host, path, _| {
-                calls.borrow_mut().push((host.to_owned(), path.to_owned()));
+                calls.push((host.to_owned(), path.to_owned()));
                 Ok(br#"{"Status":3}"#.to_vec())
             },
         )
@@ -870,31 +910,29 @@ mod tests {
 
         assert_eq!(answer.status, 3);
         assert!(answer.addresses.is_empty());
-        assert_eq!(calls.borrow().len(), 1);
-        assert_eq!(calls.borrow()[0].0, DOH_HOST);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, DOH_HOST);
     }
 
     #[test]
     fn primary_cname_only_falls_back_to_cloudflare() {
-        use std::cell::RefCell;
-
-        let calls = RefCell::new(Vec::new());
-        let answer = query_a_with(
+        let mut calls = Vec::new();
+        let answer = resolve_with_fetcher(
             "cdn.example.com",
             Duration::from_secs(2),
             |host, path, _| {
-                calls.borrow_mut().push((host.to_owned(), path.to_owned()));
+                calls.push((host.to_owned(), path.to_owned()));
                 match host {
-                DOH_HOST => {
-                    Ok(br#"{"Status":0,"Answer":[{"type":5,"TTL":60,"data":"edge.example.net."}]}"#
-                        .to_vec())
+                    DOH_HOST => Ok(
+                        br#"{"Status":0,"Answer":[{"type":5,"TTL":60,"data":"edge.example.net."}]}"#
+                            .to_vec(),
+                    ),
+                    DOH_FALLBACK_HOST => Ok(
+                        br#"{"Status":0,"Answer":[{"type":1,"TTL":45,"data":"198.51.100.2"}]}"#
+                            .to_vec(),
+                    ),
+                    _ => panic!("unexpected host {host}"),
                 }
-                DOH_FALLBACK_HOST => {
-                    Ok(br#"{"Status":0,"Answer":[{"type":1,"TTL":45,"data":"198.51.100.2"}]}"#
-                        .to_vec())
-                }
-                _ => panic!("unexpected host {host}"),
-            }
             },
         )
         .expect("fallback A record answer");
@@ -902,7 +940,7 @@ mod tests {
         assert_eq!(answer.addresses, vec![Ipv4Addr::new(198, 51, 100, 2)]);
         assert_eq!(answer.min_ttl, Some(45));
         assert_eq!(
-            calls.into_inner(),
+            calls,
             vec![
                 (
                     DOH_HOST.to_owned(),
@@ -918,63 +956,174 @@ mod tests {
 
     #[test]
     fn primary_transport_error_falls_back_to_cloudflare() {
-        use std::cell::RefCell;
+        let mut calls = Vec::new();
+        let answer =
+            resolve_with_fetcher("example.org", Duration::from_secs(2), |host, path, _| {
+                calls.push((host.to_owned(), path.to_owned()));
+                match host {
+                    DOH_HOST => Err(DohError::Timeout),
+                    DOH_FALLBACK_HOST => Ok(
+                        br#"{"Status":0,"Answer":[{"type":1,"TTL":30,"data":"203.0.113.5"}]}"#
+                            .to_vec(),
+                    ),
+                    _ => panic!("unexpected host {host}"),
+                }
+            })
+            .expect("fallback answer after primary error");
 
-        let calls = RefCell::new(Vec::new());
-        let answer = query_a_with("example.org", Duration::from_secs(2), |host, path, _| {
-            calls.borrow_mut().push((host.to_owned(), path.to_owned()));
+        assert_eq!(answer.addresses, vec![Ipv4Addr::new(203, 0, 113, 5)]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, DOH_HOST);
+        assert_eq!(calls[1].0, DOH_FALLBACK_HOST);
+    }
+
+    #[test]
+    fn fallback_chain_reaches_ip_bootstrap_in_order() {
+        let total = Duration::from_secs(4);
+        let mut calls = Vec::new();
+        let answer = resolve_with_fetcher("example.net", total, |host, path, attempt_timeout| {
+            calls.push((host.to_owned(), path.to_owned(), attempt_timeout));
             match host {
                 DOH_HOST => Err(DohError::Timeout),
-                DOH_FALLBACK_HOST => Ok(
-                    br#"{"Status":0,"Answer":[{"type":1,"TTL":30,"data":"203.0.113.5"}]}"#.to_vec(),
+                DOH_FALLBACK_HOST => Err(DohError::Status(503)),
+                DOH_BOOTSTRAP_PRIMARY_IP => Ok(br#"{"Status":0,"Answer":[]}"#.to_vec()),
+                DOH_BOOTSTRAP_SECONDARY_IP => Ok(
+                    br#"{"Status":0,"Answer":[{"type":1,"TTL":20,"data":"198.51.100.42"}]}"#
+                        .to_vec(),
                 ),
                 _ => panic!("unexpected host {host}"),
             }
         })
-        .expect("fallback answer after primary error");
+        .expect("secondary IP bootstrap succeeds");
 
-        assert_eq!(answer.addresses, vec![Ipv4Addr::new(203, 0, 113, 5)]);
-        assert_eq!(calls.borrow().len(), 2);
-        assert_eq!(calls.borrow()[0].0, DOH_HOST);
-        assert_eq!(calls.borrow()[1].0, DOH_FALLBACK_HOST);
+        assert_eq!(answer.addresses, vec![Ipv4Addr::new(198, 51, 100, 42)]);
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls[0].0, DOH_HOST,
+            "first attempt must be primary dns.google"
+        );
+        assert_eq!(
+            calls[0].1,
+            "/resolve?name=example.net&type=A&edns_client_subnet=0.0.0.0/0"
+        );
+        assert_eq!(calls[1].0, DOH_FALLBACK_HOST);
+        assert_eq!(calls[1].1, "/dns-query?name=example.net&type=A");
+        assert_eq!(calls[2].0, DOH_BOOTSTRAP_PRIMARY_IP);
+        assert_eq!(calls[2].1, "/dns-query?name=example.net&type=A");
+        assert_eq!(calls[3].0, DOH_BOOTSTRAP_SECONDARY_IP);
+        assert_eq!(calls[3].1, "/dns-query?name=example.net&type=A");
+        // Each attempt receives a strictly smaller slice than the total budget.
+        for &(ref host, _, attempt_timeout) in &calls {
+            assert!(!attempt_timeout.is_zero(), "{host} got zero timeout");
+            assert!(
+                attempt_timeout < total,
+                "{host} got {attempt_timeout:?}, expected less than {total:?}"
+            );
+        }
     }
 
     #[test]
-    fn primary_empty_and_fallback_error_returns_primary_empty() {
-        let answer = query_a_with(
-            "nodata.example",
-            Duration::from_secs(2),
-            |host, _, _| match host {
-                DOH_HOST => Ok(br#"{"Status":0,"Answer":[]}"#.to_vec()),
-                DOH_FALLBACK_HOST => Err(DohError::Status(503)),
+    fn all_endpoints_failing_returns_last_error() {
+        let mut calls = Vec::new();
+        let err = resolve_with_fetcher("example.org", Duration::from_secs(4), |host, _, _| {
+            calls.push(host.to_owned());
+            match host {
+                DOH_HOST => Err(DohError::Timeout),
+                DOH_FALLBACK_HOST => Err(DohError::Status(502)),
+                DOH_BOOTSTRAP_PRIMARY_IP => Err(DohError::Status(503)),
+                DOH_BOOTSTRAP_SECONDARY_IP => Err(DohError::Status(504)),
                 _ => panic!("unexpected host {host}"),
-            },
-        )
-        .expect("primary empty answer when fallback fails");
+            }
+        });
+
+        assert_eq!(err, Err(DohError::Status(504)));
+        assert_eq!(
+            calls,
+            vec![
+                DOH_HOST.to_owned(),
+                DOH_FALLBACK_HOST.to_owned(),
+                DOH_BOOTSTRAP_PRIMARY_IP.to_owned(),
+                DOH_BOOTSTRAP_SECONDARY_IP.to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn primary_empty_and_fallback_errors_return_primary_empty() {
+        let mut calls = Vec::new();
+        let answer =
+            resolve_with_fetcher("nodata.example", Duration::from_secs(2), |host, _, _| {
+                calls.push(host.to_owned());
+                match host {
+                    DOH_HOST => Ok(br#"{"Status":0,"Answer":[]}"#.to_vec()),
+                    DOH_FALLBACK_HOST | DOH_BOOTSTRAP_PRIMARY_IP | DOH_BOOTSTRAP_SECONDARY_IP => {
+                        Err(DohError::Status(503))
+                    }
+                    _ => panic!("unexpected host {host}"),
+                }
+            })
+            .expect("primary empty answer when fallbacks fail");
 
         assert_eq!(answer.status, 0);
         assert!(answer.addresses.is_empty());
         assert_eq!(answer.min_ttl, None);
+        assert_eq!(calls.len(), 4);
     }
 
     #[test]
     fn validation_runs_before_fetch() {
-        let called = std::cell::Cell::new(false);
+        let mut called = false;
         assert_eq!(
-            query_a_with("bad name", Duration::from_secs(1), |_, _, _| {
-                called.set(true);
+            resolve_with_fetcher("bad name", Duration::from_secs(1), |_, _, _| {
+                called = true;
                 unreachable!("fetch must not run for invalid name");
             }),
             Err(DohError::InvalidName)
         );
         assert_eq!(
-            query_a_with("example.com", Duration::ZERO, |_, _, _| {
-                called.set(true);
+            resolve_with_fetcher("example.com", Duration::ZERO, |_, _, _| {
+                called = true;
                 unreachable!("fetch must not run for zero timeout");
             }),
             Err(DohError::InvalidTimeout)
         );
-        assert!(!called.get());
+        assert!(!called);
+    }
+
+    #[test]
+    fn per_attempt_timeout_slices_budget_and_handles_edges() {
+        assert_eq!(
+            per_attempt_timeout(Duration::from_secs(4), 4),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            per_attempt_timeout(Duration::from_secs(3), 3),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            per_attempt_timeout(Duration::from_secs(2), 2),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            per_attempt_timeout(Duration::from_secs(1), 1),
+            Some(Duration::from_secs(1))
+        );
+
+        // Floor applies when share < 100ms and remaining >= 100ms.
+        assert_eq!(
+            per_attempt_timeout(Duration::from_millis(250), 4),
+            Some(Duration::from_millis(100))
+        );
+        // Never exceeds remaining when remaining < 100ms.
+        assert_eq!(
+            per_attempt_timeout(Duration::from_millis(50), 4),
+            Some(Duration::from_millis(50))
+        );
+        // Non-expiring horizon stays Duration::MAX.
+        assert_eq!(per_attempt_timeout(Duration::MAX, 4), Some(Duration::MAX));
+        // Exhausted budget or zero attempts returns None.
+        assert_eq!(per_attempt_timeout(Duration::ZERO, 4), None);
+        assert_eq!(per_attempt_timeout(Duration::from_secs(1), 0), None);
     }
 
     #[test]
@@ -982,66 +1131,70 @@ mod tests {
         let active = RequestBudget::from_timeout(Duration::from_secs(1));
         assert!(active.remaining().is_ok());
         assert!(active.remaining_ms().is_ok());
+        assert!(active.attempt_timeout(4).is_ok());
 
         let expired = RequestBudget::from_timeout(Duration::ZERO);
         assert_eq!(expired.remaining(), Err(DohError::Timeout));
         assert_eq!(expired.remaining_ms(), Err(DohError::Timeout));
+        assert_eq!(expired.attempt_timeout(4), Err(DohError::Timeout));
 
         let max_budget = RequestBudget::from_timeout(Duration::MAX);
         assert_eq!(max_budget.remaining(), Ok(Duration::MAX));
         assert_eq!(max_budget.remaining_ms(), Ok(i32::MAX));
+        assert_eq!(max_budget.attempt_timeout(4), Ok(Duration::MAX));
     }
 
     #[test]
     fn large_timeout_does_not_overflow_deadline() {
-        let answer = query_a_with("example.org", Duration::MAX, |host, _, budget| match host {
-            DOH_HOST => Err(DohError::Status(503)),
-            DOH_FALLBACK_HOST => {
-                assert_eq!(budget, Duration::MAX);
-                Ok(br#"{"Status":0,"Answer":[{"type":1,"TTL":30,"data":"203.0.113.5"}]}"#.to_vec())
-            }
-            _ => panic!("unexpected host {host}"),
-        })
-        .expect("fallback succeeds without Instant overflow");
+        let answer =
+            resolve_with_fetcher("example.org", Duration::MAX, |host, _, budget| match host {
+                DOH_HOST => Err(DohError::Status(503)),
+                DOH_FALLBACK_HOST => {
+                    assert_eq!(budget, Duration::MAX);
+                    Ok(
+                        br#"{"Status":0,"Answer":[{"type":1,"TTL":30,"data":"203.0.113.5"}]}"#
+                            .to_vec(),
+                    )
+                }
+                _ => panic!("unexpected host {host}"),
+            })
+            .expect("fallback succeeds without Instant overflow");
 
         assert_eq!(answer.addresses, vec![Ipv4Addr::new(203, 0, 113, 5)]);
     }
 
     #[test]
     fn exhausted_budget_on_primary_skips_fallback() {
-        use std::cell::RefCell;
-
-        let calls = RefCell::new(Vec::new());
-        let err = query_a_with("example.org", Duration::from_millis(10), |host, _, _| {
-            calls.borrow_mut().push(host.to_owned());
+        let mut calls = Vec::new();
+        let err = resolve_with_fetcher("example.org", Duration::from_millis(10), |host, _, _| {
+            calls.push(host.to_owned());
             std::thread::sleep(Duration::from_millis(30));
             Err(DohError::Status(503))
         });
 
         assert_eq!(err, Err(DohError::Timeout));
-        assert_eq!(calls.into_inner(), vec![DOH_HOST.to_owned()]);
+        assert_eq!(calls, vec![DOH_HOST.to_owned()]);
 
-        let empty_calls = RefCell::new(Vec::new());
-        let empty = query_a_with("nodata.example", Duration::from_millis(10), |host, _, _| {
-            empty_calls.borrow_mut().push(host.to_owned());
-            std::thread::sleep(Duration::from_millis(30));
-            Ok(br#"{"Status":0,"Answer":[]}"#.to_vec())
-        })
-        .expect("empty primary answer when budget expires before fallback");
+        let mut empty_calls = Vec::new();
+        let empty =
+            resolve_with_fetcher("nodata.example", Duration::from_millis(10), |host, _, _| {
+                empty_calls.push(host.to_owned());
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(br#"{"Status":0,"Answer":[]}"#.to_vec())
+            })
+            .expect("empty primary answer when budget expires before fallback");
 
         assert_eq!(empty.status, 0);
         assert!(empty.addresses.is_empty());
-        assert_eq!(empty_calls.into_inner(), vec![DOH_HOST.to_owned()]);
+        assert_eq!(empty_calls, vec![DOH_HOST.to_owned()]);
     }
 
     #[test]
-    fn fallback_receives_only_remaining_budget() {
-        use std::cell::RefCell;
-
+    fn fallback_receives_only_capped_remaining_budget() {
         let total = Duration::from_secs(2);
-        let timeouts = RefCell::new(Vec::new());
-        let answer = query_a_with("example.org", total, |host, _, budget| {
-            timeouts.borrow_mut().push((host.to_owned(), budget));
+        let mut timeouts = Vec::new();
+        let answer = resolve_with_fetcher("example.org", total, |host, _, budget| {
+            timeouts.push((host.to_owned(), budget));
             match host {
                 DOH_HOST => {
                     std::thread::sleep(Duration::from_millis(30));
@@ -1056,11 +1209,11 @@ mod tests {
         .expect("fallback succeeds within remaining budget");
 
         assert_eq!(answer.addresses, vec![Ipv4Addr::new(203, 0, 113, 5)]);
-        let recorded = timeouts.into_inner();
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[0], (DOH_HOST.to_owned(), total));
-        assert_eq!(recorded[1].0, DOH_FALLBACK_HOST);
-        assert!(!recorded[1].1.is_zero());
-        assert!(recorded[1].1 < total);
+        assert_eq!(timeouts.len(), 2);
+        assert_eq!(timeouts[0].0, DOH_HOST);
+        assert!(timeouts[0].1 <= total / 4);
+        assert_eq!(timeouts[1].0, DOH_FALLBACK_HOST);
+        assert!(!timeouts[1].1.is_zero());
+        assert!(timeouts[1].1 < total);
     }
 }
