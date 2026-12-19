@@ -1,8 +1,10 @@
 //! Start-menu shortcuts and the Windows uninstall registry entry.
 //!
-//! Everything that leaves the process is built here first: PowerShell command
-//! strings and `reg.exe` argument vectors are pure functions with unit tests,
-//! and execution only forwards them to a subprocess.
+//! Start-menu and Desktop `.lnk` files are created directly via the Windows
+//! Shell COM interfaces (`IShellLinkW` + `IPersistFile`) using UTF-16 paths so
+//! non-ASCII shortcut names (such as `Удалить AdaptiveDPI.lnk`) work on any
+//! system ANSI code page. `reg.exe` argument vectors remain pure functions with
+//! unit tests.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,13 +21,6 @@ use windows_sys::Win32::UI::Shell::{
 };
 
 use crate::SetupFailure;
-
-const SHORTCUT_PS_SCRIPT: &str = "\
-$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:ADPI_LNK_PATH); \
-$s.TargetPath = $env:ADPI_LNK_TARGET; \
-$s.Arguments = $env:ADPI_LNK_ARGS; \
-$s.WorkingDirectory = $env:ADPI_LNK_WORKDIR; \
-$s.Save()";
 
 /// Registry key of the Add/Remove Programs entry.
 pub const UNINSTALL_KEY: &str =
@@ -89,8 +84,7 @@ pub fn registry_delete_args() -> Vec<String> {
         .collect()
 }
 
-/// Specification of a Windows `.lnk` shortcut passed via environment variables
-/// to a fixed `-EncodedCommand` PowerShell script (zero string interpolation).
+/// Specification of a Windows `.lnk` shortcut written via `IShellLinkW` and `IPersistFile`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutSpec {
     pub link: PathBuf,
@@ -117,39 +111,6 @@ pub fn shortcut_specs(start_menu_dir: &Path, setup_exe: &Path) -> Vec<ShortcutSp
         working_directory: working_directory.clone(),
     })
     .collect()
-}
-
-/// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand`.
-pub fn encode_powershell_command(script: &str) -> String {
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for unit in script.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    base64_encode(&bytes)
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 #[cfg(windows)]
@@ -230,7 +191,7 @@ pub fn start_menu_dir() -> Result<PathBuf, SetupFailure> {
     }
 }
 
-/// Creates both Start-menu links through PowerShell.
+/// Creates both Start-menu links.
 pub fn create_shortcuts(start_menu_dir: &Path, setup_exe: &Path) -> Result<(), SetupFailure> {
     fs::create_dir_all(start_menu_dir).map_err(|error| {
         SetupFailure::plain(format!(
@@ -239,7 +200,7 @@ pub fn create_shortcuts(start_menu_dir: &Path, setup_exe: &Path) -> Result<(), S
         ))
     })?;
     for spec in shortcut_specs(start_menu_dir, setup_exe) {
-        run_shortcut_powershell(&spec)?;
+        create_shortcut(&spec)?;
     }
     Ok(())
 }
@@ -277,11 +238,11 @@ pub fn desktop_shortcut_spec_in(setup_exe: &Path, link: &Path) -> ShortcutSpec {
     }
 }
 
-/// Creates the Desktop shortcut through PowerShell.
+/// Creates the Desktop shortcut.
 pub fn create_desktop_shortcut(setup_exe: &Path) -> Result<(), SetupFailure> {
     let link = desktop_shortcut_path()?;
     let spec = desktop_shortcut_spec_in(setup_exe, &link);
-    run_shortcut_powershell(&spec)
+    create_shortcut(&spec)
 }
 
 /// Removes the Desktop shortcut; a missing link is fine.
@@ -353,27 +314,397 @@ pub fn remove_uninstall_registry() -> Result<(), SetupFailure> {
     Ok(())
 }
 
-fn run_shortcut_powershell(spec: &ShortcutSpec) -> Result<(), SetupFailure> {
-    let sys_ps = system_powershell().map_err(|error| {
-        SetupFailure::plain(format!("Не удалось найти системный PowerShell: {error}"))
-    })?;
-    let encoded = encode_powershell_command(SHORTCUT_PS_SCRIPT);
-    let status = Command::new(&sys_ps.powershell)
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-        .env("ADPI_LNK_PATH", &spec.link)
-        .env("ADPI_LNK_TARGET", &spec.target)
-        .env("ADPI_LNK_ARGS", &spec.arguments)
-        .env("ADPI_LNK_WORKDIR", &spec.working_directory)
-        .status()
-        .map_err(|error| {
-            SetupFailure::plain(format!("Не удалось запустить PowerShell: {error}"))
-        })?;
-    if !status.success() {
-        return Err(SetupFailure::plain(
-            "Не удалось создать ярлыки AdaptiveDPI.".to_owned(),
-        ));
+#[cfg(windows)]
+mod com_shortcut {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
+    use windows_sys::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE};
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+
+    use super::{SetupFailure, ShortcutSpec};
+
+    const CLSID_SHELL_LINK: GUID = GUID {
+        data1: 0x0002_1401,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    const IID_ISHELL_LINK_W: GUID = GUID {
+        data1: 0x0002_14F9,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    const IID_IPERSIST_FILE: GUID = GUID {
+        data1: 0x0000_010B,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+
+    #[repr(C)]
+    struct IUnknownVtbl {
+        query_interface: unsafe extern "system" fn(
+            this: *mut c_void,
+            riid: *const GUID,
+            ppv_object: *mut *mut c_void,
+        ) -> HRESULT,
+        add_ref: unsafe extern "system" fn(this: *mut c_void) -> u32,
+        release: unsafe extern "system" fn(this: *mut c_void) -> u32,
     }
-    Ok(())
+
+    #[repr(C)]
+    struct IShellLinkWVtbl {
+        base: IUnknownVtbl,
+        get_path: unsafe extern "system" fn(
+            this: *mut c_void,
+            psz_file: PWSTR,
+            cch: i32,
+            pfd: *mut c_void,
+            f_flags: u32,
+        ) -> HRESULT,
+        get_id_list: *const c_void,
+        set_id_list: *const c_void,
+        get_description: *const c_void,
+        set_description: *const c_void,
+        get_working_directory:
+            unsafe extern "system" fn(this: *mut c_void, psz_dir: PWSTR, cch: i32) -> HRESULT,
+        set_working_directory:
+            unsafe extern "system" fn(this: *mut c_void, psz_dir: PCWSTR) -> HRESULT,
+        get_arguments:
+            unsafe extern "system" fn(this: *mut c_void, psz_args: PWSTR, cch: i32) -> HRESULT,
+        set_arguments: unsafe extern "system" fn(this: *mut c_void, psz_args: PCWSTR) -> HRESULT,
+        get_hotkey: *const c_void,
+        set_hotkey: *const c_void,
+        get_show_cmd: *const c_void,
+        set_show_cmd: *const c_void,
+        get_icon_location: *const c_void,
+        set_icon_location: *const c_void,
+        set_relative_path: *const c_void,
+        resolve: *const c_void,
+        set_path: unsafe extern "system" fn(this: *mut c_void, psz_file: PCWSTR) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IPersistFileVtbl {
+        base: IUnknownVtbl,
+        get_class_id: *const c_void,
+        is_dirty: *const c_void,
+        load: unsafe extern "system" fn(
+            this: *mut c_void,
+            psz_file_name: PCWSTR,
+            dw_mode: u32,
+        ) -> HRESULT,
+        save: unsafe extern "system" fn(
+            this: *mut c_void,
+            psz_file_name: PCWSTR,
+            f_remember: BOOL,
+        ) -> HRESULT,
+        save_completed: *const c_void,
+        get_cur_file: *const c_void,
+    }
+
+    struct ComInitGuard {
+        should_uninit: bool,
+    }
+
+    impl ComInitGuard {
+        fn init() -> Result<Self, HRESULT> {
+            // SAFETY: `CoInitializeEx` is called with null reserved pointer and STA flag.
+            #[allow(unsafe_code)]
+            let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            match hr {
+                S_OK | S_FALSE => Ok(Self {
+                    should_uninit: true,
+                }),
+                RPC_E_CHANGED_MODE => Ok(Self {
+                    should_uninit: false,
+                }),
+                err => Err(err),
+            }
+        }
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: Matches the successful `CoInitializeEx` call on this thread.
+                #[allow(unsafe_code)]
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    struct ComPtr<V> {
+        ptr: *mut *const V,
+    }
+
+    impl<V> ComPtr<V> {
+        fn as_void(&self) -> *mut c_void {
+            self.ptr.cast()
+        }
+
+        fn vtbl(&self) -> &V {
+            // SAFETY: `ptr` is a valid non-null COM interface pointer returned by
+            // `CoCreateInstance` or `QueryInterface`, whose first field points to its vtable.
+            #[allow(unsafe_code)]
+            unsafe {
+                &**self.ptr
+            }
+        }
+    }
+
+    impl<V> Drop for ComPtr<V> {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: Every COM interface vtable starts with `IUnknownVtbl` (slot 2 = Release).
+                #[allow(unsafe_code)]
+                unsafe {
+                    let vtbl = *(self.ptr as *const *const IUnknownVtbl);
+                    ((*vtbl).release)(self.ptr.cast());
+                }
+            }
+        }
+    }
+
+    fn to_wide_nul(value: &OsStr, label: &str) -> Result<Vec<u16>, SetupFailure> {
+        let mut wide = Vec::with_capacity(value.len() + 1);
+        for unit in value.encode_wide() {
+            if unit == 0 {
+                return Err(SetupFailure::plain(format!(
+                    "Некорректный нулевой символ в параметре ярлыка ({label})."
+                )));
+            }
+            wide.push(unit);
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn com_error(step: &str, link: &Path, hr: HRESULT) -> SetupFailure {
+        SetupFailure::plain(format!(
+            "Не удалось создать ярлык {} ({step}, код 0x{hr:08x}).",
+            link.display()
+        ))
+    }
+
+    pub(super) fn create_shortcut_com(spec: &ShortcutSpec) -> Result<(), SetupFailure> {
+        let _com =
+            ComInitGuard::init().map_err(|hr| com_error("CoInitializeEx", &spec.link, hr))?;
+
+        let link_wide = to_wide_nul(spec.link.as_os_str(), "link")?;
+        let target_wide = to_wide_nul(spec.target.as_os_str(), "target")?;
+        let args_wide = to_wide_nul(OsStr::new(&spec.arguments), "arguments")?;
+        let workdir_wide = to_wide_nul(spec.working_directory.as_os_str(), "working_directory")?;
+
+        let mut raw_link: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `CLSID_ShellLink` and `IID_IShellLinkW` are valid COM GUIDs; `raw_link`
+        // receives an owning `IShellLinkW` interface pointer on success.
+        #[allow(unsafe_code)]
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_SHELL_LINK,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ISHELL_LINK_W,
+                &mut raw_link,
+            )
+        };
+        if hr < 0 || raw_link.is_null() {
+            return Err(com_error("CoCreateInstance(ShellLink)", &spec.link, hr));
+        }
+        let shell_link = ComPtr::<IShellLinkWVtbl> {
+            ptr: raw_link.cast(),
+        };
+
+        // SAFETY: `target_wide` is a valid NUL-terminated UTF-16 string.
+        #[allow(unsafe_code)]
+        let hr =
+            unsafe { (shell_link.vtbl().set_path)(shell_link.as_void(), target_wide.as_ptr()) };
+        if hr < 0 {
+            return Err(com_error("IShellLinkW::SetPath", &spec.link, hr));
+        }
+
+        if !spec.arguments.is_empty() {
+            // SAFETY: `args_wide` is a valid NUL-terminated UTF-16 string.
+            #[allow(unsafe_code)]
+            let hr = unsafe {
+                (shell_link.vtbl().set_arguments)(shell_link.as_void(), args_wide.as_ptr())
+            };
+            if hr < 0 {
+                return Err(com_error("IShellLinkW::SetArguments", &spec.link, hr));
+            }
+        }
+
+        if !spec.working_directory.as_os_str().is_empty() {
+            // SAFETY: `workdir_wide` is a valid NUL-terminated UTF-16 string.
+            #[allow(unsafe_code)]
+            let hr = unsafe {
+                (shell_link.vtbl().set_working_directory)(
+                    shell_link.as_void(),
+                    workdir_wide.as_ptr(),
+                )
+            };
+            if hr < 0 {
+                return Err(com_error(
+                    "IShellLinkW::SetWorkingDirectory",
+                    &spec.link,
+                    hr,
+                ));
+            }
+        }
+
+        let mut raw_persist: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `QueryInterface` is called with valid `IID_IPersistFile` and output slot.
+        #[allow(unsafe_code)]
+        let hr = unsafe {
+            (shell_link.vtbl().base.query_interface)(
+                shell_link.as_void(),
+                &IID_IPERSIST_FILE,
+                &mut raw_persist,
+            )
+        };
+        if hr < 0 || raw_persist.is_null() {
+            return Err(com_error("QueryInterface(IPersistFile)", &spec.link, hr));
+        }
+        let persist_file = ComPtr::<IPersistFileVtbl> {
+            ptr: raw_persist.cast(),
+        };
+
+        // SAFETY: `link_wide` is a valid NUL-terminated UTF-16 file path.
+        #[allow(unsafe_code)]
+        let hr =
+            unsafe { (persist_file.vtbl().save)(persist_file.as_void(), link_wide.as_ptr(), TRUE) };
+        if hr < 0 {
+            return Err(com_error("IPersistFile::Save", &spec.link, hr));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_shortcut_com(link: &Path) -> Result<(String, String, String), SetupFailure> {
+        let _com = ComInitGuard::init().map_err(|hr| com_error("CoInitializeEx", link, hr))?;
+        let link_wide = to_wide_nul(link.as_os_str(), "link")?;
+
+        let mut raw_link: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `CLSID_ShellLink` and `IID_IShellLinkW` are valid COM GUIDs.
+        #[allow(unsafe_code)]
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_SHELL_LINK,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ISHELL_LINK_W,
+                &mut raw_link,
+            )
+        };
+        if hr < 0 || raw_link.is_null() {
+            return Err(com_error("CoCreateInstance(ShellLink)", link, hr));
+        }
+        let shell_link = ComPtr::<IShellLinkWVtbl> {
+            ptr: raw_link.cast(),
+        };
+
+        let mut raw_persist: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `QueryInterface` is called with valid `IID_IPersistFile` and output slot.
+        #[allow(unsafe_code)]
+        let hr = unsafe {
+            (shell_link.vtbl().base.query_interface)(
+                shell_link.as_void(),
+                &IID_IPERSIST_FILE,
+                &mut raw_persist,
+            )
+        };
+        if hr < 0 || raw_persist.is_null() {
+            return Err(com_error("QueryInterface(IPersistFile)", link, hr));
+        }
+        let persist_file = ComPtr::<IPersistFileVtbl> {
+            ptr: raw_persist.cast(),
+        };
+
+        // SAFETY: `link_wide` is a valid NUL-terminated UTF-16 file path; 0 = STGM_READ.
+        #[allow(unsafe_code)]
+        let hr =
+            unsafe { (persist_file.vtbl().load)(persist_file.as_void(), link_wide.as_ptr(), 0) };
+        if hr < 0 {
+            return Err(com_error("IPersistFile::Load", link, hr));
+        }
+
+        let mut target_buf = vec![0u16; 1024];
+        // SAFETY: `target_buf` is a writable UTF-16 buffer of length `target_buf.len()`.
+        #[allow(unsafe_code)]
+        let hr = unsafe {
+            (shell_link.vtbl().get_path)(
+                shell_link.as_void(),
+                target_buf.as_mut_ptr(),
+                target_buf.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if hr < 0 {
+            return Err(com_error("IShellLinkW::GetPath", link, hr));
+        }
+
+        let mut args_buf = vec![0u16; 1024];
+        // SAFETY: `args_buf` is a writable UTF-16 buffer of length `args_buf.len()`.
+        #[allow(unsafe_code)]
+        let hr = unsafe {
+            (shell_link.vtbl().get_arguments)(
+                shell_link.as_void(),
+                args_buf.as_mut_ptr(),
+                args_buf.len() as i32,
+            )
+        };
+        if hr < 0 {
+            return Err(com_error("IShellLinkW::GetArguments", link, hr));
+        }
+
+        let mut workdir_buf = vec![0u16; 1024];
+        // SAFETY: `workdir_buf` is a writable UTF-16 buffer of length `workdir_buf.len()`.
+        #[allow(unsafe_code)]
+        let hr = unsafe {
+            (shell_link.vtbl().get_working_directory)(
+                shell_link.as_void(),
+                workdir_buf.as_mut_ptr(),
+                workdir_buf.len() as i32,
+            )
+        };
+        if hr < 0 {
+            return Err(com_error("IShellLinkW::GetWorkingDirectory", link, hr));
+        }
+
+        let decode = |buf: &[u16]| -> String {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        };
+
+        Ok((decode(&target_buf), decode(&args_buf), decode(&workdir_buf)))
+    }
+}
+
+fn create_shortcut(spec: &ShortcutSpec) -> Result<(), SetupFailure> {
+    #[cfg(windows)]
+    {
+        com_shortcut::create_shortcut_com(spec)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = spec;
+        Err(SetupFailure::plain(
+            "Создание ярлыков поддерживается только на Windows.".to_owned(),
+        ))
+    }
 }
 
 fn run_reg<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<std::process::Output, SetupFailure> {
@@ -400,9 +731,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        desktop_shortcut_path, desktop_shortcut_spec_in, encode_powershell_command,
-        registry_delete_args, registry_value_args, shortcut_specs, uninstall_registry_values,
-        SHORTCUT_PS_SCRIPT, UNINSTALL_KEY,
+        desktop_shortcut_path, desktop_shortcut_spec_in, registry_delete_args, registry_value_args,
+        shortcut_specs, uninstall_registry_values, UNINSTALL_KEY,
     };
 
     #[test]
@@ -467,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_specs_and_encoded_command_avoid_interpolation() {
+    fn shortcut_specs_match_start_menu_and_desktop_targets() {
         let specs = shortcut_specs(
             Path::new(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\AdaptiveDPI"),
             Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
@@ -475,6 +805,7 @@ mod tests {
         assert_eq!(specs.len(), 2);
         assert!(specs[0].link.ends_with("AdaptiveDPI.lnk"));
         assert_eq!(specs[0].arguments, "");
+        assert!(specs[1].link.ends_with("Удалить AdaptiveDPI.lnk"));
         assert_eq!(specs[1].arguments, "--uninstall");
 
         let desktop = desktop_shortcut_spec_in(
@@ -486,11 +817,72 @@ mod tests {
             desktop.working_directory,
             Path::new(r"C:\Program Files\AdaptiveDPI")
         );
+    }
 
-        let encoded = encode_powershell_command(SHORTCUT_PS_SCRIPT);
-        assert!(!encoded.is_empty());
-        assert!(!SHORTCUT_PS_SCRIPT.contains('\''));
-        assert!(SHORTCUT_PS_SCRIPT.contains("$env:ADPI_LNK_PATH"));
+    #[cfg(windows)]
+    #[test]
+    fn create_shortcuts_preserves_unicode_filenames_independent_of_ansi_codepage() {
+        let unique = format!(
+            "adpi-setup-shortcut-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = TempDirGuard(root.clone());
+
+        let start_menu = root.join("Меню Пуск テスト");
+        let target_dir = root.join("Папка テスト");
+        std::fs::create_dir_all(&target_dir).expect("create target dir");
+        let fake_exe = target_dir.join("adpi-setup.exe");
+        std::fs::write(&fake_exe, b"stub").expect("write stub exe");
+
+        super::create_shortcuts(&start_menu, &fake_exe).expect("create start-menu shortcuts");
+
+        let main_lnk = start_menu.join("AdaptiveDPI.lnk");
+        let uninstall_lnk = start_menu.join("Удалить AdaptiveDPI.lnk");
+        assert!(main_lnk.is_file(), "main shortcut missing");
+        assert!(
+            uninstall_lnk.is_file(),
+            "cyrillic uninstall shortcut missing"
+        );
+
+        let (target, args, workdir) =
+            super::com_shortcut::read_shortcut_com(&uninstall_lnk).expect("read uninstall .lnk");
+        assert_eq!(
+            target.to_lowercase(),
+            fake_exe.to_string_lossy().to_lowercase()
+        );
+        assert_eq!(args, "--uninstall");
+        assert_eq!(
+            workdir.to_lowercase(),
+            target_dir.to_string_lossy().to_lowercase()
+        );
+
+        // Also test a shortcut whose filename contains characters outside CP1251/CP1252.
+        let non_acp_lnk = start_menu.join("テスト AdaptiveDPI.lnk");
+        let spec = super::desktop_shortcut_spec_in(&fake_exe, &non_acp_lnk);
+        super::create_shortcut(&spec).expect("create non-ACP Unicode shortcut");
+        assert!(non_acp_lnk.is_file(), "non-ACP Unicode shortcut missing");
+        let (target2, args2, workdir2) =
+            super::com_shortcut::read_shortcut_com(&non_acp_lnk).expect("read non-ACP .lnk");
+        assert_eq!(
+            target2.to_lowercase(),
+            fake_exe.to_string_lossy().to_lowercase()
+        );
+        assert_eq!(args2, "");
+        assert_eq!(
+            workdir2.to_lowercase(),
+            target_dir.to_string_lossy().to_lowercase()
+        );
     }
 
     #[test]
