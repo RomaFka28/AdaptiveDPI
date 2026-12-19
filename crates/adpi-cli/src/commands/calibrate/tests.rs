@@ -2093,6 +2093,7 @@ fn stage2_rejects_mid_body_rst_and_selects_second_candidate() {
     prober.push_stage2_outcomes(vec![
         // #1 tls_multidisorder: TSPU 16KB RST before Content-Length
         HttpsBodyProbeOutcome::MidBodyError {
+            status: 200,
             bytes_read: 16_384,
             content_length: Some(80_000),
             reason: "connection reset".to_owned(),
@@ -2152,11 +2153,13 @@ fn stage2_rejects_mid_body_timeout_when_content_length_absent_and_drops_all() {
     setup_two_stage1_winners(&mut prober, "youtube.com");
     prober.push_stage2_outcomes(vec![
         HttpsBodyProbeOutcome::MidBodyTimeout {
+            status: 200,
             bytes_read: 16_000,
             content_length: None,
             reason: "WinHttpReadData failed: 12002".to_owned(),
         },
         HttpsBodyProbeOutcome::MidBodyError {
+            status: 200,
             bytes_read: 15_500,
             content_length: None,
             reason: "WinHttpReadData failed: 12030".to_owned(),
@@ -2352,4 +2355,135 @@ fn all_stage2_url_hosts_are_covered_by_default_domains_toml() {
             svc.as_str()
         );
     }
+}
+
+#[test]
+fn stage2_treats_redirects_short_errors_and_empty_bodies_as_inconclusive() {
+    // 301/302 with empty body -> Inconclusive (must NOT beat a 200 OK / 24 KB candidate).
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 301,
+            bytes_read: 0,
+            content_length: Some(0),
+            reached_cap: false,
+        }),
+        Stage2Verdict::Inconclusive { .. }
+    ));
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 302,
+            bytes_read: 0,
+            content_length: None,
+            reached_cap: false,
+        }),
+        Stage2Verdict::Inconclusive { .. }
+    ));
+
+    // 403 with short body -> Inconclusive; 403 with >=20 KB -> Pass (proves traffic passed TSPU).
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 403,
+            bytes_read: 1_200,
+            content_length: Some(1_200),
+            reached_cap: false,
+        }),
+        Stage2Verdict::Inconclusive { .. }
+    ));
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 403,
+            bytes_read: 20 * 1024,
+            content_length: Some(40_000),
+            reached_cap: false,
+        }),
+        Stage2Verdict::Pass { .. }
+    ));
+
+    // 204 or 200 with empty body -> Inconclusive.
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 204,
+            bytes_read: 0,
+            content_length: None,
+            reached_cap: false,
+        }),
+        Stage2Verdict::Inconclusive { .. }
+    ));
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 0,
+            content_length: Some(0),
+            reached_cap: false,
+        }),
+        Stage2Verdict::Inconclusive { .. }
+    ));
+
+    // Mid-body error/timeout on non-2xx (302/403) -> Inconclusive.
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::MidBodyError {
+            status: 302,
+            bytes_read: 512,
+            content_length: Some(40_000),
+            reason: "connection closed".to_owned(),
+        }),
+        Stage2Verdict::Inconclusive { .. }
+    ));
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::MidBodyTimeout {
+            status: 403,
+            bytes_read: 512,
+            content_length: None,
+            reason: "timeout".to_owned(),
+        }),
+        Stage2Verdict::Inconclusive { .. }
+    ));
+
+    // Mid-body error on 200 OK after reading >= min(Content-Length, 20 KB) -> Pass.
+    assert_eq!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::MidBodyError {
+            status: 200,
+            bytes_read: 20 * 1024,
+            content_length: Some(80_000),
+            reason: "reset after 20KB".to_owned(),
+        }),
+        Stage2Verdict::Pass {
+            bytes_read: 20 * 1024,
+            content_length: Some(80_000),
+            reached_cap: false,
+        }
+    );
+
+    // End-to-end: candidate #1 returns 302 (empty body) -> Inconclusive; candidate #2 returns 200 OK / 24 KB -> winner!
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let mut prober = MockProber::new().with_control_ok();
+    setup_two_stage1_winners(&mut prober, "youtube.com");
+    prober.push_stage2_outcomes(vec![
+        HttpsBodyProbeOutcome::Completed {
+            status: 302,
+            bytes_read: 0,
+            content_length: Some(0),
+            reached_cap: false,
+        },
+        HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: STAGE2_MAX_BODY_BYTES,
+            content_length: Some(100_000),
+            reached_cap: true,
+        },
+    ]);
+    let result = run_with_deps(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        ApplyMode::DryRun,
+        OutputFormat::Json,
+        None,
+        &mut ipc,
+        &mut prober,
+    );
+    assert_eq!(result.code, ExitCode::Ok);
+    let doc: Value = serde_json::from_str(&result.stdout).expect("valid json");
+    let target = &doc["targets"][0];
+    assert_eq!(target["winner"], "tls_fake_sni");
+    assert_eq!(target["trials"][0]["stage2"]["status"], "inconclusive");
+    assert_eq!(target["trials"][1]["stage2"]["status"], "pass");
 }

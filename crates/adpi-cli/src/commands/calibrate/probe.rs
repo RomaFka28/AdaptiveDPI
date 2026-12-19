@@ -95,28 +95,47 @@ pub(crate) fn parse_https_url(url: &str) -> Option<(&str, &str)> {
 pub(crate) fn classify_stage2_outcome(outcome: &HttpsBodyProbeOutcome) -> Stage2Verdict {
     match outcome {
         HttpsBodyProbeOutcome::Completed {
+            status,
             bytes_read,
             content_length,
             reached_cap,
-            ..
-        } => Stage2Verdict::Pass {
-            bytes_read: *bytes_read,
-            content_length: *content_length,
-            reached_cap: *reached_cap,
-        },
+        } => {
+            let is_valid_2xx = (200..300).contains(status) && *status != 204 && *bytes_read > 0;
+            let is_large_error_body = *status >= 400 && *bytes_read >= STAGE2_MIN_BODY_BYTES;
+            if is_valid_2xx || is_large_error_body {
+                Stage2Verdict::Pass {
+                    bytes_read: *bytes_read,
+                    content_length: *content_length,
+                    reached_cap: *reached_cap,
+                }
+            } else {
+                Stage2Verdict::Inconclusive {
+                    reason: format!(
+                        "неинформативный HTTP-ответ для Stage 2: status={status}, bytes_read={bytes_read}"
+                    ),
+                }
+            }
+        }
         HttpsBodyProbeOutcome::PreBodyError { reason } => Stage2Verdict::Inconclusive {
             reason: reason.clone(),
         },
         HttpsBodyProbeOutcome::MidBodyError {
+            status,
             bytes_read,
             content_length,
             reason,
         }
         | HttpsBodyProbeOutcome::MidBodyTimeout {
+            status,
             bytes_read,
             content_length,
             reason,
         } => {
+            if !(200..300).contains(status) {
+                return Stage2Verdict::Inconclusive {
+                    reason: format!("обрыв тела на не-2xx ответе (status={status}): {reason}"),
+                };
+            }
             let threshold = content_length.map_or(STAGE2_MIN_BODY_BYTES as u64, |len| {
                 len.min(STAGE2_MIN_BODY_BYTES as u64)
             });
@@ -519,12 +538,18 @@ pub(super) fn calibrate_one_domain(
             ),
         }
     } else {
-        (
-            None,
-            None,
+        let has_inconclusive = stage2_tested_indices.iter().any(|&idx| {
+            matches!(
+                trials[idx].stage2_verdict,
+                Some(Stage2Verdict::Inconclusive { .. })
+            )
+        });
+        let note = if has_inconclusive {
+            "кандидаты не прошли Stage 2 (часть отклонена по обрыву/таймауту тела, часть inconclusive) — не изменяйте domains.toml"
+        } else {
             "кандидаты отклонены Stage 2 (обрыв/таймаут тела до Content-Length / 20 КБ) — не изменяйте domains.toml"
-                .to_owned(),
-        )
+        };
+        (None, None, note.to_owned())
     };
 
     Ok(TargetCalibration {

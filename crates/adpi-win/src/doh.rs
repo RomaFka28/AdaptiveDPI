@@ -308,6 +308,8 @@ pub enum HttpsBodyProbeOutcome {
     },
     /// Connection failed or reset mid-body after HTTP headers were received.
     MidBodyError {
+        /// Numeric HTTP status code received before the body failed.
+        status: u16,
         /// Number of body bytes read before the error.
         bytes_read: usize,
         /// Parsed `Content-Length` header value when present.
@@ -317,6 +319,8 @@ pub enum HttpsBodyProbeOutcome {
     },
     /// Body read timed out after HTTP headers were received.
     MidBodyTimeout {
+        /// Numeric HTTP status code received before the timeout.
+        status: u16,
         /// Number of body bytes read before the timeout.
         bytes_read: usize,
         /// Parsed `Content-Length` header value when present.
@@ -372,11 +376,13 @@ pub fn probe_https_body(
         if let Err(error) = apply_timeouts(request.0, &budget) {
             return match error {
                 DohError::Timeout => HttpsBodyProbeOutcome::MidBodyTimeout {
+                    status,
                     bytes_read,
                     content_length,
                     reason: error.to_string(),
                 },
                 other => HttpsBodyProbeOutcome::MidBodyError {
+                    status,
                     bytes_read,
                     content_length,
                     reason: other.to_string(),
@@ -389,6 +395,7 @@ pub fn probe_https_body(
         let queried = unsafe { WinHttpQueryDataAvailable(request.0, &mut available) };
         if queried == 0 {
             return classify_mid_body_winhttp_error(
+                status,
                 last_winhttp("WinHttpQueryDataAvailable"),
                 bytes_read,
                 content_length,
@@ -430,6 +437,7 @@ pub fn probe_https_body(
         };
         if loaded == 0 {
             return classify_mid_body_winhttp_error(
+                status,
                 last_winhttp("WinHttpReadData"),
                 bytes_read,
                 content_length,
@@ -458,24 +466,28 @@ pub fn probe_https_body(
 }
 
 fn classify_mid_body_winhttp_error(
+    status: u16,
     error: DohError,
     bytes_read: usize,
     content_length: Option<u64>,
 ) -> HttpsBodyProbeOutcome {
     match error {
         DohError::Timeout => HttpsBodyProbeOutcome::MidBodyTimeout {
+            status,
             bytes_read,
             content_length,
             reason: error.to_string(),
         },
         DohError::WinHttp { code, .. } if code == ERROR_WINHTTP_TIMEOUT => {
             HttpsBodyProbeOutcome::MidBodyTimeout {
+                status,
                 bytes_read,
                 content_length,
                 reason: error.to_string(),
             }
         }
         other => HttpsBodyProbeOutcome::MidBodyError {
+            status,
             bytes_read,
             content_length,
             reason: other.to_string(),
