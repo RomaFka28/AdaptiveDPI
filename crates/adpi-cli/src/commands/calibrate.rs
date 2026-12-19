@@ -4546,6 +4546,53 @@ strategy_candidates = # [fake comment bracket]
     }
 
     #[test]
+    fn calibration_rejects_oversized_patch_before_ipc_or_disk_changes() {
+        use adpi_config::schema::MAX_CONFIG_FILE_BYTES;
+
+        let dir = temp_config_dir("user-source-cap");
+        let base = "version = 1\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\"]\n";
+        let base_path = dir.join(DOMAINS_FILE);
+        let user_path = dir.join(DOMAINS_USER_FILE);
+        let mut user = "version = 1\n#".to_owned();
+        user.push_str(&"x".repeat(MAX_CONFIG_FILE_BYTES as usize - user.len()));
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(&base_path, base).unwrap();
+        fs::write(&user_path, &user).unwrap();
+        assert_eq!(
+            read_user_domains(&dir).unwrap().as_deref(),
+            Some(user.as_str())
+        );
+        let entries = || {
+            fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        let original_entries = entries();
+
+        let target = CalibrateTarget::Domain("new.example.com".to_owned());
+        let results = [sample_winning_target(
+            "new.example.com",
+            "tls_multidisorder",
+        )];
+        let mut ipc = MockIpc::new(None);
+        let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+
+        assert_eq!(ipc.apply_calls, 0);
+        let error = summary.error.expect("oversized patch must be rejected");
+        assert!(error.contains(DOMAINS_USER_FILE), "{error}");
+        assert!(
+            error.contains(&MAX_CONFIG_FILE_BYTES.to_string()),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&base_path).unwrap(), base);
+        assert_eq!(fs::read_to_string(&user_path).unwrap(), user);
+        assert_eq!(entries(), original_entries);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn calibration_edits_both_effective_sources_and_adds_to_existing_user_source() {
         let dir = temp_config_dir("both-sources");
         let base = "version = 1\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";

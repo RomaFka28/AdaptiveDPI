@@ -1001,6 +1001,21 @@ impl ConfigBundle {
         strategies_toml: &str,
         user_domains_toml: Option<&str>,
     ) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
+        let documents = [
+            (SERVICE_FILE, Some(service_toml)),
+            (DOMAINS_FILE, Some(domains_toml)),
+            (STRATEGIES_FILE, Some(strategies_toml)),
+            (DOMAINS_USER_FILE, user_domains_toml),
+        ];
+        for (file, raw) in documents {
+            if raw.is_some_and(|text| text.len() as u64 > MAX_CONFIG_FILE_BYTES) {
+                return Err(ConfigError::parse_message(
+                    file,
+                    format!("configuration file exceeds {MAX_CONFIG_FILE_BYTES} byte limit"),
+                ));
+            }
+        }
+
         let (mut service, warnings) = migrate_service_toml(service_toml)?;
         check_file_version(SERVICE_FILE, service.version)?;
         service.resolve_learning();
@@ -1342,6 +1357,38 @@ mod tests {
     use super::*;
 
     const SERVICE: &str = "version = 1\n";
+
+    #[test]
+    fn in_memory_sources_enforce_each_document_byte_limit() {
+        let mut at_limit = format!("{SERVICE}#");
+        at_limit.push_str(&"x".repeat(MAX_CONFIG_FILE_BYTES as usize - at_limit.len()));
+        ConfigBundle::from_toml_sources(SERVICE, &at_limit, SERVICE, Some(&at_limit)).unwrap();
+
+        let oversized = format!("{at_limit}x");
+        for (index, file) in [
+            SERVICE_FILE,
+            DOMAINS_FILE,
+            STRATEGIES_FILE,
+            DOMAINS_USER_FILE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut sources = [SERVICE; 4];
+            sources[index] = &oversized;
+            let error = ConfigBundle::from_toml_sources(
+                sources[0],
+                sources[1],
+                sources[2],
+                Some(sources[3]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Parse { file: name, .. } if name == file),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn load_checks_and_merges_optional_user_rules() {
