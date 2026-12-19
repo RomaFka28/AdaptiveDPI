@@ -1,11 +1,9 @@
 # Release notes — 1.1.1
 
-## 1.1.1 — кандидат на слияние
-
-Версия ещё не опубликована.
+## 1.1.1 (2026-12-19)
 
 - В поставляемом `strategies.toml` включён `tls_fake_autottl`. Для прямого перехода с v1.0.6 используйте новый `AdaptiveDPI-Setup.exe`: старый updater отклоняет новые поля `auto_ttl_*`. Переустановка сохраняет существующие TOML и только заполняет недостающие. Встроенное обновление с v1.1.0 поддерживает новые поля. Версии схемы и IPC остались прежними (`SCHEMA_VERSION = 1`, `PROTOCOL_VERSION = 2`).
-- Повторный `config apply` повторяет отклонённую публикацию policy без увеличения версии store. Уже опубликованный snapshot, включая ожидающий установки пакетным потоком, повторно не публикуется. Калибровка защищает запись блокировкой, сохраняет параллельные правки при откате и поясняет `applied=false`.
+- Повторный `config apply` повторяет отклонённую публикацию policy без увеличения версии store и удерживает блокировку каталога на чтение исходных файлов и активацию. Уже опубликованный snapshot, включая ожидающий установки пакетным потоком, повторно не публикуется. Калибровка защищает запись блокировкой, при откате после отказа до сохранения проверяет неизменность `active.toml` и `domains.toml`, отменяя откат при конкурентной активации или параллельных правках (с сохранением резервной копии), и поясняет `applied=false`.
 - TLS и QUIC собирают расширенные повторные передачи ClientHello. QUIC изолирует состояние по соединению и отклоняет конфликтующие данные CRYPTO до классификации, в том числе внутри одного Initial.
 - Исправлена обработка файла hosts и обновление вердиктов по SNI. Окно отсчитывается от первого наблюдения имени и не продлевается последующими событиями.
 - Ожидание статуса службы в установщике ограничено общим дедлайном. Ротация журнала аудита проверяет владение блокировкой и восстанавливается после оставшейся блокировки.
@@ -13,7 +11,7 @@
 ### English summary
 
 - The shipped configuration enables `tls_fake_autottl`. Upgrade directly from v1.0.6 using the new setup executable, which preserves existing TOML files. The built-in updater supports the new profile fields starting from v1.1.0.
-- Retrying a failed policy publication keeps the same configuration version. Calibration protects concurrent edits during rollback and clarifies `applied=false`.
+- Retrying a failed policy publication keeps the same configuration version, and `config apply` holds the directory lock across reading source files and activation. Calibration protects concurrent `domains.toml` edits and guards pre-persist rollback against concurrent activation by verifying `active.toml` is unchanged (preserving the backup on conflict), and clarifies `applied=false`.
 - TLS and QUIC handle longer ClientHello retransmissions. QUIC isolates connection state and rejects conflicting CRYPTO data before classification.
 - Fixed hosts-file handling, SNI verdict tracking, setup status deadlines, and audit-log rotation locking.
 
