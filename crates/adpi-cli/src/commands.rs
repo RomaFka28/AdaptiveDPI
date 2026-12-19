@@ -840,7 +840,6 @@ pub fn render_help() -> String {
   resume
   auto-switch enable         explicit admin gate: record handshake outcomes
   auto-switch disable        stop adaptive switching without changing config
-  probe <domain>             [experimental] unavailable in this build (probe_unavailable)
   log-tail [lines]
   shutdown
 
@@ -860,7 +859,7 @@ Elevation:
   IPC mutating commands also require the IPC client to be a member of Administrators.
   Owning the pipe is not enough: a non-admin owner stays read-only and
   receives access_denied. Read-only commands: status, doctor,
-  config validate, dns check, diagnose, domains list, probe, log-tail.
+  config validate, dns check, diagnose, domains list, log-tail.
 
 Service composition:
   The production data path attaches the packet pipeline when the install root
@@ -868,7 +867,7 @@ Service composition:
   standalone service without those files keep pipeline=control_only or
   not_attached. The installed service uses FileConfigStore: domains add/remove
   are rejected with config_store_authoritative.
-  Edit the TOML configs and run config apply; probe returns probe_unavailable.
+  Edit the TOML configs and run config apply.
 
 Signed releases (GitHub):
   update --check             verify the signed release without installing it

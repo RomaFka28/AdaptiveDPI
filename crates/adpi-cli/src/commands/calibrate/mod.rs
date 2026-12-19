@@ -1,0 +1,685 @@
+//! Активная автокалибровка стратегий обхода DPI (`adpi calibrate`) и безопасное `--apply`.
+//!
+//! Модуль выполняет управляемый перебор активных стратегий через временный
+//! `Command::SetTestOverride` под RAII-гардом [`OverrideGuard`], проверяет
+//! достижимость через DoH IPv4 (чтобы обходить DNS-подмену/заглушки провайдера),
+//! перепроверяет топ-2 кандидатов и при `--apply` точечно обновляет
+//! источников правил с валидацией бандла, атомарной записью и откатом при ошибке IPC.
+
+mod apply;
+mod probe;
+mod report;
+#[cfg(test)]
+mod tests;
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use adpi_config::ConfigBundle;
+use adpi_ipc::proto::MAX_TEST_OVERRIDE_TTL_SECS;
+use adpi_ipc::{Command, ConfigCommand, IpcTransport, Request, PROTOCOL_VERSION};
+use serde_json::Value;
+
+use self::apply::{apply_calibration_results, has_applicable_winners, ApplySummary};
+use self::probe::{
+    calibrate_one_domain, check_control_domain, order_candidate_strategies, CalibrateProber,
+    SystemProber, CONTROL_DOMAIN,
+};
+use self::report::{append_apply_summary, render_report, CalibrationReport};
+use super::diagnose::OutputFormat;
+use super::{canonical_config_path, exchange, wire_path, CliFailure, ExitCode, RunResult};
+
+/// Целевой сервис для автокалибровки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrateService {
+    /// Все ключевые сервисы (`youtube`, `discord`, `roblox`, `x`).
+    All,
+    /// YouTube и связанные CDN-домены.
+    YouTube,
+    /// Discord.
+    Discord,
+    /// Roblox.
+    Roblox,
+    /// X (Twitter).
+    X,
+}
+
+impl CalibrateService {
+    /// Разбирает имя сервиса из аргумента `--service`.
+    pub(crate) fn parse_arg(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "youtube" => Some(Self::YouTube),
+            "discord" => Some(Self::Discord),
+            "roblox" => Some(Self::Roblox),
+            "x" => Some(Self::X),
+            _ => None,
+        }
+    }
+
+    /// Каноническое строковое имя сервиса.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::YouTube => "youtube",
+            Self::Discord => "discord",
+            Self::Roblox => "roblox",
+            Self::X => "x",
+        }
+    }
+
+    /// Русское название сервиса для отчёта.
+    #[must_use]
+    pub(crate) const fn label_ru(self) -> &'static str {
+        match self {
+            Self::All => "все сервисы",
+            Self::YouTube => "YouTube",
+            Self::Discord => "Discord",
+            Self::Roblox => "Roblox",
+            Self::X => "X",
+        }
+    }
+
+    /// Раскрывает `All` в список конкретных сервисов.
+    #[must_use]
+    pub(crate) fn targets(self) -> &'static [Self] {
+        match self {
+            Self::All => &[Self::YouTube, Self::Discord, Self::Roblox, Self::X],
+            Self::YouTube => &[Self::YouTube],
+            Self::Discord => &[Self::Discord],
+            Self::Roblox => &[Self::Roblox],
+            Self::X => &[Self::X],
+        }
+    }
+
+    /// Контрольный домен сервиса для активной пробы.
+    #[must_use]
+    pub(crate) const fn probe_domain(self) -> &'static str {
+        match self {
+            Self::All | Self::YouTube => "youtube.com",
+            Self::Discord => "discord.com",
+            Self::Roblox => "roblox.com",
+            Self::X => "x.com",
+        }
+    }
+
+    /// Возвращает true, если правило из `domains.toml` относится к этому сервису.
+    #[must_use]
+    pub(crate) fn matches_rule_pattern(self, pattern: &str) -> bool {
+        let normalized = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+        let host = normalized.strip_prefix("*.").unwrap_or(&normalized);
+        match self {
+            Self::All => Self::All
+                .targets()
+                .iter()
+                .any(|service| service.matches_rule_pattern(pattern)),
+            Self::YouTube => matches_domain_suffix(
+                host,
+                &[
+                    "youtube.com",
+                    "googlevideo.com",
+                    "ytimg.com",
+                    "ggpht.com",
+                    "yt3.googleusercontent.com",
+                ],
+            ),
+            Self::Discord => matches_domain_suffix(
+                host,
+                &[
+                    "discord.com",
+                    "discord.gg",
+                    "discordapp.com",
+                    "discordapp.net",
+                    "discord.media",
+                ],
+            ),
+            Self::Roblox => matches_domain_suffix(
+                host,
+                &[
+                    "roblox.com",
+                    "rbxcdn.com",
+                    "rbx.com",
+                    "roblox-api.arkoselabs.com",
+                ],
+            ),
+            Self::X => matches_domain_suffix(host, &["x.com", "t.co", "twimg.com"]),
+        }
+    }
+}
+
+fn matches_domain_suffix(host: &str, suffixes: &[&str]) -> bool {
+    suffixes
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+/// Цель калибровки: профиль сервиса или точный домен.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CalibrateTarget {
+    /// Калибровка одного или всех ключевых сервисов.
+    Service(CalibrateService),
+    /// Калибровка точного домена.
+    Domain(String),
+}
+
+/// Режим применения результатов к `domains.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApplyMode {
+    /// Только диагностика и рекомендация без изменения конфигурации.
+    DryRun,
+    /// Обновить `domains.toml` и применить конфигурацию по IPC.
+    Apply,
+    /// Показать отчёт и запросить подтверждение пользователя перед применением.
+    Ask,
+}
+
+/// Порт IPC-взаимодействия со службой AdaptiveDPI.
+pub(crate) trait CalibrateIpc {
+    /// Запрашивает текущий `Command::Status`.
+    fn status(&mut self) -> Result<Value, CliFailure>;
+    /// Временно включает тестовую стратегию для домена.
+    fn set_test_override(
+        &mut self,
+        domain: &str,
+        strategy: &str,
+        ttl_secs: u64,
+    ) -> Result<(), CliFailure>;
+    /// Сбрасывает активный тестовый override.
+    fn clear_test_override(&mut self) -> Result<(), CliFailure>;
+    /// Применяет конфигурацию из каталога через `ConfigCommand::Apply`.
+    fn apply_config(&mut self, config_dir: &Path) -> Result<Value, CliFailure>;
+}
+
+/// RAII-гард тестового override: гарантирует отправку `ClearTestOverride` в `Drop`.
+pub(crate) struct OverrideGuard<'a, I: CalibrateIpc + ?Sized> {
+    ipc: &'a mut I,
+    active: bool,
+}
+
+impl<'a, I: CalibrateIpc + ?Sized> OverrideGuard<'a, I> {
+    /// Активирует override для `domain` и возвращает гард, снимающий его при уничтожении.
+    pub(crate) fn activate(
+        ipc: &'a mut I,
+        domain: &str,
+        strategy: &str,
+        ttl_secs: u64,
+    ) -> Result<Self, CliFailure> {
+        let clamped_ttl = ttl_secs.clamp(1, MAX_TEST_OVERRIDE_TTL_SECS);
+        ipc.set_test_override(domain, strategy, clamped_ttl)?;
+        Ok(Self { ipc, active: true })
+    }
+}
+
+impl<I: CalibrateIpc + ?Sized> Drop for OverrideGuard<'_, I> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.ipc.clear_test_override();
+            self.active = false;
+        }
+    }
+}
+
+struct TransportIpc<'a> {
+    transport: &'a mut dyn IpcTransport,
+    budget: Duration,
+    next_request_id: u64,
+}
+
+impl<'a> TransportIpc<'a> {
+    fn new(transport: &'a mut dyn IpcTransport, budget: Duration) -> Self {
+        Self {
+            transport,
+            budget,
+            next_request_id: 1,
+        }
+    }
+
+    fn send_command(&mut self, command: Command) -> Result<Value, CliFailure> {
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            request_id: self.next_request_id,
+            command,
+        };
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let deadline = Instant::now() + self.budget;
+        exchange(&request, self.transport, deadline, self.budget).map_err(translate_ipc_failure)
+    }
+}
+
+impl CalibrateIpc for TransportIpc<'_> {
+    fn status(&mut self) -> Result<Value, CliFailure> {
+        self.send_command(Command::Status)
+    }
+
+    fn set_test_override(
+        &mut self,
+        domain: &str,
+        strategy: &str,
+        ttl_secs: u64,
+    ) -> Result<(), CliFailure> {
+        self.send_command(Command::SetTestOverride {
+            domain: domain.to_owned(),
+            strategy: strategy.to_owned(),
+            ttl_secs,
+        })
+        .map(|_| ())
+    }
+
+    fn clear_test_override(&mut self) -> Result<(), CliFailure> {
+        self.send_command(Command::ClearTestOverride).map(|_| ())
+    }
+
+    fn apply_config(&mut self, config_dir: &Path) -> Result<Value, CliFailure> {
+        let canonical =
+            canonical_config_path(config_dir.to_str().ok_or_else(|| {
+                CliFailure::new(ExitCode::Usage, "usage", "non-UTF-8 config dir")
+            })?)
+            .map_err(|error| CliFailure::new(ExitCode::Usage, "usage", error.to_string()))?;
+        let wire = wire_path(&canonical)
+            .map_err(|error| CliFailure::new(ExitCode::Usage, "usage", error.to_string()))?;
+        self.send_command(Command::Config(ConfigCommand::Apply(wire)))
+    }
+}
+
+fn translate_ipc_failure(failure: CliFailure) -> CliFailure {
+    let code = failure.payload.code.as_str();
+    let message = match code {
+        "transport_closed" => {
+            "IPC-канал службы AdaptiveDPI недоступен (запустите службу от имени администратора: adpi start)"
+                .to_owned()
+        }
+        "access_denied" => {
+            "недостаточно прав: калибровка и применение конфигурации требуют запуска от имени администратора"
+                .to_owned()
+        }
+        "service_paused" => {
+            "служба находится на паузе; выполните 'adpi resume' перед калибровкой".to_owned()
+        }
+        "test_override_unavailable" => {
+            "тестовый override недоступен: пакетный конвейер не подключён (проверьте WinDivert и 'adpi doctor')"
+                .to_owned()
+        }
+        _ => failure.payload.message,
+    };
+    CliFailure::new(failure.code, code, message)
+}
+
+/// Запускает `adpi calibrate` на реальном IPC-транспорте и системных сетевых пробах.
+pub(crate) fn run(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    format: OutputFormat,
+    transport: &mut dyn IpcTransport,
+    budget: Duration,
+) -> RunResult {
+    let mut ipc = TransportIpc::new(transport, budget);
+    let mut prober = SystemProber;
+    let data_root = default_data_root();
+    if apply_mode == ApplyMode::Ask {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut writer = std::io::stdout();
+        return run_with_interactive_deps(
+            target,
+            apply_mode,
+            format,
+            data_root.as_deref(),
+            &mut ipc,
+            &mut prober,
+            &mut reader,
+            &mut writer,
+        );
+    }
+    run_with_deps(
+        target,
+        apply_mode,
+        format,
+        data_root.as_deref(),
+        &mut ipc,
+        &mut prober,
+    )
+}
+
+/// Возвращает каталог данных установщика (`%ProgramData%\AdaptiveDPI`).
+#[must_use]
+pub(crate) fn default_data_root() -> Option<PathBuf> {
+    std::env::var_os("ProgramData")
+        .filter(|value| !value.is_empty())
+        .map(|root| PathBuf::from(root).join("AdaptiveDPI"))
+}
+
+/// Выполняет полный цикл калибровки через внедрённые порты (для unit-тестов и production).
+pub(crate) fn run_with_deps(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    format: OutputFormat,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+) -> RunResult {
+    if apply_mode == ApplyMode::Ask {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut writer = std::io::stdout();
+        return run_with_interactive_deps(
+            target,
+            apply_mode,
+            format,
+            data_root,
+            ipc,
+            prober,
+            &mut reader,
+            &mut writer,
+        );
+    }
+    let mut empty = std::io::empty();
+    let mut sink = std::io::sink();
+    run_with_interactive_deps(
+        target, apply_mode, format, data_root, ipc, prober, &mut empty, &mut sink,
+    )
+}
+
+/// Выполняет полный цикл калибровки с инъектируемыми интерактивными потоками ввода-вывода.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_interactive_deps(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    format: OutputFormat,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> RunResult {
+    if apply_mode == ApplyMode::Ask && format == OutputFormat::Json {
+        return RunResult::failed(
+            ExitCode::Usage,
+            super::error_output(true, "usage", "--ask-apply cannot be combined with --json"),
+        );
+    }
+
+    let status_json = match ipc.status() {
+        Ok(value) => value,
+        Err(failure) => {
+            return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json))
+        }
+    };
+    let baseline_store_version = status_json
+        .get("config")
+        .and_then(|config| config.get("version"))
+        .and_then(Value::as_u64);
+
+    if let Err(failure) = ensure_service_ready_for_calibration(&status_json) {
+        return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json));
+    }
+
+    let enabled_strategies = match extract_enabled_strategies(&status_json, data_root) {
+        Ok(list) => list,
+        Err(failure) => {
+            return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json))
+        }
+    };
+    let candidate_strategies = order_candidate_strategies(&enabled_strategies);
+
+    let control = check_control_domain(prober);
+    if !control.ok {
+        let message = format!(
+            "контрольный домен {CONTROL_DOMAIN} недоступен ({}) — возможна общая проблема с сетью или DNS; калибровка прервана",
+            control.detail
+        );
+        return RunResult::failed(
+            ExitCode::Runtime,
+            super::error_output(
+                format == OutputFormat::Json,
+                "control_unreachable",
+                &message,
+            ),
+        );
+    }
+
+    let mut target_results = Vec::new();
+    match target {
+        CalibrateTarget::Service(service) => {
+            for svc in service.targets() {
+                match calibrate_one_domain(
+                    Some(*svc),
+                    svc.probe_domain(),
+                    &candidate_strategies,
+                    ipc,
+                    prober,
+                ) {
+                    Ok(item) => target_results.push(item),
+                    Err(failure) => {
+                        return RunResult::failed(
+                            failure.code,
+                            failure.render(format == OutputFormat::Json),
+                        )
+                    }
+                }
+            }
+        }
+        CalibrateTarget::Domain(domain) => {
+            match calibrate_one_domain(None, domain, &candidate_strategies, ipc, prober) {
+                Ok(item) => target_results.push(item),
+                Err(failure) => {
+                    return RunResult::failed(
+                        failure.code,
+                        failure.render(format == OutputFormat::Json),
+                    )
+                }
+            }
+        }
+    }
+
+    if apply_mode == ApplyMode::Ask {
+        let preview_report = CalibrationReport {
+            control,
+            enabled_strategies: candidate_strategies,
+            targets: target_results,
+            apply: ApplySummary {
+                requested: false,
+                applied: false,
+                config_dir: None,
+                updated_patterns: Vec::new(),
+                added_patterns: Vec::new(),
+                notes: Vec::new(),
+                error: None,
+            },
+        };
+        let rendered = render_report(&preview_report, OutputFormat::Text);
+        if let Err(error) = write_and_flush(writer, &rendered) {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                super::error_output(false, "interactive_io_failed", &error.to_string()),
+            );
+        }
+        if !has_applicable_winners(&preview_report.targets) {
+            if let Err(error) = write_and_flush(
+                writer,
+                "Нет новых стратегий для применения — domains.toml не изменён.\n",
+            ) {
+                return RunResult::failed(
+                    ExitCode::Runtime,
+                    super::error_output(false, "interactive_io_failed", &error.to_string()),
+                );
+            }
+            return RunResult::ok(ExitCode::Ok, String::new());
+        }
+        if let Err(error) = write_and_flush(writer, "Применить найденные стратегии? [y/N]: ")
+        {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                super::error_output(false, "interactive_io_failed", &error.to_string()),
+            );
+        }
+        let mut answer = String::new();
+        if let Err(error) = reader.read_line(&mut answer) {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                super::error_output(false, "interactive_io_failed", &error.to_string()),
+            );
+        }
+        if !is_apply_confirmed(&answer) {
+            if let Err(error) = write_and_flush(writer, "Изменения не применены.\n")
+            {
+                return RunResult::failed(
+                    ExitCode::Runtime,
+                    super::error_output(false, "interactive_io_failed", &error.to_string()),
+                );
+            }
+            return RunResult::ok(ExitCode::Ok, String::new());
+        }
+
+        let apply = apply_calibration_results(
+            target,
+            &preview_report.targets,
+            data_root,
+            ipc,
+            baseline_store_version,
+        );
+        let mut summary_text = String::new();
+        append_apply_summary(&mut summary_text, &apply);
+        if let Err(error) = write_and_flush(writer, &summary_text) {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                super::error_output(false, "interactive_io_failed", &error.to_string()),
+            );
+        }
+        if let Some(err) = apply.error {
+            return RunResult {
+                code: ExitCode::Runtime,
+                stdout: String::new(),
+                stderr: super::error_output(false, "apply_failed", &err),
+            };
+        }
+        return RunResult::ok(ExitCode::Ok, String::new());
+    }
+
+    let apply = match apply_mode {
+        ApplyMode::DryRun => ApplySummary {
+            requested: false,
+            applied: false,
+            config_dir: None,
+            updated_patterns: Vec::new(),
+            added_patterns: Vec::new(),
+            notes: Vec::new(),
+            error: None,
+        },
+        ApplyMode::Apply => apply_calibration_results(
+            target,
+            &target_results,
+            data_root,
+            ipc,
+            baseline_store_version,
+        ),
+        ApplyMode::Ask => unreachable!("ApplyMode::Ask handled above"),
+    };
+
+    let apply_error = apply.error.clone();
+    let report = CalibrationReport {
+        control,
+        enabled_strategies: candidate_strategies,
+        targets: target_results,
+        apply,
+    };
+
+    let rendered = render_report(&report, format);
+    if let Some(err) = apply_error {
+        return RunResult {
+            code: ExitCode::Runtime,
+            stdout: rendered,
+            stderr: super::error_output(format == OutputFormat::Json, "apply_failed", &err),
+        };
+    }
+
+    RunResult::ok(ExitCode::Ok, rendered)
+}
+
+fn write_and_flush(writer: &mut dyn Write, text: &str) -> std::io::Result<()> {
+    writer.write_all(text.as_bytes())?;
+    writer.flush()
+}
+
+#[must_use]
+fn is_apply_confirmed(input: &str) -> bool {
+    matches!(
+        input.trim().to_lowercase().as_str(),
+        "y" | "yes" | "д" | "да"
+    )
+}
+
+fn ensure_service_ready_for_calibration(status_json: &Value) -> Result<(), CliFailure> {
+    if status_json.get("paused").and_then(Value::as_bool) == Some(true)
+        || status_json.get("state").and_then(Value::as_str) == Some("paused")
+    {
+        return Err(CliFailure::new(
+            ExitCode::Runtime,
+            "service_paused",
+            "служба находится на паузе; выполните 'adpi resume' перед калибровкой",
+        ));
+    }
+    if status_json.get("fatal").and_then(Value::as_bool) == Some(true) {
+        return Err(CliFailure::new(
+            ExitCode::Runtime,
+            "test_override_unavailable",
+            "пакетный конвейер службы в состоянии fatal; проверьте 'adpi doctor'",
+        ));
+    }
+    if let Some(pipeline) = status_json.get("pipeline").and_then(Value::as_str) {
+        if pipeline != "attached" {
+            return Err(CliFailure::new(
+                ExitCode::Runtime,
+                "test_override_unavailable",
+                format!(
+                    "калибровка требует активного пакетного конвейера (сейчас pipeline={pipeline}; проверьте WinDivert и 'adpi doctor')"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Читает активные стратегии из `status_json.enabled_strategies`, а при отсутствии поля —
+/// из локального `strategies.toml` в `data_root`.
+pub(crate) fn extract_enabled_strategies(
+    status_json: &Value,
+    data_root: Option<&Path>,
+) -> Result<Vec<String>, CliFailure> {
+    if let Some(items) = status_json
+        .get("enabled_strategies")
+        .and_then(Value::as_array)
+    {
+        let strategies: Vec<String> = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        return Ok(strategies);
+    }
+
+    let Some(dir) = data_root else {
+        return Err(CliFailure::new(
+            ExitCode::Runtime,
+            "strategies_unavailable",
+            "ответ status не содержит enabled_strategies, а каталог %ProgramData%\\AdaptiveDPI недоступен",
+        ));
+    };
+    let bundle = ConfigBundle::load(dir).map_err(|error| {
+        CliFailure::new(
+            ExitCode::Runtime,
+            "strategies_unavailable",
+            format!(
+                "ответ status не содержит enabled_strategies, а локальный каталог {} не удалось прочитать: {error}",
+                dir.display()
+            ),
+        )
+    })?;
+    Ok(bundle
+        .strategies
+        .into_iter()
+        .filter(|strategy| strategy.enabled)
+        .map(|strategy| strategy.id.as_str().to_owned())
+        .collect())
+}

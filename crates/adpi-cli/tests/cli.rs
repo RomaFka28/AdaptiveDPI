@@ -13,7 +13,7 @@ fn has_command(text: &str, command: &str) -> bool {
 }
 
 #[test]
-fn help_separates_available_and_unavailable_commands() {
+fn help_lists_available_commands() {
     let help = render_help();
     let available = help.as_str();
 
@@ -26,7 +26,6 @@ fn help_separates_available_and_unavailable_commands() {
         "domains add",
         "pause",
         "resume",
-        "probe",
         "log-tail",
         "shutdown",
         "install",
@@ -44,6 +43,7 @@ fn help_separates_available_and_unavailable_commands() {
 
     assert!(has_command(available, "update"), "missing update command");
     assert!(has_command(available, "update --check"), "{available}");
+    assert!(!has_command(available, "probe"), "{help}");
     assert!(!help.contains("start-service"));
     assert!(help.contains("--selection"), "{help}");
     assert!(help.contains("--json"));
@@ -66,7 +66,7 @@ fn help_rejects_extra_arguments_like_any_other_command() {
 }
 
 #[test]
-fn help_states_output_channels_and_unavailable_commands() {
+fn help_states_output_channels_and_command_contracts() {
     let help = render_help();
 
     assert!(help.contains("stdout"), "{help}");
@@ -74,13 +74,11 @@ fn help_states_output_channels_and_unavailable_commands() {
     assert!(help.contains("code"), "{help}");
     assert!(help.contains("doctor --local"), "{help}");
 
-    // Config apply is routed through the installed service; probe and update
-    // remain explicitly unavailable in this build.
     assert!(help.contains("config apply"), "{help}");
     assert!(help.contains("installed service"), "{help}");
     assert!(!help.contains("config_apply_unavailable"), "{help}");
-    assert!(help.contains("probe"), "{help}");
-    assert!(help.contains("probe_unavailable"), "{help}");
+    assert!(!help.contains("domains list, probe"), "{help}");
+    assert!(!help.contains("probe_unavailable"), "{help}");
     assert!(help.contains("update --check"), "{help}");
     assert!(
         help.contains("update --check             verify the signed release"),
@@ -445,7 +443,6 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
     let help = render_help();
     assert!(help.contains("calibrate"), "{help}");
     assert!(help.contains("--ask-apply"), "{help}");
-    assert!(help.contains("probe_unavailable"), "{help}");
 }
 
 #[test]
