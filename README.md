@@ -130,7 +130,7 @@ without a VPN, proxy, or third-party servers.
 можно воспользоваться пунктом `[4]` «Обновить с GitHub» или установщиком.
 Профиль `tls_fake_autottl` включён в поставляемом `strategies.toml` v1.1.1,
 поэтому при переустановке поверх существующих TOML этот профиль сам не появится.
-Состояние выпуска описано в [заметках к релизу](docs/release-notes.md#111--кандидат-на-слияние).
+Состояние выпуска описано в [заметках к релизу](docs/release-notes.md#111-2026-12-19).
 
 Обновлятор атомарно обновляет `domains.toml` и `strategies.toml` в
 `%ProgramData%\AdaptiveDPI` (с резервной копией в `.update-backup` и полным
