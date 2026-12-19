@@ -364,14 +364,14 @@ fn validate_voice_toml_invariants(doc: &toml::Value) -> Result<(), SetupError> {
             .ok_or_else(|| {
                 setup_invalid_data("В [voice.fake] отсутствует целочисленный repeats")
             })?;
-        if !(0..=16).contains(&ttl) {
+        if !(0..=255).contains(&ttl) {
             return Err(setup_invalid_data(
-                "voice.fake.ttl вне допустимого диапазона",
+                "voice.fake.ttl вне допустимого диапазона (0..=255)",
             ));
         }
-        if !(1..=16).contains(&repeats) {
+        if !(1..=8).contains(&repeats) {
             return Err(setup_invalid_data(
-                "voice.fake.repeats вне допустимого диапазона",
+                "voice.fake.repeats вне допустимого диапазона (1..=8)",
             ));
         }
     }
@@ -462,7 +462,7 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), SetupError> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("service.toml");
-    let tmp_path = parent.join(format!("{file_name}.tmp.{}", std::process::id()));
+    let tmp_path = parent.join(format!("{file_name}.tmp-{}", std::process::id()));
     let write_result = (|| -> io::Result<()> {
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(content.as_bytes())?;
@@ -629,7 +629,15 @@ fn run_settings_menu(source: &CliSource) {
                     &["config", "apply", &data_dir_str],
                     "применение конфигурации",
                 );
-                if applied && was_running {
+                if !applied {
+                    if let Err(error) = write_file_atomic(&service_toml_path, &raw) {
+                        println!(
+                            "Не удалось откатить service.toml после ошибки применения: {error}"
+                        );
+                    } else {
+                        println!("Изменения service.toml откачены к исходному состоянию.");
+                    }
+                } else if was_running {
                     println!("Перезапуск службы для применения фильтра захвата...");
                     source.run_action("stop");
                     std::thread::sleep(MENU_ACTION_DELAY);
@@ -1305,6 +1313,38 @@ quic = false
             toggle_voice_in_service_toml(ipv6_on, true).is_err(),
             "voice must fail closed when ipv6 = true"
         );
+    }
+
+    #[test]
+    fn validate_voice_toml_invariants_matches_adpi_config_bounds() {
+        let with_fake = |ttl: i64, repeats: i64| -> toml::Value {
+            toml::from_str(&format!(
+                r#"
+version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = true
+quic = false
+
+[voice]
+enabled = true
+
+[voice.fake]
+ttl = {ttl}
+repeats = {repeats}
+"#
+            ))
+            .expect("valid toml")
+        };
+
+        assert!(validate_voice_toml_invariants(&with_fake(17, 6)).is_ok());
+        assert!(validate_voice_toml_invariants(&with_fake(255, 6)).is_ok());
+        assert!(validate_voice_toml_invariants(&with_fake(256, 6)).is_err());
+        assert!(validate_voice_toml_invariants(&with_fake(0, 8)).is_ok());
+        assert!(validate_voice_toml_invariants(&with_fake(0, 9)).is_err());
     }
 
     #[test]

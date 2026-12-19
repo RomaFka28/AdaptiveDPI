@@ -705,6 +705,29 @@ fn assert_packet_checksums(bytes: &[u8], addr: &PacketAddr, expect_bad_tcp_check
     }
 }
 
+fn has_tcp_md5_option(options: &[u8]) -> bool {
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            0 => break,
+            1 => i += 1,
+            kind => {
+                let Some(&len) = options.get(i + 1) else {
+                    return false;
+                };
+                if len < 2 {
+                    return false;
+                }
+                if kind == 19 && len == 18 && i + usize::from(len) <= options.len() {
+                    return true;
+                }
+                i += usize::from(len);
+            }
+        }
+    }
+    false
+}
+
 #[test]
 fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
     use adpi_strategies::{
@@ -879,7 +902,7 @@ fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
 
     let origin = 100_u32;
     let ctx = ApplyContext {
-        server_hops: Some(10),
+        server_hops: Some(12),
         injector_hops: None,
     };
 
@@ -913,8 +936,20 @@ fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
                         PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
                     assert_eq!(
                         fake_view.ipv4().ttl,
-                        8,
-                        "{name}: auto_ttl(10, delta=2) == 8"
+                        10,
+                        "{name}: auto_ttl(12, delta=2) == 10 (distinct from base ttl=8)"
+                    );
+                }
+                if name == "tls_fake_md5" {
+                    let fake_view =
+                        PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+                    let tcp_start = usize::from(fake_view.ipv4().header_len);
+                    let tcp_header_len =
+                        usize::from(fake_view.tcp().expect("fake is TCP").header.header_len);
+                    let tcp_options = &fake.bytes[tcp_start + 20..tcp_start + tcp_header_len];
+                    assert!(
+                        has_tcp_md5_option(tcp_options),
+                        "{name}: fake packet must contain TCP MD5 option (kind=19, len=18)"
                     );
                 }
             }
@@ -937,6 +972,10 @@ fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
         let mut segments = release_segments(&plan);
         assert!(segments.len() >= 2, "{name}: expected split outputs");
         if expect_disorder {
+            assert!(
+                segments.windows(2).any(|pair| pair[0].0 > pair[1].0),
+                "{name}: disorder must emit segments out of ascending seq order"
+            );
             segments.sort_by_key(|(seq, _, _, _)| *seq);
         }
         let mut expected_seq = origin;
