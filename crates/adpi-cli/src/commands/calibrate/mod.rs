@@ -105,6 +105,19 @@ impl CalibrateService {
         }
     }
 
+    /// Проверенный HTTPS URL (>20 КБ) для Stage 2 проверки TSPU 16KB-блока.
+    /// Хост каждого URL покрыт allow-правилом в `config/domains.toml`.
+    #[must_use]
+    pub(crate) const fn stage2_url(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::YouTube => Some("https://www.youtube.com/"),
+            Self::Discord => Some("https://discord.com/"),
+            Self::Roblox => Some("https://www.roblox.com/"),
+            Self::X => Some("https://x.com/"),
+        }
+    }
+
     /// Возвращает true, если правило из `domains.toml` относится к этому сервису.
     #[must_use]
     pub(crate) fn matches_rule_pattern(self, pattern: &str) -> bool {
@@ -446,6 +459,7 @@ pub(crate) fn run_with_interactive_deps(
                 match calibrate_one_domain(
                     Some(*svc),
                     svc.probe_domain(),
+                    svc.stage2_url(),
                     &candidate_strategies,
                     ipc,
                     prober,
@@ -461,7 +475,7 @@ pub(crate) fn run_with_interactive_deps(
             }
         }
         CalibrateTarget::Domain(domain) => {
-            match calibrate_one_domain(None, domain, &candidate_strategies, ipc, prober) {
+            match calibrate_one_domain(None, domain, None, &candidate_strategies, ipc, prober) {
                 Ok(item) => target_results.push(item),
                 Err(failure) => {
                     return RunResult::failed(

@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use adpi_win::doh;
+use adpi_win::doh::{self, HttpsBodyProbeOutcome};
 
 use super::super::{dns_verdict, system_is_sinkhole};
 use super::{CalibrateIpc, CalibrateService, CliFailure, OverrideGuard};
@@ -12,6 +12,9 @@ use super::{CalibrateIpc, CalibrateService, CliFailure, OverrideGuard};
 pub(super) const CONTROL_DOMAIN: &str = "example.com";
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+const STAGE2_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const STAGE2_MAX_BODY_BYTES: usize = 24 * 1024;
+pub(crate) const STAGE2_MIN_BODY_BYTES: usize = 20 * 1024;
 const ATTEMPTS_PER_PHASE: usize = 2;
 const TOP_RECHECK_COUNT: usize = 2;
 const TEST_OVERRIDE_TTL_SECS: u64 = 12;
@@ -54,6 +57,86 @@ pub(crate) struct TargetResolution {
     pub(crate) target_ip: Option<Ipv4Addr>,
 }
 
+/// Вердикт Stage 2 проверки TSPU 16KB-блока поверх WinHTTP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Stage2Verdict {
+    /// Чистый HTTP-ответ (EOF даже <16 КБ) или чтение >=20 КБ / Content-Length / потолок 24 КБ.
+    Pass {
+        bytes_read: usize,
+        content_length: Option<u64>,
+        reached_cap: bool,
+    },
+    /// TCP RST / обрыв / таймаут чтения посреди тела до достижения Content-Length (или 20 КБ).
+    Fail {
+        bytes_read: usize,
+        content_length: Option<u64>,
+        reason: String,
+    },
+    /// WinHTTP/SChannel завершился до начала тела ответа (не является доказательством отказа).
+    Inconclusive { reason: String },
+}
+
+/// Разбирает `https://host[/path]` на `(host, path)`.
+#[must_use]
+pub(crate) fn parse_https_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, path))
+}
+
+/// Классифицирует исход WinHTTP-чтения тела по строгому критерию Stage 2.
+#[must_use]
+pub(crate) fn classify_stage2_outcome(outcome: &HttpsBodyProbeOutcome) -> Stage2Verdict {
+    match outcome {
+        HttpsBodyProbeOutcome::Completed {
+            bytes_read,
+            content_length,
+            reached_cap,
+            ..
+        } => Stage2Verdict::Pass {
+            bytes_read: *bytes_read,
+            content_length: *content_length,
+            reached_cap: *reached_cap,
+        },
+        HttpsBodyProbeOutcome::PreBodyError { reason } => Stage2Verdict::Inconclusive {
+            reason: reason.clone(),
+        },
+        HttpsBodyProbeOutcome::MidBodyError {
+            bytes_read,
+            content_length,
+            reason,
+        }
+        | HttpsBodyProbeOutcome::MidBodyTimeout {
+            bytes_read,
+            content_length,
+            reason,
+        } => {
+            let threshold = content_length.map_or(STAGE2_MIN_BODY_BYTES as u64, |len| {
+                len.min(STAGE2_MIN_BODY_BYTES as u64)
+            });
+            if (*bytes_read as u64) >= threshold {
+                Stage2Verdict::Pass {
+                    bytes_read: *bytes_read,
+                    content_length: *content_length,
+                    reached_cap: false,
+                }
+            } else {
+                Stage2Verdict::Fail {
+                    bytes_read: *bytes_read,
+                    content_length: *content_length,
+                    reason: reason.clone(),
+                }
+            }
+        }
+    }
+}
+
 /// Результат испытаний одной стратегии на целевом домене.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StrategyTrial {
@@ -65,6 +148,7 @@ pub(crate) struct StrategyTrial {
     pub(crate) recheck_attempts: usize,
     pub(crate) latencies_ms: Vec<u64>,
     pub(crate) errors: Vec<String>,
+    pub(crate) stage2_verdict: Option<Stage2Verdict>,
 }
 
 impl StrategyTrial {
@@ -107,6 +191,8 @@ pub(crate) struct TargetCalibration {
     pub(crate) direct_trial: Option<StrategyTrial>,
     pub(crate) direct_accessible: bool,
     pub(crate) strategy_trials: Vec<StrategyTrial>,
+    pub(crate) stage2_url: Option<String>,
+    pub(crate) stage2_schannel_inconclusive: bool,
     pub(crate) winner: Option<String>,
     pub(crate) winner_median_ms: Option<u64>,
     pub(crate) note: String,
@@ -128,6 +214,14 @@ pub(crate) trait CalibrateProber {
     fn resolve_target(&mut self, domain: &str) -> TargetResolution;
     /// Выполняет одну свежую TCP+TLS попытку к `ip:443` с SNI `domain`.
     fn probe_tls(&mut self, domain: &str, ip: Ipv4Addr, timeout: Duration) -> TlsAttemptOutcome;
+    /// Выполняет ограниченную HTTPS GET-пробу тела ответа (Stage 2) через WinHTTP.
+    fn probe_stage2(
+        &mut self,
+        host: &str,
+        path: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> HttpsBodyProbeOutcome;
 }
 
 pub(super) struct SystemProber;
@@ -139,6 +233,16 @@ impl CalibrateProber for SystemProber {
 
     fn probe_tls(&mut self, domain: &str, ip: Ipv4Addr, timeout: Duration) -> TlsAttemptOutcome {
         probe_tls_direct(domain, ip, timeout)
+    }
+
+    fn probe_stage2(
+        &mut self,
+        host: &str,
+        path: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> HttpsBodyProbeOutcome {
+        doh::probe_https_body(host, path, timeout, max_bytes)
     }
 }
 
@@ -213,6 +317,7 @@ pub(super) fn check_control_domain(prober: &mut dyn CalibrateProber) -> ControlC
 pub(super) fn calibrate_one_domain(
     service: Option<CalibrateService>,
     domain: &str,
+    stage2_url: Option<&str>,
     candidates: &[String],
     ipc: &mut dyn CalibrateIpc,
     prober: &mut dyn CalibrateProber,
@@ -230,6 +335,8 @@ pub(super) fn calibrate_one_domain(
             direct_trial: None,
             direct_accessible: false,
             strategy_trials: Vec::new(),
+            stage2_url: stage2_url.map(ToOwned::to_owned),
+            stage2_schannel_inconclusive: false,
             winner: None,
             winner_median_ms: None,
             note,
@@ -255,6 +362,8 @@ pub(super) fn calibrate_one_domain(
             direct_trial: Some(direct_trial),
             direct_accessible: true,
             strategy_trials: Vec::new(),
+            stage2_url: stage2_url.map(ToOwned::to_owned),
+            stage2_schannel_inconclusive: false,
             winner: Some("direct".to_owned()),
             winner_median_ms: median,
             note: "доступен напрямую без обхода (direct 2/2)".to_owned(),
@@ -268,6 +377,8 @@ pub(super) fn calibrate_one_domain(
             direct_trial: Some(direct_trial),
             direct_accessible: false,
             strategy_trials: Vec::new(),
+            stage2_url: stage2_url.map(ToOwned::to_owned),
+            stage2_schannel_inconclusive: false,
             winner: None,
             winner_median_ms: None,
             note: "нет активных TLS-стратегий для перебора".to_owned(),
@@ -322,30 +433,98 @@ pub(super) fn calibrate_one_domain(
         trials[idx].errors.extend(recheck.2);
     }
 
-    // 4. Финальное ранжирование по надёжности (первичный + перепроверка) и медианной задержке.
+    // 4. Финальное ранжирование Stage 1 по надёжности (первичный + перепроверка) и медианной задержке.
     rank_trials(&mut trials);
 
-    let winner_trial = trials
+    let stage1_winner_idx = trials
         .iter()
-        .find(|trial| trial.recheck_attempts > 0 && trial.recheck_successes > 0);
+        .position(|trial| trial.recheck_attempts > 0 && trial.recheck_successes > 0);
 
-    let (winner, winner_median_ms, note) = match winner_trial {
-        Some(best) => (
+    // 5. Stage 2 проверка TSPU 16KB-блока на топ-кандидатах, если задан проверенный HTTPS URL.
+    let stage2_target = stage2_url.and_then(parse_https_url);
+    let mut stage2_tested_indices = Vec::new();
+    if let Some((stage2_host, stage2_path)) = stage2_target {
+        let candidates_for_stage2: Vec<usize> = trials
+            .iter()
+            .enumerate()
+            .filter(|(_, trial)| trial.recheck_attempts > 0 && trial.recheck_successes > 0)
+            .map(|(idx, _)| idx)
+            .collect();
+        for idx in candidates_for_stage2 {
+            let strategy = trials[idx].strategy.clone();
+            let verdict = run_stage2_phase(stage2_host, stage2_path, &strategy, ipc, prober)?;
+            trials[idx].stage2_verdict = Some(verdict);
+            stage2_tested_indices.push(idx);
+        }
+    }
+
+    let mut stage2_schannel_inconclusive = false;
+    let (winner, winner_median_ms, note) = if stage2_tested_indices.is_empty() {
+        match stage1_winner_idx.map(|idx| &trials[idx]) {
+            Some(best) => (
+                Some(best.strategy.clone()),
+                best.median_latency_ms(),
+                format!(
+                    "победитель {} ({}/{} удачно)",
+                    best.strategy,
+                    best.total_successes(),
+                    best.total_attempts()
+                ),
+            ),
+            None => (
+                None,
+                None,
+                "рабочая стратегия не найдена (0 стабильных проходов) — не изменяйте domains.toml"
+                    .to_owned(),
+            ),
+        }
+    } else if let Some(&best_idx) = stage2_tested_indices
+        .iter()
+        .find(|&&idx| matches!(trials[idx].stage2_verdict, Some(Stage2Verdict::Pass { .. })))
+    {
+        let best = &trials[best_idx];
+        (
             Some(best.strategy.clone()),
             best.median_latency_ms(),
             format!(
-                "победитель {} ({}/{} удачно)",
+                "победитель {} ({}/{} удачно, Stage 2 ok)",
                 best.strategy,
                 best.total_successes(),
                 best.total_attempts()
             ),
-        ),
-        None => (
+        )
+    } else if stage2_tested_indices.iter().all(|&idx| {
+        matches!(
+            trials[idx].stage2_verdict,
+            Some(Stage2Verdict::Inconclusive { .. })
+        )
+    }) {
+        stage2_schannel_inconclusive = true;
+        match stage1_winner_idx.map(|idx| &trials[idx]) {
+            Some(best) => (
+                Some(best.strategy.clone()),
+                best.median_latency_ms(),
+                format!(
+                    "победитель {} ({}/{} удачно; stage2_schannel_inconclusive)",
+                    best.strategy,
+                    best.total_successes(),
+                    best.total_attempts()
+                ),
+            ),
+            None => (
+                None,
+                None,
+                "рабочая стратегия не найдена (0 стабильных проходов) — не изменяйте domains.toml"
+                    .to_owned(),
+            ),
+        }
+    } else {
+        (
             None,
             None,
-            "рабочая стратегия не найдена (0 стабильных проходов) — не изменяйте domains.toml"
+            "кандидаты отклонены Stage 2 (обрыв/таймаут тела до Content-Length / 20 КБ) — не изменяйте domains.toml"
                 .to_owned(),
-        ),
+        )
     };
 
     Ok(TargetCalibration {
@@ -354,10 +533,30 @@ pub(super) fn calibrate_one_domain(
         direct_trial: Some(direct_trial),
         direct_accessible: false,
         strategy_trials: trials,
+        stage2_url: stage2_url.map(ToOwned::to_owned),
+        stage2_schannel_inconclusive,
         winner,
         winner_median_ms,
         note,
     })
+}
+
+fn run_stage2_phase(
+    stage2_host: &str,
+    stage2_path: &str,
+    strategy: &str,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+) -> Result<Stage2Verdict, CliFailure> {
+    // Carbon Minor 2: SetTestOverride обязан таргетировать точный хост Stage 2 URL.
+    let _guard = OverrideGuard::activate(ipc, stage2_host, strategy, TEST_OVERRIDE_TTL_SECS)?;
+    let outcome = prober.probe_stage2(
+        stage2_host,
+        stage2_path,
+        STAGE2_TIMEOUT,
+        STAGE2_MAX_BODY_BYTES,
+    );
+    Ok(classify_stage2_outcome(&outcome))
 }
 
 fn run_strategy_phase(
@@ -395,6 +594,7 @@ fn run_strategy_phase(
         recheck_attempts: 0,
         latencies_ms,
         errors,
+        stage2_verdict: None,
     })
 }
 

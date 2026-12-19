@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
 use super::apply::ApplySummary;
-use super::probe::{ControlCheck, TargetCalibration};
+use super::probe::{ControlCheck, Stage2Verdict, TargetCalibration};
 use super::{CalibrateService, OutputFormat};
 
 /// Полный отчёт калибровки.
@@ -102,6 +102,11 @@ pub(crate) fn render_report(report: &CalibrationReport, format: OutputFormat) ->
                 ));
             }
         }
+        if target.stage2_schannel_inconclusive {
+            out.push_str(
+                "  Предупреждение: stage2_schannel_inconclusive — WinHTTP/SChannel завершился до начала тела ответа на всех кандидатах; сохранён победитель Stage 1.\n",
+            );
+        }
         out.push_str(&format!("  Вывод: {}\n\n", target.note));
     }
 
@@ -157,6 +162,32 @@ fn render_json(report: &CalibrationReport) -> String {
                 .strategy_trials
                 .iter()
                 .map(|trial| {
+                    let stage2 = trial.stage2_verdict.as_ref().map(|verdict| match verdict {
+                        Stage2Verdict::Pass {
+                            bytes_read,
+                            content_length,
+                            reached_cap,
+                        } => json!({
+                            "status": "pass",
+                            "bytes_read": bytes_read,
+                            "content_length": content_length,
+                            "reached_cap": reached_cap,
+                        }),
+                        Stage2Verdict::Fail {
+                            bytes_read,
+                            content_length,
+                            reason,
+                        } => json!({
+                            "status": "fail",
+                            "bytes_read": bytes_read,
+                            "content_length": content_length,
+                            "reason": reason,
+                        }),
+                        Stage2Verdict::Inconclusive { reason } => json!({
+                            "status": "inconclusive",
+                            "reason": reason,
+                        }),
+                    });
                     json!({
                         "strategy": trial.strategy,
                         "initial_successes": trial.initial_successes,
@@ -168,6 +199,7 @@ fn render_json(report: &CalibrationReport) -> String {
                         "median_latency_ms": trial.median_latency_ms(),
                         "latencies_ms": trial.latencies_ms,
                         "errors": trial.errors,
+                        "stage2": stage2,
                     })
                 })
                 .collect();
@@ -184,6 +216,8 @@ fn render_json(report: &CalibrationReport) -> String {
                     "attempts": trial.initial_attempts,
                     "median_latency_ms": trial.median_latency_ms(),
                 })),
+                "stage2_url": target.stage2_url,
+                "stage2_schannel_inconclusive": target.stage2_schannel_inconclusive,
                 "winner": target.winner,
                 "winner_median_ms": target.winner_median_ms,
                 "note": target.note,

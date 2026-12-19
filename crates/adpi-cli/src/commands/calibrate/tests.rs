@@ -7,12 +7,14 @@ use adpi_config::{
     read_user_domains, validate_bundle, DirectoryLock, ACTIVE_FILE_NAME, DOMAINS_FILE,
     DOMAINS_USER_FILE, SERVICE_FILE, STRATEGIES_FILE,
 };
+use adpi_win::doh::HttpsBodyProbeOutcome;
 use serde_json::json;
 
 use super::apply::{patch_domains_toml, scan_rule_spans, TEMP_FILE_SEQ};
 use super::probe::{
-    build_tls_client_hello, ControlCheck, StrategyTrial, TargetCalibration, TargetResolution,
-    TlsAttemptOutcome,
+    build_tls_client_hello, calibrate_one_domain, classify_stage2_outcome, ControlCheck,
+    Stage2Verdict, StrategyTrial, TargetCalibration, TargetResolution, TlsAttemptOutcome,
+    STAGE2_MAX_BODY_BYTES,
 };
 use super::*;
 
@@ -238,6 +240,8 @@ impl CalibrateIpc for MockIpc {
 struct MockProber {
     resolutions: BTreeMap<String, TargetResolution>,
     outcomes: BTreeMap<String, VecDeque<TlsAttemptOutcome>>,
+    stage2_outcomes: VecDeque<HttpsBodyProbeOutcome>,
+    stage2_calls: Vec<(String, String, usize)>,
     default_ip: Ipv4Addr,
 }
 
@@ -246,8 +250,14 @@ impl MockProber {
         Self {
             resolutions: BTreeMap::new(),
             outcomes: BTreeMap::new(),
+            stage2_outcomes: VecDeque::new(),
+            stage2_calls: Vec::new(),
             default_ip: Ipv4Addr::new(93, 184, 216, 34),
         }
+    }
+
+    fn push_stage2_outcomes(&mut self, list: Vec<HttpsBodyProbeOutcome>) {
+        self.stage2_outcomes.extend(list);
     }
 
     fn with_control_ok(mut self) -> Self {
@@ -329,6 +339,22 @@ impl CalibrateProber for MockProber {
             latency_ms: Some(100),
             reason: "mock timeout".to_owned(),
         }
+    }
+
+    fn probe_stage2(
+        &mut self,
+        host: &str,
+        path: &str,
+        _timeout: Duration,
+        max_bytes: usize,
+    ) -> HttpsBodyProbeOutcome {
+        self.stage2_calls
+            .push((host.to_owned(), path.to_owned(), max_bytes));
+        self.stage2_outcomes
+            .pop_front()
+            .unwrap_or_else(|| HttpsBodyProbeOutcome::PreBodyError {
+                reason: "mock no stage2 outcome".to_owned(),
+            })
     }
 }
 
@@ -588,6 +614,8 @@ strategy_candidates = [\"http_host_split\"]
         direct_trial: None,
         direct_accessible: false,
         strategy_trials: Vec::new(),
+        stage2_url: None,
+        stage2_schannel_inconclusive: false,
         winner: Some("tls_fake_badsum".to_owned()),
         winner_median_ms: Some(90),
         note: "ok".to_owned(),
@@ -652,6 +680,8 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
         direct_trial: None,
         direct_accessible: false,
         strategy_trials: Vec::new(),
+        stage2_url: None,
+        stage2_schannel_inconclusive: false,
         winner: Some("tls_unknown_bad".to_owned()),
         winner_median_ms: Some(50),
         note: "ok".to_owned(),
@@ -688,6 +718,8 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
         direct_trial: None,
         direct_accessible: false,
         strategy_trials: Vec::new(),
+        stage2_url: None,
+        stage2_schannel_inconclusive: false,
         winner: Some("tls_multidisorder".to_owned()),
         winner_median_ms: Some(80),
         note: "ok".to_owned(),
@@ -758,7 +790,10 @@ action = \"exclude\"
             recheck_attempts: 2,
             latencies_ms: vec![45, 55],
             errors: Vec::new(),
+            stage2_verdict: None,
         }],
+        stage2_url: None,
+        stage2_schannel_inconclusive: false,
         winner: Some("tls_fake_sni".to_owned()),
         winner_median_ms: Some(50),
         note: "ok".to_owned(),
@@ -798,6 +833,8 @@ action = \"exclude\"
         direct_trial: None,
         direct_accessible: false,
         strategy_trials: Vec::new(),
+        stage2_url: None,
+        stage2_schannel_inconclusive: false,
         winner: Some("tls_fake_sni".to_owned()),
         winner_median_ms: Some(50),
         note: "ok".to_owned(),
@@ -1337,6 +1374,8 @@ strategy_candidates = [
         direct_trial: None,
         direct_accessible: false,
         strategy_trials: Vec::new(),
+        stage2_url: None,
+        stage2_schannel_inconclusive: false,
         winner: Some("tls_fake_sni".to_owned()),
         winner_median_ms: Some(45),
         note: "ok".to_owned(),
@@ -1419,6 +1458,8 @@ fn sample_winning_target(domain: &str, winner: &str) -> TargetCalibration {
         direct_trial: None,
         direct_accessible: false,
         strategy_trials: Vec::new(),
+        stage2_url: None,
+        stage2_schannel_inconclusive: false,
         winner: Some(winner.to_owned()),
         winner_median_ms: Some(55),
         note: "ok".to_owned(),
@@ -1976,4 +2017,339 @@ fn apply_handles_indeterminate_ipc_error_by_checking_status_version() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn setup_two_stage1_winners(prober: &mut MockProber, domain: &str) {
+    prober.set_domain_ip(domain, Ipv4Addr::new(142, 250, 74, 14));
+    prober.push_outcomes(
+        &format!("{domain}:direct"),
+        vec![
+            TlsAttemptOutcome::Failed {
+                latency_ms: Some(4000),
+                reason: "timeout".to_owned(),
+            },
+            TlsAttemptOutcome::Failed {
+                latency_ms: Some(4000),
+                reason: "timeout".to_owned(),
+            },
+        ],
+    );
+    prober.push_outcomes(
+        domain,
+        vec![
+            // tls_multidisorder initial: 2/2 (60, 80 -> 70ms, rank #1)
+            TlsAttemptOutcome::Success { latency_ms: 60 },
+            TlsAttemptOutcome::Success { latency_ms: 80 },
+            // tls_fake_sni initial: 2/2 (100, 120 -> 110ms, rank #2)
+            TlsAttemptOutcome::Success { latency_ms: 100 },
+            TlsAttemptOutcome::Success { latency_ms: 120 },
+            // recheck #1: tls_multidisorder -> 2/2
+            TlsAttemptOutcome::Success { latency_ms: 70 },
+            TlsAttemptOutcome::Success { latency_ms: 70 },
+            // recheck #2: tls_fake_sni -> 2/2
+            TlsAttemptOutcome::Success { latency_ms: 110 },
+            TlsAttemptOutcome::Success { latency_ms: 110 },
+        ],
+    );
+}
+
+#[test]
+fn stage2_pass_over_20kb_and_clean_short_eof_under_16kb() {
+    assert_eq!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: STAGE2_MAX_BODY_BYTES,
+            content_length: Some(120_000),
+            reached_cap: true,
+        }),
+        Stage2Verdict::Pass {
+            bytes_read: STAGE2_MAX_BODY_BYTES,
+            content_length: Some(120_000),
+            reached_cap: true,
+        }
+    );
+
+    // Clean short EOF (<16 KB) without RST/timeout is ALWAYS a Pass.
+    assert_eq!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 4_096,
+            content_length: Some(4_096),
+            reached_cap: false,
+        }),
+        Stage2Verdict::Pass {
+            bytes_read: 4_096,
+            content_length: Some(4_096),
+            reached_cap: false,
+        }
+    );
+}
+
+#[test]
+fn stage2_rejects_mid_body_rst_and_selects_second_candidate() {
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let mut prober = MockProber::new().with_control_ok();
+    setup_two_stage1_winners(&mut prober, "youtube.com");
+    prober.push_stage2_outcomes(vec![
+        // #1 tls_multidisorder: TSPU 16KB RST before Content-Length
+        HttpsBodyProbeOutcome::MidBodyError {
+            bytes_read: 16_384,
+            content_length: Some(80_000),
+            reason: "connection reset".to_owned(),
+        },
+        // #2 tls_fake_sni: passes (>20 KB cap reached)
+        HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: STAGE2_MAX_BODY_BYTES,
+            content_length: Some(80_000),
+            reached_cap: true,
+        },
+    ]);
+
+    let result = run_with_deps(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        ApplyMode::DryRun,
+        OutputFormat::Json,
+        None,
+        &mut ipc,
+        &mut prober,
+    );
+    assert_eq!(result.code, ExitCode::Ok);
+    let doc: Value = serde_json::from_str(&result.stdout).expect("valid json");
+    let target = &doc["targets"][0];
+    assert_eq!(target["winner"], "tls_fake_sni");
+    assert_eq!(target["stage2_schannel_inconclusive"], false);
+    assert_eq!(target["trials"][0]["stage2"]["status"], "fail");
+    assert_eq!(target["trials"][1]["stage2"]["status"], "pass");
+    assert_eq!(
+        prober.stage2_calls,
+        vec![
+            (
+                "www.youtube.com".to_owned(),
+                "/".to_owned(),
+                STAGE2_MAX_BODY_BYTES
+            ),
+            (
+                "www.youtube.com".to_owned(),
+                "/".to_owned(),
+                STAGE2_MAX_BODY_BYTES
+            ),
+        ]
+    );
+    // Carbon Minor 2: Stage 2 SetTestOverride targets exact Stage 2 host (`www.youtube.com`).
+    assert!(ipc
+        .events
+        .contains(&"set:www.youtube.com:tls_multidisorder:12".to_owned()));
+    assert!(ipc
+        .events
+        .contains(&"set:www.youtube.com:tls_fake_sni:12".to_owned()));
+}
+
+#[test]
+fn stage2_rejects_mid_body_timeout_when_content_length_absent_and_drops_all() {
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let mut prober = MockProber::new().with_control_ok();
+    setup_two_stage1_winners(&mut prober, "youtube.com");
+    prober.push_stage2_outcomes(vec![
+        HttpsBodyProbeOutcome::MidBodyTimeout {
+            bytes_read: 16_000,
+            content_length: None,
+            reason: "WinHttpReadData failed: 12002".to_owned(),
+        },
+        HttpsBodyProbeOutcome::MidBodyError {
+            bytes_read: 15_500,
+            content_length: None,
+            reason: "WinHttpReadData failed: 12030".to_owned(),
+        },
+    ]);
+
+    let result = run_with_deps(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        ApplyMode::DryRun,
+        OutputFormat::Json,
+        None,
+        &mut ipc,
+        &mut prober,
+    );
+    assert_eq!(result.code, ExitCode::Ok);
+    let doc: Value = serde_json::from_str(&result.stdout).expect("valid json");
+    let target = &doc["targets"][0];
+    assert!(target["winner"].is_null());
+    assert_eq!(target["stage2_schannel_inconclusive"], false);
+    assert_eq!(target["trials"][0]["stage2"]["status"], "fail");
+    assert_eq!(target["trials"][1]["stage2"]["status"], "fail");
+}
+
+#[test]
+fn stage2_fail_open_on_schannel_pre_body_error_preserves_winner_and_warns() {
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let mut prober = MockProber::new().with_control_ok();
+    setup_two_stage1_winners(&mut prober, "x.com");
+    prober.push_stage2_outcomes(vec![
+        HttpsBodyProbeOutcome::PreBodyError {
+            reason: "WinHttpSendRequest failed (SChannel 000)".to_owned(),
+        },
+        HttpsBodyProbeOutcome::PreBodyError {
+            reason: "WinHttpReceiveResponse failed (SChannel 000)".to_owned(),
+        },
+    ]);
+
+    let json_result = run_with_deps(
+        &CalibrateTarget::Service(CalibrateService::X),
+        ApplyMode::DryRun,
+        OutputFormat::Json,
+        None,
+        &mut ipc,
+        &mut prober,
+    );
+    assert_eq!(json_result.code, ExitCode::Ok);
+    let doc: Value = serde_json::from_str(&json_result.stdout).expect("valid json");
+    let target = &doc["targets"][0];
+    assert_eq!(target["winner"], "tls_multidisorder");
+    assert_eq!(target["stage2_schannel_inconclusive"], true);
+    assert_eq!(target["trials"][0]["stage2"]["status"], "inconclusive");
+    assert_eq!(target["trials"][1]["stage2"]["status"], "inconclusive");
+
+    // Verify text report also includes explicit warning token.
+    let mut ipc_text = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let mut prober_text = MockProber::new().with_control_ok();
+    setup_two_stage1_winners(&mut prober_text, "x.com");
+    prober_text.push_stage2_outcomes(vec![
+        HttpsBodyProbeOutcome::PreBodyError {
+            reason: "SChannel error".to_owned(),
+        },
+        HttpsBodyProbeOutcome::PreBodyError {
+            reason: "SChannel error".to_owned(),
+        },
+    ]);
+    let text_result = run_with_deps(
+        &CalibrateTarget::Service(CalibrateService::X),
+        ApplyMode::DryRun,
+        OutputFormat::Text,
+        None,
+        &mut ipc_text,
+        &mut prober_text,
+    );
+    assert_eq!(text_result.code, ExitCode::Ok);
+    assert!(
+        text_result.stdout.contains("stage2_schannel_inconclusive"),
+        "{}",
+        text_result.stdout
+    );
+}
+
+#[test]
+fn stage2_override_targets_exact_cdn_host_distinct_from_stage1_domain() {
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder"]));
+    let mut prober = MockProber::new();
+    prober.set_domain_ip("youtube.com", Ipv4Addr::new(142, 250, 74, 14));
+    prober.push_outcomes(
+        "youtube.com:direct",
+        vec![
+            TlsAttemptOutcome::Failed {
+                latency_ms: Some(1000),
+                reason: "timeout".to_owned(),
+            },
+            TlsAttemptOutcome::Failed {
+                latency_ms: Some(1000),
+                reason: "timeout".to_owned(),
+            },
+        ],
+    );
+    prober.push_outcomes(
+        "youtube.com",
+        vec![
+            TlsAttemptOutcome::Success { latency_ms: 50 },
+            TlsAttemptOutcome::Success { latency_ms: 50 },
+            TlsAttemptOutcome::Success { latency_ms: 50 },
+            TlsAttemptOutcome::Success { latency_ms: 50 },
+        ],
+    );
+    prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
+        status: 200,
+        bytes_read: STAGE2_MAX_BODY_BYTES,
+        content_length: Some(40_000),
+        reached_cap: true,
+    }]);
+
+    let res = calibrate_one_domain(
+        Some(CalibrateService::YouTube),
+        "youtube.com",
+        Some("https://i.ytimg.com/vi/test/hqdefault.jpg"),
+        &["tls_multidisorder".to_owned()],
+        &mut ipc,
+        &mut prober,
+    )
+    .expect("calibration ok");
+    assert_eq!(res.winner.as_deref(), Some("tls_multidisorder"));
+    assert_eq!(
+        prober.stage2_calls,
+        vec![(
+            "i.ytimg.com".to_owned(),
+            "/vi/test/hqdefault.jpg".to_owned(),
+            STAGE2_MAX_BODY_BYTES
+        )]
+    );
+    assert!(
+        ipc.events
+            .contains(&"set:i.ytimg.com:tls_multidisorder:12".to_owned()),
+        "events: {:?}",
+        ipc.events
+    );
+}
+
+#[test]
+fn custom_domain_skips_stage2() {
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let mut prober = MockProber::new().with_control_ok();
+    setup_two_stage1_winners(&mut prober, "custom.example");
+
+    let result = run_with_deps(
+        &CalibrateTarget::Domain("custom.example".to_owned()),
+        ApplyMode::DryRun,
+        OutputFormat::Json,
+        None,
+        &mut ipc,
+        &mut prober,
+    );
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(prober.stage2_calls.is_empty());
+    let doc: Value = serde_json::from_str(&result.stdout).expect("valid json");
+    assert_eq!(doc["targets"][0]["winner"], "tls_multidisorder");
+    assert_eq!(doc["targets"][0]["stage2_schannel_inconclusive"], false);
+    assert!(doc["targets"][0]["stage2_url"].is_null());
+}
+
+#[test]
+fn all_stage2_url_hosts_are_covered_by_default_domains_toml() {
+    let domains_toml = include_str!("../../../../../config/domains.toml");
+    let bundle =
+        ConfigBundle::from_toml_strs(SAMPLE_SERVICE_TOML, domains_toml, SAMPLE_STRATEGIES_TOML)
+            .expect("default domains.toml parses");
+    validate_bundle(&bundle).expect("default domains.toml validates");
+
+    for svc in CalibrateService::All.targets() {
+        let url = svc.stage2_url().expect("service has stage2 url");
+        let (host, _) = super::probe::parse_https_url(url).expect("valid https url");
+        let covered = bundle.domains.iter().any(|rule| {
+            if rule.action != adpi_config::RuleAction::Allow {
+                return false;
+            }
+            let pat = rule
+                .pattern
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if let Some(suffix) = pat.strip_prefix("*.") {
+                host.ends_with(&format!(".{suffix}"))
+            } else {
+                host == pat
+            }
+        });
+        assert!(
+            covered,
+            "stage2 host {host} for service {} is not covered by allow rule in config/domains.toml",
+            svc.as_str()
+        );
+    }
 }
