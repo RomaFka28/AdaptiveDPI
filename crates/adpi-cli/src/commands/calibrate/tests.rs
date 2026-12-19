@@ -2147,6 +2147,50 @@ fn stage2_rejects_mid_body_rst_and_selects_second_candidate() {
 }
 
 #[test]
+fn stage2_text_report_shows_stage2_fail_status() {
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let mut prober = MockProber::new().with_control_ok();
+    setup_two_stage1_winners(&mut prober, "youtube.com");
+    prober.push_stage2_outcomes(vec![
+        HttpsBodyProbeOutcome::MidBodyError {
+            status: 200,
+            bytes_read: 16_384,
+            content_length: Some(80_000),
+            reason: "connection reset".to_owned(),
+        },
+        HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: STAGE2_MAX_BODY_BYTES,
+            content_length: Some(80_000),
+            reached_cap: true,
+        },
+    ]);
+
+    let result = run_with_deps(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        ApplyMode::DryRun,
+        OutputFormat::Text,
+        None,
+        &mut ipc,
+        &mut prober,
+    );
+    assert_eq!(result.code, ExitCode::Ok);
+    let failed_row = result
+        .stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("tls_multidisorder"))
+        .expect("tls_multidisorder row present");
+    assert!(
+        failed_row.contains("Stage 2 отказ"),
+        "expected Stage 2 failure label, got: {failed_row}"
+    );
+    assert!(
+        !failed_row.contains("прошла"),
+        "failed Stage 2 row must not claim passed: {failed_row}"
+    );
+}
+
+#[test]
 fn stage2_rejects_mid_body_timeout_when_content_length_absent_and_drops_all() {
     let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
     let mut prober = MockProber::new().with_control_ok();

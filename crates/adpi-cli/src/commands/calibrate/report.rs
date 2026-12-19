@@ -86,6 +86,8 @@ pub(crate) fn render_report(report: &CalibrationReport, format: OutputFormat) ->
                     .map_or_else(|| "-".to_owned(), |ms| format!("{ms} ms"));
                 let status_cell = if target.winner.as_deref() == Some(trial.strategy.as_str()) {
                     "победитель"
+                } else if matches!(trial.stage2_verdict, Some(Stage2Verdict::Fail { .. })) {
+                    "Stage 2 отказ"
                 } else if trial.total_successes() > 0 {
                     "прошла"
                 } else {

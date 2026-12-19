@@ -1219,6 +1219,7 @@ impl ServiceApp {
         driver: DriverCheck,
         conflicts: ConflictReport,
         service_start_mode: Option<adpi_win::service_manager::ServiceStartMode>,
+        bfe: Option<ServiceCheck>,
     ) -> AppResult {
         let service = match lock(&self.host).state() {
             ServiceState::Running => ServiceCheck::Running,
@@ -1271,7 +1272,7 @@ impl ServiceApp {
             driver,
             config,
             conflicts,
-            bfe: None,
+            bfe,
             fail_open,
             selection,
         };
@@ -2266,6 +2267,7 @@ impl App for ServiceApp {
             adpi_win::doctor::probe_installed_driver(),
             adpi_win::doctor::probe_conflicts(),
             adpi_win::doctor::probe_service_start_mode(),
+            Some(adpi_win::doctor::probe_bfe()),
         )
     }
 

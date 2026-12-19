@@ -100,8 +100,8 @@ admin/live/loopback, soak).
 - [ ] fmt, clippy -D warnings, test и GNU build зелёные.
 - [ ] PowerShell-скрипты проверены: self-test валидатора, temp-repo тест
       provenance, fake-root тест rollback и static-тест release-blocked.txt.
-- [ ] Нет неизвестных Critical/Important findings (включая финальный гейт Carbon для кандидата v1.1.1).
-- [ ] README, docs/spec, CLI help и меню `adpi-setup` (`[8]`/`[9]`) соответствуют реализации (`diagnose --suite`, `calibrate [--apply|--ask-apply]`, ортогональные профили `strategies.toml`, включённый профиль `tls_fake_autottl` и логика `auto_ttl`).
+- [ ] Нет неизвестных Critical/Important findings (исполнители и независимые дельта-ревьюеры — Helium; финальный директорский гейт — Neon).
+- [ ] README, docs/spec, CLI help и меню `adpi-setup` (`[8]`/`[9]`/`[S]` Настройки) соответствуют реализации (`diagnose --suite`, `calibrate [--apply|--ask-apply]`, ортогональные профили `strategies.toml`, включённый профиль `tls_fake_autottl` и логика `auto_ttl`).
 - [ ] Совместимость обновления до v1.1.1: прямой переход с v1.0.6 через `AdaptiveDPI-Setup.exe` с сохранением существующих TOML, переход с v1.1.0 через встроенный updater с включённым профилем `tls_fake_autottl`. Проверить `SCHEMA_VERSION = 1`, `PROTOCOL_VERSION = 2` и сохранение `strategy_candidates[0]` при обновлении через updater.
 
     cargo fmt --all -- --check

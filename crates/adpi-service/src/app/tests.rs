@@ -418,6 +418,7 @@ fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
                 ..ConflictReport::default()
             },
             Some(adpi_win::service_manager::ServiceStartMode::DelayedAuto),
+            None,
         )
         .expect("doctor succeeds");
     let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
@@ -426,6 +427,8 @@ fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
         report.service_start_mode,
         Some(adpi_win::service_manager::ServiceStartMode::DelayedAuto)
     );
+    // Synthetic doctor_with_probes stays isolated from live SCM/BFE probing.
+    assert_eq!(report.bfe, None);
     assert!(matches!(
         report.fail_open,
         adpi_win::doctor::FailOpenCheck::Ready { .. }
