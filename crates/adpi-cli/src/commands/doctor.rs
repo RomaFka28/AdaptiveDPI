@@ -31,6 +31,13 @@ pub fn render_text(report: &DoctorReport) -> String {
     ] {
         text.push_str(&format!("{label}: {status} ({summary})\n"));
     }
+    if let Some(mode) = report.service_start_mode {
+        text.push_str(&format!(
+            "service start mode: {} ({})\n",
+            report.service_start_status(),
+            mode.label()
+        ));
+    }
     if let Some(selection) = &report.selection {
         text.push_str(&format!(
             "selection: auto_switch={}\n",

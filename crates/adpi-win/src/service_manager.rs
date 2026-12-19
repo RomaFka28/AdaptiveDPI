@@ -52,6 +52,42 @@ pub enum ServiceState {
     Stopped,
 }
 
+/// Effective startup mode observed in the Windows SCM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceStartMode {
+    /// Manual start.
+    Demand,
+    /// Opt-in delayed automatic start.
+    DelayedAuto,
+    /// Immediate automatic start.
+    Auto,
+    /// Start is prohibited.
+    Disabled,
+    /// Boot or system start, intended for drivers.
+    Other,
+    /// No SCM registration exists.
+    NotInstalled,
+    /// SCM configuration could not be read.
+    Unknown,
+}
+
+impl ServiceStartMode {
+    /// Name used in text and JSON reports.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Demand => "demand",
+            Self::DelayedAuto => "delayed_auto",
+            Self::Auto => "auto",
+            Self::Disabled => "disabled",
+            Self::Other => "other",
+            Self::NotInstalled => "not_installed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Ошибка управления службой.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServiceControlError {

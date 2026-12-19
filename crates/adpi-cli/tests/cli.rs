@@ -447,3 +447,14 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
     assert!(help.contains("--ask-apply"), "{help}");
     assert!(help.contains("probe_unavailable"), "{help}");
 }
+
+#[test]
+fn autostart_commands_accept_json_and_have_no_ipc_request() {
+    for verb in ["status", "enable", "disable"] {
+        let cli = adpi_cli::parse(["adpi", "autostart", verb, "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(cli.to_request().is_err());
+    }
+    assert!(adpi_cli::parse(["adpi", "autostart"]).is_err());
+    assert!(adpi_cli::parse(["adpi", "autostart", "status", "extra"]).is_err());
+}

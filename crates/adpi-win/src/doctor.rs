@@ -20,6 +20,8 @@ use adpi_config::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::service_manager::ServiceStartMode;
+
 /// Имя файла x64-драйвера WinDivert 2.2.
 pub const DRIVER_FILE: &str = "WinDivert64.sys";
 /// Имя службы AdaptiveDPI.
@@ -652,6 +654,9 @@ pub struct SelectionQuarantinedCheck {
 pub struct DoctorReport {
     /// Состояние службы.
     pub service: ServiceCheck,
+    /// Effective Windows SCM startup mode, when the platform was probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_start_mode: Option<ServiceStartMode>,
     /// Состояние драйвера и подписи.
     pub driver: DriverCheck,
     /// Результат проверки конфигурации.
@@ -666,11 +671,28 @@ pub struct DoctorReport {
 }
 
 impl DoctorReport {
+    /// Evaluates whether SCM startup is configured safely.
+    #[must_use]
+    pub fn service_start_status(&self) -> CheckStatus {
+        match self.service_start_mode {
+            Some(ServiceStartMode::Auto | ServiceStartMode::Other) => CheckStatus::Error,
+            Some(
+                ServiceStartMode::Disabled
+                | ServiceStartMode::Unknown
+                | ServiceStartMode::NotInstalled,
+            ) => CheckStatus::Warning,
+            Some(ServiceStartMode::DelayedAuto | ServiceStartMode::Demand) | None => {
+                CheckStatus::Ok
+            }
+        }
+    }
+
     /// Возвращает итог по худшему статусу проверок.
     #[must_use]
     pub fn verdict(&self) -> DoctorVerdict {
         let statuses = [
             self.service.status(),
+            self.service_start_status(),
             self.driver.status(),
             self.config.status(),
             self.conflicts.status(),
@@ -699,6 +721,10 @@ impl DoctorReport {
 pub trait DoctorProbes {
     /// Наблюдает состояние службы AdaptiveDPI.
     fn service(&self) -> ServiceCheck;
+    /// Observes the SCM startup mode when available.
+    fn service_start_mode(&self) -> Option<ServiceStartMode> {
+        None
+    }
     /// Наблюдает состояние драйвера и подписи.
     fn driver(&self) -> DriverCheck;
     /// Загружает и валидирует конфигурацию без активации.
@@ -722,6 +748,7 @@ pub fn run(probes: &dyn DoctorProbes) -> DoctorReport {
     let config = probes.config();
     DoctorReport {
         service,
+        service_start_mode: probes.service_start_mode(),
         driver: probes.driver(),
         config: config.check,
         conflicts: probes.conflicts(),
@@ -891,7 +918,20 @@ impl SystemProbes {
     }
 }
 
+/// Reads the registered startup mode on Windows.
+#[must_use]
+pub fn probe_service_start_mode() -> Option<ServiceStartMode> {
+    #[cfg(windows)]
+    return Some(crate::service_manager_windows::service_start_mode());
+    #[cfg(not(windows))]
+    None
+}
+
 impl DoctorProbes for SystemProbes {
+    fn service_start_mode(&self) -> Option<ServiceStartMode> {
+        probe_service_start_mode()
+    }
+
     fn service(&self) -> ServiceCheck {
         #[cfg(windows)]
         let state = windows_probe::service_state(SERVICE_NAME);
@@ -1520,6 +1560,15 @@ mod windows_probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_accepts_delayed_auto_and_rejects_plain_auto() {
+        let mut report = run(&healthy_probes());
+        report.service_start_mode = Some(crate::service_manager::ServiceStartMode::DelayedAuto);
+        assert_eq!(report.verdict(), DoctorVerdict::Healthy);
+        report.service_start_mode = Some(crate::service_manager::ServiceStartMode::Auto);
+        assert_eq!(report.verdict(), DoctorVerdict::Failed);
+    }
 
     fn healthy_probes() -> StaticProbes {
         StaticProbes::new(

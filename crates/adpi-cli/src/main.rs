@@ -133,6 +133,7 @@ fn requires_ipc(cli: &Cli) -> bool {
                 | CliCommand::DnsCheck(_)
                 | CliCommand::Diagnose(_)
                 | CliCommand::DiagnoseSuite
+                | CliCommand::Autostart(_)
                 | CliCommand::Install
                 | CliCommand::Start
                 | CliCommand::Stop

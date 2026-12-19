@@ -1262,6 +1262,7 @@ impl ServiceApp {
         });
         let report = DoctorReport {
             service,
+            service_start_mode: adpi_win::doctor::probe_service_start_mode(),
             driver,
             config,
             conflicts,

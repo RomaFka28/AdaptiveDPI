@@ -248,6 +248,8 @@ pub enum CliCommand {
     LogTail(u32),
     /// Terminal shutdown.
     Shutdown,
+    /// Read or change delayed autostart in Windows SCM.
+    Autostart(Option<bool>),
     /// Установить службу из portable package.
     Install,
     /// Запустить установленную службу.
@@ -434,6 +436,16 @@ where
             CliCommand::LogTail(lines)
         }
         "shutdown" if rest.is_empty() => CliCommand::Shutdown,
+        "autostart" if rest.len() == 1 => CliCommand::Autostart(match rest[0].as_str() {
+            "status" => None,
+            "enable" => Some(true),
+            "disable" => Some(false),
+            _ => {
+                return Err(CliError::Usage(
+                    "expected autostart status|enable|disable".to_owned(),
+                ))
+            }
+        }),
         "install" if rest.is_empty() => CliCommand::Install,
         "start" if rest.is_empty() => CliCommand::Start,
         "stop" if rest.is_empty() => CliCommand::Stop,
@@ -833,6 +845,7 @@ pub fn render_help() -> String {
   shutdown
 
 Service management (local; no IPC):
+  autostart status|enable|disable [--json]  Manage delayed autostart (administrator)
   install                    run from the portable package directory containing
                              adpi-service.exe and service.toml/domains.toml/strategies.toml;
                              registers a demand-start service
@@ -902,7 +915,8 @@ impl Cli {
             CliCommand::Probe(domain) => Command::Probe(domain.clone()),
             CliCommand::LogTail(lines) => Command::LogTail { lines: *lines },
             CliCommand::Shutdown => Command::Shutdown,
-            CliCommand::Install
+            CliCommand::Autostart(_)
+            | CliCommand::Install
             | CliCommand::Start
             | CliCommand::Stop
             | CliCommand::Uninstall
@@ -971,6 +985,37 @@ pub fn run_with_streams_timeout(
 
     if let CliCommand::Help = &cli.command {
         return RunResult::ok(ExitCode::Ok, render_help());
+    }
+    if let CliCommand::Autostart(_enable) = cli.command {
+        #[cfg(windows)]
+        {
+            use adpi_win::service_manager::{ServiceControlError, ServiceStartMode};
+            use adpi_win::service_manager_windows::service_autostart;
+            return match service_autostart(_enable) {
+                Ok(mode) => {
+                    let result = serde_json::json!({
+                        "start_mode": mode,
+                        "enabled": mode == ServiceStartMode::DelayedAuto,
+                    });
+                    let output = if cli.json {
+                        result.to_string()
+                    } else {
+                        format!("SCM start mode: {}", mode.label())
+                    };
+                    RunResult::ok(ExitCode::Ok, output)
+                }
+                Err(error) => {
+                    let code = match error {
+                        ServiceControlError::AdminRequired => "admin_required",
+                        ServiceControlError::NotFound => "service_not_installed",
+                        _ => "scm_error",
+                    };
+                    failure(cli.json, code, error.to_string())
+                }
+            };
+        }
+        #[cfg(not(windows))]
+        return platform_unavailable(cli.json);
     }
     if let CliCommand::Update { .. } = &cli.command {
         #[cfg(windows)]

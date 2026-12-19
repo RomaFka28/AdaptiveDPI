@@ -31,12 +31,16 @@ use windows_sys::Win32::System::Console::{
     FillConsoleOutputAttribute, FillConsoleOutputCharacterW, GetConsoleScreenBufferInfo,
     GetStdHandle, SetConsoleCursorPosition, CONSOLE_SCREEN_BUFFER_INFO, COORD, STD_OUTPUT_HANDLE,
 };
+use windows_sys::Win32::System::Services::{
+    ChangeServiceConfigW, QueryServiceConfig2W, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+    SERVICE_DELAYED_AUTO_START_INFO, SERVICE_NO_CHANGE,
+};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::service::SERVICE_NAME;
-use crate::service_manager::{Scm, ServiceControlError, ServiceState};
+use crate::service_manager::{Scm, ServiceControlError, ServiceStartMode, ServiceState};
 
 pub use windows_service::service::{
     ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState as ScmServiceState,
@@ -186,6 +190,137 @@ fn open_service(access: ServiceAccess) -> Result<Service, ServiceControlError> {
     manager(manager_access(ManagerScope::Existing))?
         .open_service(SERVICE_NAME, access)
         .map_err(map_scm_error)
+}
+
+/// Reads the authoritative SCM mode without requesting write access.
+pub fn service_start_mode() -> ServiceStartMode {
+    match open_service(ServiceAccess::QUERY_CONFIG).and_then(|service| read_start_mode(&service)) {
+        Ok(mode) => mode,
+        Err(ServiceControlError::NotFound) => ServiceStartMode::NotInstalled,
+        Err(_) => ServiceStartMode::Unknown,
+    }
+}
+
+/// Runs an administrator-only SCM autostart operation. None reads the mode.
+pub fn service_autostart(enable: Option<bool>) -> Result<ServiceStartMode, ServiceControlError> {
+    if !is_elevated()? {
+        return Err(ServiceControlError::AdminRequired);
+    }
+    let Some(enable) = enable else {
+        return read_start_mode(&open_service(ServiceAccess::QUERY_CONFIG)?);
+    };
+    let service = open_service(ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG)?;
+    let current = read_start_mode(&service)?;
+    configure_autostart(
+        current,
+        enable,
+        || service.set_delayed_auto_start(true).map_err(map_scm_error),
+        |start_type| set_start_type(&service, start_type),
+    )?;
+    let actual = read_start_mode(&service)?;
+    let expected = if enable {
+        ServiceStartMode::DelayedAuto
+    } else {
+        ServiceStartMode::Demand
+    };
+    if actual != expected {
+        return Err(ServiceControlError::Scm(format!(
+            "expected startup mode {}, observed {}",
+            expected.label(),
+            actual.label(),
+        )));
+    }
+    Ok(actual)
+}
+
+fn configure_autostart(
+    current: ServiceStartMode,
+    enable: bool,
+    mark_delayed: impl FnOnce() -> Result<(), ServiceControlError>,
+    set_type: impl FnOnce(ServiceStartType) -> Result<(), ServiceControlError>,
+) -> Result<(), ServiceControlError> {
+    use ServiceStartMode::{Auto, DelayedAuto, Demand};
+
+    match (current, enable) {
+        (Demand, false) | (DelayedAuto, true) => Ok(()),
+        (Demand | Auto, true) => {
+            // SCM allows setting the flag while demand-started. If either call
+            // fails, a demand-start service still does not start at boot.
+            mark_delayed()?;
+            if current == Demand {
+                set_type(ServiceStartType::AutoStart)?;
+            }
+            Ok(())
+        }
+        (DelayedAuto | Auto, false) => {
+            // The delayed flag has no effect in demand mode. Keep it set so
+            // an overlapping enable cannot accidentally configure plain auto.
+            set_type(ServiceStartType::OnDemand)
+        }
+        _ => Err(ServiceControlError::Scm(format!(
+            "unsupported current service start mode: {current:?}"
+        ))),
+    }
+}
+
+fn read_start_mode(service: &Service) -> Result<ServiceStartMode, ServiceControlError> {
+    use ServiceStartMode::{Auto, DelayedAuto, Demand, Disabled, Other};
+
+    match service.query_config().map_err(map_scm_error)?.start_type {
+        ServiceStartType::OnDemand => Ok(Demand),
+        ServiceStartType::Disabled => Ok(Disabled),
+        ServiceStartType::AutoStart => {
+            let mut info = SERVICE_DELAYED_AUTO_START_INFO::default();
+            let mut needed = 0;
+            // SAFETY: the live service handle has QUERY_CONFIG and info is an
+            // aligned writable structure of the specified size.
+            let queried = unsafe {
+                QueryServiceConfig2W(
+                    service.raw_handle(),
+                    SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                    (&mut info as *mut SERVICE_DELAYED_AUTO_START_INFO).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                    &mut needed,
+                )
+            };
+            if queried == 0 {
+                return Err(win32_error("QueryServiceConfig2W"));
+            }
+            Ok(if info.fDelayedAutostart != 0 {
+                DelayedAuto
+            } else {
+                Auto
+            })
+        }
+        _ => Ok(Other),
+    }
+}
+
+fn set_start_type(
+    service: &Service,
+    start_type: ServiceStartType,
+) -> Result<(), ServiceControlError> {
+    // SAFETY: the live service handle has CHANGE_CONFIG. Null parameters and
+    // SERVICE_NO_CHANGE preserve every field except the requested start type.
+    let changed = unsafe {
+        ChangeServiceConfigW(
+            service.raw_handle(),
+            SERVICE_NO_CHANGE,
+            start_type.to_raw(),
+            SERVICE_NO_CHANGE,
+            std::ptr::null(),
+            std::ptr::null(),
+            null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if changed == 0 {
+        return Err(win32_error("ChangeServiceConfigW"));
+    }
+    Ok(())
 }
 
 /// Configured image path of the AdaptiveDPI service, read from the SCM.
@@ -507,6 +642,86 @@ mod tests {
 
     use super::{executable_path_without_quotes, map_scm_error, quote_command_line};
     use crate::service_manager::ServiceControlError;
+
+    #[test]
+    fn enable_marks_delay_before_switching_to_auto() {
+        use super::{configure_autostart, ServiceStartMode, ServiceStartType};
+        use std::cell::Cell;
+
+        let marked = Cell::new(false);
+        configure_autostart(
+            ServiceStartMode::Demand,
+            true,
+            || {
+                marked.set(true);
+                Ok(())
+            },
+            |start_type| {
+                assert!(marked.get());
+                assert_eq!(start_type, ServiceStartType::AutoStart);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(marked.get());
+    }
+
+    #[test]
+    fn enable_keeps_demand_if_marking_delay_fails() {
+        use super::{configure_autostart, ServiceStartMode};
+
+        let error = ServiceControlError::Scm("delay update failed".to_owned());
+        assert_eq!(
+            configure_autostart(
+                ServiceStartMode::Demand,
+                true,
+                || Err(error.clone()),
+                |_| panic!("failed delay update must prevent automatic start"),
+            ),
+            Err(error),
+        );
+    }
+
+    #[test]
+    fn enable_propagates_start_type_failure_after_marking_delay() {
+        use super::{configure_autostart, ServiceStartMode, ServiceStartType};
+        use std::cell::Cell;
+
+        let marked = Cell::new(false);
+        let error = ServiceControlError::Scm("start type update failed".to_owned());
+        assert_eq!(
+            configure_autostart(
+                ServiceStartMode::Demand,
+                true,
+                || {
+                    marked.set(true);
+                    Ok(())
+                },
+                |start_type| {
+                    assert!(marked.get());
+                    assert_eq!(start_type, ServiceStartType::AutoStart);
+                    Err(error.clone())
+                },
+            ),
+            Err(error),
+        );
+    }
+
+    #[test]
+    fn disable_switches_to_demand_without_clearing_delay() {
+        use super::{configure_autostart, ServiceStartMode, ServiceStartType};
+
+        configure_autostart(
+            ServiceStartMode::DelayedAuto,
+            false,
+            || panic!("disable must leave the delay flag alone"),
+            |start_type| {
+                assert_eq!(start_type, ServiceStartType::OnDemand);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
 
     fn winapi_error(code: u32) -> ScmError {
         ScmError::Winapi(io::Error::from_raw_os_error(code as i32))

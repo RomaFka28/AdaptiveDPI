@@ -162,6 +162,7 @@ fn reinstall(
     }
     // The service must be down before any file is replaced; a failed stop is a
     // plain error, not a silent replacement under a running image.
+    // Keep the existing SCM registration so reinstall preserves its startup mode.
     ensure_service_stopped(service_dir, payload.dir())?;
     if scm_state_name().as_deref() == Some("not_installed") {
         return Err(SetupFailure::plain(
