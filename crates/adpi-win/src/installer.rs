@@ -2034,6 +2034,7 @@ a product runtime file with this name belongs in the owned-file list",
 /// record. The record is removed last during uninstall.
 fn data_root_files_without_record() -> Vec<String> {
     let mut files: Vec<String> = CONFIG_FILES.iter().map(ToString::to_string).collect();
+    files.push(adpi_config::DOMAINS_USER_FILE.to_owned());
     files.push(OWNER_SID_FILE.to_owned());
     files.extend(SERVICE_STATE_FILES.iter().map(ToString::to_string));
     files.extend(LEARNED_STATE_FILES.iter().map(ToString::to_string));
@@ -2603,6 +2604,27 @@ mod tests {
         ensure_uninstall_not_from_install_root(&root, Some(&outside))
             .expect("an image outside the root is allowed");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn user_domain_source_and_calibration_backups_are_owned() {
+        let owned = data_root_files();
+        let names: Vec<_> = owned.iter().map(String::as_str).collect();
+        for name in [
+            "domains.user.toml",
+            ".domains.user.toml.4242.7.tmp",
+            ".domains.user.toml.4242.7.old",
+        ] {
+            assert!(is_owned_entry(name, &names), "{name}");
+        }
+        for name in [
+            "domains.user.toml.bak",
+            "domains.user.toml.old.working",
+            ".domains.user.toml.4242.old",
+        ] {
+            assert!(!is_owned_entry(name, &names), "{name}");
+        }
+        assert!(!CONFIG_FILES.contains(&adpi_config::DOMAINS_USER_FILE));
     }
 
     #[test]

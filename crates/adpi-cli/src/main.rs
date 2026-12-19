@@ -192,7 +192,17 @@ fn run_cli(cli: &Cli) -> RunResult {
                         return adpi_cli::failure(cli.json, "owner_sid", error.to_string());
                     }
                 };
-            return run_with_streams(cli, &mut transport);
+            let result = run_with_streams(cli, &mut transport);
+            if transport.missing_pipe_on_connect() {
+                if let (CliCommand::ConfigApply(path), Some(program_data)) =
+                    (&cli.command, program_data.as_deref())
+                {
+                    if let Some(result) = apply_stopped_config(cli, path.as_ref(), program_data) {
+                        return result;
+                    }
+                }
+            }
+            return result;
         }
         #[cfg(not(windows))]
         {
@@ -205,6 +215,102 @@ fn run_cli(cli: &Cli) -> RunResult {
     let (mut transport, _server) = MemoryTransport::pair();
     transport.close();
     run_with_streams(cli, &mut transport)
+}
+
+#[cfg(windows)]
+fn apply_stopped_config(
+    cli: &Cli,
+    supplied: &std::path::Path,
+    program_data: &std::path::Path,
+) -> Option<RunResult> {
+    use adpi_config::{
+        schema::validate_local_config_path, FileConfigStore, SystemClock, ACTIVE_FILE_NAME,
+        LOCK_FILE_NAME,
+    };
+    use adpi_win::{
+        installer_windows::{validate_ancestor_path, validate_local_filesystem_path},
+        service_manager_windows::WindowsScm,
+        Scm, ServiceControl, ServiceState,
+    };
+    use std::{fs, sync::Arc};
+
+    let supplied = std::env::current_dir().ok()?.join(supplied);
+    let installed = program_data.join("AdaptiveDPI");
+    if validate_local_filesystem_path(&supplied, "config apply path").is_err()
+        || validate_local_filesystem_path(&installed, "installed data root").is_err()
+    {
+        return None;
+    }
+    let installed = fs::canonicalize(installed).ok()?;
+    if fs::canonicalize(&supplied).ok()? != installed {
+        return None;
+    }
+
+    let scm = WindowsScm::new().ok()?;
+    let service = ServiceControl::new(&scm);
+    if !matches!(service.status(), Ok(ServiceState::Stopped)) {
+        return None;
+    }
+    if !matches!(scm.is_elevated(), Ok(true)) {
+        return Some(adpi_cli::failure(
+            cli.json,
+            "access_denied",
+            "applying configuration while the service is stopped requires elevation",
+        ));
+    }
+
+    let apply = || -> Result<_, String> {
+        validate_ancestor_path(&installed).map_err(|error| error.to_string())?;
+        for file in [ACTIVE_FILE_NAME, LOCK_FILE_NAME] {
+            validate_local_config_path(&installed.join(file)).map_err(|error| error.to_string())?;
+        }
+        let store = FileConfigStore::open(&installed, Arc::new(SystemClock::new()))
+            .map_err(|error| error.to_string())?;
+        store.reload_from_sources_checked(
+            |candidate| {
+                adpi_win::build_runtime_policy(candidate).map_err(|error| error.to_string())?;
+                if matches!(service.status(), Ok(ServiceState::Stopped)) {
+                    Ok(())
+                } else {
+                    Err("the service is no longer confirmed stopped".to_owned())
+                }
+            },
+            |error| error.to_string(),
+        )
+    };
+    let report = match apply() {
+        Ok(report) => report,
+        Err(error) => return Some(adpi_cli::failure(cli.json, "config_apply_failed", error)),
+    };
+    let old_version = report.old_version.get();
+    let new_version = report.new_version.get();
+    let mut result = if cli.json {
+        RunResult::ok(
+            CliExitCode::Ok,
+            serde_json::json!({
+                "scope": "offline",
+                "pipeline_attached": false,
+                "old_version": old_version,
+                "new_version": new_version,
+                "store_version": new_version,
+                "warnings": report.warnings,
+                "applied": false,
+            })
+            .to_string(),
+        )
+    } else {
+        RunResult::ok(
+            CliExitCode::Ok,
+            format!("Configuration staged for service start (version {old_version} -> {new_version}).\n"),
+        )
+    };
+    if !cli.json {
+        for warning in report.warnings {
+            use std::fmt::Write as _;
+            let _ = writeln!(result.stderr, "{}: {}", warning.code, warning.message);
+        }
+    }
+    Some(result)
 }
 
 #[cfg(test)]

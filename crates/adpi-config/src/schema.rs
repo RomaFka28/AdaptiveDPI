@@ -1,6 +1,6 @@
 //! Versioned TOML documents for service, domain and strategy configuration.
 //!
-//! The three documents share one schema version. Parsing is strict: every
+//! The configuration documents share one schema version. Parsing is strict: every
 //! struct denies unknown fields so a typo cannot silently fall back to a
 //! default. Missing sections take the safe defaults implemented by
 //! ServiceConfig::default; fields inside a present section remain required
@@ -24,6 +24,9 @@ pub const SERVICE_FILE: &str = "service.toml";
 
 /// Logical name of the domain rules document.
 pub const DOMAINS_FILE: &str = "domains.toml";
+
+/// Logical name of the optional local domain rules document.
+pub const DOMAINS_USER_FILE: &str = "domains.user.toml";
 
 /// Logical name of the strategy catalog document.
 pub const STRATEGIES_FILE: &str = "strategies.toml";
@@ -988,6 +991,16 @@ impl ConfigBundle {
         domains_toml: &str,
         strategies_toml: &str,
     ) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
+        Self::from_toml_sources(service_toml, domains_toml, strategies_toml, None)
+    }
+
+    /// Parses source documents and overlays optional local domain rules.
+    pub fn from_toml_sources(
+        service_toml: &str,
+        domains_toml: &str,
+        strategies_toml: &str,
+        user_domains_toml: Option<&str>,
+    ) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
         let (mut service, warnings) = migrate_service_toml(service_toml)?;
         check_file_version(SERVICE_FILE, service.version)?;
         service.resolve_learning();
@@ -998,10 +1011,23 @@ impl ConfigBundle {
         check_document_version(DOMAINS_FILE, domains_toml)?;
         check_document_version(STRATEGIES_FILE, strategies_toml)?;
 
-        let domains: DomainsFile = toml::from_str(domains_toml)
+        let mut domains: DomainsFile = toml::from_str(domains_toml)
             .map_err(|error| ConfigError::parse(DOMAINS_FILE, error, domains_toml))?;
         let strategies: StrategiesFile = toml::from_str(strategies_toml)
             .map_err(|error| ConfigError::parse(STRATEGIES_FILE, error, strategies_toml))?;
+
+        if let Some(raw) = user_domains_toml {
+            let user = parse_user_domains(raw)?;
+            let overridden: std::collections::BTreeSet<_> = user
+                .rules
+                .iter()
+                .map(|rule| rule.pattern.as_str())
+                .collect();
+            domains
+                .rules
+                .retain(|rule| !overridden.contains(rule.pattern.as_str()));
+            domains.rules.extend(user.rules);
+        }
 
         Ok((
             Self {
@@ -1013,17 +1039,18 @@ impl ConfigBundle {
         ))
     }
 
-    /// Loads the three documents from a configuration directory.
+    /// Loads the required and optional documents from a configuration directory.
     pub fn load(directory: &Path) -> ConfigResult<Self> {
         Self::load_with_warnings(directory).map(|(bundle, _)| bundle)
     }
 
-    /// Loads the three documents and returns migration warnings.
+    /// Loads configuration documents and returns migration warnings.
     pub fn load_with_warnings(directory: &Path) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
         let service = read_document(directory, SERVICE_FILE)?;
         let domains = read_document(directory, DOMAINS_FILE)?;
         let strategies = read_document(directory, STRATEGIES_FILE)?;
-        Self::from_toml_strs_with_warnings(&service, &domains, &strategies)
+        let user = read_user_domains(directory)?;
+        Self::from_toml_sources(&service, &domains, &strategies, user.as_deref())
     }
 
     /// Normalizes every domain pattern to its canonical form.
@@ -1039,6 +1066,26 @@ impl ConfigBundle {
         }
         Ok(())
     }
+}
+
+/// Reads the optional user source with the same checks as required documents.
+pub fn read_user_domains(directory: &Path) -> ConfigResult<Option<String>> {
+    match read_document(directory, DOMAINS_USER_FILE) {
+        Ok(text) => Ok(Some(text)),
+        Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Parses and checks the standalone user document before any domain rule is merged.
+pub fn parse_user_domains(raw: &str) -> ConfigResult<DomainsFile> {
+    check_document_version(DOMAINS_USER_FILE, raw)?;
+    let document: DomainsFile =
+        toml::from_str(raw).map_err(|error| ConfigError::parse(DOMAINS_USER_FILE, error, raw))?;
+    crate::validate::validate_unique_patterns(&document.rules).map_err(ConfigError::Validation)?;
+    Ok(document)
 }
 
 fn canonical_error(message: String) -> ConfigError {
@@ -1295,6 +1342,53 @@ mod tests {
     use super::*;
 
     const SERVICE: &str = "version = 1\n";
+
+    #[test]
+    fn load_checks_and_merges_optional_user_rules() {
+        let dir = std::env::temp_dir().join(format!("adpi-user-domains-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [SERVICE_FILE, DOMAINS_FILE, STRATEGIES_FILE] {
+            std::fs::write(dir.join(name), SERVICE).unwrap();
+        }
+        let base = format!("{SERVICE}[[rules]]\npattern = \"example.com\"\naction = \"allow\"\n");
+        std::fs::write(dir.join(DOMAINS_FILE), base).unwrap();
+        assert_eq!(
+            ConfigBundle::load(&dir).unwrap().domains[0].action,
+            RuleAction::Allow
+        );
+        let user = dir.join("domains.user.toml");
+        let rule = "[[rules]]\npattern = \"EXAMPLE.COM.\"\naction = \"exclude\"\n";
+        std::fs::write(&user, format!("{SERVICE}{rule}")).unwrap();
+        let bundle = ConfigBundle::load(&dir).unwrap();
+        assert_eq!(bundle.domains.len(), 1);
+        assert_eq!(bundle.domains[0].action, RuleAction::Exclude);
+        std::fs::write(&user, format!("{SERVICE}{rule}{rule}")).unwrap();
+        let ConfigError::Validation(error) = ConfigBundle::load(&dir).unwrap_err() else {
+            panic!("expected duplicate validation issue");
+        };
+        assert_eq!(
+            error.issues()[0].code(),
+            crate::ValidationCode::DuplicatePattern
+        );
+        std::fs::write(&user, "version = 2").unwrap();
+        assert!(matches!(
+            ConfigBundle::load(&dir),
+            Err(ConfigError::UnsupportedVersion {
+                file: "domains.user.toml",
+                found: 2
+            })
+        ));
+        std::fs::write(&user, vec![b'#'; MAX_CONFIG_FILE_BYTES as usize + 1]).unwrap();
+        let error = ConfigBundle::load(&dir).unwrap_err();
+        assert!(error.to_string().contains("limit"), "{error}");
+        std::fs::remove_file(&user).unwrap();
+        std::fs::create_dir(&user).unwrap();
+        assert!(matches!(
+            ConfigBundle::load(&dir),
+            Err(ConfigError::Io { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_v2_document_with_a_v2_only_field_reports_the_version() {

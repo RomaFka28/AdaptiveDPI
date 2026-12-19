@@ -3256,6 +3256,8 @@ fn prepare_data_root_update(
         fs::read_to_string(&path).map_err(|source| io_error(&path, source))?
     };
 
+    let user_domains = adpi_config::read_user_domains(data_root)
+        .map_err(|error| UpdateError::Parse(format!("pre-validation failed: {error}")))?;
     let effective_domains = if let Some(release_bytes) = config_assets.get(DOMAINS_FILE) {
         let release_text = document_text(DOMAINS_FILE, release_bytes)?;
         let existing_rules = load_existing_domain_rules(data_root)?;
@@ -3273,10 +3275,11 @@ fn prepare_data_root_update(
         fs::read_to_string(&path).map_err(|source| io_error(&path, source))?
     };
 
-    let mut bundle = ConfigBundle::from_toml_strs(
+    let (mut bundle, _) = ConfigBundle::from_toml_sources(
         &effective_service,
         &effective_domains,
         &effective_strategies,
+        user_domains.as_deref(),
     )
     .map_err(|error| UpdateError::Parse(format!("pre-validation failed: {error}")))?;
     bundle.service.resolve_learning();

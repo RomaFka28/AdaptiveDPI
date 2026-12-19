@@ -23,6 +23,7 @@ pub struct PipeTransport {
     target: Target,
     client: Option<WindowsPipeClient>,
     closed: bool,
+    missing_pipe_on_connect: bool,
 }
 
 impl PipeTransport {
@@ -33,6 +34,7 @@ impl PipeTransport {
             target: Target::CurrentUser,
             client: None,
             closed: false,
+            missing_pipe_on_connect: false,
         }
     }
 
@@ -43,6 +45,7 @@ impl PipeTransport {
             target: Target::Owner(owner_sid.to_owned()),
             client: None,
             closed: false,
+            missing_pipe_on_connect: false,
         }
     }
 
@@ -52,6 +55,7 @@ impl PipeTransport {
             target: Target::Name(name.to_owned()),
             client: Some(WindowsPipeClient::connect_name(name)?),
             closed: false,
+            missing_pipe_on_connect: false,
         })
     }
 
@@ -67,19 +71,33 @@ impl PipeTransport {
         }
     }
 
+    /// Reports whether the initial connection failed because the pipe was absent.
+    #[must_use]
+    pub fn missing_pipe_on_connect(&self) -> bool {
+        self.missing_pipe_on_connect
+    }
+
     fn client(&mut self) -> Result<&mut WindowsPipeClient, IpcServerError> {
         if self.closed {
             return Err(IpcServerError::NotBound);
         }
         if self.client.is_none() {
-            let client = match &self.target {
-                Target::CurrentUser => WindowsPipeClient::connect(&current_user_sid()?)
-                    .map_err(unreachable_as_closed)?,
-                Target::Owner(owner_sid) => {
-                    WindowsPipeClient::connect(owner_sid).map_err(unreachable_as_closed)?
-                }
-                Target::Name(name) => WindowsPipeClient::connect_name(name)?,
+            self.missing_pipe_on_connect = false;
+            let connection = match &self.target {
+                Target::CurrentUser => WindowsPipeClient::connect(&current_user_sid()?),
+                Target::Owner(owner_sid) => WindowsPipeClient::connect(owner_sid),
+                Target::Name(name) => WindowsPipeClient::connect_name(name),
             };
+            let client = connection.map_err(|error| {
+                if matches!(&self.target, Target::CurrentUser | Target::Owner(_))
+                    && error.is_missing_pipe()
+                {
+                    self.missing_pipe_on_connect = is_pipe_absent(&error);
+                    IpcServerError::NotBound
+                } else {
+                    error
+                }
+            })?;
             // The canonical pipe name is predictable: a same-user process can
             // serve another instance with the same DACL. Only the real service
             // pipe is pinned, by the image path the SCM records and session 0;
@@ -120,13 +138,15 @@ pub fn owner_transport(
     Ok(PipeTransport::lazy(&owner_sid))
 }
 
-/// Отсутствие живой pipe-инстанции — это закрытый транспорт, а не Win32 class.
-fn unreachable_as_closed(error: IpcServerError) -> IpcServerError {
-    if error.is_missing_pipe() {
-        IpcServerError::NotBound
-    } else {
-        error
-    }
+fn is_pipe_absent(error: &IpcServerError) -> bool {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    matches!(
+        error,
+        IpcServerError::Win32 {
+            operation: "CreateFileW",
+            code: ERROR_FILE_NOT_FOUND,
+        }
+    )
 }
 
 /// Переводит ошибку сервера в устойчивый класс транспорта.
@@ -243,6 +263,23 @@ mod tests {
         );
         stop.request();
         let _ = thread.join();
+    }
+
+    #[test]
+    fn only_a_missing_pipe_open_can_enable_offline_apply() {
+        for (operation, code, absent) in [
+            ("CreateFileW", 2, true),
+            ("CreateFileW", 5, false),
+            ("CreateFileW", 231, false),
+            ("CreateFileW", 233, false),
+            ("ReadFile", 2, false),
+        ] {
+            assert_eq!(
+                is_pipe_absent(&IpcServerError::Win32 { operation, code }),
+                absent
+            );
+        }
+        assert!(!is_pipe_absent(&IpcServerError::DaclMismatch("x".into())));
     }
 
     #[test]

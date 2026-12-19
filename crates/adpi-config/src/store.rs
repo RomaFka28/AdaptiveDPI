@@ -252,9 +252,31 @@ impl FileConfigStore {
             DirectoryLock::acquire(&self.directory).map_err(|error| map_storage_error(&error))?;
         let (candidate, metadata) = prepare()?;
         let report = self
-            .activate(candidate, Vec::new())
+            .activate(candidate, Vec::new(), false)
             .map_err(|error| map_storage_error(&error))?;
         Ok((report, metadata))
+    }
+
+    /// Reloads the source bundle, checking the activation prerequisites while
+    /// holding the directory lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's check error or the mapped configuration error.
+    pub fn reload_from_sources_checked<E>(
+        &self,
+        check: impl FnOnce(&ConfigBundle) -> Result<(), E>,
+        map_storage_error: impl Fn(ConfigError) -> E,
+    ) -> Result<ReloadReport, E> {
+        let _process_lock = PROCESS_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _lock = DirectoryLock::acquire(&self.directory).map_err(&map_storage_error)?;
+        let (bundle, warnings) =
+            ConfigBundle::load_with_warnings(&self.directory).map_err(&map_storage_error)?;
+        check(&bundle)?;
+        self.activate(bundle, warnings, true)
+            .map_err(map_storage_error)
     }
 
     /// Validates and persists a candidate while the caller holds the lock.
@@ -262,6 +284,7 @@ impl FileConfigStore {
         &self,
         mut candidate: ConfigBundle,
         mut warnings: Vec<ConfigWarning>,
+        persist_initial: bool,
     ) -> ConfigResult<ReloadReport> {
         candidate.canonicalize()?;
         warnings.extend(validate_bundle(&candidate).map_err(ConfigError::Validation)?);
@@ -269,7 +292,8 @@ impl FileConfigStore {
         self.verify_persisted(&active)?;
         let applied_at_ms = self.clock.wall_clock_ms();
 
-        if active.bundle.as_ref() == &candidate {
+        let changed = active.bundle.as_ref() != &candidate;
+        if !changed && (!persist_initial || active.persisted.is_some()) {
             // Equality excludes the never-persisted learning provenance, so
             // a snapshot-loaded bundle can compare equal to a source-loaded
             // candidate while reporting a different passive-failover source.
@@ -285,12 +309,16 @@ impl FileConfigStore {
         }
 
         let old_version = active.version;
-        let new_version = ConfigVersion::new(
+        let new_version = if changed {
+            ConfigVersion::new(
+                old_version
+                    .get()
+                    .checked_add(1)
+                    .ok_or(ConfigError::VersionOverflow)?,
+            )
+        } else {
             old_version
-                .get()
-                .checked_add(1)
-                .ok_or(ConfigError::VersionOverflow)?,
-        );
+        };
         let snapshot = PersistedSnapshot {
             version: new_version,
             config: candidate.clone(),
@@ -384,16 +412,11 @@ impl ConfigStore for FileConfigStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let _lock = DirectoryLock::acquire(&self.directory)?;
-        self.activate(candidate, Vec::new())
+        self.activate(candidate, Vec::new(), false)
     }
 
     fn reload_from_sources(&self) -> ConfigResult<ReloadReport> {
-        let _process_lock = PROCESS_WRITE_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let _lock = DirectoryLock::acquire(&self.directory)?;
-        let (bundle, warnings) = ConfigBundle::load_with_warnings(&self.directory)?;
-        self.activate(bundle, warnings)
+        self.reload_from_sources_checked(|_| Ok(()), std::convert::identity)
     }
 }
 

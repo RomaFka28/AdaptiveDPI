@@ -196,6 +196,27 @@ fn update_lock_recovers_from_stale_file_and_blocks_concurrent_holder() {
 }
 
 #[test]
+fn release_priority_merge_carries_only_matching_first_candidate() {
+    let domains = |text| toml::from_str::<DomainsFile>(text).unwrap();
+    let existing = domains(
+        "version = 1\n[[rules]]\npattern = \"EXAMPLE.COM.\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\", \"tls_other\"]\n[[rules]]\npattern = \"user.example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\"]\n",
+    );
+    let release = "version = 1\n[[rules]]\npattern = \"example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
+    let strategies = "version = 1\n[[strategies]]\nid = \"tls_multidisorder\"\nenabled = true\nrisk = \"low\"\ncost = 20\n";
+    let merged = merge_release_domain_priorities(&existing.rules, release, strategies)
+        .unwrap()
+        .unwrap();
+    let merged = domains(&merged);
+    assert_eq!(merged.rules.len(), 1);
+    let candidates: Vec<_> = merged.rules[0]
+        .strategy_candidates
+        .iter()
+        .map(|id| id.as_str())
+        .collect();
+    assert_eq!(candidates, ["tls_multidisorder", "tls_split"]);
+}
+
+#[test]
 fn data_root_update_preserves_user_service_toml_syncs_active_and_rolls_back() {
     let root = temp_dir("data-root-install");
     let data = temp_dir("data-root-dir");
@@ -217,9 +238,13 @@ fn data_root_update_preserves_user_service_toml_syncs_active_and_rolls_back() {
     store.apply(initial_bundle).unwrap();
     assert!(data.join(ACTIVE_FILE_NAME).is_file());
 
+    let user_path = data.join(adpi_config::DOMAINS_USER_FILE);
+    let user_domains = b"version = 1\n[[rules]]\npattern = \"NEW.EXAMPLE.COM.\"\naction = \"exclude\"\n[[rules]]\npattern = \"user.example.com\"\naction = \"exclude\"\n";
+    fs::write(&user_path, user_domains).unwrap();
+
     let release_service = include_str!("../../../../config/service.toml").as_bytes();
     let new_domains =
-        b"version = 1\n\n[[rules]]\npattern = \"new.example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\"]\n";
+        b"version = 1\n\n[[rules]]\npattern = \"new.example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\"]\n[[rules]]\npattern = \"other.example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\"]\n";
     let new_strategies = b"version = 1\n\n[[strategies]]\nid = \"tls_multidisorder\"\nenabled = true\nrisk = \"low\"\ncost = 20\n\n[strategies.parameters]\nsplit_positions = [\"sni\"]\ndisorder = true\n";
     let assets: [(&str, &[u8]); 5] = [
         ("adpi-cli.exe", b"new-cli"),
@@ -241,7 +266,18 @@ fn data_root_update_preserves_user_service_toml_syncs_active_and_rolls_back() {
     };
 
     let mut installer = InstallRoot::new(&root).with_data_root(&data);
+    fs::write(&user_path, b"version = 2").unwrap();
+    let error = installer
+        .install(&plan)
+        .expect_err("invalid user source must block OTA");
+    assert!(
+        error.to_string().contains(adpi_config::DOMAINS_USER_FILE),
+        "{error}"
+    );
+    assert!(!root.join("adpi-cli.exe").exists());
+    fs::write(&user_path, user_domains).unwrap();
     installer.install(&plan).expect("data_root update succeeds");
+    assert_eq!(fs::read(&user_path).unwrap(), user_domains);
 
     // Binaries in install_root, configs only in data_root.
     assert_eq!(fs::read(root.join("adpi-cli.exe")).unwrap(), b"new-cli");
@@ -258,11 +294,15 @@ fn data_root_update_preserves_user_service_toml_syncs_active_and_rolls_back() {
 
     // active.toml was refreshed with new domains/strategies over user service.toml.
     let reloaded = FileConfigStore::open(&data, Arc::new(SystemClock::new())).unwrap();
-    assert_eq!(reloaded.current().domains[0].pattern, "new.example.com");
+    let current = reloaded.current();
+    assert_eq!(current.domains[1].pattern, "new.example.com");
+    assert_eq!(current.domains[1].action, RuleAction::Exclude);
+    assert_eq!(current.domains[2].pattern, "user.example.com");
     assert!(!reloaded.current().service.filter.udp);
 
     // Rollback restores previous data_root files and active.toml.
     installer.restore().expect("rollback succeeds");
+    assert_eq!(fs::read(&user_path).unwrap(), user_domains);
     assert_eq!(
         fs::read_to_string(data.join(SERVICE_FILE)).unwrap(),
         user_service

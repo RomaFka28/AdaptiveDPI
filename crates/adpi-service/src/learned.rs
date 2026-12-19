@@ -497,7 +497,8 @@ fn lock_is_stale(path: &Path) -> bool {
 /// Если есть active snapshot, отпечаток берётся по нему: config apply пишет
 /// active.toml и не трогает исходные документы, поэтому иначе приоры старого
 /// профиля пережили бы смену конфигурации. Без snapshot читаются service.toml,
-/// domains.toml и strategies.toml; отсутствующий документ даёт пустую часть,
+/// domains.toml, strategies.toml и, при наличии, domains.user.toml.
+/// Отсутствующий обязательный документ даёт пустую часть,
 /// а не ошибку: служба уже отчитается об этом через config store.
 #[must_use]
 pub fn fingerprint_for_directory(directory: &Path) -> u64 {
@@ -510,7 +511,15 @@ pub fn fingerprint_for_directory(directory: &Path) -> u64 {
     let service = fs::read(directory.join(adpi_config::SERVICE_FILE)).unwrap_or_default();
     let domains = fs::read(directory.join(adpi_config::DOMAINS_FILE)).unwrap_or_default();
     let strategies = fs::read(directory.join(adpi_config::STRATEGIES_FILE)).unwrap_or_default();
-    adpi_core::learned::config_fingerprint(&[&service, &domains, &strategies])
+    match adpi_config::read_user_domains(directory) {
+        Ok(Some(user)) => adpi_core::learned::config_fingerprint(&[
+            &service,
+            &domains,
+            &strategies,
+            user.as_bytes(),
+        ]),
+        _ => adpi_core::learned::config_fingerprint(&[&service, &domains, &strategies]),
+    }
 }
 
 /// Возвращает nonce из содержимого lock-файла.

@@ -453,6 +453,47 @@ fn validation_reports_issue_codes_without_touching_the_store() {
 }
 
 #[test]
+fn reload_persists_initial_sources_without_bumping_version() {
+    let dir = TestDir::new("initial-reload");
+    let store = open(&dir);
+    let report = store
+        .reload_from_sources()
+        .expect("initial reload succeeds");
+    assert_eq!(report.old_version, ConfigVersion::INITIAL);
+    assert_eq!(report.new_version, ConfigVersion::INITIAL);
+    assert!(dir.path().join(ACTIVE_FILE_NAME).is_file());
+    rewrite_service(dir.path(), 4);
+    let reopened = open(&dir);
+    assert_eq!(reopened.current(), store.current());
+}
+
+#[test]
+fn rejected_reload_prerequisite_preserves_active_snapshot() {
+    let dir = TestDir::new("rejected-reload");
+    let store = open(&dir);
+    store
+        .reload_from_sources()
+        .expect("initial reload succeeds");
+    let active = dir.path().join(ACTIVE_FILE_NAME);
+    let before = fs::read(&active).expect("read snapshot");
+    rewrite_service(dir.path(), 4);
+
+    let result = store.reload_from_sources_checked(
+        |candidate| {
+            assert_eq!(candidate.service.limits.max_switches_per_domain_per_hour, 4);
+            Err("service is no longer stopped".to_owned())
+        },
+        |error| error.to_string(),
+    );
+    assert_eq!(result, Err("service is no longer stopped".to_owned()));
+    assert_eq!(
+        fs::read(active).expect("read snapshot after refusal"),
+        before
+    );
+    assert_eq!(store.current_version(), ConfigVersion::INITIAL);
+}
+
+#[test]
 fn reload_from_sources_picks_up_edits_and_is_idempotent() {
     let dir = TestDir::new("reload");
     let store = open(&dir);

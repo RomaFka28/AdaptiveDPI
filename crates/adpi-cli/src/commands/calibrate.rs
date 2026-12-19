@@ -4,7 +4,7 @@
 //! `Command::SetTestOverride` под RAII-гардом [`OverrideGuard`], проверяет
 //! достижимость через DoH IPv4 (чтобы обходить DNS-подмену/заглушки провайдера),
 //! перепроверяет топ-2 кандидатов и при `--apply` точечно обновляет
-//! `domains.toml` с валидацией бандла, атомарной записью и откатом при ошибке IPC.
+//! источников правил с валидацией бандла, атомарной записью и откатом при ошибке IPC.
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use adpi_config::{
-    validate_bundle, ConfigBundle, ConfigError, DirectoryLock, ACTIVE_FILE_NAME, DOMAINS_FILE,
-    SERVICE_FILE, STRATEGIES_FILE,
+    canonical_rule_pattern, parse_user_domains, read_user_domains, validate_bundle,
+    validate_local_config_path, ConfigBundle, ConfigError, DirectoryLock, ACTIVE_FILE_NAME,
+    DOMAINS_FILE, DOMAINS_USER_FILE, SERVICE_FILE, STRATEGIES_FILE,
 };
 use adpi_ipc::proto::MAX_TEST_OVERRIDE_TTL_SECS;
 use adpi_ipc::{Command, ConfigCommand, IpcTransport, Request, PROTOCOL_VERSION};
@@ -1475,17 +1476,39 @@ pub(crate) struct DomainsPatchOutcome {
 
 /// Точечно обновляет `strategy_candidates` в `domains.toml`, сохраняя комментарии,
 /// пустые строки, порядок секций и стиль (однострочный или многострочный) массивов.
+#[cfg(test)]
 pub(crate) fn patch_domains_toml(
     original: &str,
     target: &CalibrateTarget,
     results: &[TargetCalibration],
+) -> Result<DomainsPatchOutcome, String> {
+    patch_domain_source(original, target, results, &BTreeSet::new(), true)
+}
+
+fn patch_domain_source(
+    original: &str,
+    target: &CalibrateTarget,
+    results: &[TargetCalibration],
+    shadowed: &BTreeSet<&str>,
+    allow_addition: bool,
 ) -> Result<DomainsPatchOutcome, String> {
     let line_ending = if original.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    let rules = scan_rule_spans(original)?;
+    let mut rules = scan_rule_spans(original)?;
+    for rule in &mut rules {
+        if let Some(pattern) = &mut rule.pattern {
+            *pattern = canonical_rule_pattern(pattern)?;
+        }
+    }
+    rules.retain(|rule| {
+        !rule
+            .pattern
+            .as_deref()
+            .is_some_and(|pattern| shadowed.contains(pattern))
+    });
     let mut edits: Vec<PatchEdit> = Vec::new();
     let mut updated_patterns = Vec::new();
     let mut added_patterns = Vec::new();
@@ -1576,7 +1599,7 @@ pub(crate) fn patch_domains_toml(
                     "{domain}: доступен напрямую — domains.toml не изменён"
                 ));
             } else if let Some(winner) = item.winner.as_deref() {
-                let target_norm = domain.to_ascii_lowercase();
+                let target_norm = canonical_rule_pattern(domain)?;
                 let exact_rule = rules.iter().find(|rule| {
                     rule.pattern
                         .as_deref()
@@ -1620,7 +1643,7 @@ pub(crate) fn patch_domains_toml(
                             ));
                         }
                     }
-                    None => {
+                    None if allow_addition => {
                         let mut new_candidates = vec![winner.to_owned()];
                         for trial in &item.strategy_trials {
                             if trial.strategy != winner
@@ -1643,6 +1666,7 @@ pub(crate) fn patch_domains_toml(
                         ));
                         added_patterns.push(target_norm);
                     }
+                    None => {}
                 }
             } else {
                 notes.push(format!(
@@ -2190,13 +2214,46 @@ enum CasRollbackOutcome {
     Failed(String),
 }
 
+struct DomainSource<'a> {
+    name: &'static str,
+    original: &'a str,
+    patched: &'a str,
+}
+
+impl DomainSource<'_> {
+    fn changed(&self) -> bool {
+        self.original != self.patched
+    }
+}
+
 struct RollbackContext<'a> {
     dir: &'a Path,
-    domains_path: &'a Path,
-    backup_path: &'a Path,
-    expected_patched: &'a str,
-    old_domains: &'a str,
+    base: DomainSource<'a>,
+    user: Option<DomainSource<'a>>,
+    backups: &'a [PathBuf],
     baseline_active: &'a Option<Vec<u8>>,
+    expected_bundle: &'a ConfigBundle,
+    baseline_store_version: Option<u64>,
+}
+
+impl RollbackContext<'_> {
+    fn sources(&self) -> impl Iterator<Item = &DomainSource<'_>> {
+        std::iter::once(&self.base).chain(self.user.iter())
+    }
+
+    fn remove_backups(&self) {
+        for backup in self.backups {
+            let _ = fs::remove_file(backup);
+        }
+    }
+
+    fn backup_paths(&self) -> String {
+        self.backups
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 fn is_pre_persist_apply_error(code: &str) -> bool {
@@ -2222,7 +2279,9 @@ fn is_pre_persist_apply_error(code: &str) -> bool {
 }
 
 fn read_active_snapshot(dir: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match fs::read(dir.join(ACTIVE_FILE_NAME)) {
+    let path = dir.join(ACTIVE_FILE_NAME);
+    validate_local_config_path(&path).map_err(std::io::Error::other)?;
+    match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -2234,7 +2293,6 @@ fn rollback_domains_if_unchanged(
     require_unchanged_active: bool,
 ) -> CasRollbackOutcome {
     let dir = ctx.dir;
-    let domains_path = ctx.domains_path;
     let lock = match DirectoryLock::acquire(dir) {
         Ok(lock) => lock,
         Err(ConfigError::Locked { .. }) => {
@@ -2249,67 +2307,84 @@ fn rollback_domains_if_unchanged(
         }
     };
 
-    if require_unchanged_active {
-        match read_active_snapshot(dir) {
-            Ok(active) if &active == ctx.baseline_active => {}
-            Ok(_) => {
-                return CasRollbackOutcome::Conflict(
-                    "active.toml изменился после записи domains.toml".to_owned(),
-                )
-            }
-            Err(error) => {
-                return CasRollbackOutcome::Failed(format!(
-                    "не удалось перечитать active.toml: {error}"
-                ))
-            }
-        }
-    }
-
-    let current = match fs::read(domains_path) {
-        Ok(bytes) => bytes,
+    let active = match read_active_snapshot(dir) {
+        Ok(active) => active,
         Err(error) => {
             return CasRollbackOutcome::Failed(format!(
-                "не удалось перечитать {}: {error}",
-                domains_path.display()
-            ));
+                "не удалось перечитать active.toml: {error}"
+            ))
         }
     };
-
-    if current.as_slice() != ctx.expected_patched.as_bytes() {
+    if &active != ctx.baseline_active
+        && (require_unchanged_active || !is_calibration_snapshot(dir, ctx))
+    {
         return CasRollbackOutcome::Conflict(
-            "domains.toml был изменён другим процессом после записи; чужие правки не перезаписаны"
-                .to_owned(),
+            "active.toml изменился после записи domains.toml".to_owned(),
         );
     }
 
-    let result = match atomic_replace_file(dir, domains_path, ctx.old_domains.as_bytes()) {
-        Ok(()) => CasRollbackOutcome::Restored,
-        Err(error) => CasRollbackOutcome::Failed(format!(
-            "не удалось атомарно восстановить {}: {error}",
-            domains_path.display()
-        )),
-    };
+    let base_path = dir.join(DOMAINS_FILE);
+    let current_base = validate_local_config_path(&base_path)
+        .map_err(std::io::Error::other)
+        .and_then(|()| fs::read_to_string(&base_path));
+    let current_user = read_user_domains(dir);
+    match (current_base, current_user) {
+        (Ok(base), Ok(user)) => {
+            if base != ctx.base.patched
+                || user.as_deref() != ctx.user.as_ref().map(|source| source.patched)
+            {
+                return CasRollbackOutcome::Conflict(
+                    "domains.toml или domains.user.toml был изменён другим процессом после записи; чужие правки не перезаписаны".to_owned(),
+                );
+            }
+        }
+        (Err(error), _) => {
+            return CasRollbackOutcome::Failed(format!(
+                "не удалось перечитать domains.toml: {error}"
+            ))
+        }
+        (_, Err(error)) => {
+            return CasRollbackOutcome::Failed(format!(
+                "не удалось перечитать domains.user.toml: {error}"
+            ))
+        }
+    }
+    let restored = replace_domain_sources(dir, ctx.sources(), true);
     drop(lock);
-    result
+    match restored {
+        Ok(()) => CasRollbackOutcome::Restored,
+        Err(error) => CasRollbackOutcome::Failed(error),
+    }
+}
+
+fn is_calibration_snapshot(dir: &Path, ctx: &RollbackContext<'_>) -> bool {
+    use adpi_config::ConfigVersionProvider as _;
+    use adpi_config::{ConfigStore, FileConfigStore, SystemClock};
+    FileConfigStore::open(dir, std::sync::Arc::new(SystemClock::new())).is_ok_and(|store| {
+        ctx.baseline_store_version
+            .and_then(|version| version.checked_add(1))
+            == Some(store.current_version().get())
+            && store.current().as_ref() == ctx.expected_bundle
+    })
 }
 
 fn format_cas_failure_detail(
     prefix: &str,
     outcome: CasRollbackOutcome,
-    backup_path: &Path,
+    ctx: &RollbackContext<'_>,
 ) -> String {
     match outcome {
         CasRollbackOutcome::Restored => {
-            let _ = fs::remove_file(backup_path);
-            format!("{prefix}; domains.toml откачен к резервной копии")
+            ctx.remove_backups();
+            format!("{prefix}; файлы правил откачены к резервной копии")
         }
         CasRollbackOutcome::Conflict(reason) => format!(
-            "{prefix}; откат domains.toml отменён из-за конфликта ({reason}); резервная копия сохранена в {}",
-            backup_path.display()
+            "{prefix}; откат файлов правил отменён из-за конфликта ({reason}); резервная копия сохранена в {}",
+            ctx.backup_paths()
         ),
         CasRollbackOutcome::Failed(reason) => format!(
-            "{prefix}; откат domains.toml не удался ({reason}); резервная копия сохранена в {}",
-            backup_path.display()
+            "{prefix}; откат файлов правил не удался ({reason}); резервная копия сохранена в {}",
+            ctx.backup_paths()
         ),
     }
 }
@@ -2328,39 +2403,39 @@ fn handle_apply_failure(
 
     if is_pre_persist_apply_error(code) {
         let outcome = rollback_domains_if_unchanged(ctx, true);
-        return format_cas_failure_detail(&base, outcome, ctx.backup_path);
+        return format_cas_failure_detail(&base, outcome, ctx);
     }
 
     if code == "policy_apply_failed" {
         return match rollback_domains_if_unchanged(ctx, false) {
             CasRollbackOutcome::Restored => match ipc.apply_config(ctx.dir) {
                 Ok(_) => {
-                    let _ = fs::remove_file(ctx.backup_path);
+                    ctx.remove_backups();
                     format!(
-                        "{base}; domains.toml и active.toml синхронизированы обратно к исходной конфигурации"
+                        "{base}; файлы правил и active.toml синхронизированы обратно к исходной конфигурации"
                     )
                 }
                 Err(comp_err) if comp_err.payload.code == "policy_apply_failed" => {
-                    let _ = fs::remove_file(ctx.backup_path);
+                    ctx.remove_backups();
                     format!(
-                        "{base}; domains.toml и active.toml возвращены к исходной конфигурации, но повторный ConfigCommand::Apply также вернул policy_apply_failed ({}) — проверьте состояние runtime policy или перезапустите службу",
+                        "{base}; файлы правил и active.toml возвращены к исходной конфигурации, но повторный ConfigCommand::Apply также вернул policy_apply_failed ({}) — проверьте состояние runtime policy или перезапустите службу",
                         comp_err.payload.message
                     )
                 }
                 Err(comp_err) => format!(
-                    "{base}; domains.toml откачен к исходной конфигурации, но компенсирующий ConfigCommand::Apply завершился ошибкой ({}: {}) — возможно расхождение domains.toml и active.toml; резервная копия сохранена в {}",
+                    "{base}; файлы правил откачены к исходной конфигурации, но компенсирующий ConfigCommand::Apply завершился ошибкой ({}: {}) — возможно расхождение между файлами правил и active.toml; резервная копия сохранена в {}",
                     comp_err.payload.code,
                     comp_err.payload.message,
-                    ctx.backup_path.display()
+                    ctx.backup_paths()
                 ),
             },
             CasRollbackOutcome::Conflict(reason) => format!(
-                "{base}; active.toml уже продвинулся, но откат domains.toml отменён из-за конфликта ({reason}) — возможно расхождение domains.toml и active.toml; резервная копия сохранена в {}",
-                ctx.backup_path.display()
+                "{base}; active.toml уже продвинулся, но откат файлов правил отменён из-за конфликта ({reason}) — возможно расхождение между файлами правил и active.toml; резервная копия сохранена в {}",
+                ctx.backup_paths()
             ),
             CasRollbackOutcome::Failed(reason) => format!(
-                "{base}; active.toml уже продвинулся, но откат domains.toml не удался ({reason}) — возможно расхождение domains.toml и active.toml; резервная копия сохранена в {}",
-                ctx.backup_path.display()
+                "{base}; active.toml уже продвинулся, но откат файлов правил не удался ({reason}) — возможно расхождение между файлами правил и active.toml; резервная копия сохранена в {}",
+                ctx.backup_paths()
             ),
         };
     }
@@ -2379,12 +2454,12 @@ fn handle_apply_failure(
             return format_cas_failure_detail(
                 &format!("{base} (версия store {baseline} не изменилась)"),
                 outcome,
-                ctx.backup_path,
+                ctx,
             );
         }
         return format!(
-            "{base}; исход применения неопределён — версия store изменилась с {baseline} на {after}, поэтому domains.toml не перезаписан; резервная копия сохранена в {}; проверьте состояние через 'adpi-cli status' и при необходимости выполните 'adpi-cli config apply'",
-            ctx.backup_path.display()
+            "{base}; исход применения неопределён — версия store изменилась с {baseline} на {after}, поэтому файлы правил не перезаписаны; резервная копия сохранена в {}; проверьте состояние через 'adpi-cli status' и при необходимости выполните 'adpi-cli config apply'",
+            ctx.backup_paths()
         );
     }
 
@@ -2399,8 +2474,8 @@ fn handle_apply_failure(
         Ok(_) => "в ответе status отсутствует версия config.version".to_owned(),
     };
     format!(
-        "{base}; исход применения неопределён ({reason}), поэтому domains.toml не перезаписан; резервная копия сохранена в {}; проверьте состояние через 'adpi-cli status' и при необходимости выполните 'adpi-cli config apply'",
-        ctx.backup_path.display()
+        "{base}; исход применения неопределён ({reason}), поэтому файлы правил не перезаписаны; резервная копия сохранена в {}; проверьте состояние через 'adpi-cli status' и при необходимости выполните 'adpi-cli config apply'",
+        ctx.backup_paths()
     )
 }
 
@@ -2478,171 +2553,163 @@ fn apply_calibration_results(
         }
     };
 
-    let domains_path = dir.join(DOMAINS_FILE);
-    let service_path = dir.join(SERVICE_FILE);
-    let strategies_path = dir.join(STRATEGIES_FILE);
-
-    let old_domains = match fs::read_to_string(&domains_path) {
-        Ok(text) => text,
-        Err(error) => {
-            return ApplySummary {
-                requested: true,
-                applied: false,
-                config_dir: Some(dir_display),
-                updated_patterns: Vec::new(),
-                added_patterns: Vec::new(),
-                notes: Vec::new(),
-                error: Some(format!(
-                    "не удалось прочитать {}: {error}",
-                    domains_path.display()
-                )),
-            };
-        }
+    let failed = |error| ApplySummary {
+        requested: true,
+        applied: false,
+        config_dir: Some(dir_display.clone()),
+        updated_patterns: Vec::new(),
+        added_patterns: Vec::new(),
+        notes: Vec::new(),
+        error: Some(error),
     };
-    let service_toml = match fs::read_to_string(&service_path) {
-        Ok(text) => text,
-        Err(error) => {
-            return ApplySummary {
-                requested: true,
-                applied: false,
-                config_dir: Some(dir_display),
-                updated_patterns: Vec::new(),
-                added_patterns: Vec::new(),
-                notes: Vec::new(),
-                error: Some(format!(
-                    "не удалось прочитать {}: {error}",
-                    service_path.display()
-                )),
-            };
-        }
+    let read = |name| -> Result<String, String> {
+        let path = dir.join(name);
+        validate_local_config_path(&path).map_err(|error| error.to_string())?;
+        fs::read_to_string(&path)
+            .map_err(|error| format!("не удалось прочитать {}: {error}", path.display()))
     };
-    let strategies_toml = match fs::read_to_string(&strategies_path) {
+    let old_domains = match read(DOMAINS_FILE) {
         Ok(text) => text,
-        Err(error) => {
-            return ApplySummary {
-                requested: true,
-                applied: false,
-                config_dir: Some(dir_display),
-                updated_patterns: Vec::new(),
-                added_patterns: Vec::new(),
-                notes: Vec::new(),
-                error: Some(format!(
-                    "не удалось прочитать {}: {error}",
-                    strategies_path.display()
-                )),
-            };
-        }
+        Err(error) => return failed(error),
     };
-
-    let patched = match patch_domains_toml(&old_domains, target, results) {
+    let user_domains = match read_user_domains(dir) {
+        Ok(text) => text,
+        Err(error) => return failed(error.to_string()),
+    };
+    let user_rules = match user_domains.as_deref().map(parse_user_domains).transpose() {
+        Ok(rules) => rules,
+        Err(error) => return failed(error.to_string()),
+    };
+    let shadowed: BTreeSet<_> = user_rules
+        .iter()
+        .flat_map(|file| &file.rules)
+        .map(|rule| rule.pattern.as_str())
+        .collect();
+    let user_owns_exact = match target {
+        CalibrateTarget::Domain(domain) => {
+            canonical_rule_pattern(domain).is_ok_and(|pattern| shadowed.contains(pattern.as_str()))
+        }
+        _ => false,
+    };
+    let mut base_patch =
+        match patch_domain_source(&old_domains, target, results, &shadowed, !user_owns_exact) {
+            Ok(outcome) => outcome,
+            Err(error) => return failed(format!("ошибка разбора domains.toml: {error}")),
+        };
+    let add_to_user = user_domains.is_some() && !base_patch.added_patterns.is_empty();
+    if add_to_user {
+        base_patch.content.clone_from(&old_domains);
+        base_patch.added_patterns.clear();
+    }
+    let user_patch = match user_domains
+        .as_deref()
+        .map(|text| patch_domain_source(text, target, results, &BTreeSet::new(), add_to_user))
+        .transpose()
+    {
         Ok(outcome) => outcome,
-        Err(error) => {
-            return ApplySummary {
-                requested: true,
-                applied: false,
-                config_dir: Some(dir_display),
-                updated_patterns: Vec::new(),
-                added_patterns: Vec::new(),
-                notes: Vec::new(),
-                error: Some(format!("ошибка разбора domains.toml: {error}")),
-            };
-        }
+        Err(error) => return failed(format!("ошибка разбора domains.user.toml: {error}")),
     };
-
-    if patched.content == old_domains {
-        let mut notes = patched.notes;
-        if notes.is_empty() {
-            notes.push("domains.toml уже содержит актуальные приоритеты стратегий".to_owned());
+    let base = DomainSource {
+        name: DOMAINS_FILE,
+        original: &old_domains,
+        patched: &base_patch.content,
+    };
+    let user = user_domains
+        .as_deref()
+        .zip(user_patch.as_ref())
+        .map(|(original, patch)| DomainSource {
+            name: DOMAINS_USER_FILE,
+            original,
+            patched: &patch.content,
+        });
+    let changes = || {
+        std::iter::once(&base)
+            .chain(user.iter())
+            .filter(|source| source.changed())
+    };
+    if let Some(patch) = &user_patch {
+        base_patch
+            .updated_patterns
+            .extend(patch.updated_patterns.iter().cloned());
+        base_patch
+            .added_patterns
+            .extend(patch.added_patterns.iter().cloned());
+        if !patch.updated_patterns.is_empty() || base_patch.updated_patterns.is_empty() {
+            base_patch.notes.extend(patch.notes.iter().cloned());
         }
+    }
+    if changes().next().is_none() {
         return ApplySummary {
             requested: true,
             applied: false,
             config_dir: Some(dir_display),
-            updated_patterns: patched.updated_patterns,
-            added_patterns: patched.added_patterns,
-            notes,
+            updated_patterns: base_patch.updated_patterns,
+            added_patterns: base_patch.added_patterns,
+            notes: base_patch.notes,
             error: None,
         };
     }
 
-    // Проверяем итоговый бандл ДО записи на диск.
-    let bundle =
-        match ConfigBundle::from_toml_strs(&service_toml, &patched.content, &strategies_toml) {
-            Ok(bundle) => bundle,
-            Err(error) => {
-                return ApplySummary {
-                    requested: true,
-                    applied: false,
-                    config_dir: Some(dir_display),
-                    updated_patterns: Vec::new(),
-                    added_patterns: Vec::new(),
-                    notes: patched.notes,
-                    error: Some(format!(
-                    "новый domains.toml не прошёл разбор ConfigBundle (изменения отменены): {error}"
-                )),
-                };
-            }
-        };
+    let service_toml = match read(SERVICE_FILE) {
+        Ok(text) => text,
+        Err(error) => return failed(error),
+    };
+    let strategies_toml = match read(STRATEGIES_FILE) {
+        Ok(text) => text,
+        Err(error) => return failed(error),
+    };
+    let (bundle, _) = match ConfigBundle::from_toml_sources(
+        &service_toml,
+        base.patched,
+        &strategies_toml,
+        user.as_ref().map(|source| source.patched),
+    ) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            return failed(format!(
+                "новые правила не прошли разбор ConfigBundle: {error}"
+            ))
+        }
+    };
     if let Err(error) = validate_bundle(&bundle) {
-        return ApplySummary {
-            requested: true,
-            applied: false,
-            config_dir: Some(dir_display),
-            updated_patterns: Vec::new(),
-            added_patterns: Vec::new(),
-            notes: patched.notes,
-            error: Some(format!(
-                "новый бандл не прошёл validate_bundle (изменения отменены): {error}"
-            )),
-        };
+        return failed(format!(
+            "новый бандл не прошёл validate_bundle (изменения отменены): {error}"
+        ));
     }
 
     let baseline_active = match read_active_snapshot(dir) {
         Ok(active) => active,
-        Err(error) => {
-            return ApplySummary {
-                requested: true,
-                applied: false,
-                config_dir: Some(dir_display),
-                updated_patterns: Vec::new(),
-                added_patterns: Vec::new(),
-                notes: patched.notes,
-                error: Some(format!("не удалось прочитать active.toml: {error}")),
-            };
-        }
+        Err(error) => return failed(format!("не удалось прочитать active.toml: {error}")),
     };
-
-    // Создаём резервную копию в том же каталоге (имя соответствует allowed temporaries установщика).
-    let backup_path = match write_unique_temp_file(dir, old_domains.as_bytes()) {
-        Ok(path) => path,
-        Err(error) => {
-            return ApplySummary {
-                requested: true,
-                applied: false,
-                config_dir: Some(dir_display),
-                updated_patterns: Vec::new(),
-                added_patterns: Vec::new(),
-                notes: patched.notes,
-                error: Some(format!(
-                    "не удалось создать резервную копию domains.toml: {error}"
-                )),
-            };
+    let mut backups = Vec::new();
+    for source in changes() {
+        match write_unique_temp_file(dir, source.name, source.original.as_bytes()) {
+            Ok(path) => backups.push(path),
+            Err(error) => {
+                for backup in &backups {
+                    let _ = fs::remove_file(backup);
+                }
+                return failed(format!(
+                    "не удалось создать резервную копию {}: {error}",
+                    source.name
+                ));
+            }
         }
+    }
+    let ctx = RollbackContext {
+        dir,
+        base,
+        user,
+        backups: &backups,
+        baseline_active: &baseline_active,
+        expected_bundle: &bundle,
+        baseline_store_version,
     };
-
-    if let Err(error) = atomic_replace_file(dir, &domains_path, patched.content.as_bytes()) {
-        let _ = fs::remove_file(&backup_path);
-        return ApplySummary {
-            requested: true,
-            applied: false,
-            config_dir: Some(dir_display),
-            updated_patterns: Vec::new(),
-            added_patterns: Vec::new(),
-            notes: patched.notes,
-            error: Some(format!(
-                "не удалось атомарно записать domains.toml: {error}"
-            )),
-        };
+    if let Err(error) = replace_domain_sources(dir, ctx.sources(), false) {
+        return failed(format!(
+            "{error}; резервные копии сохранены в {}",
+            ctx.backup_paths()
+        ));
     }
 
     // Освобождаем lock каталога до IPC-вызова, чтобы FileConfigStore::apply в службе не получил Locked.
@@ -2650,12 +2717,12 @@ fn apply_calibration_results(
 
     match ipc.apply_config(dir) {
         Ok(response) => {
-            let _ = fs::remove_file(&backup_path);
+            ctx.remove_backups();
             let applied = response
                 .get("applied")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut notes = patched.notes;
+            let mut notes = base_patch.notes;
             if !applied {
                 notes.push(
                     "изменения сохранены в конфигурации, но не применены к активному пакетному конвейеру (applied = false)"
@@ -2666,21 +2733,13 @@ fn apply_calibration_results(
                 requested: true,
                 applied,
                 config_dir: Some(dir_display),
-                updated_patterns: patched.updated_patterns,
-                added_patterns: patched.added_patterns,
+                updated_patterns: base_patch.updated_patterns,
+                added_patterns: base_patch.added_patterns,
                 notes,
                 error: None,
             }
         }
         Err(failure) => {
-            let ctx = RollbackContext {
-                dir,
-                domains_path: &domains_path,
-                backup_path: &backup_path,
-                expected_patched: &patched.content,
-                old_domains: &old_domains,
-                baseline_active: &baseline_active,
-            };
             let err_msg = handle_apply_failure(&failure, &ctx, ipc, baseline_store_version);
             ApplySummary {
                 requested: true,
@@ -2688,22 +2747,22 @@ fn apply_calibration_results(
                 config_dir: Some(dir_display),
                 updated_patterns: Vec::new(),
                 added_patterns: Vec::new(),
-                notes: patched.notes,
+                notes: base_patch.notes,
                 error: Some(err_msg),
             }
         }
     }
 }
 
-fn next_temp_path(dir: &Path) -> PathBuf {
+fn next_temp_path(dir: &Path, name: &str) -> PathBuf {
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    dir.join(format!(".{DOMAINS_FILE}.{pid}.{seq}.tmp"))
+    dir.join(format!(".{name}.{pid}.{seq}.tmp"))
 }
 
-fn write_unique_temp_file(dir: &Path, content: &[u8]) -> std::io::Result<PathBuf> {
+fn write_unique_temp_file(dir: &Path, name: &str, content: &[u8]) -> std::io::Result<PathBuf> {
     for _ in 0..32 {
-        let candidate = next_temp_path(dir);
+        let candidate = next_temp_path(dir, name);
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2727,11 +2786,57 @@ fn write_unique_temp_file(dir: &Path, content: &[u8]) -> std::io::Result<PathBuf
     ))
 }
 
-fn atomic_replace_file(dir: &Path, target: &Path, content: &[u8]) -> std::io::Result<()> {
-    let tmp = write_unique_temp_file(dir, content)?;
-    if let Err(error) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(error);
+fn replace_domain_sources<'a>(
+    dir: &Path,
+    sources: impl Iterator<Item = &'a DomainSource<'a>>,
+    rollback: bool,
+) -> Result<(), String> {
+    let mut pending = Vec::new();
+    for source in sources.filter(|source| source.changed()) {
+        let content = if rollback {
+            source.original
+        } else {
+            source.patched
+        };
+        match write_unique_temp_file(dir, source.name, content.as_bytes()) {
+            Ok(temp) => pending.push((source, temp)),
+            Err(error) => {
+                for (_, temp) in pending {
+                    let _ = fs::remove_file(temp);
+                }
+                return Err(format!("не удалось подготовить {}: {error}", source.name));
+            }
+        }
+    }
+    for (index, (source, temp)) in pending.iter().enumerate() {
+        if let Err(error) = fs::rename(temp, dir.join(source.name)) {
+            let mut detail = format!("не удалось атомарно записать {}: {error}", source.name);
+            for (applied, _) in pending[..index].iter().rev() {
+                let content = if rollback {
+                    applied.patched
+                } else {
+                    applied.original
+                };
+                let result = write_unique_temp_file(dir, applied.name, content.as_bytes())
+                    .and_then(|temp| {
+                        let result = fs::rename(&temp, dir.join(applied.name));
+                        if result.is_err() {
+                            let _ = fs::remove_file(temp);
+                        }
+                        result
+                    });
+                if let Err(error) = result {
+                    detail.push_str(&format!(
+                        "; не удалось восстановить {}: {error}",
+                        applied.name
+                    ));
+                }
+            }
+            for (_, temp) in &pending[index..] {
+                let _ = fs::remove_file(temp);
+            }
+            return Err(detail);
+        }
     }
     Ok(())
 }
@@ -2842,11 +2947,11 @@ fn append_apply_summary(out: &mut String, apply: &ApplySummary) {
         out.push_str(&format!("  Каталог: {dir}\n"));
     }
     let status = if apply.applied {
-        "domains.toml обновлён и применён через ConfigCommand::Apply"
+        "правила доменов обновлены и применены через ConfigCommand::Apply"
     } else if apply.error.is_some() {
         "применение не подтверждено"
     } else if !apply.updated_patterns.is_empty() || !apply.added_patterns.is_empty() {
-        "изменения сохранены в domains.toml (не применены к активному конвейеру)"
+        "правила доменов сохранены (не применены к активному конвейеру)"
     } else {
         "domains.toml не изменён"
     };
@@ -3911,7 +4016,9 @@ action = \"exclude\"
             );
             assert!(out.contains("Применить найденные стратегии? [y/N]: "));
             assert!(out.contains("Обновлены правила: youtube.com"));
-            assert!(out.contains("domains.toml обновлён и применён через ConfigCommand::Apply"));
+            assert!(
+                out.contains("правила доменов обновлены и применены через ConfigCommand::Apply")
+            );
 
             let updated_domains = fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap();
             assert!(updated_domains.contains("[\"tls_fake_sni\", \"tls_multidisorder\"]"));
@@ -4131,7 +4238,7 @@ action = \"exclude\"
             result.stderr
         );
         assert!(
-            result.stderr.contains("откачен к резервной копии"),
+            result.stderr.contains("откачены к резервной копии"),
             "{}",
             result.stderr
         );
@@ -4401,6 +4508,97 @@ strategy_candidates = # [fake comment bracket]
     }
 
     #[test]
+    fn calibration_patches_user_override_and_guards_unchanged_base() {
+        let dir = temp_config_dir("user-override-cas");
+        let base = "version = 1\n[[rules]]\npattern = \"youtube.com\"\naction = \"exclude\"\n";
+        let user = "version = 1\n[[rules]]\npattern = \"YOUTUBE.COM.\" # local rule\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
+        let user_path = dir.join(DOMAINS_USER_FILE);
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(dir.join(DOMAINS_FILE), base).unwrap();
+        fs::write(&user_path, user).unwrap();
+
+        let target = CalibrateTarget::Domain("youtube.com".to_owned());
+        let results = [sample_winning_target("youtube.com", "tls_multidisorder")];
+        let reject = || CliFailure::new(ExitCode::Runtime, "invalid_config", "simulated rejection");
+
+        let mut ipc = MockIpc::new(None);
+        ipc.apply_outcomes.push_back(Err(reject()));
+        let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+        assert_eq!(ipc.apply_calls, 1, "{:?}", summary.error);
+        assert!(summary.error.unwrap().contains("откачен"));
+        assert_eq!(fs::read_to_string(&user_path).unwrap(), user);
+
+        let concurrent = format!("{base}# concurrent edit\n");
+        ipc.apply_actions
+            .push_back(MockApplyAction::OverwriteDomains(concurrent.clone()));
+        ipc.apply_outcomes.push_back(Err(reject()));
+        let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+        assert!(summary.error.unwrap().contains("конфликта"));
+        assert_eq!(
+            fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+            concurrent
+        );
+        let patched = fs::read_to_string(&user_path).unwrap();
+        assert!(patched.contains("# local rule"));
+        assert!(patched.contains("[\"tls_multidisorder\", \"tls_fake_sni\"]"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn calibration_edits_both_effective_sources_and_adds_to_existing_user_source() {
+        let dir = temp_config_dir("both-sources");
+        let base = "version = 1\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
+        let user = base.replace("youtube.com", "googlevideo.com");
+        let base_path = dir.join(DOMAINS_FILE);
+        let user_path = dir.join(DOMAINS_USER_FILE);
+        fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+        fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+        fs::write(&base_path, base).unwrap();
+        fs::write(&user_path, &user).unwrap();
+        let target = CalibrateTarget::Service(CalibrateService::YouTube);
+        let mut result = sample_winning_target("youtube.com", "tls_multidisorder");
+        result.service = Some(CalibrateService::YouTube);
+        let mut ipc = MockIpc::new(None);
+        ipc.apply_outcomes.push_back(Err(CliFailure::new(
+            ExitCode::Runtime,
+            "invalid_config",
+            "reject",
+        )));
+        let rejected = apply_calibration_results(
+            &target,
+            std::slice::from_ref(&result),
+            Some(&dir),
+            &mut ipc,
+            Some(1),
+        );
+        assert!(rejected.error.unwrap().contains("откачен"));
+        assert_eq!(fs::read_to_string(&base_path).unwrap(), base);
+        assert_eq!(fs::read_to_string(&user_path).unwrap(), user);
+        let applied = apply_calibration_results(&target, &[result], Some(&dir), &mut ipc, Some(1));
+        assert!(applied.applied, "{:?}", applied.error);
+        assert_eq!(applied.updated_patterns, ["youtube.com", "googlevideo.com"]);
+        let reordered = "[\"tls_multidisorder\", \"tls_fake_sni\"]";
+        let base_after = fs::read_to_string(&base_path).unwrap();
+        assert!(base_after.contains(reordered));
+        assert!(fs::read_to_string(&user_path).unwrap().contains(reordered));
+
+        let target = CalibrateTarget::Domain("new.example.com".to_owned());
+        let results = [sample_winning_target(
+            "new.example.com",
+            "tls_multidisorder",
+        )];
+        let applied = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+        assert!(applied.applied, "{:?}", applied.error);
+        assert_eq!(applied.added_patterns, ["new.example.com"]);
+        assert_eq!(fs::read_to_string(&base_path).unwrap(), base_after);
+        assert!(fs::read_to_string(&user_path)
+            .unwrap()
+            .contains("new.example.com"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn apply_rollback_refuses_to_clobber_concurrent_domains_edit() {
         let dir = temp_config_dir("cas-conflict");
         let original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
@@ -4566,7 +4764,7 @@ strategy_candidates = # [fake comment bracket]
         };
         let rendered = render_report(&report, OutputFormat::Text);
         assert!(!rendered.contains("domains.toml не изменён"), "{rendered}");
-        assert!(rendered.contains("сохранены в domains.toml"), "{rendered}");
+        assert!(rendered.contains("правила доменов сохранены"), "{rendered}");
 
         let _ = fs::remove_dir_all(&dir);
     }

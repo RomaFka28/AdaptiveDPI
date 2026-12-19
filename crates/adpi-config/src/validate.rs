@@ -2039,6 +2039,35 @@ fn contains_non_finite(value: &toml::Value) -> bool {
     }
 }
 
+pub(crate) fn validate_unique_patterns(domains: &[DomainRule]) -> Result<(), ValidationError> {
+    let mut issues = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, rule) in domains.iter().enumerate() {
+        check_duplicate_pattern(&mut issues, &mut seen, index, rule);
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(ValidationError { issues })
+    }
+}
+
+fn check_duplicate_pattern<'a>(
+    issues: &mut Vec<ValidationIssue>,
+    seen: &mut BTreeSet<&'a str>,
+    index: usize,
+    rule: &'a DomainRule,
+) {
+    if !seen.insert(rule.pattern.as_str()) {
+        push(
+            issues,
+            ValidationCode::DuplicatePattern,
+            format!("domains[{index}].pattern"),
+            format!("rule pattern {:?} is declared more than once", rule.pattern),
+        );
+    }
+}
+
 fn validate_domains(
     domains: &[DomainRule],
     strategies: &[StrategyConfig],
@@ -2052,16 +2081,9 @@ fn validate_domains(
         .collect();
 
     let mut allow_rules = 0_usize;
-    let mut seen_patterns: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_patterns = BTreeSet::new();
     for (index, rule) in domains.iter().enumerate() {
-        if !seen_patterns.insert(rule.pattern.as_str()) {
-            push(
-                issues,
-                ValidationCode::DuplicatePattern,
-                format!("domains[{index}].pattern"),
-                format!("rule pattern {:?} is declared more than once", rule.pattern),
-            );
-        }
+        check_duplicate_pattern(issues, &mut seen_patterns, index, rule);
         if !valid_rule_pattern(&rule.pattern) {
             push(
                 issues,

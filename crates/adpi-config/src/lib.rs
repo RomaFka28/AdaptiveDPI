@@ -18,14 +18,18 @@ pub mod schema;
 pub mod store;
 pub mod validate;
 
+/// Read access to the active configuration version.
+pub use adpi_core::traits::ConfigStore as ConfigVersionProvider;
+
 pub use migrate::migrate_service_toml;
 pub use schema::{
-    canonical_domain_pattern, canonical_rule_pattern, quic_capture_enabled, voice_capture_enabled,
-    BreakerConfig, ConfigBundle, DnsPinConfig, DomainRule, DomainsFile, FilterConfig,
-    LearningProvenance, LimitsConfig, QueueConfig, QuicConfig, QuicFakeConfig, QuicMode, RiskLevel,
-    RuleAction, ServiceConfig, StartMode, StrategiesFile, StrategyConfig, StrategyParameters,
-    StrategyStep, UpdateMode, UpdatePolicy, UpdateSource, VoiceConfig, VoiceFakeConfig,
-    DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS, DOMAINS_FILE,
+    canonical_domain_pattern, canonical_rule_pattern, parse_user_domains, quic_capture_enabled,
+    read_user_domains, validate_local_config_path, voice_capture_enabled, BreakerConfig,
+    ConfigBundle, DnsPinConfig, DomainRule, DomainsFile, FilterConfig, LearningProvenance,
+    LimitsConfig, QueueConfig, QuicConfig, QuicFakeConfig, QuicMode, RiskLevel, RuleAction,
+    ServiceConfig, StartMode, StrategiesFile, StrategyConfig, StrategyParameters, StrategyStep,
+    UpdateMode, UpdatePolicy, UpdateSource, VoiceConfig, VoiceFakeConfig, DNS_PIN_MAX_HOSTS,
+    DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS, DOMAINS_FILE, DOMAINS_USER_FILE,
     MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES,
     QUIC_FRAGMENT_MIN_BYTES, SCHEMA_VERSION, SERVICE_FILE, STRATEGIES_FILE, VOICE_FAKE_MAX_REPEATS,
     VOICE_FAKE_MAX_TTL,
