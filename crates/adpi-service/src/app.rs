@@ -1214,7 +1214,12 @@ impl ServiceApp {
         *lock(&self.maintenance) = Some(control);
     }
 
-    fn doctor_with_probes(&self, driver: DriverCheck, conflicts: ConflictReport) -> AppResult {
+    fn doctor_with_probes(
+        &self,
+        driver: DriverCheck,
+        conflicts: ConflictReport,
+        service_start_mode: Option<adpi_win::service_manager::ServiceStartMode>,
+    ) -> AppResult {
         let service = match lock(&self.host).state() {
             ServiceState::Running => ServiceCheck::Running,
             ServiceState::Paused => ServiceCheck::Paused,
@@ -1262,7 +1267,7 @@ impl ServiceApp {
         });
         let report = DoctorReport {
             service,
-            service_start_mode: adpi_win::doctor::probe_service_start_mode(),
+            service_start_mode,
             driver,
             config,
             conflicts,
@@ -2259,6 +2264,7 @@ impl App for ServiceApp {
         self.doctor_with_probes(
             adpi_win::doctor::probe_installed_driver(),
             adpi_win::doctor::probe_conflicts(),
+            adpi_win::doctor::probe_service_start_mode(),
         )
     }
 

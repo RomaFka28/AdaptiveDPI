@@ -417,10 +417,15 @@ fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
                 checked: true,
                 ..ConflictReport::default()
             },
+            Some(adpi_win::service_manager::ServiceStartMode::DelayedAuto),
         )
         .expect("doctor succeeds");
     let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
     assert_eq!(report.verdict(), adpi_win::doctor::DoctorVerdict::Healthy);
+    assert_eq!(
+        report.service_start_mode,
+        Some(adpi_win::service_manager::ServiceStartMode::DelayedAuto)
+    );
     assert!(matches!(
         report.fail_open,
         adpi_win::doctor::FailOpenCheck::Ready { .. }
