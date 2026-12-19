@@ -162,7 +162,9 @@ fn resolve_with_fetcher(
                 return Ok(answer);
             }
             Ok(answer) => {
-                last_empty = Some(answer);
+                if answer.status == 0 || last_empty.as_ref().is_none_or(|prev| prev.status != 0) {
+                    last_empty = Some(answer);
+                }
             }
             Err(err) => {
                 last_error = Some(err);
@@ -1063,6 +1065,29 @@ mod tests {
                 }
             })
             .expect("primary empty answer when fallbacks fail");
+
+        assert_eq!(answer.status, 0);
+        assert!(answer.addresses.is_empty());
+        assert_eq!(answer.min_ttl, None);
+        assert_eq!(calls.len(), 4);
+    }
+
+    #[test]
+    fn primary_empty_noerror_not_overwritten_by_servfail() {
+        let mut calls = Vec::new();
+        let answer =
+            resolve_with_fetcher("nodata.example", Duration::from_secs(4), |host, _, _| {
+                calls.push(host.to_owned());
+                match host {
+                    DOH_HOST => Ok(br#"{"Status":0,"Answer":[]}"#.to_vec()),
+                    DOH_FALLBACK_HOST => Ok(br#"{"Status":2,"Answer":[]}"#.to_vec()),
+                    DOH_BOOTSTRAP_PRIMARY_IP | DOH_BOOTSTRAP_SECONDARY_IP => {
+                        Err(DohError::Status(503))
+                    }
+                    _ => panic!("unexpected host {host}"),
+                }
+            })
+            .expect("empty NOERROR preserved over SERVFAIL");
 
         assert_eq!(answer.status, 0);
         assert!(answer.addresses.is_empty());
