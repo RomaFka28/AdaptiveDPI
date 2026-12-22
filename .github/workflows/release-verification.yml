@@ -1,0 +1,126 @@
+name: Release verification (observation)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release-verification.yml'
+      - 'tools/release-verification/**'
+  workflow_dispatch:
+    inputs:
+      candidate_run_id:
+        description: Run containing the release-candidate artifact
+        required: true
+        type: string
+      lifecycle_run_id:
+        description: Run containing the lifecycle-evidence artifact
+        required: true
+        type: string
+      staging_run_id:
+        description: Run containing the staged-installer artifact
+        required: true
+        type: string
+      source_commit:
+        description: Trusted full commit SHA of the candidate
+        required: true
+        type: string
+      candidate_sha256:
+        description: Trusted installer SHA-256 after any signing
+        required: true
+        type: string
+      candidate_version:
+        description: Candidate version X.Y.Z
+        required: true
+        type: string
+      previous_sha256:
+        description: Trusted previous stable installer SHA-256
+        required: true
+        type: string
+      previous_version:
+        description: Previous stable version X.Y.Z
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verifier-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test verifier with synthetic evidence
+        run: python3 -B -m unittest discover -s tools/release-verification
+
+  observe:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: verifier-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate artifact references
+        env:
+          CANDIDATE_RUN: ${{ inputs.candidate_run_id }}
+          LIFECYCLE_RUN: ${{ inputs.lifecycle_run_id }}
+          STAGING_RUN: ${{ inputs.staging_run_id }}
+        shell: bash
+        run: |
+          for run_id in "$CANDIDATE_RUN" "$LIFECYCLE_RUN" "$STAGING_RUN"; do
+            [[ "$run_id" =~ ^[0-9]+$ ]] || exit 1
+          done
+      - name: Retrieve candidate installer and checksum
+        uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run_id }}
+          name: release-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Retrieve Lifecycle reports
+        uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.lifecycle_run_id }}
+          name: lifecycle-evidence
+          path: ${{ runner.temp }}/lifecycle
+      - name: Retrieve staged installer
+        uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.staging_run_id }}
+          name: staged-installer
+          path: ${{ runner.temp }}/staging
+      - name: Compare evidence and installer identity
+        if: always() && !cancelled()
+        env:
+          CANDIDATE_COMMIT: ${{ inputs.source_commit }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+          PREVIOUS_SHA: ${{ inputs.previous_sha256 }}
+          PREVIOUS_VERSION: ${{ inputs.previous_version }}
+        run: |
+          python3 tools/release-verification/verify.py \
+            --commit "$CANDIDATE_COMMIT" \
+            --sha256 "$CANDIDATE_SHA" --version "$CANDIDATE_VERSION" \
+            --previous-sha256 "$PREVIOUS_SHA" --previous-version "$PREVIOUS_VERSION" \
+            --candidate "$RUNNER_TEMP/candidate/AdaptiveDPI-Setup.exe" \
+            --checksums "$RUNNER_TEMP/candidate/checksums.sha256" \
+            --publish-file "$RUNNER_TEMP/staging/AdaptiveDPI-Setup.exe" \
+            --clean "$RUNNER_TEMP/lifecycle/Clean/report.json" \
+            --upgrade "$RUNNER_TEMP/lifecycle/Upgrade/report.json" \
+            --output "$RUNNER_TEMP/verification"
+      - name: Preserve sanitized verification results
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-verification-observation
+          path: ${{ runner.temp }}/verification/
+          if-no-files-found: warn
+          retention-days: 14
