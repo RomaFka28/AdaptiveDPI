@@ -940,6 +940,7 @@ fn probe_to_json(
             "status": tls_status.as_str(),
             "latency_ms": tls_latency_ms,
         },
+        "application_status": "not_checked",
         "verdict": verdict.code,
         "hint": verdict.hint,
         "ipv6_bypass_leak": ipv6_bypass_leak,
@@ -1012,6 +1013,7 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
 
     let mut out = String::new();
     out.push_str("Пакетная диагностика AdaptiveDPI (diagnose --suite)\n");
+    out.push_str("Прикладной результат не проверялся.\n");
     out.push_str(&format!("Служба: {}", report.service.state.label_ru()));
     if let Some(pipeline) = &report.service.pipeline {
         out.push_str(&format!(", pipeline={pipeline}"));
@@ -1160,7 +1162,7 @@ fn render_output(
     };
 
     format!(
-        "domain: {domain}\ndns: {dns_status} (system: {sys_text}; doh: {doh_text})\ntcp: {}{tcp_detail}\ntls: {}{tls_detail}\nverdict: {}\nhint: {}\n{warning_line}",
+        "domain: {domain}\ndns: {dns_status} (system: {sys_text}; doh: {doh_text})\ntcp: {}{tcp_detail}\ntls: {}{tls_detail}\napplication: not_checked\nverdict: {}\nhint: {}\n{warning_line}",
         tcp_status.as_str(),
         tls_status.as_str(),
         verdict.code,
@@ -1248,6 +1250,7 @@ mod tests {
         assert!(text.contains("tcp: ok (93.184.216.34:443, 25 ms)"));
         assert!(text.contains("tls: blocked_or_failed (400 ms)"));
         assert!(text.contains("verdict: sni_blocked"));
+        assert!(text.contains("application: not_checked"));
 
         let json_text = render_output(
             "example.com",
@@ -1272,6 +1275,7 @@ mod tests {
         assert_eq!(parsed["verdict"], "sni_blocked");
         assert_eq!(parsed["tcp"]["status"], "ok");
         assert_eq!(parsed["tls"]["status"], "blocked_or_failed");
+        assert_eq!(parsed["application_status"], "not_checked");
     }
 
     #[test]

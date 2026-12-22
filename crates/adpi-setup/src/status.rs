@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use adpi_ipc::readiness::ServiceReadiness;
 use adpi_win::installer_windows::system_powershell;
+use adpi_win::service_manager::{ServiceControl, ServiceState};
+use adpi_win::service_manager_windows::WindowsScm;
 use serde_json::Value;
 use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
@@ -51,7 +54,6 @@ pub fn render_status_with_config(
         .get("applied")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let attached = pipeline == "attached";
 
     let voice_enabled = value
         .get("voice")
@@ -78,12 +80,21 @@ pub fn render_status_with_config(
     lines.push(format!("Служба: {}", state_text(state)));
     lines.push(format!(
         "Обход: {}",
-        if attached {
-            "включён"
-        } else {
-            "выключен"
+        match pipeline {
+            "attached" => "включён",
+            "detached" | "not_attached" | "control_only" | "stopped" | "failed" | "closing"
+            | "starting" => "выключен",
+            _ => "неизвестно",
         }
     ));
+    if value.get("fatal").and_then(Value::as_bool) == Some(true) {
+        lines.push("Служба сообщила о критической ошибке".to_owned());
+    }
+    let dns_fallback = match value.get("dns_fallback").and_then(Value::as_str) {
+        Some("no-observation-source") => "источник наблюдений отсутствует",
+        _ => "статус неизвестен",
+    };
+    lines.push(format!("Резервный DNS: {dns_fallback}"));
     match voice_enabled {
         Some(true) => lines.push("Голос Discord: включён".to_owned()),
         Some(false) => lines.push("Голос Discord: выключен".to_owned()),
@@ -128,6 +139,7 @@ pub fn service_state(status_json: &str) -> Option<String> {
 }
 
 /// Returns true when the status document reports an attached bypass pipeline.
+#[cfg(test)]
 pub fn pipeline_attached(status_json: &str) -> bool {
     serde_json::from_str::<Value>(status_json)
         .ok()
@@ -159,7 +171,7 @@ pub fn run_status() -> Result<(), SetupFailure> {
     let source = CliSource::locate()?;
     loop {
         clear_screen();
-        println!("AdaptiveDPI v{} — состояние", display_version());
+        println!("AdaptiveDPI {} — состояние", display_version());
         println!();
         render_once(source.path());
         println!();
@@ -483,6 +495,101 @@ fn diagnose_suite_menu_args() -> &'static [&'static str] {
     &["diagnose", "--suite"]
 }
 
+/// Outcome of ensuring the AdaptiveDPI service is running before calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CalibratePreflight {
+    Ready,
+    StartedAndReady,
+    StartFailed,
+    StillUnreachable,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Readiness {
+    Ready,
+    Stopped,
+    Starting,
+    Unavailable,
+}
+
+fn scm_state() -> Result<ServiceState, String> {
+    let scm = WindowsScm::new().map_err(|error| error.to_string())?;
+    ServiceControl::new(&scm)
+        .status()
+        .map_err(|error| error.to_string())
+}
+
+fn scm_description(state: Result<ServiceState, String>) -> String {
+    match state {
+        Ok(ServiceState::NotInstalled) => "не установлена".to_owned(),
+        Ok(ServiceState::Stopped) => "остановлена".to_owned(),
+        Ok(ServiceState::Running) => "работает".to_owned(),
+        Ok(ServiceState::StartPending) => "запускается".to_owned(),
+        Ok(ServiceState::StopPending) => "останавливается".to_owned(),
+        Ok(ServiceState::Paused) => "приостановлена".to_owned(),
+        Ok(ServiceState::PausePending) => "приостанавливается".to_owned(),
+        Ok(ServiceState::ContinuePending) => "возобновляется".to_owned(),
+        Err(error) => format!("неизвестно ({error})"),
+    }
+}
+
+fn classify_readiness(state: ServiceState, document: &str) -> Readiness {
+    match state {
+        ServiceState::Stopped => Readiness::Stopped,
+        ServiceState::StartPending | ServiceState::ContinuePending => Readiness::Starting,
+        ServiceState::Running => match serde_json::from_str::<ServiceReadiness>(document) {
+            Ok(status) if status.is_ready() => Readiness::Ready,
+            _ => Readiness::Unavailable,
+        },
+        _ => Readiness::Unavailable,
+    }
+}
+
+fn probe_readiness(cli: &Path, deadline: Instant) -> Readiness {
+    match scm_state() {
+        Ok(ServiceState::Running) => status_result(cli, deadline)
+            .map_or(Readiness::Unavailable, |document| {
+                classify_readiness(ServiceState::Running, &document)
+            }),
+        Ok(state) => classify_readiness(state, ""),
+        Err(_) => Readiness::Unavailable,
+    }
+}
+
+fn ensure_service_ready<FCheck, FStart, FWait>(
+    mut is_running: FCheck,
+    mut start_service: FStart,
+    mut wait_until_ready: FWait,
+) -> CalibratePreflight
+where
+    FCheck: FnMut() -> Readiness,
+    FStart: FnMut() -> bool,
+    FWait: FnMut() -> bool,
+{
+    match is_running() {
+        Readiness::Ready => return CalibratePreflight::Ready,
+        Readiness::Unavailable => return CalibratePreflight::Unavailable,
+        Readiness::Starting => {
+            return if wait_until_ready() {
+                CalibratePreflight::Ready
+            } else {
+                CalibratePreflight::StillUnreachable
+            };
+        }
+        Readiness::Stopped => {
+            if !start_service() {
+                return CalibratePreflight::StartFailed;
+            }
+        }
+    }
+    if wait_until_ready() {
+        CalibratePreflight::StartedAndReady
+    } else {
+        CalibratePreflight::StillUnreachable
+    }
+}
+
 /// Returns the `adpi-cli` arguments for menu item `[9]` (`calibrate --ask-apply`).
 fn calibrate_menu_args() -> &'static [&'static str] {
     &["calibrate", "--ask-apply"]
@@ -496,7 +603,7 @@ pub fn run_menu() -> Result<(), SetupFailure> {
     let source = CliSource::locate()?;
     loop {
         clear_screen();
-        println!("AdaptiveDPI v{} — главное меню", display_version());
+        println!("AdaptiveDPI {} — главное меню", display_version());
         println!();
         render_once(source.path());
         println!();
@@ -550,17 +657,18 @@ pub fn run_menu() -> Result<(), SetupFailure> {
 }
 
 fn query_autostart_enabled(cli: &Path) -> Option<bool> {
-    let raw = capture_status(
+    let raw = capture_status_result(
         Command::new(cli).args(["autostart", "status", "--json"]),
         Instant::now() + STATUS_TIMEOUT,
-    )?;
+    )
+    .ok()?;
     parse_autostart_enabled_from_json(&raw)
 }
 
 fn run_settings_menu(source: &CliSource) {
     loop {
         clear_screen();
-        println!("AdaptiveDPI v{} — настройки", display_version());
+        println!("AdaptiveDPI {} — настройки", display_version());
         println!();
         let autostart_enabled = query_autostart_enabled(source.path());
         let voice_enabled = read_service_toml()
@@ -701,38 +809,37 @@ fn read_service_toml() -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-fn read_installed_version_from_json(raw: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(raw).ok()?;
-    let version = value
-        .get("version")
-        .or_else(|| value.get("product_version"))?
-        .as_str()?
-        .trim();
-    if version.is_empty() {
-        None
-    } else {
-        Some(version.to_owned())
-    }
+fn display_version() -> String {
+    let (Ok(root), Ok(data)) = (install_root(), data_root()) else {
+        return "(версия установки неизвестна)".to_owned();
+    };
+    display_version_at(&root, &data)
 }
 
-fn display_version() -> String {
-    let installed = install_root()
-        .ok()
-        .and_then(|root| fs::read_to_string(root.join("install.json")).ok())
-        .and_then(|raw| read_installed_version_from_json(&raw));
-    installed.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+fn display_version_at(root: &Path, data: &Path) -> String {
+    use adpi_win::installer::{read_installation_version, InstallationVersion};
+
+    match read_installation_version(root, Some(data)) {
+        Ok(Some(InstallationVersion::Managed([a, b, c]))) => format!("v{a}.{b}.{c}"),
+        Ok(Some(InstallationVersion::Legacy([a, b, c]))) => {
+            format!("v{a}.{b}.{c} (прежняя запись)")
+        }
+        Ok(None) => "(версия установки неизвестна)".to_owned(),
+        Err(_) => "(требуется восстановление записи установки)".to_owned(),
+    }
 }
 
 fn render_once(cli: &Path) {
     let service_toml = read_service_toml();
-    match status_document(cli, Instant::now() + STATUS_TIMEOUT) {
-        Some(document) => match render_status_with_config(&document, service_toml.as_deref()) {
+    println!("Служба (SCM): {}", scm_description(scm_state()));
+    match status_result(cli, Instant::now() + STATUS_TIMEOUT) {
+        Ok(document) => match render_status_with_config(&document, service_toml.as_deref()) {
             Ok(text) => print!("{text}"),
             Err(error) => println!("{error}"),
         },
-        None => {
-            println!("Служба: остановлена (нет ответа)");
-            println!("Обход: выключен");
+        Err(error) => {
+            println!("Ответ IPC недоступен: {error}");
+            println!("Обход: неизвестно");
             if let Some(voice) = service_toml
                 .as_deref()
                 .and_then(parse_voice_enabled_from_toml)
@@ -751,12 +858,21 @@ fn render_once(cli: &Path) {
 }
 
 pub(crate) fn status_document(cli: &Path, deadline: Instant) -> Option<String> {
-    capture_status(Command::new(cli).args(["status", "--json"]), deadline)
+    status_result(cli, deadline).ok()
 }
 
+fn status_result(cli: &Path, deadline: Instant) -> Result<String, String> {
+    capture_status_result(Command::new(cli).args(["status", "--json"]), deadline)
+}
+
+#[cfg(test)]
 fn capture_status(command: &mut Command, deadline: Instant) -> Option<String> {
+    capture_status_result(command, deadline).ok()
+}
+
+fn capture_status_result(command: &mut Command, deadline: Instant) -> Result<String, String> {
     if Instant::now() >= deadline {
-        return None;
+        return Err("истёк срок ожидания".to_owned());
     }
 
     let mut child = command
@@ -764,35 +880,41 @@ fn capture_status(command: &mut Command, deadline: Instant) -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+        .map_err(|error| format!("не удалось запустить CLI: {error}"))?;
     let mut document = Vec::new();
     let mut buffer = [0; 8192];
     let result = (|| {
-        let mut stdout = child.stdout.take()?;
+        let mut stdout = child.stdout.take().ok_or("stdout недоступен")?;
         while Instant::now() < deadline {
-            let exit_status = child.try_wait().ok()?;
-            let available = pending_stdout_bytes(&stdout).ok()?;
+            let exit_status = child
+                .try_wait()
+                .map_err(|error| format!("ошибка ожидания CLI: {error}"))?;
+            let available = pending_stdout_bytes(&stdout)
+                .map_err(|error| format!("ошибка чтения stdout: {error}"))?;
             if available > 0 {
                 if available > MAX_STATUS_BYTES - document.len() {
-                    return None;
+                    return Err("ответ превышает допустимый размер".to_owned());
                 }
                 let count = available.min(buffer.len());
-                stdout.read_exact(&mut buffer[..count]).ok()?;
+                stdout
+                    .read_exact(&mut buffer[..count])
+                    .map_err(|error| format!("ошибка чтения stdout: {error}"))?;
                 document.extend_from_slice(&buffer[..count]);
             } else if let Some(exit_status) = exit_status {
                 if exit_status.success() && Instant::now() < deadline {
-                    return String::from_utf8(document).ok();
+                    return String::from_utf8(document)
+                        .map_err(|error| format!("некорректный UTF-8: {error}"));
                 }
-                return None;
+                return Err(format!("CLI завершился с кодом {exit_status}"));
             } else {
                 std::thread::sleep(
                     STATUS_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
                 );
             }
         }
-        None
+        Err("истёк срок ожидания IPC".to_owned())
     })();
-    if result.is_none() {
+    if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -861,13 +983,36 @@ impl CliSource {
         &self.path
     }
 
-    fn run_action(&self, action: &str) {
+    fn run_action(&self, action: &str) -> bool {
         match Command::new(&self.path).arg(action).status() {
-            Ok(status) if status.success() => {}
+            Ok(status) if status.success() => true,
             Ok(status) => {
-                println!("Не удалось выполнить действие: служба вернула ошибку ({status}).")
+                println!("Не удалось выполнить действие: служба вернула ошибку ({status}).");
+                false
             }
-            Err(error) => println!("Не удалось выполнить {action}: {error}"),
+            Err(error) => {
+                println!("Не удалось выполнить {action}: {error}");
+                false
+            }
+        }
+    }
+
+    fn wait_for_service_ready(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let probe_deadline = (now + STATUS_TIMEOUT).min(deadline);
+            if probe_readiness(&self.path, probe_deadline) == Readiness::Ready {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200).min(remaining));
         }
     }
 
@@ -898,7 +1043,32 @@ impl CliSource {
     }
 
     fn run_calibrate_interactive(&self) {
-        let _ = self.run_inherited(calibrate_menu_args(), "калибровку");
+        let preflight = ensure_service_ready(
+            || probe_readiness(&self.path, Instant::now() + STATUS_TIMEOUT),
+            || {
+                println!("Служба AdaptiveDPI остановлена — запускаю службу перед калибровкой...");
+                self.run_action("start")
+            },
+            || self.wait_for_service_ready(Duration::from_secs(5)),
+        );
+        match preflight {
+            CalibratePreflight::Ready | CalibratePreflight::StartedAndReady => {
+                let _ = self.run_inherited(calibrate_menu_args(), "калибровку");
+            }
+            CalibratePreflight::StartFailed => {
+                println!("Не удалось запустить службу AdaptiveDPI; калибровка отменена.");
+            }
+            CalibratePreflight::StillUnreachable => {
+                println!(
+                    "Служба AdaptiveDPI не ответила по IPC после запуска; проверьте состояние пунктом [8] (Диагностика сервисов)."
+                );
+            }
+            CalibratePreflight::Unavailable => {
+                println!(
+                    "Готовность службы не подтверждена; проверьте SCM и ответ IPC пунктом [8]."
+                );
+            }
+        }
     }
 
     /// Runs the signed GitHub updater with the install root it needs.
@@ -1129,19 +1299,58 @@ mod tests {
     }
 
     #[test]
-    fn installed_version_reads_product_version_from_install_json() {
-        let raw_installer =
-            r#"{"product_version":"1.0.1","install_root":"C:\\Program Files\\AdaptiveDPI"}"#;
-        let raw_updater = r#"{"version":"1.0.2","channel":"stable"}"#;
+    fn setup_reports_dns_fallback_observation_state() {
+        let current = r#"{"dns_fallback":"no-observation-source"}"#;
+        let current = render_status_with_config(current, None).expect("renders");
+        assert!(current.contains("Резервный DNS: источник наблюдений отсутствует"));
+        let legacy = render_status_with_config("{}", None).expect("renders");
+        assert!(legacy.contains("Резервный DNS: статус неизвестен"));
+    }
+
+    #[test]
+    fn setup_displays_managed_version_and_requires_recovery_on_conflict() {
+        use adpi_win::installer::{
+            InstallOptions, InstallRecord, INSTALL_RECORD_SCHEMA_VERSION, PRODUCT_NAME,
+        };
+
+        let directory = scratch("display-version");
+        let options = InstallOptions {
+            source_dir: directory.join("source"),
+            program_files_dir: directory.join("program-files"),
+            program_data_dir: directory.join("program-data"),
+        };
+        let root = options.install_root();
+        let data = options.data_root();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&data).unwrap();
         assert_eq!(
-            super::read_installed_version_from_json(raw_installer).as_deref(),
-            Some("1.0.1")
+            super::display_version_at(&root, &data),
+            "(версия установки неизвестна)"
         );
+        let record = InstallRecord {
+            schema_version: INSTALL_RECORD_SCHEMA_VERSION,
+            product_version: "1.0.1".to_owned(),
+            service_name: PRODUCT_NAME.to_owned(),
+            install_id: "setup-version-test".to_owned(),
+            install_root: root.clone(),
+            data_root: data.clone(),
+        };
+        fs::write(
+            data.join("install.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(super::display_version_at(&root, &data), "v1.0.1");
+        fs::write(
+            root.join("install.json"),
+            br#"{"version":"1.0.2","channel":"stable"}"#,
+        )
+        .unwrap();
         assert_eq!(
-            super::read_installed_version_from_json(raw_updater).as_deref(),
-            Some("1.0.2")
+            super::display_version_at(&root, &data),
+            "(требуется восстановление записи установки)"
         );
-        assert_eq!(super::read_installed_version_from_json("{}"), None);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1355,5 +1564,94 @@ repeats = {repeats}
     #[test]
     fn calibrate_menu_args_uses_single_pass_ask_apply() {
         assert_eq!(calibrate_menu_args(), &["calibrate", "--ask-apply"]);
+    }
+
+    #[test]
+    fn calibrate_preflight_auto_starts_stopped_service_and_handles_failures() {
+        use super::{ensure_service_ready, CalibratePreflight, Readiness};
+
+        // Already running: does not call start or wait.
+        let mut started = false;
+        let mut waited = false;
+        assert_eq!(
+            ensure_service_ready(
+                || Readiness::Ready,
+                || {
+                    started = true;
+                    true
+                },
+                || {
+                    waited = true;
+                    true
+                }
+            ),
+            CalibratePreflight::Ready
+        );
+        assert!(!started && !waited);
+
+        // Stopped -> start succeeds -> IPC becomes ready.
+        assert_eq!(
+            ensure_service_ready(|| Readiness::Stopped, || true, || true),
+            CalibratePreflight::StartedAndReady
+        );
+
+        // Stopped -> start fails -> does not wait.
+        let mut waited_on_fail = false;
+        assert_eq!(
+            ensure_service_ready(
+                || Readiness::Stopped,
+                || false,
+                || {
+                    waited_on_fail = true;
+                    true
+                }
+            ),
+            CalibratePreflight::StartFailed
+        );
+        assert!(!waited_on_fail);
+
+        // Stopped -> start succeeds -> IPC never answers.
+        assert_eq!(
+            ensure_service_ready(|| Readiness::Stopped, || true, || false),
+            CalibratePreflight::StillUnreachable
+        );
+        assert_eq!(
+            ensure_service_ready(
+                || Readiness::Unavailable,
+                || panic!("unknown IPC must not start the service"),
+                || false,
+            ),
+            CalibratePreflight::Unavailable
+        );
+    }
+
+    #[test]
+    fn readiness_requires_valid_status_and_running_scm() {
+        use super::{classify_readiness, Readiness, ServiceState};
+        let valid = r#"{"state":"running","pipeline":"attached","fatal":false}"#;
+        assert_eq!(
+            classify_readiness(ServiceState::Running, valid),
+            Readiness::Ready
+        );
+        assert_eq!(
+            classify_readiness(ServiceState::Stopped, valid),
+            Readiness::Stopped
+        );
+        assert_eq!(
+            classify_readiness(ServiceState::StartPending, valid),
+            Readiness::Starting
+        );
+        for invalid in [
+            "not JSON",
+            "{}",
+            r#"{"state":"running","pipeline":"attached"}"#,
+            r#"{"state":"running","pipeline":"attached","fatal":true}"#,
+            r#"{"state":"running","pipeline":"detached","fatal":false}"#,
+        ] {
+            assert_eq!(
+                classify_readiness(ServiceState::Running, invalid),
+                Readiness::Unavailable
+            );
+        }
     }
 }

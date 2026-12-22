@@ -41,6 +41,9 @@ pub const SPOOFDPI_PROCESS: &str = "spoofdpi.exe";
 /// Системное имя службы Base Filtering Engine (Windows Filtering Platform).
 pub const BFE_SERVICE_NAME: &str = "BFE";
 
+/// Штатная сборка не подключает источник наблюдений для резервной DNS-атрибуции.
+pub const DNS_FALLBACK_NO_SOURCE: &str = "no-observation-source";
+
 /// Статус одной проверки.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -796,6 +799,9 @@ pub struct DoctorReport {
     /// Активная стратегия и причина последней смены, когда data path прикреплён.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<SelectionCheck>,
+    /// Возможность резервной DNS-атрибуции. Старые отчёты могут её не указывать.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_fallback: Option<String>,
 }
 
 impl DoctorReport {
@@ -900,6 +906,7 @@ pub fn run(probes: &dyn DoctorProbes) -> DoctorReport {
         bfe: probes.bfe(),
         fail_open: probes.fail_open(service, config.queue_capacity),
         selection: None,
+        dns_fallback: Some(DNS_FALLBACK_NO_SOURCE.to_owned()),
     }
 }
 

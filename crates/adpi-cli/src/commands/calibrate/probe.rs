@@ -14,7 +14,6 @@ const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 const STAGE2_TIMEOUT: Duration = Duration::from_secs(6);
 pub(crate) const STAGE2_MAX_BODY_BYTES: usize = 24 * 1024;
-pub(crate) const STAGE2_MIN_BODY_BYTES: usize = 20 * 1024;
 const ATTEMPTS_PER_PHASE: usize = 2;
 const TOP_RECHECK_COUNT: usize = 2;
 const TEST_OVERRIDE_TTL_SECS: u64 = 12;
@@ -60,7 +59,7 @@ pub(crate) struct TargetResolution {
 /// Вердикт Stage 2 проверки TSPU 16KB-блока поверх WinHTTP.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Stage2Verdict {
-    /// Чистый HTTP-ответ (EOF даже <16 КБ) или чтение >=20 КБ / Content-Length / потолок 24 КБ.
+    /// Успешный HTTP-ответ с чистым завершением чтения тела.
     Pass {
         bytes_read: usize,
         content_length: Option<u64>,
@@ -90,7 +89,7 @@ pub(crate) fn parse_https_url(url: &str) -> Option<(&str, &str)> {
     Some((host, path))
 }
 
-/// Классифицирует исход WinHTTP-чтения тела по строгому критерию Stage 2.
+/// Классифицирует только полностью прочитанный успешный HTTP-ответ.
 #[must_use]
 pub(crate) fn classify_stage2_outcome(outcome: &HttpsBodyProbeOutcome) -> Stage2Verdict {
     match outcome {
@@ -100,20 +99,24 @@ pub(crate) fn classify_stage2_outcome(outcome: &HttpsBodyProbeOutcome) -> Stage2
             content_length,
             reached_cap,
         } => {
-            let is_valid_2xx = (200..300).contains(status) && *status != 204 && *bytes_read > 0;
-            let is_large_error_body = *status >= 400 && *bytes_read >= STAGE2_MIN_BODY_BYTES;
-            if is_valid_2xx || is_large_error_body {
-                Stage2Verdict::Pass {
+            if !(200..300).contains(status) || matches!(*status, 204 | 206) || *bytes_read == 0 {
+                return Stage2Verdict::Inconclusive {
+                    reason: format!(
+                        "нет подтверждённого HTTP-ответа: status={status}, bytes_read={bytes_read}"
+                    ),
+                };
+            }
+            if content_length.is_some_and(|length| length != *bytes_read as u64) || *reached_cap {
+                return Stage2Verdict::Fail {
                     bytes_read: *bytes_read,
                     content_length: *content_length,
-                    reached_cap: *reached_cap,
-                }
-            } else {
-                Stage2Verdict::Inconclusive {
-                    reason: format!(
-                        "неинформативный HTTP-ответ для Stage 2: status={status}, bytes_read={bytes_read}"
-                    ),
-                }
+                    reason: "тело не подтверждено полностью (длина или предел чтения)".to_owned(),
+                };
+            }
+            Stage2Verdict::Pass {
+                bytes_read: *bytes_read,
+                content_length: *content_length,
+                reached_cap: *reached_cap,
             }
         }
         HttpsBodyProbeOutcome::PreBodyError { reason } => Stage2Verdict::Inconclusive {
@@ -131,19 +134,9 @@ pub(crate) fn classify_stage2_outcome(outcome: &HttpsBodyProbeOutcome) -> Stage2
             content_length,
             reason,
         } => {
-            if !(200..300).contains(status) {
-                return Stage2Verdict::Inconclusive {
-                    reason: format!("обрыв тела на не-2xx ответе (status={status}): {reason}"),
-                };
-            }
-            let threshold = content_length.map_or(STAGE2_MIN_BODY_BYTES as u64, |len| {
-                len.min(STAGE2_MIN_BODY_BYTES as u64)
-            });
-            if (*bytes_read as u64) >= threshold {
-                Stage2Verdict::Pass {
-                    bytes_read: *bytes_read,
-                    content_length: *content_length,
-                    reached_cap: false,
+            if !(200..300).contains(status) || matches!(*status, 204 | 206) {
+                Stage2Verdict::Inconclusive {
+                    reason: format!("ошибка чтения HTTP status={status}: {reason}"),
                 }
             } else {
                 Stage2Verdict::Fail {
@@ -385,7 +378,9 @@ pub(super) fn calibrate_one_domain(
             stage2_schannel_inconclusive: false,
             winner: Some("direct".to_owned()),
             winner_median_ms: median,
-            note: "доступен напрямую без обхода (direct 2/2)".to_owned(),
+            note:
+                "наблюдался ServerHello напрямую (direct 2/2); доступность приложения не проверена"
+                    .to_owned(),
         });
     }
 
@@ -484,7 +479,7 @@ pub(super) fn calibrate_one_domain(
                 Some(best.strategy.clone()),
                 best.median_latency_ms(),
                 format!(
-                    "победитель {} ({}/{} удачно)",
+                    "наблюдение TLS {} ({}/{} удачно)",
                     best.strategy,
                     best.total_successes(),
                     best.total_attempts()
@@ -506,7 +501,7 @@ pub(super) fn calibrate_one_domain(
             Some(best.strategy.clone()),
             best.median_latency_ms(),
             format!(
-                "победитель {} ({}/{} удачно, Stage 2 ok)",
+                "наблюдение TLS {} ({}/{} удачно, HTTP Stage 2 ok)",
                 best.strategy,
                 best.total_successes(),
                 best.total_attempts()
@@ -524,7 +519,7 @@ pub(super) fn calibrate_one_domain(
                 Some(best.strategy.clone()),
                 best.median_latency_ms(),
                 format!(
-                    "победитель {} ({}/{} удачно; stage2_schannel_inconclusive)",
+                    "наблюдение TLS {} ({}/{} удачно; stage2_schannel_inconclusive)",
                     best.strategy,
                     best.total_successes(),
                     best.total_attempts()

@@ -498,6 +498,11 @@ fn access_denied_is_not_reported_as_missing() {
         std::io::ErrorKind::PermissionDenied,
         "reading the denied DLL failed with {read:?} instead of a permission error"
     );
+    assert_eq!(
+        read.raw_os_error(),
+        Some(5),
+        "reading the denied DLL must fail with ERROR_ACCESS_DENIED: {read:?}"
+    );
 
     assert_eq!(load_error(root.path()), LoaderError::AccessDenied);
 }

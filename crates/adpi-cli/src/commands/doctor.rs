@@ -5,7 +5,7 @@
 //! [`DoctorReport`] через [`from_ipc_value`], поэтому вердикт и exit code
 //! считаются одинаково для локального и IPC-пути.
 
-use adpi_win::doctor::{DoctorProbes, DoctorReport};
+use adpi_win::doctor::{DoctorProbes, DoctorReport, DNS_FALLBACK_NO_SOURCE};
 use serde_json::Value;
 
 use super::ExitCode;
@@ -45,6 +45,11 @@ pub fn render_text(report: &DoctorReport) -> String {
             mode.label()
         ));
     }
+    let dns_fallback = match report.dns_fallback.as_deref() {
+        Some(DNS_FALLBACK_NO_SOURCE) => "no observation source",
+        _ => "unknown",
+    };
+    text.push_str(&format!("dns fallback: {dns_fallback}\n"));
     if let Some(selection) = &report.selection {
         text.push_str(&format!(
             "selection: auto_switch={}\n",

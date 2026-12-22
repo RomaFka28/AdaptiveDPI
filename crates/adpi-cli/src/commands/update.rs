@@ -215,10 +215,14 @@ impl UpdateOptions {
     where
         Env: Fn(&str) -> Option<OsString>,
     {
-        let CliCommand::Update { check } = command else {
-            return Err(CliError::Usage(
-                "update options require the update command".to_owned(),
-            ));
+        let check = match command {
+            CliCommand::Update { check } => *check,
+            CliCommand::UpdateRecover => false,
+            _ => {
+                return Err(CliError::Usage(
+                    "update options require the update command".to_owned(),
+                ))
+            }
         };
         let install_root = env(INSTALL_ROOT_ENV)
             .filter(|value| !value.is_empty())
@@ -236,7 +240,7 @@ impl UpdateOptions {
             .filter(|value| !value.is_empty())
             .map(|value| PathBuf::from(value).join(adpi_win::installer::PRODUCT_NAME));
         Ok(Self {
-            check: *check,
+            check,
             install_root,
             staging_dir,
             data_root,
@@ -342,14 +346,12 @@ where
     if let Some(data_root) = &options.data_root {
         installer = installer.with_data_root(data_root);
     }
-    let installed = match installer.installed_state()? {
-        Some(state) => state.version,
-        None => installed_version_from_record(options.data_root.as_deref())?,
-    };
     // A pending rollback backup means the record may name the target while
     // the root mixes both versions; never answer "up to date" for it.
     installer.ensure_no_pending_rollback()?;
-    let mut host = ServiceUpdateHost::new(control, installer, probe);
+    let installed = installer
+        .effective_installed_version()?
+        .ok_or(UpdateError::InstalledVersionUnknown)?;
 
     let mut client = ReleaseClient::new(transport);
     let metadata = client.latest_stable()?;
@@ -360,10 +362,27 @@ where
     metadata.verify_attestation(trust)?;
 
     if options.check {
+        let is_current = metadata.version <= installed;
+        if is_current {
+            probe.self_test(&installed).map_err(|error| {
+                UpdateError::Host(format!(
+                    "cannot confirm recorded version {installed} on the running service: {error}"
+                ))
+            })?;
+        }
+        // The network request and probe can take time. Revalidate local
+        // observations before reporting a check result without a lock.
+        installer.ensure_no_pending_rollback()?;
+        if installer.effective_installed_version()? != Some(installed) {
+            return Err(UpdateError::Host(
+                "the installed version changed during the release check; repeat the check"
+                    .to_owned(),
+            ));
+        }
         // A check must never install or repair, and an older release is not
         // "available": report the installed version as up to date instead of
         // advertising a downgrade.
-        if metadata.version <= installed {
+        if is_current {
             return Ok(UpdateOutcome {
                 check_only: true,
                 available: installed,
@@ -384,6 +403,7 @@ where
 
     // Build the plan before downloading anything: the downgrade check must
     // refuse an older release before its payload is staged.
+    let mut host = ServiceUpdateHost::new(control, installer, probe);
     let planned = UpdatePlan::new(installed, metadata.version, options.staging_dir.clone())?;
     if planned.is_current() {
         let report = apply_update(&mut host, &planned)?;
@@ -401,35 +421,6 @@ where
         check_only: false,
         available: metadata.version,
         report: Some(report),
-    })
-}
-
-/// Resolves the installed version from the installer record.
-///
-/// `adpi install` writes only `%ProgramData%\AdaptiveDPI\install.json`, so a
-/// fresh installation has no update state in the install root. The record's
-/// `product_version` is then the only recorded version; without it the
-/// update refuses instead of assuming 0.0.0, which would silently disable
-/// downgrade protection.
-fn installed_version_from_record(data_root: Option<&Path>) -> Result<ReleaseVersion, UpdateError> {
-    let Some(data_root) = data_root else {
-        return Err(UpdateError::InstalledVersionUnknown);
-    };
-    let path = data_root.join(adpi_win::installer::INSTALL_RECORD_FILE);
-    if !path.is_file() {
-        return Err(UpdateError::InstalledVersionUnknown);
-    }
-    let record = adpi_win::installer::read_install_record(&path).map_err(|error| {
-        UpdateError::Parse(format!(
-            "installer record {} cannot be read: {error}",
-            path.display()
-        ))
-    })?;
-    ReleaseVersion::parse(&record.product_version).map_err(|error| {
-        UpdateError::Parse(format!(
-            "installer record {} has an invalid product_version: {error}",
-            path.display()
-        ))
     })
 }
 
@@ -671,16 +662,26 @@ mod tests {
         }
     }
 
-    fn installer_record(version: &str) -> String {
-        json!({
-            "schema_version": adpi_win::installer::INSTALL_RECORD_SCHEMA_VERSION,
+    fn managed_install(name: &str, version: &str) -> (PathBuf, PathBuf, PathBuf) {
+        use adpi_win::installer::{
+            INSTALL_RECORD_FILE, INSTALL_RECORD_SCHEMA_VERSION, PRODUCT_NAME,
+        };
+
+        let parent = temp_dir(name);
+        let root = parent.join("program-files").join(PRODUCT_NAME);
+        let data = parent.join("program-data").join(PRODUCT_NAME);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let record = json!({
+            "schema_version": INSTALL_RECORD_SCHEMA_VERSION,
             "product_version": version,
-            "service_name": "AdaptiveDPI",
+            "service_name": PRODUCT_NAME,
             "install_id": "test-install",
-            "install_root": "C:/Program Files/AdaptiveDPI",
-            "data_root": "C:/ProgramData/AdaptiveDPI",
-        })
-        .to_string()
+            "install_root": root,
+            "data_root": data,
+        });
+        fs::write(data.join(INSTALL_RECORD_FILE), record.to_string()).unwrap();
+        (parent, root, data)
     }
 
     fn seed_installed(root: &Path, version: &str) {
@@ -896,11 +897,9 @@ mod tests {
 
     #[test]
     fn check_mode_does_not_touch_the_installation() {
-        let root = temp_dir("check-root");
-        let data = temp_dir("check-data");
-        fs::write(data.join("install.json"), installer_record("0.1.0")).unwrap();
+        let (parent, root, data) = managed_install("check-managed", "0.1.0");
         let mut options = options(&root, true);
-        options.data_root = Some(data.clone());
+        options.data_root = Some(data);
         let transport = FakeTransport {
             routes: routes(false),
             requests: Vec::new(),
@@ -924,8 +923,7 @@ mod tests {
         assert!(!root.join("adpi-service.exe").exists());
         assert!(!root.join(UPDATE_LOCK_FILE).exists());
 
-        let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(data);
+        let _ = fs::remove_dir_all(parent);
     }
 
     #[test]
@@ -1180,11 +1178,9 @@ mod tests {
 
     #[test]
     fn a_fresh_install_takes_its_version_from_the_installer_record() {
-        let root = temp_dir("installer-record-root");
-        let data = temp_dir("installer-record-data");
-        fs::write(data.join("install.json"), installer_record("0.3.0")).unwrap();
+        let (parent, root, data) = managed_install("installer-record", "0.3.0");
         let mut options = options(&root, true);
-        options.data_root = Some(data.clone());
+        options.data_root = Some(data);
 
         let outcome = run_update(
             &options,
@@ -1206,8 +1202,62 @@ mod tests {
         assert_eq!(report.installed_version, ReleaseVersion::new(0, 3, 0));
         assert!(!root.join("install.json").exists());
 
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn conflicting_managed_and_legacy_versions_are_rejected_before_fetching_metadata() {
+        let (parent, root, data) = managed_install("conflicting-record", "0.3.0");
+        seed_installed(&root, "0.4.0");
+        let mut options = options(&root, true);
+        options.data_root = Some(data);
+
+        let error = run_update(
+            &options,
+            FakeTransport {
+                routes: BTreeMap::new(),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, UpdateError::Host(message) if message.contains("conflicting installed versions"))
+        );
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn an_unconfirmed_running_version_cannot_be_reported_up_to_date() {
+        struct WrongVersion;
+        impl SelfTestProbe for WrongVersion {
+            fn self_test(&self, _version: &ReleaseVersion) -> Result<(), UpdateError> {
+                Err(UpdateError::Host(
+                    "observed service version is 0.1.0".into(),
+                ))
+            }
+        }
+
+        let root = temp_dir("unconfirmed-up-to-date");
+        seed_installed(&root, VERSION);
+        for check in [true, false] {
+            let result = run_update(
+                &options(&root, check),
+                FakeTransport {
+                    routes: routes(false),
+                    requests: Vec::new(),
+                },
+                &AcceptingTrust,
+                FakeControl::new(),
+                WrongVersion,
+            );
+            assert!(
+                matches!(result, Err(error) if error.to_string().contains("observed service version"))
+            );
+        }
         let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(data);
     }
 
     #[test]
@@ -1261,6 +1311,43 @@ mod tests {
         );
         assert!(error.to_string().contains("rollback-restore"), "{error}");
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn check_rejects_an_update_started_while_metadata_is_read() {
+        struct StartingUpdate {
+            inner: FakeTransport,
+            intent: PathBuf,
+        }
+
+        impl ReleaseTransport for StartingUpdate {
+            fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse, UpdateError> {
+                fs::write(&self.intent, b"pending").unwrap();
+                self.inner.get(request)
+            }
+        }
+
+        let root = temp_dir("check-concurrent-update");
+        seed_installed(&root, VERSION);
+        let transport = StartingUpdate {
+            inner: FakeTransport {
+                routes: routes(false),
+                requests: Vec::new(),
+            },
+            intent: root.join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE),
+        };
+        let error = run_update(
+            &options(&root, true),
+            transport,
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, UpdateError::Host(message) if message.contains("interrupted update lifecycle"))
+        );
         let _ = fs::remove_dir_all(root);
     }
 

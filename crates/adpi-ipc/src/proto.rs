@@ -18,6 +18,8 @@ pub const MAX_SELECTION_PAGE: u32 = 64;
 pub const MIN_TEST_OVERRIDE_TTL_SECS: u64 = 1;
 /// Максимальный TTL тестового override в секундах.
 pub const MAX_TEST_OVERRIDE_TTL_SECS: u64 = 15;
+/// Срок бездействия эксклюзивной сессии калибровки.
+pub const CALIBRATION_SESSION_TTL_SECS: u64 = 120;
 
 /// Default selection page size when the request omits it.
 const fn default_selection_limit() -> u32 {
@@ -34,6 +36,24 @@ pub enum ConfigCommand {
     Validate,
     /// Применить проверенного кандидата из указанного каталога.
     Apply(String),
+    /// Применить кандидат только при совпадении версии хранилища.
+    ApplyChecked {
+        /// Каталог исходных файлов.
+        path: String,
+        /// Ожидаемая сохранённая версия.
+        expected_version: u64,
+    },
+    /// Применяет конфигурацию при действующей сессии калибровки.
+    ApplyInCalibration {
+        /// Каталог источника.
+        path: String,
+        /// Ожидаемая версия хранилища.
+        expected_version: u64,
+        /// Секрет сессии.
+        session: String,
+    },
+    /// Проверить кандидат и показать последствия применения.
+    Preview(String),
 }
 
 /// Команда раздела domains.
@@ -103,6 +123,49 @@ pub enum Command {
     /// Сбрасывает активный тестовый override.
     #[serde(rename = "clear-test-override")]
     ClearTestOverride,
+    /// Устанавливает эксклюзивный override и возвращает секрет аренды.
+    #[serde(rename = "set-leased-test-override")]
+    SetLeasedTestOverride {
+        /// Домен тестового override.
+        domain: String,
+        /// Стратегия или direct.
+        strategy: String,
+        /// Срок действия в секундах.
+        ttl_secs: u64,
+    },
+    /// Освобождает override только при совпадении секрета аренды.
+    #[serde(rename = "clear-leased-test-override")]
+    ClearLeasedTestOverride {
+        /// Секрет, полученный при установке override.
+        lease: String,
+    },
+    /// Начинает эксклюзивную сессию калибровки.
+    #[serde(rename = "begin-calibration")]
+    BeginCalibration,
+    /// Проверяет действующую сессию.
+    #[serde(rename = "check-calibration")]
+    CheckCalibration {
+        /// Секрет сессии.
+        session: String,
+    },
+    /// Завершает только указанную сессию.
+    #[serde(rename = "end-calibration")]
+    EndCalibration {
+        /// Секрет сессии.
+        session: String,
+    },
+    /// Устанавливает override в действующей сессии.
+    #[serde(rename = "set-session-test-override")]
+    SetSessionTestOverride {
+        /// Секрет сессии.
+        session: String,
+        /// Домен.
+        domain: String,
+        /// Стратегия.
+        strategy: String,
+        /// Срок override.
+        ttl_secs: u64,
+    },
     /// Остановить сервис.
     Shutdown,
 }
@@ -118,6 +181,7 @@ impl Command {
                 "pause" => Ok(Self::Pause),
                 "resume" => Ok(Self::Resume),
                 "clear-test-override" => Ok(Self::ClearTestOverride),
+                "begin-calibration" => Ok(Self::BeginCalibration),
                 "shutdown" => Ok(Self::Shutdown),
                 _ => Err(ProtocolError::UnknownCommand),
             },
@@ -145,6 +209,37 @@ impl Command {
                         .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
                     "set-test-override" => SetTestOverrideWire::deserialize(value)
                         .map(|wire| Self::SetTestOverride {
+                            domain: wire.domain,
+                            strategy: wire.strategy,
+                            ttl_secs: wire.ttl_secs,
+                        })
+                        .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
+                    "set-leased-test-override" => SetTestOverrideWire::deserialize(value)
+                        .map(|wire| Self::SetLeasedTestOverride {
+                            domain: wire.domain,
+                            strategy: wire.strategy,
+                            ttl_secs: wire.ttl_secs,
+                        })
+                        .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
+                    "clear-leased-test-override" => LeaseWire::deserialize(value)
+                        .map(|wire| Self::ClearLeasedTestOverride { lease: wire.lease })
+                        .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
+                    "check-calibration" | "end-calibration" => SessionWire::deserialize(value)
+                        .map(|wire| {
+                            if name == "check-calibration" {
+                                Self::CheckCalibration {
+                                    session: wire.session,
+                                }
+                            } else {
+                                Self::EndCalibration {
+                                    session: wire.session,
+                                }
+                            }
+                        })
+                        .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
+                    "set-session-test-override" => SessionOverrideWire::deserialize(value)
+                        .map(|wire| Self::SetSessionTestOverride {
+                            session: wire.session,
                             domain: wire.domain,
                             strategy: wire.strategy,
                             ttl_secs: wire.ttl_secs,
@@ -182,6 +277,24 @@ struct AutoSwitchWire {
 
 #[derive(Deserialize)]
 struct SetTestOverrideWire {
+    domain: String,
+    strategy: String,
+    ttl_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct LeaseWire {
+    lease: String,
+}
+
+#[derive(Deserialize)]
+struct SessionWire {
+    session: String,
+}
+
+#[derive(Deserialize)]
+struct SessionOverrideWire {
+    session: String,
     domain: String,
     strategy: String,
     ttl_secs: u64,

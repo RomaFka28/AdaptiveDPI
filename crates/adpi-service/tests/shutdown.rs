@@ -29,3 +29,30 @@ fn wait_timeout_reports_pending_and_signalled_states() {
     signal.request();
     assert!(signal.wait_timeout(Duration::from_millis(5)));
 }
+
+#[test]
+fn request_wakes_all_waiters_even_if_requested_before_wait() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const WAITERS: usize = 8;
+    let signal = ShutdownSignal::new();
+    let barrier = Arc::new(Barrier::new(WAITERS + 1));
+    let waiters: Vec<_> = (0..WAITERS)
+        .map(|_| {
+            let signal = signal.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                signal.wait_timeout(Duration::from_secs(5))
+            })
+        })
+        .collect();
+
+    barrier.wait();
+    assert!(signal.request());
+    assert!(!signal.request());
+    for waiter in waiters {
+        assert!(waiter.join().expect("waiter did not panic"));
+    }
+}

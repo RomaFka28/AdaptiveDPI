@@ -127,7 +127,18 @@ fn doctor_returns_the_shared_report_shape_without_a_driver() {
 
     assert_eq!(report.service, ServiceCheck::Running);
     assert!(!matches!(report.driver, DriverCheck::Ready { .. }));
-    assert!(report.conflicts.checked);
+    // The test probes the host independently. A real successful scan must still
+    // be reflected in the service report when the host permits it.
+    assert_eq!(
+        report.conflicts.checked,
+        adpi_win::doctor::probe_conflicts().checked
+    );
+    if !report.conflicts.checked {
+        assert_eq!(
+            report.conflicts,
+            adpi_win::doctor::ConflictReport::default()
+        );
+    }
 
     // Без каталога логов остаётся только in-memory буфер процесса.
     let tail = dispatch(&app, &request(7, Command::LogTail { lines: 5 }))
@@ -352,7 +363,15 @@ fn doctor_does_not_defer_work_to_another_task() {
         .result
         .expect("doctor succeeds");
 
-    assert_eq!(doctor["conflicts"]["checked"], serde_json::json!(true));
+    let conflicts: adpi_win::doctor::ConflictReport =
+        serde_json::from_value(doctor["conflicts"].clone()).expect("conflict report");
+    assert_eq!(
+        conflicts.checked,
+        adpi_win::doctor::probe_conflicts().checked
+    );
+    if !conflicts.checked {
+        assert_eq!(conflicts, adpi_win::doctor::ConflictReport::default());
+    }
     assert!(
         !doctor["conflicts"].to_string().contains("Task"),
         "doctor must describe this build, not an external task: {}",
@@ -1519,6 +1538,37 @@ strategy_candidates = ["tls_multidisorder"]
     assert_eq!(first_err.code, "policy_apply_failed");
     assert_eq!(status.replace_calls(), 1);
     assert_eq!(status.policy_snapshot().version, Some(1));
+    let failed = dispatch(&app, &request(964, Command::Status))
+        .result
+        .expect("status");
+    assert_eq!(failed["config"]["state"], serde_json::json!("failed"));
+    assert_eq!(failed["config"]["persisted_version"], serde_json::json!(2));
+    assert_eq!(failed["config"]["active_version"], serde_json::json!(1));
+    let conflict = dispatch(
+        &app,
+        &request(
+            965,
+            Command::Config(ConfigCommand::ApplyChecked {
+                path: candidate_arg.clone(),
+                expected_version: 1,
+            }),
+        ),
+    )
+    .result
+    .expect_err("stale generation must be rejected");
+    assert_eq!(conflict.code, "config_generation_conflict");
+    assert_eq!(status.replace_calls(), 1);
+    let preview = dispatch(
+        &app,
+        &request(
+            966,
+            Command::Config(ConfigCommand::Preview(candidate_arg.clone())),
+        ),
+    )
+    .result
+    .expect("preview succeeds");
+    assert_eq!(preview["expected_version"], serde_json::json!(2));
+    assert_eq!(preview["changed"], serde_json::json!(false));
 
     let second_ok = dispatch(
         &app,
@@ -1645,6 +1695,8 @@ strategy_candidates = ["tls_multidisorder"]
     assert_eq!(first_ok["new_version"], serde_json::json!(2));
     assert_eq!(first_ok["store_version"], serde_json::json!(2));
     assert_eq!(first_ok["snapshot_version"], serde_json::json!(1));
+    assert_eq!(first_ok["state"], serde_json::json!("pending"));
+    assert_eq!(first_ok["persisted_version"], serde_json::json!(2));
     assert_eq!(status.replace_calls(), 1);
     assert_eq!(status.published_policy_version(), Some(2));
     assert_eq!(status.policy_snapshot().version, Some(1));

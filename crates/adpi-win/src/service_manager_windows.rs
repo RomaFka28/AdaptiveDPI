@@ -13,7 +13,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
@@ -135,6 +135,25 @@ impl WindowsScm {
     pub fn new() -> Result<Self, ServiceControlError> {
         let _manager = manager(manager_access(ManagerScope::Existing))?;
         Ok(Self)
+    }
+
+    /// Reads the registered path for the AdaptiveDPI service without changing SCM.
+    /// The installer registers a dedicated executable without command-line arguments.
+    pub fn configured_executable(&self) -> Result<PathBuf, ServiceControlError> {
+        let config = open_service(ServiceAccess::QUERY_CONFIG)?
+            .query_config()
+            .map_err(map_scm_error)?;
+        let raw: Vec<u16> = config.executable_path.as_os_str().encode_wide().collect();
+        let image = match raw.as_slice() {
+            [34, image @ .., 34] => image,
+            image => image,
+        };
+        if image.is_empty() || image.contains(&34) {
+            return Err(ServiceControlError::InstallRecord(
+                "unexpected service image command line".to_owned(),
+            ));
+        }
+        Ok(PathBuf::from(OsString::from_wide(image)))
     }
 }
 

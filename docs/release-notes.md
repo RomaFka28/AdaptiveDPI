@@ -1,4 +1,19 @@
-# Release notes — 1.1.2
+# Release notes — 1.1.3
+
+## 1.1.3 (2026-12-22)
+
+- **Единые правила версии и подтверждение готовности службы (`adpi-setup` и `adpi-cli update`):** `UpToDate` теперь требует подтверждения версии запущенной службы; `Setup` раздельно отображает состояние SCM и IPC; добавлен общий модуль готовности `adpi-ipc::readiness`.
+- **Восстановление обновлений (`adpi-cli update --recover`) и блокировки:** автоматическое восстановление при прерывании до файловой стадии и сохранение журнала для ручного разбора при прерывании после начала замены файлов; усилены блокировка обновлений (`adpi-win::update_lock`), резервирование и проверки отката.
+- **Калибровка, диагностика и стабильность IPC:** добавлена эксклюзивная аренда калибровки; диагностика явно различает сетевой ответ и прикладной результат (`not_checked`), а также отсутствие источника DNS-наблюдений; усилены общий сигнал остановки и IPC-транспорт.
+- **Тестовая инфраструктура Windows:** ZIP-фикстура WinDivert переведена на закреплённый крейт `zip` (без зависимости от политики PowerShell для `Archive`), уточнены тесты IPC, Doctor, SCM и ACL. На обычной Windows 11 пройдены все 111 ранее падавших в AppContainer тестов (`2771 passed, 0 failed, 18 ignored`).
+- **Совместимость:** `SCHEMA_VERSION = 1` и `PROTOCOL_VERSION = 2` не менялись.
+
+### English summary
+
+- **Unified version & readiness checks (`adpi-setup` and `adpi-cli update`):** `UpToDate` now requires confirmation of the running service version; Setup reports SCM and IPC states separately; introduced shared `adpi-ipc::readiness`.
+- **Update recovery (`adpi-cli update --recover`) & locking:** automatic recovery for interruptions prior to the file-replacement stage, journal preservation for manual recovery once file replacement may have started, hardened `adpi-win::update_lock`, backups, and rollback verification.
+- **Calibration, diagnostics & IPC reliability:** exclusive calibration lease; diagnostics distinguish network responses from unverified application results (`not_checked`) and report missing DNS observation sources; strengthened shared shutdown signaling and IPC transport.
+- **Windows test suite reliability:** switched the WinDivert test ZIP fixture to the pinned `zip` crate (avoiding PowerShell `Archive` execution-policy failures) and tightened IPC/Doctor/SCM/ACL tests. All 111 previously AppContainer-blocked tests pass on standard Windows 11 (`2771 passed, 0 failed, 18 ignored`). `SCHEMA_VERSION = 1` and `PROTOCOL_VERSION = 2` unchanged.
 
 ## 1.1.2 (2026-12-19)
 

@@ -6,14 +6,19 @@
 //! the WinHTTP transport. Every check stays fail-closed: without a pinned key
 //! the trust anchor refuses the release before any download.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use adpi_ipc::{
     decode_frame, encode_frame, Command, IpcTransport, RecvFrame, Request, Response,
     PROTOCOL_VERSION,
 };
-use adpi_service::update::{ReleaseVersion, SelfTestProbe, UpdateError};
+use adpi_service::update::{
+    InstallRoot, ReleaseVersion, SelfTestProbe, ServiceUpdateHost, UpdateError,
+};
 use adpi_service::{ServiceControl, ServiceError, ServiceState};
+use adpi_win::installer::PRODUCT_NAME;
+use adpi_win::installer_windows::{system_program_data_directory, validate_local_filesystem_path};
 use adpi_win::service_manager::{ServiceControl as ScmControl, ServiceState as ScmState};
 use adpi_win::service_manager_windows::WindowsScm;
 use serde_json::Value;
@@ -28,7 +33,7 @@ const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Runs the update command against the real SCM, transport and trust anchor.
 pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
-    let options = match UpdateOptions::from_command(command, |name| std::env::var_os(name)) {
+    let mut options = match UpdateOptions::from_command(command, |name| std::env::var_os(name)) {
         Ok(options) => options,
         Err(error) => {
             return RunResult::failed(
@@ -37,16 +42,28 @@ pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
             )
         }
     };
-    if options.data_root.is_none() {
+    let Some(data_root) =
+        system_program_data_directory().map(|directory| directory.join(PRODUCT_NAME))
+    else {
         return RunResult::failed(
             ExitCode::Runtime,
             error_output(
                 json,
                 "update_failed",
-                "ProgramData is not set; refusing production update without a data root",
+                "cannot resolve the system ProgramData directory",
             ),
         );
+    };
+    if let Err(error) = validate_local_filesystem_path(&data_root, "updater data root") {
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(json, "update_failed", &error.to_string()),
+        );
     }
+    if matches!(command, CliCommand::UpdateRecover) {
+        return recover(&options.install_root, &data_root, json);
+    }
+    options.data_root = Some(data_root);
     let trust = match P256AttestationTrust::production() {
         Ok(trust) => trust,
         Err(error) => {
@@ -56,7 +73,7 @@ pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
             )
         }
     };
-    let control = match ScmService::new() {
+    let control = match ScmService::new(&options.install_root) {
         Ok(control) => control,
         Err(error) => {
             return RunResult::failed(
@@ -89,21 +106,83 @@ pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
     }
 }
 
+fn recover(install_root: &Path, data_root: &Path, json: bool) -> RunResult {
+    let result = (|| {
+        let control = ScmService::new(install_root)?;
+        let installation = InstallRoot::new(install_root).with_data_root(data_root);
+        ServiceUpdateHost::new(control, installation, RunningProbe)
+            .recover_interrupted_update()
+            .map_err(|error| error.to_string())
+    })();
+    match result {
+        Ok(()) => RunResult::ok(
+            ExitCode::Ok,
+            if json {
+                r#"{"status":"recovered"}"#.to_owned()
+            } else {
+                "Interrupted update recovered".to_owned()
+            },
+        ),
+        Err(error) => RunResult::failed(
+            ExitCode::Runtime,
+            error_output(json, "recovery_failed", &error),
+        ),
+    }
+}
+
 /// Service control backed by the local Windows SCM.
 struct ScmService {
     scm: WindowsScm,
+    root: PathBuf,
 }
 
 impl ScmService {
-    fn new() -> Result<Self, String> {
-        WindowsScm::new()
-            .map(|scm| Self { scm })
-            .map_err(|error| format!("cannot open the service control manager: {error}"))
+    fn new(root: &Path) -> Result<Self, String> {
+        let scm = WindowsScm::new()
+            .map_err(|error| format!("cannot open the service control manager: {error}"))?;
+        let control = Self {
+            scm,
+            root: root.to_owned(),
+        };
+        control
+            .verify_registered_root()
+            .map_err(|error| error.to_string())?;
+        Ok(control)
     }
+
+    fn verify_registered_root(&self) -> Result<(), ServiceError> {
+        let image = self
+            .scm
+            .configured_executable()
+            .map_err(map_control_error)?;
+        validate_service_image(&self.root, &image).map_err(ServiceError::Control)
+    }
+}
+
+fn validate_service_image(root: &Path, image: &Path) -> Result<(), String> {
+    use adpi_win::installer_windows::validate_local_filesystem_path;
+
+    validate_local_filesystem_path(root, "updater install root")
+        .map_err(|error| error.to_string())?;
+    validate_local_filesystem_path(image, "registered service executable")
+        .map_err(|error| error.to_string())?;
+    let root = root.canonicalize().map_err(|error| error.to_string())?;
+    let parent = image.parent().and_then(|path| path.canonicalize().ok());
+    let valid_name = image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("adpi-service.exe"));
+    if parent.as_deref() != Some(root.as_path()) || !valid_name {
+        return Err(
+            "registered service executable is outside the expected installation".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 impl ServiceControl for ScmService {
     fn start(&mut self) -> Result<(), ServiceError> {
+        self.verify_registered_root()?;
         ScmControl::new(&self.scm)
             .start(LIFECYCLE_TIMEOUT)
             .map(|_| ())
@@ -111,6 +190,7 @@ impl ServiceControl for ScmService {
     }
 
     fn stop(&mut self) -> Result<(), ServiceError> {
+        self.verify_registered_root()?;
         ScmControl::new(&self.scm)
             .stop(LIFECYCLE_TIMEOUT)
             .map(|_| ())
@@ -122,6 +202,7 @@ impl ServiceControl for ScmService {
     }
 
     fn query_state(&mut self) -> Result<ServiceState, ServiceError> {
+        self.verify_registered_root()?;
         ScmControl::new(&self.scm)
             .status()
             .map_err(map_control_error)
@@ -139,11 +220,29 @@ const SELF_TEST_POLL_INTERVAL: Duration = Duration::from_millis(250);
 struct RunningProbe;
 
 impl SelfTestProbe for RunningProbe {
-    fn self_test(&self, _version: &ReleaseVersion) -> Result<(), UpdateError> {
+    fn confirm_running_version(&self, version: &ReleaseVersion) -> Result<(), UpdateError> {
+        let value = query_ipc_status().map_err(|error| {
+            UpdateError::Host(format!("cannot read running service version: {error}"))
+        })?;
+        let status: adpi_ipc::readiness::ServiceReadiness =
+            serde_json::from_value(value).map_err(|error| {
+                UpdateError::Host(format!("invalid running service status: {error}"))
+            })?;
+        if status.state != "running" || !status.matches_version(&version.to_string()) {
+            return Err(UpdateError::Host(format!(
+                "running service reports version {:?}, expected {version}",
+                status.version
+            )));
+        }
+        Ok(())
+    }
+
+    fn self_test(&self, version: &ReleaseVersion) -> Result<(), UpdateError> {
         let scm = WindowsScm::new().map_err(|error| {
             UpdateError::Host(format!("cannot open the service control manager: {error}"))
         })?;
         probe_until_attached(
+            &version.to_string(),
             SELF_TEST_TIMEOUT,
             SELF_TEST_POLL_INTERVAL,
             || {
@@ -186,6 +285,7 @@ fn query_ipc_status() -> Result<Value, String> {
 }
 
 fn probe_until_attached<ScmFn, IpcFn>(
+    expected_version: &str,
     timeout: Duration,
     poll_interval: Duration,
     mut scm_fn: ScmFn,
@@ -202,19 +302,33 @@ where
         match state {
             ScmState::Running => match ipc_fn() {
                 Ok(status) => {
-                    if status.get("fatal").and_then(Value::as_bool) == Some(true) {
+                    let status = match serde_json::from_value::<adpi_ipc::readiness::ServiceReadiness>(
+                        status,
+                    ) {
+                        Ok(status) => status,
+                        Err(error) => {
+                            last_detail = format!("invalid IPC status: {error}");
+                            if Instant::now() >= deadline {
+                                return Err(UpdateError::Host(format!(
+                                    "self-test failed: {last_detail}"
+                                )));
+                            }
+                            std::thread::sleep(poll_interval);
+                            continue;
+                        }
+                    };
+                    if status.fatal {
                         return Err(UpdateError::Host(
                             "self-test failed: service reported fatal pipeline state".to_owned(),
                         ));
                     }
-                    if status.get("pipeline").and_then(Value::as_str) == Some("attached") {
+                    if status.is_deployment_ready(expected_version) {
                         return Ok(());
                     }
-                    let pipeline = status
-                        .get("pipeline")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown");
-                    last_detail = format!("service is Running but pipeline is {pipeline:?}");
+                    last_detail = format!(
+                        "service status is {:?}, pipeline is {:?}, version is {:?} (expected {expected_version})",
+                        status.state, status.pipeline, status.version
+                    );
                 }
                 Err(error) => {
                     last_detail = format!("service is Running but IPC status failed: {error}");
@@ -266,6 +380,19 @@ fn map_control_error(error: adpi_win::service_manager::ServiceControlError) -> S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn registered_service_image_must_belong_to_the_selected_install_root() {
+        let parent = std::env::temp_dir().join(format!("adpi-scm-image-{}", std::process::id()));
+        let root = parent.join("installed");
+        let foreign = parent.join("other");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&foreign).unwrap();
+        assert!(super::validate_service_image(&root, &root.join("ADPI-SERVICE.EXE")).is_ok());
+        assert!(super::validate_service_image(&root, &foreign.join("adpi-service.exe")).is_err());
+        assert!(super::validate_service_image(&root, &root.join("unrelated.exe")).is_err());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
     use super::*;
 
     #[test]
@@ -280,10 +407,11 @@ mod tests {
     #[test]
     fn running_scm_with_detached_pipeline_fails_self_test() {
         let error = probe_until_attached(
+            "1.2.3",
             Duration::from_millis(20),
             Duration::from_millis(5),
             || Ok(ScmState::Running),
-            || Ok(serde_json::json!({"state": "running", "pipeline": "detached"})),
+            || Ok(serde_json::json!({"state": "running", "pipeline": "detached", "fatal": false, "version": "1.2.3"})),
         )
         .expect_err("detached pipeline must fail self-test");
         assert!(error.to_string().contains("detached"), "{error}");
@@ -293,15 +421,16 @@ mod tests {
     fn running_scm_with_attach_lag_succeeds_when_pipeline_attaches() {
         let mut polls = 0usize;
         probe_until_attached(
+            "1.2.3",
             Duration::from_millis(100),
             Duration::from_millis(1),
             || Ok(ScmState::Running),
             || {
                 polls += 1;
                 if polls < 3 {
-                    Ok(serde_json::json!({"state": "running", "pipeline": "starting"}))
+                    Ok(serde_json::json!({"state": "running", "pipeline": "starting", "fatal": false, "version": "1.2.3"}))
                 } else {
-                    Ok(serde_json::json!({"state": "running", "pipeline": "attached"}))
+                    Ok(serde_json::json!({"state": "running", "pipeline": "attached", "fatal": false, "version": "1.2.3"}))
                 }
             },
         )
@@ -313,6 +442,7 @@ mod tests {
     fn running_scm_with_fatal_true_fails_immediately() {
         let mut polls = 0usize;
         let error = probe_until_attached(
+            "1.2.3",
             Duration::from_secs(5),
             Duration::from_millis(50),
             || Ok(ScmState::Running),
@@ -324,5 +454,28 @@ mod tests {
         .expect_err("fatal flag must fail immediately");
         assert_eq!(polls, 1);
         assert!(error.to_string().contains("fatal"), "{error}");
+    }
+
+    #[test]
+    fn self_test_rejects_stale_unknown_or_malformed_status() {
+        for status in [
+            serde_json::json!({"state":"running","pipeline":"attached","fatal":false,"version":"1.2.2"}),
+            serde_json::json!({"state":"running","pipeline":"attached","fatal":false}),
+            serde_json::json!({"state":"running","pipeline":"attached","version":"1.2.3"}),
+            serde_json::json!({"state":"stopped","pipeline":"attached","fatal":false,"version":"1.2.3"}),
+            serde_json::json!({"state":"running","pipeline":"attached","fatal":"false","version":"1.2.3"}),
+        ] {
+            assert!(
+                probe_until_attached(
+                    "1.2.3",
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    || Ok(ScmState::Running),
+                    || Ok(status.clone()),
+                )
+                .is_err(),
+                "{status}"
+            );
+        }
     }
 }

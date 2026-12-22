@@ -19,6 +19,7 @@ adpi-win = { path = "../adpi-win" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.0"
+getrandom = "0.4.4"
 toml.workspace = true
 
 [lints]

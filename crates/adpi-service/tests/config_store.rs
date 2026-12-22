@@ -729,6 +729,10 @@ fn valid_apply_increments_version_and_replaces_the_domain_view() {
             "old_version": 1,
             "new_version": 2,
             "store_version": 2,
+            "persisted_version": 2,
+            "active_version": null,
+            "restart_required": false,
+            "state": "pending",
             "warnings": [],
             "applied": false,
         })
@@ -1158,7 +1162,18 @@ fn file_backed_status_does_not_claim_traffic_is_applied() {
     assert_eq!(status["pipeline"], json!("not_attached"));
     assert_eq!(status["windivert"], json!("not_loaded"));
     assert_eq!(status["applied"], json!(false));
-    assert_eq!(status["config"], json!({ "storage": "file", "version": 2 }));
+    assert_eq!(
+        status["config"],
+        json!({
+            "storage": "file",
+            "version": 2,
+            "persisted_version": 2,
+            "active_version": null,
+            "state": "pending",
+            "restart_required": false,
+            "failure": null,
+        })
+    );
 }
 
 #[cfg(windows)]
@@ -1194,6 +1209,10 @@ fn config_apply_swaps_the_live_snapshot_and_reports_applied() {
             "applied": true,
             "snapshot_version": 2,
             "store_version": 2,
+            "persisted_version": 2,
+            "active_version": 2,
+            "restart_required": false,
+            "state": "active",
         })
     );
     assert_eq!(status.snapshot().version, Some(2));
@@ -1246,6 +1265,10 @@ fn config_apply_reports_applied_only_after_the_thread_installs_the_snapshot() {
             "applied": false,
             "snapshot_version": 1,
             "store_version": 2,
+            "persisted_version": 2,
+            "active_version": 1,
+            "restart_required": false,
+            "state": "pending",
         }),
         "a published but not installed snapshot must not claim applied"
     );
@@ -1407,6 +1430,7 @@ fn non_live_attached_pipeline_fails_config_apply_after_the_store_write() {
         let status_json = App::status(&app).expect("status succeeds");
         assert_eq!(status_json["pipeline"], json!(label));
         assert_eq!(status_json["config"]["version"], json!(2));
+        assert_eq!(status_json["config"]["state"], json!("failed"));
         assert_eq!(status_json["applied"], json!(false));
     }
 }
@@ -1497,8 +1521,10 @@ fn pipeline_transition_during_publication_fails_config_apply() {
             failure.message
         );
         assert!(
-            failure.message.contains("advanced to version 2"),
-            "the error must say the store advanced: {}",
+            failure
+                .message
+                .contains("live publication of saved version 2 was not confirmed"),
+            "the error must identify the saved version and missing acknowledgment: {}",
             failure.message
         );
 
@@ -1533,8 +1559,10 @@ fn policy_publish_failure_keeps_store_advanced_and_refreshes_domains() {
         failure.message
     );
     assert!(
-        failure.message.contains("kept its previous policy"),
-        "the error must say the pipeline kept the old policy: {}",
+        failure
+            .message
+            .contains("live publication was not confirmed"),
+        "the error must describe what the service could confirm: {}",
         failure.message
     );
 
@@ -1548,6 +1576,8 @@ fn policy_publish_failure_keeps_store_advanced_and_refreshes_domains() {
 
     let status_json = App::status(&app).expect("status succeeds");
     assert_eq!(status_json["config"]["version"], json!(2));
+    assert_eq!(status_json["config"]["state"], json!("failed"));
+    assert_eq!(status_json["config"]["active_version"], json!(1));
     assert_eq!(status_json["pipeline_version"], json!(1));
     assert_eq!(status_json["applied"], json!(false));
     assert_eq!(status.snapshot().version, Some(1));

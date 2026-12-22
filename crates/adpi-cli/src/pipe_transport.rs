@@ -149,6 +149,18 @@ fn is_pipe_absent(error: &IpcServerError) -> bool {
     )
 }
 
+fn is_stale_pipe_write_error(error: &IpcServerError) -> bool {
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
+    matches!(
+        error,
+        IpcServerError::Win32 {
+            operation: "WriteFile" | "GetOverlappedResult",
+            code: ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED,
+        }
+    )
+}
+
 /// Переводит ошибку сервера в устойчивый класс транспорта.
 ///
 /// NotBound остаётся ProtocolError::Closed: локальный закрытый транспорт —
@@ -183,9 +195,30 @@ fn transport_error(class: &'static str, error: IpcServerError) -> ProtocolError 
 
 impl IpcTransport for PipeTransport {
     fn send_frame(&mut self, frame: &[u8]) -> Result<(), ProtocolError> {
-        self.client()
-            .and_then(|client| client.send_frame(frame))
-            .map_err(protocol_error)
+        let was_connected = self.client.is_some();
+        let first_attempt = self.client().and_then(|client| client.send_frame(frame));
+        match first_attempt {
+            Ok(()) => Ok(()),
+            Err(error) if was_connected && is_stale_pipe_write_error(&error) => {
+                // The service disconnects idle pipes after SERVER_IDLE_TIMEOUT (30 s),
+                // e.g. while `calibrate --ask-apply` waits for interactive user input.
+                // Drop the stale handle and reconnect once before sending the frame.
+                if let Some(mut old) = self.client.take() {
+                    old.close();
+                }
+                self.client()
+                    .and_then(|client| client.send_frame(frame))
+                    .map_err(protocol_error)
+            }
+            Err(error) => {
+                if is_stale_pipe_write_error(&error) {
+                    if let Some(mut old) = self.client.take() {
+                        old.close();
+                    }
+                }
+                Err(protocol_error(error))
+            }
+        }
     }
 
     fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError> {
@@ -225,7 +258,52 @@ mod tests {
     use std::time::Duration;
 
     use adpi_ipc::PipeAcl;
-    use adpi_win::ipc_server::{PipeServer, PipeStopHandle, DEFAULT_MAX_INSTANCES};
+    use adpi_win::ipc_server::{PipeLimits, PipeServer, PipeStopHandle, DEFAULT_MAX_INSTANCES};
+
+    #[test]
+    fn send_frame_reconnects_after_server_idle_disconnect() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            r"\\.\pipe\AdaptiveDPI.{}.idle_reconnect.{}.{}",
+            current_user_sid().expect("current user SID"),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let acl = PipeAcl::new(current_user_sid().expect("current user SID")).expect("valid ACL");
+        let limits = PipeLimits {
+            client_idle_timeout: Duration::from_millis(80),
+            ..PipeLimits::default()
+        };
+        let server = PipeServer::bind_with_name_limits(&name, acl, DEFAULT_MAX_INSTANCES, limits)
+            .expect("pipe is bound");
+        let stop: PipeStopHandle = server.stop_handle();
+        let thread = thread::spawn(move || {
+            let _ = server.run(|request, _| request.to_vec());
+        });
+        let mut transport = PipeTransport::connect_name(&name).expect("client connects");
+
+        let frame1 = adpi_ipc::encode_frame(b"ping1").expect("encode frame1");
+        transport.send_frame(&frame1).expect("send frame1");
+        let reply1 = transport
+            .recv_frame_until(Instant::now() + Duration::from_secs(2))
+            .expect("recv reply1");
+        assert_eq!(reply1, RecvFrame::Frame(frame1));
+
+        // Wait longer than client_idle_timeout so the server calls DisconnectNamedPipe.
+        thread::sleep(Duration::from_millis(200));
+
+        let frame2 = adpi_ipc::encode_frame(b"ping2").expect("encode frame2");
+        transport
+            .send_frame(&frame2)
+            .expect("send frame2 reconnects after idle disconnect");
+        let reply2 = transport
+            .recv_frame_until(Instant::now() + Duration::from_secs(2))
+            .expect("recv reply2");
+        assert_eq!(reply2, RecvFrame::Frame(frame2));
+
+        stop.request();
+        let _ = thread.join();
+    }
 
     #[test]
     fn blocking_pipe_read_honors_the_caller_deadline() {

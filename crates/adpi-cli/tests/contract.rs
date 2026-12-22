@@ -267,6 +267,34 @@ fn config_apply_sends_the_validated_path() {
 }
 
 #[test]
+fn config_preview_and_checked_apply_share_the_validated_path() {
+    let dir = temp_dir();
+    copy_valid_config(&dir);
+    let path = dir.to_str().unwrap();
+    let wire = expected_wire_path(&std::fs::canonicalize(&dir).unwrap());
+    let mut transport = AutoReplyTransport::new();
+
+    let preview = parse(["adpi", "config", "preview", path]).unwrap();
+    assert_eq!(run_with_transport(&preview, &mut transport), ExitCode::Ok);
+    assert_eq!(
+        transport.requests[0].command,
+        Command::Config(ConfigCommand::Preview(wire.clone()))
+    );
+
+    let apply = parse(["adpi", "config", "apply", path, "--expected-version", "4"]).unwrap();
+    assert_eq!(run_with_transport(&apply, &mut transport), ExitCode::Ok);
+    assert_eq!(
+        transport.requests[1].command,
+        Command::Config(ConfigCommand::ApplyChecked {
+            path: wire,
+            expected_version: 4,
+        })
+    );
+    assert!(parse(["adpi", "config", "apply", path, "--expected-version", "-1"]).is_err());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn local_service_commands_have_no_ipc_request() {
     for args in [
         vec!["adpi", "install"],
@@ -305,6 +333,34 @@ fn config_apply_sends_a_canonical_path() {
         other => panic!("unexpected command: {other:?}"),
     }
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn doctor_json_distinguishes_closed_from_transport_failure() {
+    struct DeniedTransport;
+    impl IpcTransport for DeniedTransport {
+        fn send_frame(&mut self, _: &[u8]) -> Result<(), ProtocolError> {
+            Err(ProtocolError::Transport {
+                class: "acl",
+                message: "access denied".to_owned(),
+            })
+        }
+        fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError> {
+            panic!("a failed send must not receive")
+        }
+        fn close(&mut self) {}
+    }
+    let cli = parse(["adpi", "doctor", "--json"]).unwrap();
+    let mut closed = closed_transport();
+    let closed = run_with_streams(&cli, &mut closed);
+    let denied = run_with_streams(&cli, &mut DeniedTransport);
+    for (result, code) in [(closed, "transport_closed"), (denied, "transport")] {
+        assert_eq!(result.code, ExitCode::Runtime);
+        assert!(result.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_str(&result.stderr).unwrap();
+        assert_eq!(error["status"], "error");
+        assert_eq!(error["code"], code);
+    }
 }
 
 #[test]

@@ -190,6 +190,9 @@ pub(crate) enum ApplyMode {
 
 /// Порт IPC-взаимодействия со службой AdaptiveDPI.
 pub(crate) trait CalibrateIpc {
+    fn begin_calibration(&mut self) -> Result<(), CliFailure>;
+    fn check_calibration(&mut self) -> Result<(), CliFailure>;
+    fn end_calibration(&mut self) -> Result<(), CliFailure>;
     /// Запрашивает текущий `Command::Status`.
     fn status(&mut self) -> Result<Value, CliFailure>;
     /// Временно включает тестовую стратегию для домена.
@@ -198,9 +201,9 @@ pub(crate) trait CalibrateIpc {
         domain: &str,
         strategy: &str,
         ttl_secs: u64,
-    ) -> Result<(), CliFailure>;
+    ) -> Result<String, CliFailure>;
     /// Сбрасывает активный тестовый override.
-    fn clear_test_override(&mut self) -> Result<(), CliFailure>;
+    fn clear_test_override(&mut self, lease: &str) -> Result<(), CliFailure>;
     /// Применяет конфигурацию из каталога через `ConfigCommand::Apply`.
     fn apply_config(&mut self, config_dir: &Path) -> Result<Value, CliFailure>;
 }
@@ -208,7 +211,7 @@ pub(crate) trait CalibrateIpc {
 /// RAII-гард тестового override: гарантирует отправку `ClearTestOverride` в `Drop`.
 pub(crate) struct OverrideGuard<'a, I: CalibrateIpc + ?Sized> {
     ipc: &'a mut I,
-    active: bool,
+    lease: String,
 }
 
 impl<'a, I: CalibrateIpc + ?Sized> OverrideGuard<'a, I> {
@@ -220,17 +223,14 @@ impl<'a, I: CalibrateIpc + ?Sized> OverrideGuard<'a, I> {
         ttl_secs: u64,
     ) -> Result<Self, CliFailure> {
         let clamped_ttl = ttl_secs.clamp(1, MAX_TEST_OVERRIDE_TTL_SECS);
-        ipc.set_test_override(domain, strategy, clamped_ttl)?;
-        Ok(Self { ipc, active: true })
+        let lease = ipc.set_test_override(domain, strategy, clamped_ttl)?;
+        Ok(Self { ipc, lease })
     }
 }
 
 impl<I: CalibrateIpc + ?Sized> Drop for OverrideGuard<'_, I> {
     fn drop(&mut self) {
-        if self.active {
-            let _ = self.ipc.clear_test_override();
-            self.active = false;
-        }
+        let _ = self.ipc.clear_test_override(&self.lease);
     }
 }
 
@@ -238,6 +238,8 @@ struct TransportIpc<'a> {
     transport: &'a mut dyn IpcTransport,
     budget: Duration,
     next_request_id: u64,
+    session: Option<(String, Option<u64>)>,
+    session_invalid: bool,
 }
 
 impl<'a> TransportIpc<'a> {
@@ -246,6 +248,8 @@ impl<'a> TransportIpc<'a> {
             transport,
             budget,
             next_request_id: 1,
+            session: None,
+            session_invalid: false,
         }
     }
 
@@ -262,6 +266,60 @@ impl<'a> TransportIpc<'a> {
 }
 
 impl CalibrateIpc for TransportIpc<'_> {
+    fn begin_calibration(&mut self) -> Result<(), CliFailure> {
+        let response = self.send_command(Command::BeginCalibration)?;
+        let token = response
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "invalid_session",
+                    "service did not return a valid calibration session",
+                )
+            })?;
+        self.session = Some((
+            token.to_owned(),
+            response.get("version").and_then(Value::as_u64),
+        ));
+        Ok(())
+    }
+
+    fn check_calibration(&mut self) -> Result<(), CliFailure> {
+        if self.session_invalid {
+            return Err(CliFailure::new(
+                ExitCode::Runtime,
+                "calibration_expired",
+                "a test override expired or could not be released",
+            ));
+        }
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "calibration_expired",
+                    "calibration session is missing",
+                )
+            })?
+            .0
+            .clone();
+        self.send_command(Command::CheckCalibration { session })
+            .map(|_| ())
+    }
+
+    fn end_calibration(&mut self) -> Result<(), CliFailure> {
+        if let Some((session, _)) = self.session.as_ref() {
+            self.send_command(Command::EndCalibration {
+                session: session.clone(),
+            })?;
+            self.session = None;
+        }
+        Ok(())
+    }
+
     fn status(&mut self) -> Result<Value, CliFailure> {
         self.send_command(Command::Status)
     }
@@ -271,20 +329,54 @@ impl CalibrateIpc for TransportIpc<'_> {
         domain: &str,
         strategy: &str,
         ttl_secs: u64,
-    ) -> Result<(), CliFailure> {
-        self.send_command(Command::SetTestOverride {
+    ) -> Result<String, CliFailure> {
+        self.check_calibration()?;
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "calibration_expired",
+                    "calibration session is missing",
+                )
+            })?
+            .0
+            .clone();
+        let response = self.send_command(Command::SetSessionTestOverride {
+            session,
             domain: domain.to_owned(),
             strategy: strategy.to_owned(),
             ttl_secs,
-        })
-        .map(|_| ())
+        })?;
+        response
+            .get("lease")
+            .and_then(Value::as_str)
+            .filter(|lease| lease.len() == 64 && lease.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "invalid_lease",
+                    "service did not return a valid override lease",
+                )
+            })
     }
 
-    fn clear_test_override(&mut self) -> Result<(), CliFailure> {
-        self.send_command(Command::ClearTestOverride).map(|_| ())
+    fn clear_test_override(&mut self, lease: &str) -> Result<(), CliFailure> {
+        let result = self
+            .send_command(Command::ClearLeasedTestOverride {
+                lease: lease.to_owned(),
+            })
+            .map(|_| ());
+        if result.is_err() {
+            self.session_invalid = true;
+        }
+        result
     }
 
     fn apply_config(&mut self, config_dir: &Path) -> Result<Value, CliFailure> {
+        self.check_calibration()?;
         let canonical =
             canonical_config_path(config_dir.to_str().ok_or_else(|| {
                 CliFailure::new(ExitCode::Usage, "usage", "non-UTF-8 config dir")
@@ -292,7 +384,31 @@ impl CalibrateIpc for TransportIpc<'_> {
             .map_err(|error| CliFailure::new(ExitCode::Usage, "usage", error.to_string()))?;
         let wire = wire_path(&canonical)
             .map_err(|error| CliFailure::new(ExitCode::Usage, "usage", error.to_string()))?;
-        self.send_command(Command::Config(ConfigCommand::Apply(wire)))
+        let (session, version) = self.session.as_ref().ok_or_else(|| {
+            CliFailure::new(
+                ExitCode::Runtime,
+                "calibration_expired",
+                "calibration session is missing",
+            )
+        })?;
+        let expected_version = version.ok_or_else(|| {
+            CliFailure::new(
+                ExitCode::Runtime,
+                "calibration_version_missing",
+                "configuration version is unavailable",
+            )
+        })?;
+        let response = self.send_command(Command::Config(ConfigCommand::ApplyInCalibration {
+            path: wire,
+            expected_version,
+            session: session.clone(),
+        }))?;
+        if let Some(version) = response.get("new_version").and_then(Value::as_u64) {
+            if let Some((_, current)) = self.session.as_mut() {
+                *current = Some(version);
+            }
+        }
+        Ok(response)
     }
 }
 
@@ -300,7 +416,7 @@ fn translate_ipc_failure(failure: CliFailure) -> CliFailure {
     let code = failure.payload.code.as_str();
     let message = match code {
         "transport_closed" => {
-            "IPC-канал службы AdaptiveDPI недоступен (запустите службу от имени администратора: adpi start)"
+            "служба AdaptiveDPI не запущена или IPC-канал недоступен (включите службу в меню [1] или выполните: adpi-cli start)"
                 .to_owned()
         }
         "access_denied" => {
@@ -397,6 +513,42 @@ pub(crate) fn run_with_deps(
 /// Выполняет полный цикл калибровки с инъектируемыми интерактивными потоками ввода-вывода.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_interactive_deps(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    format: OutputFormat,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> RunResult {
+    if let Err(failure) = ipc.begin_calibration() {
+        return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json));
+    }
+    struct SessionGuard<'a>(&'a mut dyn CalibrateIpc, bool);
+    impl Drop for SessionGuard<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = self.0.end_calibration();
+            }
+        }
+    }
+    let mut guard = SessionGuard(ipc, false);
+    let result = run_with_session(
+        target, apply_mode, format, data_root, guard.0, prober, reader, writer,
+    );
+    if let Err(failure) = guard.0.check_calibration() {
+        return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json));
+    }
+    if let Err(failure) = guard.0.end_calibration() {
+        return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json));
+    }
+    guard.1 = true;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_session(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
     format: OutputFormat,

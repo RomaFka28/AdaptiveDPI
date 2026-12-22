@@ -76,6 +76,7 @@ pub mod service_manager;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod service_manager_windows;
+pub mod update_lock;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod update_support;

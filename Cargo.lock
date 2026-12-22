@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adpi-cli"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "adpi-config",
  "adpi-ipc",
@@ -16,7 +16,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-config"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "adpi-core",
  "adpi-model",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-core"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "adpi-model",
  "adpi-packet",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-ipc"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-model"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-packet"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "adpi-model",
  "proptest",
@@ -62,13 +62,14 @@ dependencies = [
 
 [[package]]
 name = "adpi-service"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "adpi-config",
  "adpi-core",
  "adpi-ipc",
  "adpi-model",
  "adpi-win",
+ "getrandom",
  "serde",
  "serde_json",
  "sha2",
@@ -77,8 +78,9 @@ dependencies = [
 
 [[package]]
 name = "adpi-setup"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
+ "adpi-ipc",
  "adpi-win",
  "serde_json",
  "sha2",
@@ -89,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-strategies"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "adpi-model",
  "adpi-packet",
@@ -98,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-win"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "adpi-config",
  "adpi-core",
@@ -110,11 +112,12 @@ dependencies = [
  "serde_json",
  "windows-service",
  "windows-sys 0.101.0",
+ "zip",
 ]
 
 [[package]]
 name = "adpi-window"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "adpi-config",
  "adpi-win",

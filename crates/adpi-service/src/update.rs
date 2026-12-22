@@ -59,7 +59,7 @@ use adpi_config::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::MetadataExt;
 
 use crate::{ServiceControl, ServiceError, ServiceHost, ServiceState};
 
@@ -1387,6 +1387,26 @@ pub struct InstallState {
 /// The real adapter is ServiceUpdateHost; tests inject a recording host so no
 /// service control and no real file is touched.
 pub trait UpdateHost {
+    /// Locks and validates the installation before changing service state.
+    fn prepare(&mut self, _plan: &UpdatePlan) -> Result<(), UpdateError> {
+        Ok(())
+    }
+    /// Persists lifecycle intent before the first service mutation.
+    fn begin_update(&mut self, _plan: &UpdatePlan) -> Result<(), UpdateError> {
+        Ok(())
+    }
+    /// Clears the intent after a verified commit or rollback.
+    fn finish_update(&mut self) -> Result<(), UpdateError> {
+        Ok(())
+    }
+    /// Clears intent only if the original service state is confirmed.
+    fn cancel_if_unchanged(&mut self) -> Result<(), UpdateError> {
+        Ok(())
+    }
+    /// Restores the original lifecycle after the previous version passes its test.
+    fn finish_rollback(&mut self) -> Result<(), UpdateError> {
+        self.leave_maintenance()
+    }
     /// Switches the service into maintenance direct mode.
     fn enter_maintenance(&mut self) -> Result<(), UpdateError>;
     /// Stops the service.
@@ -1435,6 +1455,7 @@ pub fn apply_update<Host: UpdateHost>(
     host: &mut Host,
     plan: &UpdatePlan,
 ) -> Result<UpdateReport, UpdateError> {
+    host.prepare(plan)?;
     if plan.is_current() {
         return Ok(UpdateReport {
             status: UpdateStatus::UpToDate,
@@ -1444,10 +1465,25 @@ pub fn apply_update<Host: UpdateHost>(
         });
     }
 
-    host.enter_maintenance()?;
+    host.begin_update(plan)?;
+    if let Err(error) = host.enter_maintenance() {
+        return match host.cancel_if_unchanged() {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(UpdateError::Host(format!(
+                "{error}; intent retained: {cleanup}"
+            ))),
+        };
+    }
     if let Err(error) = host.stop_service() {
-        let _ = host.leave_maintenance();
-        return Err(error);
+        let cleanup = host
+            .leave_maintenance()
+            .and_then(|()| host.cancel_if_unchanged());
+        return match cleanup {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(UpdateError::Host(format!(
+                "{error}; intent retained: {cleanup}"
+            ))),
+        };
     }
     if let Err(error) = host.install_release(plan) {
         return Ok(rollback(host, plan, error));
@@ -1473,10 +1509,14 @@ pub fn apply_update<Host: UpdateHost>(
             error: error.to_string(),
         });
     }
-    // A backup that cannot be removed is evidence, not a failed update: the
-    // next run prunes it. Only commit after leaving maintenance so a failed
-    // leave keeps the backup available for an operator.
-    let _ = host.commit();
+    // The durable marker must be cleared before reporting success.
+    host.commit().map_err(|error| {
+        UpdateError::Host(format!(
+            "installed and tested {}, but commit failed: {error}",
+            plan.target
+        ))
+    })?;
+    host.finish_update()?;
     Ok(report)
 }
 
@@ -1495,17 +1535,9 @@ fn rollback<Host: UpdateHost>(
         .map(|error| format!("; the rollback marker could not be written: {error}"))
         .unwrap_or_default();
     if let Err(stop_error) = host.stop_service() {
-        // The service may still be running, so a restored file is not a clean
-        // rollback. Try the restore for recovery, but never label this state
-        // RolledBack: report the broken root instead.
-        let error = match host.restore_previous(plan) {
-            Ok(()) => format!(
-                "the service did not stop ({stop_error}); the install root was restored under a running service"
-            ),
-            Err(restore_error) => format!(
-                "the service did not stop ({stop_error}) and the restore failed: {restore_error}"
-            ),
-        };
+        // A running service may still be using the files. Leave the backup
+        // and marker intact until an operator can confirm it has stopped.
+        let error = format!("the service did not stop ({stop_error}); restore was not attempted");
         return UpdateReport {
             status: UpdateStatus::RollbackFailed,
             previous_version: plan.current,
@@ -1519,19 +1551,41 @@ fn rollback<Host: UpdateHost>(
     match host.restore_previous(plan) {
         Ok(()) => match host.start_service() {
             Ok(()) => {
-                let clear_note = host
-                    .clear_rollback_pending(plan)
-                    .err()
-                    .map(|error| format!("; the rollback marker could not be removed: {error}"))
-                    .unwrap_or_default();
-                let _ = host.leave_maintenance();
+                if let Err(error) = host.self_test(&plan.current) {
+                    return UpdateReport {
+                        status: UpdateStatus::RollbackFailed,
+                        previous_version: plan.current,
+                        installed_version: plan.current,
+                        rollback: RollbackOutcome::Failed {
+                            reason,
+                            error: format!(
+                                "previous version failed self-test: {error}{marker_note}"
+                            ),
+                        },
+                    };
+                }
+                if let Err(error) = host
+                    .finish_rollback()
+                    .and_then(|()| host.clear_rollback_pending(plan))
+                    .and_then(|()| host.finish_update())
+                {
+                    return UpdateReport {
+                        status: UpdateStatus::RollbackFailed,
+                        previous_version: plan.current,
+                        installed_version: plan.current,
+                        rollback: RollbackOutcome::Failed {
+                            reason,
+                            error: format!("rollback finalization failed: {error}{marker_note}"),
+                        },
+                    };
+                }
                 UpdateReport {
                     status: UpdateStatus::RolledBack,
                     previous_version: plan.current,
                     installed_version: plan.current,
                     rollback: RollbackOutcome::Restored {
                         version: plan.current,
-                        reason: format!("{reason}{marker_note}{clear_note}"),
+                        reason: format!("{reason}{marker_note}"),
                     },
                 }
             }
@@ -1567,6 +1621,7 @@ struct InstallBackup {
     /// Running image that was renamed aside, with the asset name it belongs to.
     self_image_old: Option<(String, PathBuf)>,
     data_backup: Option<DataRootBackup>,
+    managed_record: Option<(PathBuf, Vec<u8>)>,
 }
 
 struct DataRootBackup {
@@ -1578,6 +1633,7 @@ struct DataRootBackup {
 struct DataBackupEntry {
     name: String,
     existed: bool,
+    written: Option<Sha256Digest>,
 }
 
 /// Internal failure injected into the file installer.
@@ -1589,6 +1645,8 @@ struct DataBackupEntry {
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallFault {
+    /// Interrupt preparation of a backup before copying an asset.
+    BackupAsset(String),
     /// Fail the atomic write of this asset.
     WriteAsset(String),
     /// Fail copying this asset back from the rollback backup.
@@ -1597,45 +1655,8 @@ pub enum InstallFault {
     RunningImageRename(String),
 }
 
-/// RAII guard of the cross-process update lock.
-///
-/// On Windows, opens the lock file with `share_mode(0)` so the kernel
-/// automatically releases the lock if the updater crashes. Dropping the guard
-/// closes the handle and removes the lock file.
-pub struct UpdateLock {
-    path: PathBuf,
-    #[cfg(windows)]
-    _file: Option<fs::File>,
-    #[cfg(not(windows))]
-    note: String,
-}
-
-impl UpdateLock {
-    /// Returns the lock file path.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for UpdateLock {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        {
-            drop(self._file.take());
-            let _ = fs::remove_file(&self.path);
-        }
-        #[cfg(not(windows))]
-        {
-            // Remove only our own lock, never a lock that a newer updater created.
-            if let Ok(bytes) = fs::read(&self.path) {
-                if String::from_utf8_lossy(&bytes) == self.note {
-                    let _ = fs::remove_file(&self.path);
-                }
-            }
-        }
-    }
-}
+/// Shared installer and updater lock.
+pub use adpi_win::update_lock::UpdateLock;
 
 /// File-backed install root for own artifacts.
 ///
@@ -1654,6 +1675,7 @@ pub struct InstallRoot {
     data_root: Option<PathBuf>,
     backup: Option<InstallBackup>,
     lock: Option<UpdateLock>,
+    lifecycle_intent: Option<Vec<u8>>,
     running_image: Option<PathBuf>,
     /// Faults injected by tests; always empty in production.
     faults: Vec<InstallFault>,
@@ -1667,6 +1689,7 @@ impl InstallRoot {
             data_root: None,
             backup: None,
             lock: None,
+            lifecycle_intent: None,
             running_image: std::env::current_exe().ok(),
             faults: Vec::new(),
         }
@@ -1737,69 +1760,17 @@ impl InstallRoot {
         validate_plain_local_dir(&self.root, "install root", DirPresence::MayBeCreated)?;
         fs::create_dir_all(&self.root).map_err(|source| io_error(&self.root, source))?;
         let path = self.update_lock_path();
-        #[cfg(windows)]
-        {
-            const ERROR_SHARING_VIOLATION: i32 = 32;
-            const ERROR_LOCK_VIOLATION: i32 = 33;
-            let mut options = fs::OpenOptions::new();
-            options.read(true).write(true).create(true).share_mode(0);
-            match options.open(&path) {
-                Ok(mut file) => {
-                    let note = format!("pid={}\n", std::process::id());
-                    if let Err(source) = file
-                        .set_len(0)
-                        .and_then(|()| file.write_all(note.as_bytes()))
-                        .and_then(|()| file.sync_all())
-                    {
-                        drop(file);
-                        let _ = fs::remove_file(&path);
-                        return Err(io_error(&path, source));
-                    }
-                    self.lock = Some(UpdateLock {
-                        path,
-                        _file: Some(file),
-                    });
-                    Ok(())
-                }
-                Err(source)
-                    if matches!(
-                        source.raw_os_error(),
-                        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                    ) =>
-                {
-                    Err(UpdateError::UpdateBusy { path })
-                }
-                Err(source) => Err(io_error(&path, source)),
+        match UpdateLock::acquire(&self.root) {
+            Ok(lock) => {
+                self.lock = Some(lock);
+                Ok(())
             }
-        }
-        #[cfg(not(windows))]
-        {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    let note = format!("pid={}\n", std::process::id());
-                    let written = file
-                        .write_all(note.as_bytes())
-                        .and_then(|()| file.sync_all());
-                    drop(file);
-                    if let Err(source) = written {
-                        let _ = fs::remove_file(&path);
-                        return Err(io_error(&path, source));
-                    }
-                    self.lock = Some(UpdateLock { path, note });
-                    Ok(())
-                }
-                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-                    Err(UpdateError::UpdateBusy { path })
-                }
-                Err(source) => Err(io_error(&path, source)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(UpdateError::UpdateBusy { path })
             }
+            Err(error) => Err(io_error(&path, error)),
         }
     }
-
     /// Reads the recorded installed version.
     pub fn installed_state(&self) -> Result<Option<InstallState>, UpdateError> {
         let path = self.root.join(INSTALL_STATE_FILE);
@@ -1810,6 +1781,41 @@ impl InstallRoot {
         }
     }
 
+    /// Resolves the managed installer record and the legacy updater state.
+    /// Conflicting records require repair before an update can proceed.
+    pub fn effective_installed_version(&self) -> Result<Option<ReleaseVersion>, UpdateError> {
+        self.recorded_version(false)
+    }
+
+    fn recorded_version(
+        &self,
+        require_managed: bool,
+    ) -> Result<Option<ReleaseVersion>, UpdateError> {
+        use adpi_win::installer::{
+            read_installation_version, InstallationVersion, InstallationVersionError,
+        };
+
+        let version =
+            read_installation_version(&self.root, self.data_root.as_deref()).map_err(|error| {
+                match error {
+                    InstallationVersionError::InvalidLegacy(detail) => UpdateError::Parse(detail),
+                    InstallationVersionError::RecoveryRequired(detail) => {
+                        UpdateError::Host(format!("RecoveryRequired: {detail}"))
+                    }
+                }
+            })?;
+        if require_managed && !matches!(version, Some(InstallationVersion::Managed(_))) {
+            return Err(UpdateError::Host(
+                "recovery requires a verified managed installation record".to_owned(),
+            ));
+        }
+        Ok(version.map(|version| match version {
+            InstallationVersion::Managed([a, b, c]) | InstallationVersion::Legacy([a, b, c]) => {
+                ReleaseVersion::new(a, b, c)
+            }
+        }))
+    }
+
     /// Refuses to update while a rollback marker is pending.
     ///
     /// A marker inside a backup means the last attempt neither committed nor
@@ -1817,6 +1823,33 @@ impl InstallRoot {
     /// hide that forever. A leftover backup without a marker is harmless and
     /// pruned by the next run.
     pub fn ensure_no_pending_rollback(&self) -> Result<(), UpdateError> {
+        let lifecycle = self.root.join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE);
+        match fs::symlink_metadata(&lifecycle) {
+            Ok(metadata) if metadata.is_file() && !is_reparse_metadata(&metadata)
+                && self.lifecycle_intent.is_some() => {
+                let bytes = fs::read(&lifecycle).map_err(|error| io_error(&lifecycle, error))?;
+                if self.lifecycle_intent.as_deref() != Some(bytes.as_slice()) {
+                    return Err(UpdateError::Host(format!("update lifecycle intent changed at {}", lifecycle.display())));
+                }
+            }
+            Ok(_) => return Err(UpdateError::Host(format!(
+                "an interrupted update lifecycle remains at {}; inspect the service and installation before retrying",
+                lifecycle.display()
+            ))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.lifecycle_intent.is_none() => {}
+            Err(error) => return Err(io_error(&lifecycle, error)),
+        }
+        let setup = self.root.join(".setup-recovery");
+        match fs::symlink_metadata(&setup) {
+            Ok(_) => {
+                return Err(UpdateError::Host(format!(
+                    "an interrupted setup transaction remains at {}; recover it before updating",
+                    setup.display()
+                )))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&setup, error)),
+        }
         let root = self.root.join(UPDATE_BACKUP_DIR);
         let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
@@ -1876,6 +1909,7 @@ impl InstallRoot {
     pub fn install(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
         validate_plain_local_dir(&self.root, "install root", DirPresence::MayBeCreated)?;
         self.acquire_update_lock()?;
+        self.ensure_no_pending_rollback()?;
         if plan.verified.is_empty() {
             return Err(UpdateError::VerifiedDigestsMissing);
         }
@@ -1912,6 +1946,31 @@ impl InstallRoot {
         // rollback would silently restore or drop an install record it cannot
         // interpret.
         let previous_state = read_previous_install_state(&state_path)?;
+        let effective = self.effective_installed_version()?;
+        if let Some(recorded) = effective {
+            if recorded > plan.target {
+                return Err(UpdateError::Downgrade {
+                    current: recorded,
+                    target: plan.target,
+                });
+            }
+            if recorded != plan.current {
+                return Err(UpdateError::StaleInstallState {
+                    planned: plan.current,
+                    recorded,
+                });
+            }
+        }
+        let managed_record = if let Some(data_root) = self.data_root.as_ref() {
+            let path = data_root.join(INSTALL_STATE_FILE);
+            match fs::read(&path) {
+                Ok(bytes) => Some((path, bytes)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(io_error(&path, error)),
+            }
+        } else {
+            None
+        };
         // Re-read the record under the lock: the plan may have been built
         // before another updater moved the install root.
         if let Some(bytes) = previous_state.as_deref() {
@@ -1951,19 +2010,80 @@ impl InstallRoot {
         fs::create_dir_all(&self.root).map_err(|source| io_error(&self.root, source))?;
         self.prune_old_images();
         let backup_root = self.root.join(UPDATE_BACKUP_DIR);
+        validate_plain_local_dir(&backup_root, "backup root", DirPresence::MayBeCreated)?;
+        fs::create_dir_all(&backup_root).map_err(|source| io_error(&backup_root, source))?;
         let backup_dir = backup_root.join(plan.target.to_string());
-        let backup_preexisted = backup_dir.exists();
-        fs::create_dir_all(&backup_dir).map_err(|source| io_error(&backup_dir, source))?;
+        // Never reuse a previous transaction's directory. It may contain the
+        // only remaining copy of an earlier installation, even without a marker.
+        match fs::create_dir(&backup_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(UpdateError::Host(format!(
+                    "backup already exists at {}; preserve it and inspect before retrying",
+                    backup_dir.display()
+                )));
+            }
+            Err(error) => return Err(io_error(&backup_dir, error)),
+        }
+        let backup_preexisted = false;
+        // Publish the marker before copying any backup files. An interrupted
+        // backup is incomplete and must not be pruned or reused as an orphan.
+        let marker = backup_dir.join(ROLLBACK_PENDING_MARKER);
+        write_atomic(
+            &marker,
+            format!("update {} -> {} pending\n", plan.current, plan.target).as_bytes(),
+        )?;
 
         let mut existed = Vec::new();
         for (name, _) in &install_assets {
+            if self.take_fault(&InstallFault::BackupAsset(name.clone())) {
+                return Err(UpdateError::Io {
+                    path: backup_dir.join(name),
+                    message: "injected backup interruption".to_owned(),
+                });
+            }
             let target = self.root.join(name);
             if target.is_file() {
                 let backup = backup_dir.join(name);
                 fs::copy(&target, &backup).map_err(|source| io_error(&target, source))?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&backup)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|source| io_error(&backup, source))?;
                 existed.push(name.clone());
             }
         }
+
+        // Back up data before any installed image is moved. Publish the
+        // pending marker before the first mutation, including a running-image
+        // rename. An interrupted process must never report the root current.
+        let data_backup = if let Some(prepared) = prepared_data.as_ref() {
+            Some(backup_data_root(prepared, &backup_dir.join("data"))?)
+        } else {
+            None
+        };
+        if let Some(bytes) = previous_state.as_ref() {
+            write_atomic(&backup_dir.join("previous-update-state.json"), bytes)?;
+        }
+        if let Some((_, bytes)) = managed_record.as_ref() {
+            write_atomic(&backup_dir.join("previous-installer-record.json"), bytes)?;
+        }
+        let recovery = serde_json::json!({
+            "current": plan.current,
+            "target": plan.target,
+            "installed": install_assets.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            "existed": existed,
+            "previous_update_state": previous_state.is_some(),
+            "previous_installer_record": managed_record.is_some(),
+            "data_entries": data_backup.as_ref().map(|backup| backup.entries.iter()
+                .map(|entry| serde_json::json!({"name": entry.name, "existed": entry.existed, "written": entry.written}))
+                .collect::<Vec<_>>()),
+        });
+        write_atomic(
+            &backup_dir.join("recovery.json"),
+            recovery.to_string().as_bytes(),
+        )?;
 
         // A running image cannot be overwritten in place on Windows, but it can
         // be renamed. Move it aside before the new file is written and fail
@@ -1975,7 +2095,7 @@ impl InstallRoot {
                 continue;
             }
             if self.take_fault(&InstallFault::RunningImageRename(name.clone())) {
-                discard_new_backup_dir(&backup_dir, backup_preexisted);
+                discard_unmodified_backup(&backup_dir, backup_preexisted)?;
                 return Err(UpdateError::SelfUpdateRequiresRestart {
                     path: target,
                     message: "injected rename failure".to_owned(),
@@ -1985,7 +2105,7 @@ impl InstallRoot {
             match fs::rename(&target, &old) {
                 Ok(()) => self_image_old = Some((name.clone(), old)),
                 Err(source) => {
-                    discard_new_backup_dir(&backup_dir, backup_preexisted);
+                    discard_unmodified_backup(&backup_dir, backup_preexisted)?;
                     return Err(UpdateError::SelfUpdateRequiresRestart {
                         path: target,
                         message: source.to_string(),
@@ -1993,21 +2113,6 @@ impl InstallRoot {
                 }
             }
         }
-
-        let data_backup = if let Some(prepared) = prepared_data.as_ref() {
-            match backup_data_root(prepared, &backup_dir.join("data")) {
-                Ok(backup) => Some(backup),
-                Err(error) => {
-                    if let Some((name, old)) = self_image_old.take() {
-                        let _ = fs::rename(&old, self.root.join(name));
-                    }
-                    discard_new_backup_dir(&backup_dir, backup_preexisted);
-                    return Err(error);
-                }
-            }
-        } else {
-            None
-        };
 
         let installed: Vec<String> = install_assets
             .iter()
@@ -2020,6 +2125,7 @@ impl InstallRoot {
             previous_state,
             self_image_old,
             data_backup,
+            managed_record,
         });
 
         let mut failure = None;
@@ -2038,8 +2144,48 @@ impl InstallRoot {
         }
         if failure.is_none() {
             if let Some(prepared) = prepared_data {
-                if let Err(error) = apply_data_root_update(prepared) {
-                    failure = Some(error);
+                let sync_active = prepared.sync_active;
+                match apply_data_root_update(prepared) {
+                    Ok(()) if sync_active => {
+                        if let Some(backup) = self
+                            .backup
+                            .as_mut()
+                            .and_then(|backup| backup.data_backup.as_mut())
+                        {
+                            let path = backup.data_root.join(ACTIVE_FILE_NAME);
+                            match fs::read(&path) {
+                                Ok(bytes) => {
+                                    if let Some(entry) = backup
+                                        .entries
+                                        .iter_mut()
+                                        .find(|entry| entry.name == ACTIVE_FILE_NAME)
+                                    {
+                                        entry.written = Some(sha256(&bytes));
+                                    }
+                                }
+                                Err(error) => failure = Some(io_error(&path, error)),
+                            }
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(error) => failure = Some(error),
+                }
+            }
+        }
+        if failure.is_none() {
+            if let Some((path, _)) = self
+                .backup
+                .as_ref()
+                .and_then(|backup| backup.managed_record.as_ref())
+            {
+                if let Err(error) = adpi_win::installer::update_install_record_version(
+                    path,
+                    &plan.target.to_string(),
+                ) {
+                    failure = Some(UpdateError::Host(format!(
+                        "cannot update {}: {error}",
+                        path.display()
+                    )));
                 }
             }
         }
@@ -2079,16 +2225,11 @@ impl InstallRoot {
         let Some(backup) = self.backup.take() else {
             return Ok(());
         };
-        match self.restore_backup(&backup) {
-            Ok(()) => {
-                let _ = fs::remove_dir_all(&backup.directory);
-                Ok(())
-            }
-            Err(error) => {
-                self.backup = Some(backup);
-                Err(error)
-            }
-        }
+        let result = self.restore_backup(&backup);
+        // Retain ownership until the restored service has passed verification.
+        // A second restore can then retry even after a successful file copy.
+        self.backup = Some(backup);
+        result
     }
 
     /// Drops the rollback backup after a committed update.
@@ -2104,6 +2245,15 @@ impl InstallRoot {
         let Some(backup) = self.backup.take() else {
             return Ok(());
         };
+        let marker = backup.directory.join(ROLLBACK_PENDING_MARKER);
+        match fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                self.backup = Some(backup);
+                return Err(io_error(&marker, error));
+            }
+        }
         match fs::remove_dir_all(&backup.directory) {
             Ok(()) => {
                 if let Some((_, old)) = &backup.self_image_old {
@@ -2157,6 +2307,9 @@ impl InstallRoot {
         }
         if let Some(data_backup) = &backup.data_backup {
             restore_data_root(data_backup)?;
+        }
+        if let Some((path, bytes)) = &backup.managed_record {
+            write_atomic(path, bytes)?;
         }
         Ok(())
     }
@@ -2254,20 +2407,17 @@ fn is_running_image(target: &Path, running: Option<&Path>) -> bool {
     }
 }
 
-/// Removes the backup directory of an install that refused to start.
-///
-/// Only a directory this attempt created is removed, so evidence of an earlier
-/// failed update is never discarded by a refused self-image rename.
-fn discard_new_backup_dir(backup_dir: &Path, existed: bool) {
-    if existed {
-        return;
+// A refused rename has not modified the installed files.
+fn discard_unmodified_backup(directory: &Path, preexisted: bool) -> Result<(), UpdateError> {
+    let marker = directory.join(ROLLBACK_PENDING_MARKER);
+    fs::remove_file(&marker).map_err(|error| io_error(&marker, error))?;
+    if !preexisted {
+        fs::remove_dir_all(directory).map_err(|error| io_error(directory, error))?;
+        if let Some(parent) = directory.parent() {
+            let _ = fs::remove_dir(parent);
+        }
     }
-    // The directory was created by this attempt, so its partial copies are
-    // ours to remove; only the now-empty backup root is dropped afterwards.
-    let _ = fs::remove_dir_all(backup_dir);
-    if let Some(root) = backup_dir.parent() {
-        let _ = fs::remove_dir(root);
-    }
+    Ok(())
 }
 
 /// Returns true for the leftover name of a renamed running image.
@@ -2462,6 +2612,11 @@ fn reject_unrecorded_files(directory: &Path, plan: &UpdatePlan) -> Result<(), Up
 pub trait SelfTestProbe {
     /// Returns an error when the installed version is not healthy.
     fn self_test(&self, version: &ReleaseVersion) -> Result<(), UpdateError>;
+
+    /// Confirms the version of a running installation before file changes.
+    fn confirm_running_version(&self, version: &ReleaseVersion) -> Result<(), UpdateError> {
+        self.self_test(version)
+    }
 }
 
 /// Real adapter that drives the service lifecycle and the install root.
@@ -2469,7 +2624,28 @@ pub struct ServiceUpdateHost<Control: ServiceControl, Probe: SelfTestProbe> {
     service: ServiceHost<Control>,
     installer: InstallRoot,
     probe: Probe,
+    original_state: Option<ServiceState>,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LifecycleIntent {
+    schema: u32,
+    current: ReleaseVersion,
+    target: ReleaseVersion,
+    original_service_state: String,
+    recovery_attempts: u8,
+    phase: LifecyclePhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LifecyclePhase {
+    Preparing,
+    FilesMayChange,
+}
+
+const MAX_PREPARATION_RECOVERY_ATTEMPTS: u8 = 3;
 
 impl<Control: ServiceControl, Probe: SelfTestProbe> ServiceUpdateHost<Control, Probe> {
     /// Creates the adapter around a service control, an install root and a probe.
@@ -2478,6 +2654,7 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> ServiceUpdateHost<Control, P
             service: ServiceHost::new(control),
             installer,
             probe,
+            original_state: None,
         }
     }
 
@@ -2492,6 +2669,94 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> ServiceUpdateHost<Control, P
     pub fn installer(&self) -> &InstallRoot {
         &self.installer
     }
+
+    /// Recovers an interrupted update only before any backup or file replacement.
+    /// A transaction with a backup requires manual recovery until its contents can
+    /// be independently authenticated. The intent remains on any failure.
+    pub fn recover_interrupted_update(&mut self) -> Result<(), UpdateError> {
+        self.installer.acquire_update_lock()?;
+        let path = self
+            .installer
+            .root
+            .join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE);
+        let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
+        if !metadata.is_file() || is_reparse_metadata(&metadata) || metadata.len() > 4096 {
+            return Err(UpdateError::Host(
+                "invalid update lifecycle file".to_owned(),
+            ));
+        }
+        let bytes = fs::read(&path).map_err(|error| io_error(&path, error))?;
+        let mut intent: LifecycleIntent = serde_json::from_slice(&bytes)
+            .map_err(|error| UpdateError::Parse(format!("invalid update lifecycle: {error}")))?;
+        if intent.schema != 2
+            || intent.phase != LifecyclePhase::Preparing
+            || intent.current >= intent.target
+            || !matches!(
+                intent.original_service_state.as_str(),
+                "running" | "stopped"
+            )
+            || intent.recovery_attempts >= MAX_PREPARATION_RECOVERY_ATTEMPTS
+        {
+            return Err(UpdateError::Host(
+                "unsupported or exhausted update recovery intent".to_owned(),
+            ));
+        }
+        let backup_root = self.installer.root.join(UPDATE_BACKUP_DIR);
+        validate_plain_local_dir(&backup_root, "backup root", DirPresence::MayBeCreated)?;
+        let backup = backup_root.join(intent.target.to_string());
+        match fs::symlink_metadata(&backup) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(UpdateError::Host(format!(
+                    "backup exists at {}; file recovery requires manual inspection",
+                    backup.display()
+                )))
+            }
+            Err(error) => return Err(io_error(&backup, error)),
+        }
+        self.installer.lifecycle_intent = Some(bytes);
+        self.installer.ensure_no_pending_rollback()?;
+        if self
+            .installer
+            .recorded_version(self.installer.data_root.is_some())?
+            != Some(intent.current)
+        {
+            return Err(UpdateError::Host(
+                "installed version does not match recovery intent".to_owned(),
+            ));
+        }
+        let state = self.service.refresh_state().map_err(host_error)?;
+        if !matches!(state, ServiceState::Running | ServiceState::Stopped) {
+            return Err(UpdateError::Host(format!(
+                "cannot recover service in state {state:?}"
+            )));
+        }
+        intent.recovery_attempts += 1;
+        let updated =
+            serde_json::to_vec(&intent).map_err(|error| UpdateError::Parse(error.to_string()))?;
+        write_atomic(&path, &updated)?;
+        self.installer.lifecycle_intent = Some(updated);
+        if state == ServiceState::Stopped {
+            self.service.start().map_err(host_error)?;
+        }
+        let test_result = self.probe.self_test(&intent.current);
+        if intent.original_service_state == "stopped" {
+            self.service.refresh_state().map_err(host_error)?;
+            self.service.stop().map_err(host_error)?;
+        }
+        test_result?;
+        let expected = if intent.original_service_state == "running" {
+            ServiceState::Running
+        } else {
+            ServiceState::Stopped
+        };
+        if self.service.refresh_state().map_err(host_error)? != expected {
+            return Err(UpdateError::Host(
+                "original service state was not restored".to_owned(),
+            ));
+        }
+        self.finish_update()
+    }
 }
 
 fn host_error(error: ServiceError) -> UpdateError {
@@ -2501,6 +2766,141 @@ fn host_error(error: ServiceError) -> UpdateError {
 impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
     for ServiceUpdateHost<Control, Probe>
 {
+    fn prepare(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
+        self.installer.acquire_update_lock()?;
+        self.installer.ensure_no_pending_rollback()?;
+        if let Some(recorded) = self.installer.effective_installed_version()? {
+            if recorded != plan.current {
+                return Err(UpdateError::StaleInstallState {
+                    planned: plan.current,
+                    recorded,
+                });
+            }
+            if plan.is_current() {
+                self.probe.self_test(&recorded).map_err(|error| {
+                    UpdateError::Host(format!(
+                        "cannot confirm recorded version {recorded} on the running service: {error}"
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_update(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
+        if !self.installer.holds_update_lock() || self.installer.lifecycle_intent.is_some() {
+            return Err(UpdateError::Host(
+                "update lifecycle requires a fresh locked installation".to_owned(),
+            ));
+        }
+        self.installer.ensure_no_pending_rollback()?;
+        let state = self.service.refresh_state().map_err(host_error)?;
+        let state_name = match state {
+            ServiceState::Running => {
+                self.probe.confirm_running_version(&plan.current).map_err(|error| {
+                    UpdateError::Host(format!(
+                        "RecoveryRequired: the recorded version {} could not be confirmed: {error}", plan.current
+                    ))
+                })?;
+                "running"
+            }
+            ServiceState::Stopped => "stopped",
+            ServiceState::Paused => {
+                return Err(UpdateError::Host(
+                    "resume or stop the paused service before updating".to_owned(),
+                ))
+            }
+            ServiceState::Stopping => {
+                return Err(UpdateError::Host(
+                    "service is stopping; cannot begin update".to_owned(),
+                ))
+            }
+        };
+        let path = self
+            .installer
+            .root
+            .join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE);
+        let intent = serde_json::to_vec(&LifecycleIntent {
+            schema: 2,
+            current: plan.current,
+            target: plan.target,
+            original_service_state: state_name.to_owned(),
+            recovery_attempts: 0,
+            phase: LifecyclePhase::Preparing,
+        })
+        .map_err(|error| UpdateError::Parse(error.to_string()))?;
+        write_atomic(&path, &intent)?;
+        self.installer.lifecycle_intent = Some(intent);
+        self.original_state = Some(state);
+        Ok(())
+    }
+
+    fn finish_update(&mut self) -> Result<(), UpdateError> {
+        let path = self
+            .installer
+            .root
+            .join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE);
+        let expected = self
+            .installer
+            .lifecycle_intent
+            .as_ref()
+            .ok_or_else(|| UpdateError::Host("no owned update lifecycle intent".to_owned()))?;
+        let actual = fs::read(&path).map_err(|error| io_error(&path, error))?;
+        if actual != *expected {
+            return Err(UpdateError::Host(format!(
+                "update lifecycle intent changed at {}",
+                path.display()
+            )));
+        }
+        fs::remove_file(&path).map_err(|error| io_error(&path, error))?;
+        self.installer.lifecycle_intent = None;
+        self.original_state = None;
+        Ok(())
+    }
+
+    fn cancel_if_unchanged(&mut self) -> Result<(), UpdateError> {
+        let state = self.service.refresh_state().map_err(host_error)?;
+        if Some(state) != self.original_state {
+            return Err(UpdateError::Host(format!(
+                "original service state not confirmed: {state:?}"
+            )));
+        }
+        self.finish_update()
+    }
+
+    fn finish_rollback(&mut self) -> Result<(), UpdateError> {
+        self.leave_maintenance()?;
+        let state = self.service.refresh_state().map_err(host_error)?;
+        let original = self
+            .original_state
+            .ok_or_else(|| UpdateError::Host("original service state is unknown".to_owned()))?;
+        if state != original {
+            match (state, original) {
+                (ServiceState::Running, ServiceState::Stopped) => {
+                    self.service.stop().map_err(host_error)?
+                }
+                (ServiceState::Running, ServiceState::Paused) => {
+                    self.service.pause().map_err(host_error)?
+                }
+                (ServiceState::Paused, ServiceState::Running) => {
+                    self.service.resume().map_err(host_error)?
+                }
+                _ => {
+                    return Err(UpdateError::Host(format!(
+                        "cannot restore service state {original:?} from {state:?}"
+                    )))
+                }
+            }
+        }
+        let state = self.service.refresh_state().map_err(host_error)?;
+        if state != original {
+            return Err(UpdateError::Host(format!(
+                "original service state not restored: {state:?}"
+            )));
+        }
+        Ok(())
+    }
+
     fn enter_maintenance(&mut self) -> Result<(), UpdateError> {
         // Serialize updaters before the service is stopped or files change.
         self.installer.acquire_update_lock()?;
@@ -2519,10 +2919,21 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
     }
 
     fn stop_service(&mut self) -> Result<(), UpdateError> {
-        // Re-read before the stop so a service that started after maintenance
-        // is still stopped, and re-read afterwards so an SCM that did not
-        // actually stop it is not mistaken for Stopped.
-        self.service.refresh_state().map_err(host_error)?;
+        // A service started after a stopped-state observation has not been
+        // verified. Keep the intent if the first stop cannot proceed safely.
+        let state = self.service.refresh_state().map_err(host_error)?;
+        if state != ServiceState::Stopped && self.original_state == Some(ServiceState::Stopped) {
+            if let Some(bytes) = self.installer.lifecycle_intent.as_ref() {
+                let intent: LifecycleIntent = serde_json::from_slice(bytes)
+                    .map_err(|error| UpdateError::Parse(error.to_string()))?;
+                if intent.phase == LifecyclePhase::Preparing {
+                    return Err(UpdateError::Host(
+                        "the service started after preparation; retry after verifying its version"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
         self.service.stop().map_err(host_error)?;
         let state = self.service.refresh_state().map_err(host_error)?;
         if state == ServiceState::Stopped {
@@ -2543,6 +2954,21 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
                 "service state is {state:?}; files are replaced only after a confirmed SCM stop"
             )));
         }
+        self.installer.ensure_no_pending_rollback()?;
+        let bytes = self.installer.lifecycle_intent.as_ref().ok_or_else(|| {
+            UpdateError::Host("no owned update lifecycle intent before file changes".to_owned())
+        })?;
+        let mut intent: LifecycleIntent =
+            serde_json::from_slice(bytes).map_err(|error| UpdateError::Parse(error.to_string()))?;
+        intent.phase = LifecyclePhase::FilesMayChange;
+        let updated =
+            serde_json::to_vec(&intent).map_err(|error| UpdateError::Parse(error.to_string()))?;
+        let path = self
+            .installer
+            .root
+            .join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE);
+        write_atomic(&path, &updated)?;
+        self.installer.lifecycle_intent = Some(updated);
         self.installer.install(plan)
     }
 
@@ -2555,6 +2981,11 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
     }
 
     fn restore_previous(&mut self, _plan: &UpdatePlan) -> Result<(), UpdateError> {
+        if !self.installer.has_backup() {
+            // A backup may have been interrupted before the in-memory restore
+            // plan was established. Never clear that transaction's marker.
+            self.installer.ensure_no_pending_rollback()?;
+        }
         self.installer.restore()
     }
 
@@ -2576,10 +3007,13 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
             .join(UPDATE_BACKUP_DIR)
             .join(plan.target.to_string())
             .join(ROLLBACK_PENDING_MARKER);
-        fs::write(&marker, b"rollback pending\n").map_err(|error| io_error(&marker, error))
+        write_atomic(&marker, b"rollback pending\n")
     }
 
     fn clear_rollback_pending(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
+        if self.installer.has_backup() {
+            return self.installer.commit();
+        }
         let marker = self
             .installer
             .root
@@ -2845,7 +3279,7 @@ impl fmt::Display for UpdateError {
             ),
             Self::PendingRollback { version, backup } => write!(
                 f,
-                "the rollback backup for {version} at {} is still pending; the install root may mix versions - run scripts/rollback-restore.ps1 -BackupVersion {version} instead of retrying the update",
+                "the rollback backup for {version} at {} is still pending; preserve it and check docs/rollback.md before retrying. scripts/rollback-restore.ps1 applies only to legacy flat backups without recovery.json",
                 backup.display()
             ),
             Self::InstalledVersionUnknown => f.write_str(
@@ -2879,6 +3313,17 @@ fn io_error(path: &Path, source: io::Error) -> UpdateError {
     UpdateError::Io {
         path: path.to_path_buf(),
         message: source.to_string(),
+    }
+}
+
+fn is_reparse_metadata(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
     }
 }
 
@@ -3312,10 +3757,20 @@ fn backup_data_root(
         if existed {
             let dest = backup_dir.join(name);
             fs::copy(&source, &dest).map_err(|source_err| io_error(&source, source_err))?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&dest)
+                .and_then(|file| file.sync_all())
+                .map_err(|source_err| io_error(&dest, source_err))?;
         }
         entries.push(DataBackupEntry {
             name: name.to_owned(),
             existed,
+            written: prepared
+                .writes
+                .iter()
+                .find(|(written, _)| written == name)
+                .map(|(_, bytes)| sha256(bytes)),
         });
     }
     Ok(DataRootBackup {
@@ -3357,6 +3812,15 @@ fn restore_data_root(backup: &DataRootBackup) -> Result<(), UpdateError> {
     })?;
     for entry in &backup.entries {
         let target = backup.data_root.join(&entry.name);
+        let current = match fs::read(&target) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(&target, error)),
+        };
+        // Preserve changes made after the updater wrote its version.
+        if entry.written != Some(sha256(&current)) {
+            continue;
+        }
         if entry.existed {
             let source = backup.backup_dir.join(&entry.name);
             let bytes = fs::read(&source).map_err(|err| io_error(&source, err))?;

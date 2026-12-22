@@ -18,6 +18,340 @@ use serde_json::json;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[test]
+fn preparation_recovery_verifies_and_restores_original_service_state() {
+    let (root, staging) = prepare("recover-preparation", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let mut first = ServiceUpdateHost::new(
+        FakeControl::new(),
+        InstallRoot::new(&root),
+        Probe { fail: false },
+    );
+    first.prepare(&plan).unwrap();
+    first.begin_update(&plan).unwrap();
+    drop(first);
+    let mut recovery = ServiceUpdateHost::new(
+        FakeControl::new(),
+        InstallRoot::new(&root),
+        Probe { fail: false },
+    );
+    recovery.recover_interrupted_update().unwrap();
+    assert!(recovery.control().calls().contains(&"start"));
+    assert!(recovery.control().calls().contains(&"stop"));
+    assert!(!root
+        .join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE)
+        .exists());
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+    drop(recovery);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn preparation_recovery_limits_retries_and_preserves_intent() {
+    let (root, staging) = prepare("recover-retries", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let mut first = ServiceUpdateHost::new(
+        FakeControl::new(),
+        InstallRoot::new(&root),
+        Probe { fail: true },
+    );
+    first.prepare(&plan).unwrap();
+    first.begin_update(&plan).unwrap();
+    drop(first);
+    for _ in 0..3 {
+        let mut recovery = ServiceUpdateHost::new(
+            FakeControl::new(),
+            InstallRoot::new(&root),
+            RejectAllVersions,
+        );
+        assert!(recovery.recover_interrupted_update().is_err());
+        assert!(recovery.control().calls().contains(&"stop"));
+    }
+    let mut exhausted = ServiceUpdateHost::new(
+        FakeControl::new(),
+        InstallRoot::new(&root),
+        Probe { fail: false },
+    );
+    assert!(exhausted.recover_interrupted_update().is_err());
+    assert!(!exhausted.control().calls().contains(&"start"));
+    assert!(root
+        .join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE)
+        .is_file());
+    drop(exhausted);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn update_refuses_a_paused_service_before_creating_intent() {
+    use adpi_service::{ServiceControl, ServiceError, ServiceState};
+
+    struct Paused;
+    impl ServiceControl for Paused {
+        fn start(&mut self) -> Result<(), ServiceError> {
+            panic!("start must not be called")
+        }
+        fn stop(&mut self) -> Result<(), ServiceError> {
+            panic!("stop must not be called")
+        }
+        fn shutdown(&mut self) -> Result<(), ServiceError> {
+            panic!("shutdown must not be called")
+        }
+        fn query_state(&mut self) -> Result<ServiceState, ServiceError> {
+            Ok(ServiceState::Paused)
+        }
+    }
+
+    let (root, staging) = prepare("paused-before-update", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let mut host = ServiceUpdateHost::new(Paused, InstallRoot::new(&root), Probe { fail: false });
+    let error = apply_update(&mut host, &plan).unwrap_err();
+    assert!(error.to_string().contains("paused service"));
+    assert!(!root
+        .join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE)
+        .exists());
+    drop(host);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn update_refuses_a_running_version_that_disagrees_with_the_record() {
+    let (root, staging) = prepare("running-version-conflict", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    struct WrongVersion;
+    impl SelfTestProbe for WrongVersion {
+        fn self_test(&self, _version: &ReleaseVersion) -> Result<(), UpdateError> {
+            Err(UpdateError::Host(
+                "running build disagrees with install record".into(),
+            ))
+        }
+    }
+    let mut host = ServiceUpdateHost::new(
+        FakeControl::running(),
+        InstallRoot::new(&root),
+        WrongVersion,
+    );
+    let error = apply_update(&mut host, &plan).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("running build disagrees with install record"));
+    assert!(!host.control().calls().contains(&"stop"));
+    assert!(!root
+        .join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE)
+        .exists());
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+    drop(host);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn update_never_stops_a_service_that_started_after_preparation() {
+    use adpi_service::{ServiceControl, ServiceError, ServiceState};
+
+    struct StartsConcurrently(bool);
+    impl ServiceControl for StartsConcurrently {
+        fn start(&mut self) -> Result<(), ServiceError> {
+            panic!("start must not be called")
+        }
+        fn stop(&mut self) -> Result<(), ServiceError> {
+            panic!("unverified service must not be stopped")
+        }
+        fn shutdown(&mut self) -> Result<(), ServiceError> {
+            panic!("shutdown must not be called")
+        }
+        fn query_state(&mut self) -> Result<ServiceState, ServiceError> {
+            Ok(if std::mem::replace(&mut self.0, true) {
+                ServiceState::Running
+            } else {
+                ServiceState::Stopped
+            })
+        }
+    }
+
+    let (root, staging) = prepare("started-after-intent", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let mut host = ServiceUpdateHost::new(
+        StartsConcurrently(false),
+        InstallRoot::new(&root),
+        Probe { fail: false },
+    );
+    let error = apply_update(&mut host, &plan).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("service started after preparation"));
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+    drop(host);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn preparation_recovery_refuses_even_an_incomplete_backup() {
+    let (root, staging) = prepare("recover-backup", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let mut first = ServiceUpdateHost::new(
+        FakeControl::running(),
+        InstallRoot::new(&root),
+        Probe { fail: false },
+    );
+    first.prepare(&plan).unwrap();
+    first.begin_update(&plan).unwrap();
+    drop(first);
+    fs::create_dir_all(root.join(".update-backup/0.2.0")).unwrap();
+    let mut recovery = ServiceUpdateHost::new(
+        FakeControl::running(),
+        InstallRoot::new(&root),
+        Probe { fail: false },
+    );
+    assert!(recovery.recover_interrupted_update().is_err());
+    assert!(!recovery.control().calls().contains(&"stop"));
+    assert!(!recovery.control().calls().contains(&"start"));
+    drop(recovery);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn preparation_recovery_refuses_a_lost_backup_after_files_changed() {
+    let (root, staging) = prepare("recover-missing-after-apply", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let original_record = fs::read(root.join("install.json")).unwrap();
+    let mut update = ServiceUpdateHost::new(
+        FakeControl::new(),
+        InstallRoot::new(&root),
+        Probe { fail: false },
+    );
+    update.prepare(&plan).unwrap();
+    update.begin_update(&plan).unwrap();
+    update.install_release(&plan).unwrap();
+    drop(update);
+
+    // Reproduce an inconsistent disk after losing backup and version metadata.
+    fs::remove_dir_all(root.join(".update-backup")).unwrap();
+    fs::write(root.join("install.json"), original_record).unwrap();
+    let mut recovery = ServiceUpdateHost::new(
+        FakeControl::new(),
+        InstallRoot::new(&root),
+        Probe { fail: false },
+    );
+    assert!(recovery.recover_interrupted_update().is_err());
+    assert!(!recovery.control().calls().contains(&"start"));
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"new-exe");
+    drop(recovery);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn interrupted_backup_is_pending_and_never_reused() {
+    let (root, staging) = prepare("backup-interrupted", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let mut installer = InstallRoot::new(&root);
+    installer.inject_fault(InstallFault::BackupAsset("adpi-service.exe".to_owned()));
+    assert!(installer.install(&plan).is_err());
+    drop(installer);
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+    let mut next = InstallRoot::new(&root);
+    assert!(matches!(
+        next.install(&plan),
+        Err(UpdateError::PendingRollback { .. })
+    ));
+    drop(next);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn abandoned_lifecycle_blocks_even_an_up_to_date_plan() {
+    let (root, staging) = prepare("lifecycle-interrupted", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let mut host = ServiceUpdateHost::new(
+        FakeControl::running(),
+        InstallRoot::new(&root),
+        Probe { fail: false },
+    );
+    host.prepare(&plan).unwrap();
+    host.begin_update(&plan).unwrap();
+    let intent = root.join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE);
+    let document: serde_json::Value = serde_json::from_slice(&fs::read(&intent).unwrap()).unwrap();
+    assert_eq!(document["original_service_state"], "running");
+    assert_eq!(document["current"], json!("0.1.0"));
+    assert_eq!(document["target"], json!("0.2.0"));
+    assert!(!host.control().calls().contains(&"stop"));
+    drop(host);
+
+    let mut next = ServiceUpdateHost::new(
+        FakeControl::running(),
+        InstallRoot::new(&root),
+        Probe { fail: false },
+    );
+    let current = UpdatePlan::new(old_version(), old_version(), &staging).unwrap();
+    assert!(
+        matches!(apply_update(&mut next, &current), Err(UpdateError::Host(message))
+        if message.contains("interrupted update lifecycle"))
+    );
+    assert!(intent.is_file());
+    drop(next);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn interrupted_install_remains_pending_until_commit() {
+    let (root, staging) = prepare("interrupted", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let mut installer = InstallRoot::new(&root);
+    installer.install(&plan).unwrap();
+    drop(installer);
+    let mut next = InstallRoot::new(&root);
+    assert!(matches!(
+        next.ensure_no_pending_rollback(),
+        Err(UpdateError::PendingRollback { .. })
+    ));
+    assert!(matches!(
+        next.install(&plan),
+        Err(UpdateError::PendingRollback { .. })
+    ));
+    assert!(root.join(".update-backup/0.2.0/recovery.json").is_file());
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn conflicting_managed_and_legacy_versions_are_rejected() {
+    let base = temp_dir("conflicting-records");
+    let root = base.join("programs/AdaptiveDPI");
+    let data = base.join("data/AdaptiveDPI");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        root.join("install.json"),
+        br#"{"version":"0.2.0","channel":"stable"}"#,
+    )
+    .unwrap();
+    fs::write(
+        data.join("install.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": adpi_win::installer::INSTALL_RECORD_SCHEMA_VERSION,
+            "product_version": "0.1.0",
+            "service_name": "AdaptiveDPI",
+            "install_id": "test-install",
+            "install_root": root,
+            "data_root": data
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let installer = InstallRoot::new(&root).with_data_root(&data);
+    assert!(
+        matches!(installer.effective_installed_version(), Err(UpdateError::Host(message)) if message.contains("conflicting installed versions"))
+    );
+    let _ = fs::remove_dir_all(base);
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let path =
@@ -39,14 +373,47 @@ struct Probe {
 }
 
 impl SelfTestProbe for Probe {
-    fn self_test(&self, _version: &ReleaseVersion) -> Result<(), UpdateError> {
-        if self.fail {
+    fn self_test(&self, version: &ReleaseVersion) -> Result<(), UpdateError> {
+        if self.fail && *version == new_version() {
             return Err(UpdateError::Host(
                 "self-test rejected the new version".to_owned(),
             ));
         }
         Ok(())
     }
+}
+
+struct RejectAllVersions;
+
+impl SelfTestProbe for RejectAllVersions {
+    fn confirm_running_version(&self, version: &ReleaseVersion) -> Result<(), UpdateError> {
+        assert_eq!(*version, old_version());
+        Ok(())
+    }
+    fn self_test(&self, _version: &ReleaseVersion) -> Result<(), UpdateError> {
+        Err(UpdateError::Host("service readiness failed".to_owned()))
+    }
+}
+
+#[test]
+fn failed_restored_self_test_keeps_recovery_marker() {
+    let (root, staging) = prepare("rollback-self-test", b"new-exe", new_version());
+    let mut host = ServiceUpdateHost::new(
+        FakeControl::running(),
+        InstallRoot::new(&root),
+        RejectAllVersions,
+    );
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let report = apply_update(&mut host, &plan).unwrap();
+    assert_eq!(report.status, UpdateStatus::RollbackFailed);
+    assert!(matches!(
+        host.installer().ensure_no_pending_rollback(),
+        Err(UpdateError::PendingRollback { .. })
+    ));
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+    drop(host);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
 }
 
 /// Готовит install root с предыдущей версией и staging с новой.
@@ -119,6 +486,9 @@ fn self_test_failure_restores_previous_version() {
     ));
     assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
     assert_eq!(installed_version(&root), old_version());
+    assert!(!root
+        .join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE)
+        .exists());
     assert_eq!(
         host.control().calls(),
         vec!["start", "stop", "start", "stop", "start"]
@@ -151,7 +521,9 @@ fn install_failure_rolls_back_without_starting_new_version() {
     assert_eq!(report.status, UpdateStatus::RolledBack);
     assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
     assert_eq!(installed_version(&root), old_version());
-    assert_eq!(host.control().calls(), vec!["start"]);
+    // Exactly one start verifies the restored version, then the service
+    // returns to its original stopped state.
+    assert_eq!(host.control().calls(), vec!["start", "stop"]);
 
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(staging);
@@ -279,7 +651,10 @@ fn refused_rollback_stop_is_reported_as_rollback_failed() {
 
     assert_eq!(report.status, UpdateStatus::RollbackFailed);
     assert_eq!(report.installed_version, new_version());
-    assert!(host.restored, "the restore was not attempted");
+    assert!(
+        !host.restored,
+        "restore must not run while the service is active"
+    );
     match report.rollback {
         RollbackOutcome::Failed { error, .. } => {
             assert!(error.contains("did not stop"), "unexpected detail: {error}");
@@ -325,6 +700,11 @@ fn install_and_restore_keep_previous_files_and_state() {
     assert!(root.join("strategies.toml").is_file());
     assert_eq!(installed_version(&root), new_version());
 
+    installer.restore().unwrap();
+    // The backup must remain available until the restored service is verified.
+    assert!(installer.has_backup());
+    installer.commit().unwrap();
+    assert!(!installer.has_backup());
     installer.restore().unwrap();
     assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
     assert!(!root.join("strategies.toml").exists());
@@ -459,6 +839,7 @@ fn install_holds_the_lock_until_the_installer_is_dropped() {
         Err(UpdateError::UpdateBusy { .. })
     ));
 
+    installer.commit().unwrap();
     drop(installer);
     assert!(!root.join(UPDATE_LOCK_FILE).exists());
     // The retry is admitted by the released lock but must notice that the root
@@ -666,7 +1047,7 @@ fn internal_restore_failure_preserves_the_backup_for_a_retry() {
     installer.restore().unwrap();
     assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
     assert_eq!(installed_version(&root), old_version());
-    assert!(!installer.has_backup());
+    assert!(installer.has_backup());
 
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(staging);
@@ -685,13 +1066,14 @@ fn write_failure_with_successful_internal_restore_keeps_the_root_intact() {
         matches!(&error, UpdateError::Io { .. }),
         "unexpected error: {error}"
     );
-    assert!(
-        !installer.has_backup(),
-        "the consumed backup was not dropped"
-    );
+    assert!(installer.has_backup(), "unverified backup must be retained");
     assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
     assert_eq!(installed_version(&root), old_version());
-    assert!(!root.join(".update-backup").join("0.2.0").exists());
+    assert!(root
+        .join(".update-backup")
+        .join("0.2.0")
+        .join(".rollback-pending")
+        .is_file());
 
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(staging);

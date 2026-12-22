@@ -23,14 +23,14 @@ use adpi_win::installer_windows::{
     create_secured_directory, pinned_windivert_trust_anchor, read_windivert_record,
     schedule_delete_on_reboot, set_dacl_sddl, uninstall_windivert, LoaderWindivertSelfTest,
     ScriptWindivertVerifier, WindivertInstallOptions, WindivertInstaller, WindivertPackageVerifier,
-    INSTALL_ROOT_SDDL, WINDIVERT_INSTALL_ROOT_FILE_NAMES, WINDIVERT_RECORD_FILE,
+    WindivertSelfTest, INSTALL_ROOT_SDDL, WINDIVERT_INSTALL_ROOT_FILE_NAMES, WINDIVERT_RECORD_FILE,
 };
 use adpi_win::service_manager_windows::WindowsScm;
 use adpi_win::{Scm, ServiceControlError, ServiceState};
 
 use crate::payload::{embedded_payload, extract_and_verify_in, TempPayload};
 use crate::shortcuts;
-use crate::status::{pipeline_attached, service_state, status_document, STATUS_TIMEOUT};
+use crate::status::{service_state, status_document, STATUS_TIMEOUT};
 use crate::{data_root, install_root, service_dir, SetupFailure, CLI_EXE, SERVICE_EXE, SETUP_EXE};
 
 /// Configuration documents the installer copies into the data root.
@@ -157,43 +157,93 @@ fn reinstall(
     service_dir: &Path,
     data_root: &Path,
 ) -> Result<(), SetupFailure> {
-    if let Some(program_files) = install_root.parent() {
-        cleanup_leftover_staging(program_files);
+    prepare_directory(install_root)?;
+    let _lock = adpi_win::update_lock::UpdateLock::acquire(install_root).map_err(|error| {
+        SetupFailure::plain(format!("Не удалось заблокировать установку: {error}"))
+    })?;
+    ensure_no_pending_update(install_root)?;
+    let previous_state = scm_state_name()
+        .ok_or_else(|| SetupFailure::plain("Не удалось определить состояние службы.".to_owned()))?;
+    if !matches!(previous_state.as_str(), "running" | "stopped") {
+        return Err(SetupFailure::plain(format!(
+            "Служба находится в состоянии {previous_state}; переустановка невозможна."
+        )));
     }
-    // The service must be down before any file is replaced; a failed stop is a
-    // plain error, not a silent replacement under a running image.
-    // Keep the existing SCM registration so reinstall preserves its startup mode.
-    ensure_service_stopped(service_dir, payload.dir())?;
-    if scm_state_name().as_deref() == Some("not_installed") {
-        return Err(SetupFailure::plain(
+    let mut transaction = ReinstallBackup::prepare(
+        payload.dir(),
+        install_root,
+        service_dir,
+        data_root,
+        &previous_state,
+    )?;
+    let mut frontend_started = false;
+    let result = (|| {
+        if let Some(program_files) = install_root.parent() {
+            cleanup_leftover_staging(program_files);
+        }
+        // The service must be down before any file is replaced; a failed stop is a
+        // plain error, not a silent replacement under a running image.
+        // Keep the existing SCM registration so reinstall preserves its startup mode.
+        ensure_service_stopped(service_dir, payload.dir())?;
+        confirm_service_stopped()?;
+        if scm_state_name().as_deref() == Some("not_installed") {
+            return Err(SetupFailure::plain(
             "Служба AdaptiveDPI не зарегистрирована, хотя файлы установки остались. Удалите AdaptiveDPI через «Параметры → Приложения» и запустите установку снова."
                 .to_owned(),
         ));
+        }
+        prepare_directory(service_dir)?;
+        copy_package(payload.dir(), service_dir)?;
+        replace_root_binary(payload.dir(), install_root, SERVICE_EXE)?;
+        replace_root_binary(payload.dir(), install_root, CLI_EXE)?;
+        refresh_windivert_on_reinstall(payload.dir(), install_root, data_root)?;
+        let setup_exe = stage_setup_copy(running_exe, install_root)?;
+        // Existing user configuration is never overwritten; only missing shipped
+        // documents are filled in.
+        fill_missing_configs(payload.dir(), data_root, &mut transaction.created_configs)?;
+        let cli = service_dir.join(CLI_EXE);
+        run_cli(&cli, &["start"])?;
+        let attached = wait_for_pipeline(&cli)?;
+        if !attached {
+            return Err(SetupFailure::plain(
+                "Служба не прошла проверку готовности.".to_owned(),
+            ));
+        }
+        let record_path = data_root.join(INSTALL_RECORD);
+        adpi_win::installer::update_install_record_version(&record_path, env!("CARGO_PKG_VERSION"))
+            .map_err(|error| {
+                SetupFailure::plain(format!(
+                    "Не удалось обновить версию в {}: {error}",
+                    record_path.display()
+                ))
+            })?;
+        synchronize_legacy_version(install_root)?;
+        transaction.mark_frontend_pending()?;
+        frontend_started = true;
+        register_front_end(&setup_exe)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            transaction.commit()?;
+            print_summary(true);
+            Ok(())
+        }
+        Err(cause) => match transaction.restore(service_dir, &previous_state) {
+            Ok(()) if frontend_started => Err(SetupFailure::plain(format!(
+                "{cause}. Файлы и служба восстановлены, регистрация ярлыков и удаления могла измениться. Данные восстановления сохранены в {}.",
+                transaction.directory.display()
+            ))),
+            Ok(()) => {
+                transaction.commit()?;
+                Err(cause)
+            }
+            Err(error) => Err(SetupFailure::plain(format!(
+                "{cause}. Восстановление не завершено: {error}. Резервная копия сохранена в {}.",
+                transaction.directory.display()
+            ))),
+        },
     }
-    prepare_directory(install_root)?;
-    prepare_directory(service_dir)?;
-    copy_package(payload.dir(), service_dir)?;
-    replace_root_binary(payload.dir(), install_root, SERVICE_EXE)?;
-    replace_root_binary(payload.dir(), install_root, CLI_EXE)?;
-    refresh_windivert_on_reinstall(payload.dir(), install_root, data_root)?;
-    let setup_exe = stage_setup_copy(running_exe, install_root)?;
-    // Existing user configuration is never overwritten; only missing shipped
-    // documents are filled in.
-    fill_missing_configs(payload.dir(), data_root)?;
-    let record_path = data_root.join(INSTALL_RECORD);
-    adpi_win::installer::update_install_record_version(&record_path, env!("CARGO_PKG_VERSION"))
-        .map_err(|error| {
-            SetupFailure::plain(format!(
-                "Не удалось обновить версию в {}: {error}",
-                record_path.display()
-            ))
-        })?;
-    let cli = service_dir.join(CLI_EXE);
-    run_cli(&cli, &["start"])?;
-    let attached = wait_for_pipeline(&cli)?;
-    register_front_end(&setup_exe)?;
-    print_summary(attached);
-    Ok(())
 }
 
 /// Stops a running service before a reinstall.
@@ -229,6 +279,328 @@ fn ensure_service_stopped_with(
         return Ok(());
     }
     stop_fn()
+}
+
+/// Refuses to overwrite evidence from an interrupted update.
+fn ensure_no_pending_update(root: &Path) -> Result<(), SetupFailure> {
+    for name in [
+        ".setup-recovery",
+        adpi_win::update_lock::UPDATE_LIFECYCLE_FILE,
+    ] {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(SetupFailure::plain(format!(
+                    "Требуется восстановление по записи {}.",
+                    path.display()
+                )))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(copy_error(&path, &error)),
+        }
+    }
+    let backups = root.join(".update-backup");
+    let entries = match fs::read_dir(&backups) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(SetupFailure::plain(format!(
+                "Не удалось проверить {}: {error}",
+                backups.display()
+            )))
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            SetupFailure::plain(format!("Не удалось проверить резервные копии: {error}"))
+        })?;
+        let metadata = fs::symlink_metadata(entry.path()).map_err(|error| {
+            SetupFailure::plain(format!("Не удалось проверить резервную копию: {error}"))
+        })?;
+        if is_reparse_point(&metadata) {
+            return Err(SetupFailure::plain(
+                "Резервная копия содержит точку повторного анализа.".to_owned(),
+            ));
+        }
+        if metadata.is_dir() {
+            let marker = entry.path().join(".rollback-pending");
+            match fs::symlink_metadata(&marker) {
+                Ok(_) => {
+                    return Err(SetupFailure::plain(format!(
+                        "Требуется восстановление из {}.",
+                        entry.path().display()
+                    )))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(SetupFailure::plain(format!(
+                        "Не удалось проверить {}: {error}",
+                        marker.display()
+                    )))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct SavedFile {
+    destination: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+struct ReinstallBackup {
+    directory: PathBuf,
+    files: Vec<SavedFile>,
+    data_root: PathBuf,
+    install_root: PathBuf,
+    previous_version: String,
+    created_configs: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl ReinstallBackup {
+    fn prepare(
+        payload: &Path,
+        root: &Path,
+        service: &Path,
+        data: &Path,
+        state: &str,
+    ) -> Result<Self, SetupFailure> {
+        let record = adpi_win::installer::read_install_record(&data.join(INSTALL_RECORD)).map_err(
+            |error| SetupFailure::plain(format!("Не удалось проверить запись установки: {error}")),
+        )?;
+        let options = adpi_win::installer::InstallOptions {
+            source_dir: payload.to_owned(),
+            program_files_dir: root.parent().unwrap_or(Path::new("")).to_owned(),
+            program_data_dir: data.parent().unwrap_or(Path::new("")).to_owned(),
+        };
+        record.validate(&options).map_err(|error| {
+            SetupFailure::plain(format!("Некорректная запись установки: {error}"))
+        })?;
+        if record.install_root != root || record.data_root != data {
+            return Err(SetupFailure::plain(
+                "Запись установки указывает на другой каталог.".to_owned(),
+            ));
+        }
+        let directory = root.join(".setup-recovery");
+        create_secured_directory(&directory, INSTALL_ROOT_SDDL).map_err(secured_error)?;
+        let mut backup = Self {
+            directory,
+            files: Vec::new(),
+            data_root: data.to_owned(),
+            install_root: root.to_owned(),
+            previous_version: record.product_version,
+            created_configs: Vec::new(),
+        };
+        let result = (|| {
+            let mut paths: Vec<(PathBuf, &str, String)> = Vec::new();
+            for name in [CLI_EXE, SERVICE_EXE, SETUP_EXE, "install.json"]
+                .into_iter()
+                .chain(WINDIVERT_INSTALL_ROOT_FILE_NAMES)
+            {
+                paths.push((root.join(name), "root", name.to_owned()));
+            }
+            for name in [INSTALL_RECORD, WINDIVERT_RECORD_FILE] {
+                paths.push((data.join(name), "data", name.to_owned()));
+            }
+            for entry in fs::read_dir(payload).map_err(|error| {
+                SetupFailure::plain(format!("Не удалось прочитать payload: {error}"))
+            })? {
+                let entry = entry.map_err(|error| {
+                    SetupFailure::plain(format!("Не удалось прочитать payload: {error}"))
+                })?;
+                if entry.path().is_file() {
+                    let name = entry.file_name().into_string().map_err(|_| {
+                        SetupFailure::plain("Недопустимое имя файла payload.".to_owned())
+                    })?;
+                    paths.push((service.join(&name), "service", name));
+                }
+            }
+            let mut manifest = Vec::new();
+            for (index, (destination, scope, name)) in paths.into_iter().enumerate() {
+                let saved = match fs::symlink_metadata(&destination) {
+                    Ok(metadata) if metadata.is_file() && !is_reparse_point(&metadata) => {
+                        let folder = backup.directory.join(scope);
+                        fs::create_dir_all(&folder).map_err(|error| copy_error(&folder, &error))?;
+                        let path = folder.join(&name);
+                        fs::copy(&destination, &path)
+                            .map_err(|error| copy_error(&destination, &error))?;
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(&path)
+                            .and_then(|file| file.sync_all())
+                            .map_err(|error| copy_error(&path, &error))?;
+                        Some(path)
+                    }
+                    Ok(_) => {
+                        return Err(SetupFailure::plain(format!(
+                            "Недопустимый файл {}.",
+                            destination.display()
+                        )))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(copy_error(&destination, &error)),
+                };
+                manifest.push(serde_json::json!({"index": index, "scope": scope, "name": name, "existed": saved.is_some()}));
+                backup.files.push(SavedFile {
+                    destination,
+                    backup: saved,
+                });
+            }
+            let mut missing_configs = Vec::new();
+            for name in CONFIG_FILES {
+                if read_optional_file(&data.join(name))?.is_none() {
+                    let folder = backup.directory.join("defaults");
+                    fs::create_dir_all(&folder).map_err(|error| copy_error(&folder, &error))?;
+                    let target = folder.join(name);
+                    fs::copy(payload.join(name), &target)
+                        .map_err(|error| copy_error(&target, &error))?;
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&target)
+                        .and_then(|file| file.sync_all())
+                        .map_err(|error| copy_error(&target, &error))?;
+                    missing_configs.push(name);
+                }
+            }
+            let manifest = serde_json::json!({"service_state": state, "version": backup.previous_version, "files": manifest, "missing_configs": missing_configs});
+            let path = backup.directory.join("recovery.json");
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|error| copy_error(&path, &error))?;
+            file.write_all(manifest.to_string().as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|error| copy_error(&path, &error))?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_dir_all(&backup.directory);
+            return Err(error);
+        }
+        Ok(backup)
+    }
+
+    fn commit(&self) -> Result<(), SetupFailure> {
+        fs::remove_dir_all(&self.directory).map_err(|error| {
+            SetupFailure::plain(format!(
+                "Установка завершена, но не удалось удалить {}: {error}",
+                self.directory.display()
+            ))
+        })
+    }
+
+    fn mark_frontend_pending(&self) -> Result<(), SetupFailure> {
+        let path = self.directory.join("frontend-pending");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| copy_error(&path, &error))?;
+        file.sync_all().map_err(|error| copy_error(&path, &error))
+    }
+
+    fn restore(&self, service: &Path, state: &str) -> Result<(), SetupFailure> {
+        ensure_service_stopped(service, service)?;
+        confirm_service_stopped()?;
+        let current_driver = self.data_root.join(WINDIVERT_RECORD_FILE);
+        let previous_driver = self.directory.join("data").join(WINDIVERT_RECORD_FILE);
+        let current = read_optional_file(&current_driver)?;
+        let previous = read_optional_file(&previous_driver)?;
+        if current != previous && current.is_some() {
+            uninstall_windivert(&self.install_root, &self.data_root).map_err(|error| {
+                SetupFailure::plain(format!("Не удалось удалить новый WinDivert: {error}"))
+            })?;
+        }
+        for saved in &self.files {
+            match fs::symlink_metadata(&saved.destination) {
+                Ok(metadata) if !metadata.is_file() || is_reparse_point(&metadata) => {
+                    return Err(SetupFailure::plain(format!(
+                        "Недопустимый файл {}.",
+                        saved.destination.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(copy_error(&saved.destination, &error)),
+            }
+            match &saved.backup {
+                Some(source) => {
+                    let source_dir = source.parent().expect("backup has a parent");
+                    let destination_dir = saved
+                        .destination
+                        .parent()
+                        .expect("destination has a parent");
+                    let name = saved
+                        .destination
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .expect("validated file name");
+                    replace_binary_in_dir(source_dir, destination_dir, name)?;
+                }
+                None => match fs::remove_file(&saved.destination) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(copy_error(&saved.destination, &error)),
+                },
+            }
+        }
+        for (path, expected) in &self.created_configs {
+            match read_optional_file(path)? {
+                Some(current) if current == *expected => {
+                    fs::remove_file(path).map_err(|error| copy_error(path, &error))?;
+                }
+                None => {}
+                Some(_) => return Err(SetupFailure::plain(format!(
+                    "Конфигурация {} изменилась во время установки и сохранена для ручной проверки.", path.display()
+                ))),
+            }
+        }
+        if previous.is_some() {
+            LoaderWindivertSelfTest
+                .check(&self.install_root)
+                .map_err(|error| {
+                    SetupFailure::plain(format!(
+                        "Восстановленный WinDivert не прошёл проверку: {error}"
+                    ))
+                })?;
+        }
+        if state == "running" {
+            let cli = service.join(CLI_EXE);
+            run_cli(&cli, &["start"])?;
+            if !wait_for_version(&cli, &self.previous_version)? {
+                return Err(SetupFailure::plain(
+                    "Восстановленная служба не прошла проверку готовности.".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn confirm_service_stopped() -> Result<(), SetupFailure> {
+    match scm_state_name().as_deref() {
+        Some("stopped") => Ok(()),
+        state => Err(SetupFailure::plain(format!(
+            "SCM не подтвердил остановку службы ({state:?}); файлы не будут заменены."
+        ))),
+    }
+}
+
+fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, SetupFailure> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !is_reparse_point(&metadata) => fs::read(path)
+            .map(Some)
+            .map_err(|error| copy_error(path, &error)),
+        Ok(_) => Err(SetupFailure::plain(format!(
+            "Недопустимый файл {}.",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(copy_error(path, &error)),
+    }
 }
 
 /// SCM state as the same lowercase names the status document uses.
@@ -522,22 +894,38 @@ fn refresh_windivert_on_reinstall(
 }
 
 /// Copies shipped configuration documents only where none exist yet.
-fn fill_missing_configs(payload_dir: &Path, data_root: &Path) -> Result<(), SetupFailure> {
+fn fill_missing_configs(
+    payload_dir: &Path,
+    data_root: &Path,
+    created: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> Result<(), SetupFailure> {
     if !data_root.is_dir() {
         return Ok(());
     }
     for name in CONFIG_FILES {
         let destination = data_root.join(name);
-        if destination.exists() {
+        if read_optional_file(&destination)?.is_some() {
             continue;
         }
         let source = payload_dir.join(name);
-        fs::copy(&source, &destination).map_err(|error| {
-            SetupFailure::plain(format!(
-                "Не удалось скопировать конфигурацию {}: {error}",
-                destination.display()
-            ))
-        })?;
+        let bytes = fs::read(&source).map_err(|error| copy_error(&source, &error))?;
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                read_optional_file(&destination)?;
+                continue;
+            }
+            Err(error) => return Err(copy_error(&destination, &error)),
+        };
+        created.push((destination.clone(), bytes.clone()));
+        use std::io::Write;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| copy_error(&destination, &error))?;
     }
     Ok(())
 }
@@ -587,12 +975,59 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<(), SetupFailure> {
     Ok(())
 }
 
+/// Keeps an existing legacy updater record consistent with the installer record.
+fn synchronize_legacy_version(root: &Path) -> Result<(), SetupFailure> {
+    let path = root.join(INSTALL_RECORD);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(copy_error(&path, &error)),
+    };
+    let mut state: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        SetupFailure::plain(format!("Некорректная запись {}: {error}", path.display()))
+    })?;
+    let object = state
+        .as_object_mut()
+        .filter(|object| {
+            object
+                .get("version")
+                .and_then(|value| value.as_str())
+                .is_some()
+                && object.get("channel").and_then(|value| value.as_str()) == Some("stable")
+                && object.len() == 2
+        })
+        .ok_or_else(|| SetupFailure::plain(format!("Некорректная запись {}.", path.display())))?;
+    object.insert(
+        "version".to_owned(),
+        serde_json::Value::String(env!("CARGO_PKG_VERSION").to_owned()),
+    );
+    let temporary = root.join("install.json.setup-tmp");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| copy_error(&temporary, &error))?;
+    use std::io::Write;
+    let result = file
+        .write_all(state.to_string().as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    result.map_err(|error| copy_error(&temporary, &error))?;
+    fs::rename(&temporary, &path).map_err(|error| copy_error(&path, &error))
+}
+
 /// Polls the service until the bypass pipeline is attached or the budget ends.
 fn wait_for_pipeline(cli: &Path) -> Result<bool, SetupFailure> {
+    wait_for_version(cli, env!("CARGO_PKG_VERSION"))
+}
+
+fn wait_for_version(cli: &Path, version: &str) -> Result<bool, SetupFailure> {
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
-        if status_document(cli, deadline).is_some_and(|document| pipeline_attached(&document))
-            && Instant::now() < deadline
+        if status_document(cli, deadline).is_some_and(|document| {
+            serde_json::from_str::<adpi_ipc::readiness::ServiceReadiness>(&document)
+                .is_ok_and(|status| status.is_deployment_ready(version))
+        }) && Instant::now() < deadline
         {
             return Ok(true);
         }
@@ -625,9 +1060,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        cleanup_leftover_staging, ensure_service_stopped_with, fill_missing_configs,
-        is_reparse_point, replace_root_binary, stage_payload, stage_setup_copy,
-        stage_setup_copy_with, CONFIG_FILES, STAGING_DIR,
+        cleanup_leftover_staging, ensure_no_pending_update, ensure_service_stopped_with,
+        fill_missing_configs, is_reparse_point, replace_root_binary, stage_payload,
+        stage_setup_copy, stage_setup_copy_with, CONFIG_FILES, STAGING_DIR,
     };
     use crate::{SetupFailure, CLI_EXE, SETUP_EXE};
 
@@ -647,7 +1082,7 @@ mod tests {
             fs::write(payload.join(name), format!("shipped {name}")).expect("shipped config");
         }
         fs::write(data.join("service.toml"), "user service").expect("user config");
-        fill_missing_configs(&payload, &data).expect("fills");
+        fill_missing_configs(&payload, &data, &mut Vec::new()).expect("fills");
         assert_eq!(
             fs::read_to_string(data.join("service.toml")).expect("read"),
             "user service"
@@ -666,7 +1101,7 @@ mod tests {
         let data =
             std::env::temp_dir().join(format!("adpi-setup-test-{}-absent", std::process::id()));
         let _ = fs::remove_dir_all(&data);
-        fill_missing_configs(&payload, &data).expect("no-op");
+        fill_missing_configs(&payload, &data, &mut Vec::new()).expect("no-op");
         assert!(!data.exists());
         let _ = fs::remove_dir_all(&payload);
     }
@@ -684,6 +1119,24 @@ mod tests {
         stage_setup_copy(&source, &root).expect("replaces");
         assert_eq!(fs::read(&staged).expect("read"), b"newer setup bytes");
         let _ = fs::remove_dir_all(&source_dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_rejects_an_update_interrupted_before_its_file_backup() {
+        let root = scratch("update-lifecycle");
+        ensure_no_pending_update(&root).expect("clean root");
+        let marker = root.join(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE);
+        fs::write(&marker, b"unfinished lifecycle").expect("durable journal");
+
+        let error = ensure_no_pending_update(&root).expect_err("reinstall must refuse");
+        assert!(error
+            .to_string()
+            .contains(adpi_win::update_lock::UPDATE_LIFECYCLE_FILE));
+        assert_eq!(
+            fs::read(&marker).expect("journal retained"),
+            b"unfinished lifecycle"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -12,8 +12,8 @@ use adpi_config::{
 
 use serde_json::Value;
 
-use super::probe::TargetCalibration;
-use super::{CalibrateIpc, CalibrateTarget, CliFailure};
+use super::probe::{Stage2Verdict, TargetCalibration};
+use super::{CalibrateIpc, CalibrateService, CalibrateTarget, CliFailure};
 
 pub(super) static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -29,11 +29,38 @@ pub(crate) struct ApplySummary {
     pub(crate) error: Option<String>,
 }
 
+/// Подтверждает только доступность настроенного HTTPS-ресурса выбранного кандидата.
+fn applicable_winner(item: &TargetCalibration) -> Option<&str> {
+    if item.direct_accessible {
+        return None;
+    }
+    let service = item.service?;
+    if !item
+        .resolution
+        .domain
+        .eq_ignore_ascii_case(service.probe_domain())
+        || item.stage2_url.as_deref()? != service.stage2_url()?
+    {
+        return None;
+    }
+    let winner = item.winner.as_deref()?;
+    let trial = item
+        .strategy_trials
+        .iter()
+        .find(|trial| trial.strategy == winner)?;
+    match trial.stage2_verdict.as_ref()? {
+        Stage2Verdict::Pass {
+            bytes_read,
+            content_length: Some(length),
+            reached_cap: false,
+        } if *bytes_read > 0 && *length == *bytes_read as u64 => Some(winner),
+        _ => None,
+    }
+}
+
 #[must_use]
 pub(super) fn has_applicable_winners(results: &[TargetCalibration]) -> bool {
-    results
-        .iter()
-        .any(|item| !item.direct_accessible && item.winner.is_some())
+    results.iter().any(|item| applicable_winner(item).is_some())
 }
 
 /// Определяет, можно ли перезаписывать `strategy_candidates` правила в групповом режиме.
@@ -158,14 +185,14 @@ fn patch_domain_source(
                 };
                 if item.direct_accessible {
                     notes.push(format!(
-                        "{}: доступен напрямую — правила не изменены",
+                        "{}: наблюдался ServerHello напрямую — правила не изменены",
                         service.label_ru()
                     ));
                     continue;
                 }
                 let Some(winner) = item.winner.as_deref() else {
                     notes.push(format!(
-                        "{}: рабочая стратегия не найдена — правила не изменены",
+                        "{}: подтверждение HTTPS отсутствует — правила не изменены",
                         service.label_ru()
                     ));
                     continue;
@@ -231,7 +258,7 @@ fn patch_domain_source(
             };
             if item.direct_accessible {
                 notes.push(format!(
-                    "{domain}: доступен напрямую — domains.toml не изменён"
+                    "{domain}: наблюдался ServerHello напрямую — domains.toml не изменён"
                 ));
             } else if let Some(winner) = item.winner.as_deref() {
                 let target_norm = canonical_rule_pattern(domain)?;
@@ -305,7 +332,7 @@ fn patch_domain_source(
                 }
             } else {
                 notes.push(format!(
-                    "{domain}: рабочая стратегия не найдена — domains.toml не изменён"
+                    "{domain}: подтверждение HTTPS отсутствует — domains.toml не изменён"
                 ));
             }
         }
@@ -1130,9 +1157,9 @@ pub(super) fn apply_calibration_results(
                     None => item.resolution.domain.as_str(),
                 };
                 if item.direct_accessible {
-                    format!("{label}: доступен напрямую — domains.toml не изменён")
+                    format!("{label}: наблюдался ServerHello напрямую — domains.toml не изменён")
                 } else {
-                    format!("{label}: рабочая стратегия не найдена — domains.toml не изменён")
+                    format!("{label}: подтверждение HTTPS отсутствует — domains.toml не изменён")
                 }
             })
             .collect();
@@ -1226,8 +1253,24 @@ pub(super) fn apply_calibration_results(
         }
         _ => false,
     };
+    // В запись передаются только цели с подтверждённым HTTPS-ответом.
+    let verified: Vec<_> = results
+        .iter()
+        .filter(|item| {
+            let matches_target = match target {
+                CalibrateTarget::Domain(domain) => {
+                    item.resolution.domain.eq_ignore_ascii_case(domain)
+                }
+                CalibrateTarget::Service(service) => {
+                    *service == CalibrateService::All || item.service == Some(*service)
+                }
+            };
+            matches_target && applicable_winner(item).is_some()
+        })
+        .cloned()
+        .collect();
     let mut base_patch =
-        match patch_domain_source(&old_domains, target, results, &shadowed, !user_owns_exact) {
+        match patch_domain_source(&old_domains, target, &verified, &shadowed, !user_owns_exact) {
             Ok(outcome) => outcome,
             Err(error) => return failed(format!("ошибка разбора domains.toml: {error}")),
         };
@@ -1238,7 +1281,7 @@ pub(super) fn apply_calibration_results(
     }
     let user_patch = match user_domains
         .as_deref()
-        .map(|text| patch_domain_source(text, target, results, &BTreeSet::new(), add_to_user))
+        .map(|text| patch_domain_source(text, target, &verified, &BTreeSet::new(), add_to_user))
         .transpose()
     {
         Ok(outcome) => outcome,
@@ -1312,6 +1355,12 @@ pub(super) fn apply_calibration_results(
         ));
     }
 
+    if let Err(failure) = ipc.check_calibration() {
+        return failed(format!(
+            "сессия калибровки недоступна: {}",
+            failure.payload.message
+        ));
+    }
     let baseline_active = match read_active_snapshot(dir) {
         Ok(active) => active,
         Err(error) => return failed(format!("не удалось прочитать active.toml: {error}")),

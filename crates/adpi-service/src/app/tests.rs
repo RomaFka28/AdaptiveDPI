@@ -392,6 +392,22 @@ fn domains_list_with_many_rules_stays_within_the_frame_limit() {
 }
 
 #[test]
+fn doctor_preserves_conflict_probe_observation() {
+    let app = ServiceApp::new(None);
+    for conflicts in [ConflictReport::checked(), ConflictReport::default()] {
+        let value = app
+            .doctor_with_probes(DriverCheck::Missing, conflicts.clone(), None, None)
+            .expect("doctor succeeds without a driver");
+        let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
+        assert_eq!(report.conflicts, conflicts);
+        assert!(!matches!(report.driver, DriverCheck::Ready { .. }));
+        assert!(!serde_json::to_string(&report.conflicts)
+            .unwrap()
+            .contains("Task"));
+    }
+}
+
+#[test]
 fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
     struct HealthyOwner(Arc<dyn DataPathStatus>);
     impl DataPathOwner for HealthyOwner {
@@ -444,4 +460,158 @@ fn config_apply_rejects_unc_path() {
         .config(&ConfigCommand::Apply(r"\\127.0.0.1\share\cfg".to_owned()))
         .expect_err("UNC path must be rejected");
     assert_eq!(failure.code, "invalid_config");
+}
+
+#[test]
+fn exclusive_override_rejects_other_clients_and_late_release() {
+    struct OverrideStatus(Mutex<Option<String>>);
+    impl DataPathStatus for OverrideStatus {
+        fn is_failed(&self) -> bool {
+            false
+        }
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn is_paused(&self) -> bool {
+            false
+        }
+        fn close_outcome(&self) -> Option<CloseOutcome> {
+            None
+        }
+        fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn resume(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&self) -> CloseOutcome {
+            CloseOutcome::Closed
+        }
+        fn set_test_override(&self, domain: &str, _: &str, _: Duration) -> Result<(), String> {
+            *lock(&self.0) = Some(domain.to_owned());
+            Ok(())
+        }
+        fn clear_test_override(&self) {
+            *lock(&self.0) = None;
+        }
+    }
+    struct Owner(Arc<OverrideStatus>);
+    impl DataPathOwner for Owner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            self.0.clone()
+        }
+        fn stop(&mut self) {}
+    }
+    let status = Arc::new(OverrideStatus(Mutex::new(None)));
+    let app = ServiceApp::new(None);
+    app.attach_data_path(Box::new(Owner(status.clone())))
+        .unwrap();
+    let first = app
+        .set_leased_test_override("first.example", "direct", 10)
+        .unwrap();
+    let first = first["lease"].as_str().unwrap();
+    assert!(app
+        .set_leased_test_override("second.example", "direct", 10)
+        .is_err());
+    assert!(app
+        .set_test_override("second.example", "direct", 10)
+        .is_err());
+    assert!(app.clear_test_override().is_err());
+    assert!(app.clear_leased_test_override("wrong").is_err());
+    assert!(app
+        .config(&ConfigCommand::Apply("unused".to_owned()))
+        .is_err());
+    assert_eq!(lock(&status.0).as_deref(), Some("first.example"));
+
+    // Advance the lease clock without sleeping. The production selector also
+    // expires its override independently using its own monotonic deadline.
+    lock(&app.test_override_owner).as_mut().unwrap().expires =
+        Instant::now() - Duration::from_secs(1);
+    let second = app
+        .set_leased_test_override("second.example", "direct", 10)
+        .unwrap();
+    let second = second["lease"].as_str().unwrap();
+    assert_ne!(first, second);
+    assert!(app.clear_leased_test_override(first).is_err());
+    assert!(app.clear_test_override().is_err());
+    assert_eq!(lock(&status.0).as_deref(), Some("second.example"));
+    app.clear_leased_test_override(second).unwrap();
+    assert_eq!(*lock(&status.0), None);
+
+    assert!(app.begin_calibration().is_err());
+    app.service_start().unwrap();
+    let first_session = app.begin_calibration().unwrap();
+    let first_session = first_session["session"].as_str().unwrap();
+    assert!(app.begin_calibration().is_err());
+    assert!(app
+        .set_leased_test_override("other.example", "direct", 10)
+        .is_err());
+    assert!(app
+        .set_test_override("other.example", "direct", 10)
+        .is_err());
+    let old = app
+        .set_session_test_override(first_session, "first.example", "direct", 10)
+        .unwrap();
+    let old = old["lease"].as_str().unwrap();
+    lock(&app.calibration_session).as_mut().unwrap().expires =
+        Instant::now() - Duration::from_secs(1);
+    assert!(app.check_calibration(first_session).is_err());
+    let second_session = app.begin_calibration().unwrap();
+    let second_session = second_session["session"].as_str().unwrap();
+    let current = app
+        .set_session_test_override(second_session, "second.example", "direct", 10)
+        .unwrap();
+    assert!(app.end_calibration(first_session).is_err());
+    assert!(app.clear_leased_test_override(old).is_err());
+    assert!(app
+        .set_session_test_override(first_session, "other.example", "direct", 10)
+        .is_err());
+    assert!(app
+        .config(&ConfigCommand::ApplyInCalibration {
+            path: "unused".to_owned(),
+            expected_version: 1,
+            session: first_session.to_owned(),
+        })
+        .is_err());
+    assert_eq!(lock(&status.0).as_deref(), Some("second.example"));
+    app.clear_leased_test_override(current["lease"].as_str().unwrap())
+        .unwrap();
+    assert!(app.begin_calibration().is_err());
+    app.end_calibration(second_session).unwrap();
+    assert!(app.check_calibration(second_session).is_err());
+
+    let paused_session = app.begin_calibration().unwrap();
+    let paused_session = paused_session["session"].as_str().unwrap();
+    app.set_session_test_override(paused_session, "first.example", "direct", 10)
+        .unwrap();
+    app.service_pause().unwrap();
+    assert!(app.check_calibration(paused_session).is_err());
+    assert!(app.begin_calibration().is_err());
+    assert_eq!(*lock(&status.0), None);
+    app.service_resume().unwrap();
+    let resumed_session = app.begin_calibration().unwrap();
+    assert_ne!(resumed_session["session"], paused_session);
+}
+
+#[test]
+fn leased_override_commands_require_admin() {
+    for command in [
+        Command::SetLeasedTestOverride {
+            domain: "example.com".to_owned(),
+            strategy: "direct".to_owned(),
+            ttl_secs: 5,
+        },
+        Command::ClearLeasedTestOverride {
+            lease: "secret".to_owned(),
+        },
+    ] {
+        assert!(command_requires_admin(&command));
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            command,
+        };
+        let decoded = Request::from_json(&request.to_json().unwrap()).unwrap();
+        assert_eq!(decoded, request);
+    }
 }

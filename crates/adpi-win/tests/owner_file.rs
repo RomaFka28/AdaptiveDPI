@@ -97,8 +97,8 @@ fn invalid_utf8_is_rejected() {
 
     let error = read_owner_sid(&path, &trusted_policy()).expect_err("binary file is rejected");
     assert!(
-        matches!(error, OwnerFileError::Io(_)),
-        "expected Io, got {error:?}"
+        matches!(&error, OwnerFileError::Io(message) if message == "owner.sid is not valid UTF-8"),
+        "expected invalid UTF-8, got {error:?}"
     );
 
     let _ = std::fs::remove_file(&path);

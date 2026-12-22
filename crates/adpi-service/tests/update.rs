@@ -1160,7 +1160,9 @@ fn rollback_backups_are_bounded() {
             &staging,
             &[("adpi-service.exe", body.as_bytes())],
         );
-        InstallRoot::new(&root).install(&plan).unwrap();
+        let mut installer = InstallRoot::new(&root);
+        installer.install(&plan).unwrap();
+        installer.commit().unwrap();
         current = target;
         let _ = fs::remove_dir_all(staging);
     }
@@ -1182,7 +1184,11 @@ fn rollback_backups_are_bounded() {
     );
 
     installer.commit().unwrap();
-    let count = fs::read_dir(&backups).unwrap().count();
+    let count = match fs::read_dir(&backups) {
+        Ok(entries) => entries.count(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => panic!("cannot read backup directory: {error}"),
+    };
     assert!(
         count <= 2,
         "rollback backups kept {count} versions after commit"
@@ -1342,6 +1348,7 @@ fn refused_self_image_rename_preserves_a_preexisting_backup() {
     let evidence = root.join(".update-backup").join("0.2.0");
     fs::create_dir_all(&evidence).unwrap();
     fs::write(evidence.join("keep.txt"), b"earlier evidence").unwrap();
+    fs::write(evidence.join("adpi-cli.exe"), b"previous backup").unwrap();
     let staging = temp_dir("cli-self-image-preexisting-staging");
     fs::write(staging.join("adpi-cli.exe"), b"cli-v2").unwrap();
 
@@ -1356,8 +1363,12 @@ fn refused_self_image_rename_preserves_a_preexisting_backup() {
     let error = installer.install(&plan).unwrap_err();
 
     assert!(
-        matches!(&error, UpdateError::SelfUpdateRequiresRestart { .. }),
+        matches!(&error, UpdateError::Host(_)),
         "unexpected error: {error}"
+    );
+    assert_eq!(
+        fs::read(evidence.join("adpi-cli.exe")).unwrap(),
+        b"previous backup"
     );
     assert_eq!(
         fs::read(evidence.join("keep.txt")).unwrap(),
@@ -1500,6 +1511,7 @@ fn install_write_failure_rolls_back_and_is_reported() {
             "stop",
             "restore",
             "start",
+            "self_test",
             "leave_maintenance"
         ]
     );
@@ -1535,6 +1547,7 @@ fn start_service_failure_rolls_back_the_new_version() {
             "stop",
             "restore",
             "start",
+            "self_test",
             "leave_maintenance"
         ]
     );

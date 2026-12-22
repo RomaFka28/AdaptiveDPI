@@ -85,11 +85,11 @@ pub(crate) fn render_report(report: &CalibrationReport, format: OutputFormat) ->
                     .median_latency_ms()
                     .map_or_else(|| "-".to_owned(), |ms| format!("{ms} ms"));
                 let status_cell = if target.winner.as_deref() == Some(trial.strategy.as_str()) {
-                    "победитель"
+                    "кандидат (TLS)"
                 } else if matches!(trial.stage2_verdict, Some(Stage2Verdict::Fail { .. })) {
                     "Stage 2 отказ"
                 } else if trial.total_successes() > 0 {
-                    "прошла"
+                    "TLS наблюдался"
                 } else {
                     "ошибка"
                 };
@@ -106,9 +106,10 @@ pub(crate) fn render_report(report: &CalibrationReport, format: OutputFormat) ->
         }
         if target.stage2_schannel_inconclusive {
             out.push_str(
-                "  Предупреждение: stage2_schannel_inconclusive — WinHTTP/SChannel завершился до начала тела ответа на всех кандидатах; сохранён победитель Stage 1.\n",
+                "  Предупреждение: stage2_schannel_inconclusive — WinHTTP/SChannel завершился до начала тела ответа на всех кандидатах; сохранено наблюдение Stage 1.\n",
             );
         }
+        out.push_str("  Доступность приложения не подтверждена.\n");
         out.push_str(&format!("  Вывод: {}\n\n", target.note));
     }
 
@@ -213,6 +214,7 @@ fn render_json(report: &CalibrationReport) -> String {
                 "doh_addresses": target.resolution.doh_addresses,
                 "target_ip": target.resolution.target_ip.map(|ip| ip.to_string()),
                 "direct_accessible": target.direct_accessible,
+                "application_verified": false,
                 "direct": target.direct_trial.as_ref().map(|trial| json!({
                     "successes": trial.initial_successes,
                     "attempts": trial.initial_attempts,
