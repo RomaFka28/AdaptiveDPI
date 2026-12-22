@@ -33,7 +33,8 @@ README.md и installer/README.portable.md описывают Windows 10/11 x64,
 Локальный tools/test-diagnostics/VM-RU.md описывает VMOnly для отдельных
 тестов (история): по решению владельца от 2026-12-22 VM не используются,
 реальные проверки установщика выполняются только вживую на основной машине
-по [docs/testing/maintenance-window.md](../testing/maintenance-window.md).
+в отдельном lifecycle-окне ([lifecycle-contract.md](lifecycle-contract.md),
+без перезагрузки — [maintenance-window.md](../testing/maintenance-window.md)).
 На момент аудита команды Get-VM, VBoxManage и vmrun в текущей сессии не
 найдены. Готовый Setup в target не обнаружен. Локальные теги v1.1.3 и
 v1.1.2 сами по себе не являются проверенными пакетами. Образы и пакеты не

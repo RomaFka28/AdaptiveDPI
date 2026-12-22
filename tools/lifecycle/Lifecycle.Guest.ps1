@@ -44,6 +44,14 @@ function Invoke-GuestProcess([string]$File, [string[]]$Arguments) {
 function Get-ConfigHashes {
     $hashes = [ordered]@{}
     foreach ($name in $configFiles) { $hashes[$name] = (Get-FileHash -LiteralPath (Join-Path $data $name)).Hash }
+    $activePath = Join-Path $data 'active.toml'
+    if (Test-Path -LiteralPath $activePath -PathType Leaf) {
+        $activeText = Get-Content -LiteralPath $activePath -Raw -Encoding UTF8
+        $match = [regex]::Match($activeText, '(?m)^\s*batch_size\s*=\s*(\d+)\s*$')
+        $hashes['active_batch_size'] = if ($match.Success) { $match.Groups[1].Value } else { '' }
+    } else {
+        $hashes['active_batch_size'] = ''
+    }
     [pscustomobject]$hashes
 }
 
@@ -241,7 +249,7 @@ switch ($Action) {
         if ([regex]::Matches($toml, $pattern).Count -ne 1) { throw 'ADPI_FIXTURE_SCHEMA_CHANGED' }
         [IO.File]::WriteAllText($serviceToml, ($toml -replace $pattern, '${1}37$2'))
         Invoke-GuestProcess $cli @('config', 'apply', ('"' + $configDir + '"'), '--json') | Out-Null
-        $saved = Get-Content -LiteralPath (Join-Path $data 'service.toml') -Raw -Encoding UTF8
+        $saved = Get-Content -LiteralPath (Join-Path $data 'active.toml') -Raw -Encoding UTF8
         if ($saved -notmatch '(?m)^\s*batch_size\s*=\s*37\s*$') { throw 'ADPI_FIXTURE_NOT_SAVED' }
         Get-ConfigHashes
     }
