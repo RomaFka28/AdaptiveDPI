@@ -1443,6 +1443,14 @@ pub trait UpdateHost {
     fn clear_rollback_pending(&mut self, _plan: &UpdatePlan) -> Result<(), UpdateError> {
         Ok(())
     }
+    /// Best-effort hook run after `commit` succeeds to synchronize external
+    /// installation metadata (such as the Windows Uninstall `DisplayVersion`).
+    ///
+    /// A failure here must never turn a committed, self-tested update into a
+    /// failed update.
+    fn record_installed_version(&mut self, _version: &ReleaseVersion) -> Result<(), UpdateError> {
+        Ok(())
+    }
 }
 
 /// Runs the update state machine.
@@ -1516,6 +1524,9 @@ pub fn apply_update<Host: UpdateHost>(
             plan.target
         ))
     })?;
+    // Keep Add/Remove Programs DisplayVersion aligned with the committed binary.
+    // Best-effort: never turn an already committed update into a failure.
+    let _ = host.record_installed_version(&plan.target);
     host.finish_update()?;
     Ok(report)
 }
@@ -3000,6 +3011,13 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
         self.installer.commit()
     }
 
+    fn record_installed_version(&mut self, version: &ReleaseVersion) -> Result<(), UpdateError> {
+        if !should_sync_uninstall_version(&self.installer.root) {
+            return Ok(());
+        }
+        sync_uninstall_display_version(version)
+    }
+
     fn mark_rollback_pending(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
         let marker = self
             .installer
@@ -3932,6 +3950,106 @@ mod path_validation_tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn uninstall_display_version_args_match_setup_registry_contract() {
+        let version = ReleaseVersion::new(1, 1, 3);
+        assert_eq!(
+            uninstall_display_version_query_args(),
+            [
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AdaptiveDPI",
+            ]
+        );
+        assert_eq!(
+            uninstall_display_version_update_args(&version),
+            [
+                "add",
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AdaptiveDPI",
+                "/v",
+                "DisplayVersion",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "1.1.3",
+                "/f",
+            ]
+        );
+    }
+
+    #[test]
+    fn should_sync_uninstall_version_requires_setup_executable() {
+        let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "adpi-update-display-version-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        assert!(!should_sync_uninstall_version(&base));
+        fs::write(base.join("adpi-setup.exe"), b"setup").unwrap();
+        assert!(should_sync_uninstall_version(&base));
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(any(windows, test))]
+const UNINSTALL_REGISTRY_KEY: &str =
+    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AdaptiveDPI";
+
+/// Only synchronize the Windows Uninstall entry when the updater runs inside a
+/// Setup-managed install root (which contains `adpi-setup.exe`). This prevents
+/// portable installs and unit tests in temporary directories from touching HKLM.
+#[cfg(any(windows, test))]
+fn should_sync_uninstall_version(install_root: &Path) -> bool {
+    install_root.join("adpi-setup.exe").is_file()
+}
+
+#[cfg(any(windows, test))]
+fn uninstall_display_version_query_args() -> [&'static str; 2] {
+    ["query", UNINSTALL_REGISTRY_KEY]
+}
+
+#[cfg(any(windows, test))]
+fn uninstall_display_version_update_args(version: &ReleaseVersion) -> [String; 9] {
+    [
+        "add".to_owned(),
+        UNINSTALL_REGISTRY_KEY.to_owned(),
+        "/v".to_owned(),
+        "DisplayVersion".to_owned(),
+        "/t".to_owned(),
+        "REG_SZ".to_owned(),
+        "/d".to_owned(),
+        version.to_string(),
+        "/f".to_owned(),
+    ]
+}
+
+#[cfg(windows)]
+fn sync_uninstall_display_version(version: &ReleaseVersion) -> Result<(), UpdateError> {
+    let exists = std::process::Command::new("reg.exe")
+        .args(uninstall_display_version_query_args())
+        .status()
+        .map_err(|error| UpdateError::Host(format!("reg.exe query failed: {error}")))?;
+    if !exists.success() {
+        return Ok(());
+    }
+    let status = std::process::Command::new("reg.exe")
+        .args(uninstall_display_version_update_args(version))
+        .status()
+        .map_err(|error| {
+            UpdateError::Host(format!("reg.exe add DisplayVersion failed: {error}"))
+        })?;
+    if !status.success() {
+        return Err(UpdateError::Host(format!(
+            "reg.exe add DisplayVersion exited with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn sync_uninstall_display_version(_version: &ReleaseVersion) -> Result<(), UpdateError> {
+    Ok(())
 }
 
 #[cfg(test)]
