@@ -104,9 +104,7 @@ function Add-GuestSetup([string]$Slot, [string]$Path) {
 function Save-Snapshot([string]$Stage) {
     $snapshot = Select-LifecycleSnapshot (Invoke-Guest Snapshot)
     $snapshot | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $snapshotPath "$Stage.json") -Encoding UTF8
-    if ($Stage -in @('Installed', 'Upgraded', 'Rebooted', 'SameVersion', 'Reinstalled')) {
-        Assert-LifecycleInstalled $snapshot
-    }
+    Assert-LifecycleSnapshotStage $Stage $context.baseline $snapshot
     $snapshot
 }
 

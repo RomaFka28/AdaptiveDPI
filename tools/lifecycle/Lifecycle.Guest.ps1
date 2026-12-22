@@ -57,15 +57,6 @@ function Get-TreeEntries([string]$Root) {
     }
 }
 
-function Get-SharedHash([string]$Category, [object[]]$Values) {
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $json = ConvertTo-Json -InputObject $Values -Depth 6 -Compress
-        $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($json))).Replace('-', '')
-        "${Category}:$digest"
-    } finally { $sha.Dispose() }
-}
-
 function Get-SharedResources {
     $hostsHash = (Get-FileHash -LiteralPath (Join-Path $env:SystemRoot 'System32\drivers\etc\hosts')).Hash
     "hosts:$hostsHash"
@@ -83,18 +74,40 @@ function Get-SharedResources {
     Get-SharedHash firewall @(
         Get-NetFirewallProfile -PolicyStore PersistentStore | Sort-Object Name |
             Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction, AllowInboundRules, AllowLocalFirewallRules
-        Get-NetFirewallRule -PolicyStore PersistentStore | Sort-Object Name |
-            Select-Object Name, Enabled, Profile, Direction, Action
+        foreach ($rule in @(Get-NetFirewallRule -PolicyStore PersistentStore | Sort-Object Name)) {
+            $address = @(Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule)
+            $port = @(Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule)
+            $application = @(Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule)
+            ConvertTo-LifecycleFirewallRule $rule $address $port $application
+        }
     )
 }
 
+function Get-ValidatedShortcut([string]$Path, [string]$Role, [string]$ExpectedArguments) {
+    if (!(Test-Path -LiteralPath $Path)) { return }
+    Assert-LifecycleShortcutLeaf (Get-Item -LiteralPath $Path -Force)
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $shortcut = $shell.CreateShortcut($Path)
+        try {
+            Assert-LifecycleShortcutTarget $shortcut $setupCopy $ExpectedArguments
+        } finally {
+            if ($shortcut) { [Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut) | Out-Null }
+        }
+    } finally { [Runtime.InteropServices.Marshal]::ReleaseComObject($shell) | Out-Null }
+    "shortcut:$Role"
+}
+
 function Get-Snapshot {
+    $startMenu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'AdaptiveDPI'
+    $desktopLink = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'AdaptiveDPI.lnk'
+    $uninstallLink = -join (@(0x0423, 0x0434, 0x0430, 0x043b, 0x0438, 0x0442, 0x044c) | ForEach-Object { [char]$_ })
     $owned = @(
         foreach ($item in @{
             install = $bin; data = $data; uninstall = $uninstallKey; eventSource = $logKey
             service = $scmKey
-            startMenu = (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'AdaptiveDPI')
-            desktop = (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'AdaptiveDPI.lnk')
+            startMenu = $startMenu
+            desktop = $desktopLink
         }.GetEnumerator()) {
             if (Test-Path -LiteralPath $item.Value) {
                 "present:$($item.Key)"
@@ -103,14 +116,11 @@ function Get-Snapshot {
                         "file:$($item.Key):$($_.Substring($item.Value.Length + 1))"
                     }
                 }
-                if ($item.Key -eq 'startMenu') {
-                    $uninstallLink = -join (@(0x0423, 0x0434, 0x0430, 0x043b, 0x0438, 0x0442, 0x044c) | ForEach-Object { [char]$_ })
-                    if (Test-Path -LiteralPath (Join-Path $item.Value "$uninstallLink AdaptiveDPI.lnk") -PathType Leaf) {
-                        'shortcut:uninstall'
-                    }
-                }
             }
         }
+        Get-ValidatedShortcut $desktopLink desktop ''
+        Get-ValidatedShortcut (Join-Path $startMenu 'AdaptiveDPI.lnk') launch ''
+        Get-ValidatedShortcut (Join-Path $startMenu "$uninstallLink AdaptiveDPI.lnk") uninstall '--uninstall'
         Get-CimInstance Win32_SystemDriver | Where-Object { $_.Name -match '^WinDivert' } | ForEach-Object {
             "driver:$($_.Name):$($_.State):$($_.StartMode)"
         }

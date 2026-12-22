@@ -152,7 +152,50 @@ function Select-LifecycleSnapshot($Snapshot) {
 function Assert-LifecycleInstalled($Snapshot) {
     foreach ($resource in @('present:install', 'present:data', 'present:uninstall', 'present:eventSource',
         'present:service', 'present:startMenu', 'present:desktop', 'file:startMenu:AdaptiveDPI.lnk',
-        'shortcut:uninstall', 'file:data:install.json', 'file:data:owner.sid', 'file:data:windivert.json')) {
+        'shortcut:desktop', 'shortcut:launch', 'shortcut:uninstall', 'file:data:install.json',
+        'file:data:owner.sid', 'file:data:windivert.json')) {
         if ($resource -cnotin $Snapshot.owned) { throw 'ADPI_INSTALLED_RESOURCE_MISSING' }
     }
+}
+
+function Assert-LifecycleShortcutLeaf($Item) {
+    if (!$Item -or $Item.PSIsContainer -ne $false -or
+        $Item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'ADPI_SHORTCUT_NOT_LEAF' }
+}
+
+function Assert-LifecycleShortcutTarget($Shortcut, [string]$ExpectedTarget, [string]$ExpectedArguments) {
+    if (![string]::Equals($Shortcut.TargetPath, $ExpectedTarget, [StringComparison]::OrdinalIgnoreCase) -or
+        $Shortcut.Arguments -isnot [string] -or $Shortcut.Arguments -cne $ExpectedArguments) {
+        throw 'ADPI_SHORTCUT_TARGET_MISMATCH'
+    }
+}
+
+function Assert-LifecycleSnapshotStage([string]$Stage, $Baseline, $Snapshot) {
+    if ($Stage -in @('Installed', 'Upgraded', 'Rebooted', 'SameVersion', 'Reinstalled')) {
+        Assert-LifecycleInstalled $Snapshot
+        $change = Compare-Object -ReferenceObject $Baseline.shared -DifferenceObject $Snapshot.shared -CaseSensitive
+        if ($change) { throw 'ADPI_SHARED_RESOURCE_CHANGED' }
+    }
+}
+
+function ConvertTo-LifecycleFirewallRule($Rule, [object[]]$Address, [object[]]$Port, [object[]]$Application) {
+    if ($Address.Count -ne 1 -or $Port.Count -ne 1 -or $Application.Count -ne 1 -or
+        !$Address[0] -or !$Port[0] -or !$Application[0]) {
+        throw 'ADPI_FIREWALL_FILTER_UNKNOWN'
+    }
+    [pscustomobject]@{
+        rule = $Rule | Select-Object Name, Enabled, Profile, Direction, Action
+        address = $Address[0] | Select-Object LocalAddress, RemoteAddress
+        port = $Port[0] | Select-Object Protocol, LocalPort, RemotePort, IcmpType, DynamicTarget
+        application = $Application[0] | Select-Object Program, Package, PolicyAppId
+    }
+}
+
+function Get-SharedHash([string]$Category, [object[]]$Values) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $json = ConvertTo-Json -InputObject $Values -Depth 6 -Compress
+        $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($json))).Replace('-', '')
+        "${Category}:$digest"
+    } finally { $sha.Dispose() }
 }

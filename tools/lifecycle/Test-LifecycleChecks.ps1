@@ -55,16 +55,32 @@ $shared = @('hosts', 'dns', 'proxy', 'routes', 'firewall' | ForEach-Object { "$_
 $installed = [pscustomobject]@{
     owned = @('present:install', 'present:data', 'present:uninstall', 'present:eventSource',
         'present:service', 'present:startMenu', 'present:desktop', 'file:startMenu:AdaptiveDPI.lnk',
-        'shortcut:uninstall', 'file:data:install.json', 'file:data:owner.sid', 'file:data:windivert.json')
+        'shortcut:desktop', 'shortcut:launch', 'shortcut:uninstall', 'file:data:install.json',
+        'file:data:owner.sid', 'file:data:windivert.json')
     shared = $shared
     pending = @()
 }
 Assert-LifecycleInstalled (Select-LifecycleSnapshot $installed)
-foreach ($resource in @('present:eventSource', 'shortcut:uninstall', 'present:service')) {
+foreach ($resource in @('present:eventSource', 'shortcut:desktop', 'shortcut:launch', 'shortcut:uninstall', 'present:service')) {
     $changed = $installed | Select-Object owned, shared, pending
     $changed.owned = @($changed.owned | Where-Object { $_ -ne $resource })
     Assert-Rejected { Assert-LifecycleInstalled (Select-LifecycleSnapshot $changed) } 'ADPI_INSTALLED_RESOURCE_MISSING'
 }
+$shortcutFile = [pscustomobject]@{ PSIsContainer = $false; Attributes = [IO.FileAttributes]::Archive }
+Assert-LifecycleShortcutLeaf $shortcutFile
+$shortcutFile.Attributes = [IO.FileAttributes]::ReparsePoint
+Assert-Rejected { Assert-LifecycleShortcutLeaf $shortcutFile } 'ADPI_SHORTCUT_NOT_LEAF'
+$shortcutFile.Attributes = [IO.FileAttributes]::Directory
+$shortcutFile.PSIsContainer = $true
+Assert-Rejected { Assert-LifecycleShortcutLeaf $shortcutFile } 'ADPI_SHORTCUT_NOT_LEAF'
+$setupPath = 'C:\Program Files\AdaptiveDPI\adpi-setup.exe'
+$link = [pscustomobject]@{ TargetPath = $setupPath.ToUpperInvariant(); Arguments = '' }
+Assert-LifecycleShortcutTarget $link $setupPath ''
+Assert-Rejected { Assert-LifecycleShortcutTarget $link $setupPath '--uninstall' } 'ADPI_SHORTCUT_TARGET_MISMATCH'
+$link.Arguments = '--uninstall'
+Assert-LifecycleShortcutTarget $link $setupPath '--uninstall'
+$link.TargetPath = 'C:\Elsewhere\adpi-setup.exe'
+Assert-Rejected { Assert-LifecycleShortcutTarget $link $setupPath '--uninstall' } 'ADPI_SHORTCUT_TARGET_MISMATCH'
 $changed = $installed | Select-Object owned, shared, pending
 $changed.shared = @($changed.shared | Where-Object { $_ -notlike 'routes:*' })
 Assert-Rejected { Select-LifecycleSnapshot $changed } 'ADPI_SNAPSHOT_UNKNOWN'
@@ -72,6 +88,31 @@ $changed.shared = @($changed.shared + ('routes:' + ('B' * 64)))
 if ((Compare-LifecycleSnapshot $installed (Select-LifecycleSnapshot $changed) Final).classification -cnotcontains 'UNEXPECTED') {
     throw 'Mutation escaped detection: persistent routes changed'
 }
+foreach ($stage in @('Installed', 'Upgraded', 'Rebooted', 'SameVersion', 'Reinstalled')) {
+    Assert-LifecycleSnapshotStage $stage $installed $installed
+    Assert-Rejected { Assert-LifecycleSnapshotStage $stage $installed $changed } 'ADPI_SHARED_RESOURCE_CHANGED'
+}
+
+$rule = [pscustomobject]@{ Name = 'fixture'; Enabled = 'True'; Profile = 'Any'; Direction = 'Inbound'; Action = 'Block' }
+$address = [pscustomobject]@{ LocalAddress = 'Any'; RemoteAddress = '127.0.0.1' }
+$port = [pscustomobject]@{ Protocol = 'TCP'; LocalPort = '443'; RemotePort = 'Any' }
+$application = [pscustomobject]@{ Program = 'C:\Fixture\application.exe'; Package = 'Any' }
+$beforeRuleHash = Get-SharedHash firewall @(ConvertTo-LifecycleFirewallRule $rule @($address) @($port) @($application))
+$mutatedRules = @(
+    ConvertTo-LifecycleFirewallRule $rule @([pscustomobject]@{ LocalAddress = 'Any'; RemoteAddress = 'Any' }) @($port) @($application)
+    ConvertTo-LifecycleFirewallRule $rule @($address) @([pscustomobject]@{ Protocol = 'TCP'; LocalPort = 'Any'; RemotePort = 'Any' }) @($application)
+    ConvertTo-LifecycleFirewallRule $rule @($address) @($port) @([pscustomobject]@{ Program = 'Any'; Package = 'Any' })
+)
+foreach ($changedRule in $mutatedRules) {
+    $changedFirewall = $installed | Select-Object owned, shared, pending
+    $changedFirewall.shared = @($installed.shared | Where-Object { $_ -notlike 'firewall:*' }) + (Get-SharedHash firewall @($changedRule))
+    $originalFirewall = $installed | Select-Object owned, shared, pending
+    $originalFirewall.shared = @($installed.shared | Where-Object { $_ -notlike 'firewall:*' }) + $beforeRuleHash
+    Assert-Rejected { Assert-LifecycleSnapshotStage Upgraded $originalFirewall $changedFirewall } 'ADPI_SHARED_RESOURCE_CHANGED'
+}
+Assert-Rejected { ConvertTo-LifecycleFirewallRule $rule @() @($port) @($application) } 'ADPI_FIREWALL_FILTER_UNKNOWN'
+Assert-Rejected { ConvertTo-LifecycleFirewallRule $rule @($address) @($port, $port) @($application) } 'ADPI_FIREWALL_FILTER_UNKNOWN'
+
 $deferred = [pscustomobject]@{
     owned = @('deferred:setup-AdaptiveDPI\adpi-setup.exe')
     shared = @('hosts:original')
