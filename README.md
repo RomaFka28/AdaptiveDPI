@@ -42,7 +42,7 @@ without a VPN, proxy, or third-party servers.
   `domains.toml` (preserving comments, including multiline comments inside
   `strategy_candidates`) on `--apply` or interactive `--ask-apply`. Also
   available from the setup menu (`[8]` and single-pass `[9]`).
-- **Upgrading to v1.1.2:** use the new `AdaptiveDPI-Setup.exe` from v1.0.6.
+- **Upgrading to v1.1.3:** use the new `AdaptiveDPI-Setup.exe` from v1.0.6.
   From v1.1.0 onward, the built-in GitHub updater also supports the release
   configuration. Setup preserves existing TOML files.
 - **Fail-open & signed updates:** any parse/transform error falls back to direct
@@ -126,12 +126,12 @@ without a VPN, proxy, or third-party servers.
 
 ## Обновление
 
-Для перехода с v1.0.6 на v1.1.2 запустите новый `AdaptiveDPI-Setup.exe`.
+Для перехода с v1.0.6 на v1.1.3 запустите новый `AdaptiveDPI-Setup.exe`.
 Он обновит бинарники и сохранит существующие TOML. На v1.1.0 и новее
 можно воспользоваться пунктом `[4]` «Обновить с GitHub» или установщиком.
 Профиль `tls_fake_autottl` включён в поставляемом `strategies.toml` v1.1.1+,
 поэтому при переустановке поверх существующих TOML этот профиль сам не появится.
-Состояние выпуска описано в [заметках к релизу](docs/release-notes.md#112-2026-12-19).
+Состояние выпуска описано в [заметках к релизу](docs/release-notes.md#113-2026-12-22).
 
 Обновлятор атомарно обновляет `domains.toml` и `strategies.toml` в
 `%ProgramData%\AdaptiveDPI` (с резервной копией в `.update-backup` и полным
