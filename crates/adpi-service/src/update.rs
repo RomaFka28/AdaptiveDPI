@@ -3999,7 +3999,6 @@ const UNINSTALL_REGISTRY_KEY: &str =
 /// Only synchronize the Windows Uninstall entry when the updater runs inside a
 /// Setup-managed install root (which contains `adpi-setup.exe`). This prevents
 /// portable installs and unit tests in temporary directories from touching HKLM.
-#[cfg(any(windows, test))]
 fn should_sync_uninstall_version(install_root: &Path) -> bool {
     install_root.join("adpi-setup.exe").is_file()
 }
@@ -4028,20 +4027,21 @@ fn uninstall_display_version_update_args(version: &ReleaseVersion) -> [String; 9
 fn sync_uninstall_display_version(version: &ReleaseVersion) -> Result<(), UpdateError> {
     let exists = std::process::Command::new("reg.exe")
         .args(uninstall_display_version_query_args())
-        .status()
+        .output()
         .map_err(|error| UpdateError::Host(format!("reg.exe query failed: {error}")))?;
-    if !exists.success() {
+    if !exists.status.success() {
         return Ok(());
     }
-    let status = std::process::Command::new("reg.exe")
+    let output = std::process::Command::new("reg.exe")
         .args(uninstall_display_version_update_args(version))
-        .status()
+        .output()
         .map_err(|error| {
             UpdateError::Host(format!("reg.exe add DisplayVersion failed: {error}"))
         })?;
-    if !status.success() {
+    if !output.status.success() {
         return Err(UpdateError::Host(format!(
-            "reg.exe add DisplayVersion exited with status {status}"
+            "reg.exe add DisplayVersion exited with status {}",
+            output.status
         )));
     }
     Ok(())
