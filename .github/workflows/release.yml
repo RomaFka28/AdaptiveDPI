@@ -29,6 +29,27 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
+      - name: Exclude build directories from Windows Defender (best-effort)
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            $cargoHome,
+            $rustupHome,
+            'C:\msys64'
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+            }
+            catch {
+              Write-Warning "Could not add Defender exclusion for '$path': $($_.Exception.Message)"
+            }
+          }
+
       - name: Ensure origin/main ref is up to date
         shell: pwsh
         run: git fetch origin main:refs/remotes/origin/main
@@ -51,6 +72,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: release-gnu
+          shared-key: release-gnu
+          cache-on-failure: true
 
       - name: Install MinGW linker
         uses: msys2/setup-msys2@v2
