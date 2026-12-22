@@ -140,7 +140,8 @@ def verify_scenario(report, scenario, args):
             require(isinstance(evidence, dict), f"missing-{name}-boot-evidence")
             before = parse_utc(evidence.get("bootBeforeUtc"))
             after = parse_utc(evidence.get("bootAfterUtc"))
-            require(before < after <= end and (preceding_boot is None or preceding_boot <= before),
+            require(before < after and start <= after <= end
+                    and (preceding_boot is None or preceding_boot <= before),
                     f"{name}-reboot-not-observed")
             preceding_boot = after
             result["evidence"] = {"bootBeforeUtc": before.isoformat(), "bootAfterUtc": after.isoformat()}
@@ -208,6 +209,8 @@ def write_reports(output, summary, checksum):
              f"- Commit `{summary['sourceCommit']}`",
              f"- Installer SHA-256 `{summary['candidateSha256']}`",
              ""]
+    if summary["previousSha256"] is not None:
+        lines.insert(-1, f"- Expected previous installer SHA-256 `{summary['previousSha256']}`")
     for case in cases:
         lines.append(f"- {case['scenario']} **{case['status']}** {case.get('reason', '')}".rstrip())
         if "environment" in case:
@@ -256,6 +259,7 @@ def run(args):
         "version": args.version if re.fullmatch(VERSION, args.version) else None,
         "previousVersion": args.previous_version if re.fullmatch(VERSION, args.previous_version) else None,
         "candidateSha256": args.sha256 if re.fullmatch(r"[a-f0-9]{64}", args.sha256) else None,
+        "previousSha256": args.previous_sha256 if identity["status"] == "PASS" else None,
         "identity": identity, "scenarios": scenarios,
     }
     write_reports(args.output, summary, checksum)

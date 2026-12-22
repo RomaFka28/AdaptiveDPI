@@ -86,6 +86,7 @@ class VerificationTests(unittest.TestCase):
         result = verify.read_report(self.args.output / "release-verification.json")
         self.assertEqual(result["status"], "PASS")
         self.assertEqual(result["mode"], "observation")
+        self.assertEqual(result["previousSha256"], self.args.previous_sha256)
         self.assertEqual(len(result["scenarios"]), 2)
         self.assertNotIn("DO NOT COPY THIS VALUE", json.dumps(result))
         self.assertEqual(len(ET.parse(self.args.output / "junit.xml").findall("testcase")), 3)
@@ -135,6 +136,15 @@ class VerificationTests(unittest.TestCase):
         )
         self.write_fixtures()
         self.assert_rejection("Final-reboot-not-observed")
+
+    def test_all_boot_timestamps_predate_current_run(self):
+        for report in (self.clean, self.upgrade):
+            for phase in report["phases"]:
+                if "evidence" in phase:
+                    for field in ("bootBeforeUtc", "bootAfterUtc"):
+                        phase["evidence"][field] = phase["evidence"][field].replace("2026-", "2025-", 1)
+        self.write_fixtures()
+        self.assert_rejection("Rebooted-reboot-not-observed")
 
     def test_wrong_reported_version(self):
         self.clean["candidate"]["version"] = "9.0.0"
