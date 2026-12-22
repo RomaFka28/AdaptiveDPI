@@ -22,8 +22,8 @@ function Assert-LifecycleBoot([string]$Before, [string]$After) {
 
 function Compare-LifecycleSnapshot($Baseline, $Current, [string]$Stage, $Installed) {
     foreach ($scope in @('owned', 'shared', 'pending')) {
-        if ($null -eq $Baseline.PSObject.Properties[$scope] -or
-            $null -eq $Current.PSObject.Properties[$scope]) {
+        if ($Baseline.$scope -isnot [System.Collections.IList] -or
+            $Current.$scope -isnot [System.Collections.IList]) {
             [pscustomobject]@{ classification = 'UNKNOWN'; resource = $scope }
             continue
         }
@@ -59,5 +59,100 @@ function Compare-LifecycleSnapshot($Baseline, $Current, [string]$Stage, $Install
             }
             [pscustomobject]@{ classification = $classification; resource = $item }
         }
+    }
+}
+function Invoke-LifecycleWorker([string]$Path, $Request, [int]$TimeoutMilliseconds,
+    [string]$Executable = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')) {
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $Executable
+    $info.Arguments = '-NoLogo -NoProfile -NonInteractive -File "' + $Path + '"'
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        # PSCredential serialization stays on redirected stdin. DPAPI uses the same host user in both processes.
+        $xml = [System.Management.Automation.PSSerializer]::Serialize($Request, 7)
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($xml))
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $inputWrite = $process.StandardInput.WriteLineAsync($encoded)
+        if (!$inputWrite.Wait($TimeoutMilliseconds) -or
+            !$process.WaitForExit([Math]::Max(0, $TimeoutMilliseconds - [int]$timer.ElapsedMilliseconds))) {
+            throw 'ADPI_GUEST_TRANSPORT_TIMEOUT'
+        }
+        if (!$output.Wait(500) -or !$errors.Wait(500) -or $process.ExitCode -ne 0 -or !$output.Result.Trim()) {
+            throw 'ADPI_GUEST_WORKER_FAILED'
+        }
+        $resultXml = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($output.Result.Trim()))
+        $result = [System.Management.Automation.PSSerializer]::Deserialize($resultXml)
+        if (!$result.ok) {
+            if ($errors.Result.Trim()) { Write-Verbose $errors.Result.Trim() }
+            throw $result.code
+        }
+        $result.data
+    } finally {
+        if (!$process.HasExited) { $process.Kill() }
+        $process.Dispose()
+    }
+}
+
+function Assert-LifecycleProcess([bool]$Completed, [int]$ExitCode) {
+    if (!$Completed) { throw 'ADPI_PROCESS_TIMEOUT' }
+    if ($ExitCode -ne 0) { throw "ADPI_PROCESS_EXIT_$ExitCode" }
+}
+
+function Invoke-LifecycleProcess([string]$File, [string[]]$Arguments, [string]$WorkingDirectory,
+    [string]$LogName, [int]$TimeoutMilliseconds) {
+    $stdout = Join-Path $WorkingDirectory "$LogName.out.txt"
+    $stderr = Join-Path $WorkingDirectory "$LogName.err.txt"
+    $process = Start-Process -FilePath $File -ArgumentList $Arguments -WorkingDirectory $WorkingDirectory `
+        -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    try {
+        # Windows PowerShell may lose the exit code of a quickly exiting process unless its handle is opened.
+        $null = $process.Handle
+        if (!$process.WaitForExit($TimeoutMilliseconds)) {
+            if (!$process.HasExited) { $process.Kill() }
+            Assert-LifecycleProcess $false 0
+        }
+        $exitCode = $process.ExitCode
+        if ($null -eq $exitCode) { throw 'ADPI_PROCESS_EXIT_UNKNOWN' }
+        Assert-LifecycleProcess $true $exitCode
+        Get-Content -LiteralPath $stdout -Raw
+    } finally { $process.Dispose() }
+}
+
+function Assert-LifecycleStartup($Service, [bool]$Delayed, [string]$Expected, [switch]$BeforeStart) {
+    if (!$Service -or $Service.StartName -ne 'LocalSystem' -or
+        $Service.StartMode -notin @('Manual', 'Auto') -or ($Service.StartMode -eq 'Manual' -and $Delayed)) {
+        throw 'ADPI_SERVICE_REGISTRATION'
+    }
+    $startup = "$($Service.StartMode):$Delayed"
+    if ($Expected -and $startup -cne $Expected) { throw 'ADPI_STARTUP_MODE_CHANGED' }
+    if ($BeforeStart -and $Service.StartMode -eq 'Manual' -and
+        ($Service.State -ne 'Stopped' -or $Service.ProcessId -ne 0)) { throw 'ADPI_DEMAND_UNEXPECTED_AUTOSTART' }
+    $startup
+}
+
+function Select-LifecycleSnapshot($Snapshot) {
+    foreach ($name in @('owned', 'shared', 'pending')) {
+        if ($Snapshot.$name -isnot [System.Collections.IList]) { throw 'ADPI_SNAPSHOT_UNKNOWN' }
+    }
+    foreach ($key in @('hosts', 'dns', 'proxy', 'routes', 'firewall')) {
+        if (@($Snapshot.shared -cmatch ("^" + $key + ':[A-F0-9]{64}$')).Count -ne 1) {
+            throw 'ADPI_SNAPSHOT_UNKNOWN'
+        }
+    }
+    $Snapshot | Select-Object owned, shared, pending
+}
+
+function Assert-LifecycleInstalled($Snapshot) {
+    foreach ($resource in @('present:install', 'present:data', 'present:uninstall', 'present:eventSource',
+        'present:service', 'present:startMenu', 'present:desktop', 'file:startMenu:AdaptiveDPI.lnk',
+        'shortcut:uninstall', 'file:data:install.json', 'file:data:owner.sid', 'file:data:windivert.json')) {
+        if ($resource -cnotin $Snapshot.owned) { throw 'ADPI_INSTALLED_RESOURCE_MISSING' }
     }
 }

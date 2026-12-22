@@ -6,7 +6,8 @@ param(
     [string]$Slot,
     [string]$Version,
     [string]$Sha256,
-    [int]$TimeoutSeconds = 120
+    [int]$TimeoutSeconds = 120,
+    [string]$ExpectedStartup
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,16 +38,7 @@ $configFiles = @('service.toml', 'strategies.toml', 'domains.toml')
 $logName = '{0}-{1}' -f $Action, [guid]::NewGuid().ToString('N')
 
 function Invoke-GuestProcess([string]$File, [string[]]$Arguments) {
-    $stdout = Join-Path $run "$logName.out.txt"
-    $stderr = Join-Path $run "$logName.err.txt"
-    $process = Start-Process -FilePath $File -ArgumentList $Arguments -WorkingDirectory $run `
-        -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    if (!$process.WaitForExit($TimeoutSeconds * 1000)) {
-        Stop-Process -Id $process.Id -Force
-        throw 'ADPI_PROCESS_TIMEOUT'
-    }
-    if ($process.ExitCode -ne 0) { throw "ADPI_PROCESS_EXIT_$($process.ExitCode)" }
-    Get-Content -LiteralPath $stdout -Raw
+    Invoke-LifecycleProcess $File $Arguments $run $logName ($TimeoutSeconds * 1000)
 }
 
 function Get-ConfigHashes {
@@ -65,6 +57,37 @@ function Get-TreeEntries([string]$Root) {
     }
 }
 
+function Get-SharedHash([string]$Category, [object[]]$Values) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $json = ConvertTo-Json -InputObject $Values -Depth 6 -Compress
+        $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($json))).Replace('-', '')
+        "${Category}:$digest"
+    } finally { $sha.Dispose() }
+}
+
+function Get-SharedResources {
+    $hostsHash = (Get-FileHash -LiteralPath (Join-Path $env:SystemRoot 'System32\drivers\etc\hosts')).Hash
+    "hosts:$hostsHash"
+    Get-SharedHash dns @(Get-DnsClientServerAddress | Sort-Object InterfaceAlias, AddressFamily |
+        Select-Object InterfaceAlias, AddressFamily, ServerAddresses)
+    Get-SharedHash proxy @(foreach ($path in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections')) {
+        if (Test-Path -LiteralPath $path) {
+            Get-ItemProperty -LiteralPath $path | Select-Object ProxyEnable, ProxyServer, ProxyOverride, AutoConfigURL, WinHttpSettings
+        } else { 'absent' }
+    })
+    Get-SharedHash routes @(Get-NetRoute -PolicyStore PersistentStore |
+        Sort-Object InterfaceAlias, DestinationPrefix, NextHop, RouteMetric |
+        Select-Object InterfaceAlias, DestinationPrefix, NextHop, RouteMetric)
+    Get-SharedHash firewall @(
+        Get-NetFirewallProfile -PolicyStore PersistentStore | Sort-Object Name |
+            Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction, AllowInboundRules, AllowLocalFirewallRules
+        Get-NetFirewallRule -PolicyStore PersistentStore | Sort-Object Name |
+            Select-Object Name, Enabled, Profile, Direction, Action
+    )
+}
+
 function Get-Snapshot {
     $owned = @(
         foreach ($item in @{
@@ -78,6 +101,12 @@ function Get-Snapshot {
                 if ($item.Key -in @('install', 'data', 'startMenu')) {
                     Get-TreeEntries $item.Value | ForEach-Object {
                         "file:$($item.Key):$($_.Substring($item.Value.Length + 1))"
+                    }
+                }
+                if ($item.Key -eq 'startMenu') {
+                    $uninstallLink = -join (@(0x0423, 0x0434, 0x0430, 0x043b, 0x0438, 0x0442, 0x044c) | ForEach-Object { [char]$_ })
+                    if (Test-Path -LiteralPath (Join-Path $item.Value "$uninstallLink AdaptiveDPI.lnk") -PathType Leaf) {
+                        'shortcut:uninstall'
                     }
                 }
             }
@@ -94,7 +123,6 @@ function Get-Snapshot {
             }
         }
     )
-    $hostsHash = (Get-FileHash -LiteralPath (Join-Path $env:SystemRoot 'System32\drivers\etc\hosts')).Hash
     $pending = @((Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager').PendingFileRenameOperations)
     $other = @()
     $deferred = @(
@@ -119,7 +147,7 @@ function Get-Snapshot {
     )
     [pscustomobject]@{
         owned = @($owned | Sort-Object)
-        shared = @("hosts:$hostsHash")
+        shared = @(Get-SharedResources)
         # Compare as an ordered value, retaining pair boundaries without putting raw system paths in the report.
         pending = @(
             $deferred
@@ -160,8 +188,8 @@ switch ($Action) {
     }
     'Ready' {
         $service = Get-CimInstance Win32_Service -Filter "Name='AdaptiveDPI'"
-        if (!$service -or $service.StartName -ne 'LocalSystem' -or
-            $service.StartMode -notin @('Manual', 'Auto')) { throw 'ADPI_SERVICE_REGISTRATION' }
+        $startup = Get-ItemProperty -LiteralPath $scmKey -ErrorAction SilentlyContinue
+        $startupMode = Assert-LifecycleStartup $service ($startup.DelayedAutoStart -eq 1) $ExpectedStartup -BeforeStart:($Slot -eq 'AfterReboot')
         if ($Slot -eq 'AfterReboot' -and $service.StartMode -eq 'Manual') {
             Start-Service -Name 'AdaptiveDPI'
         }
@@ -183,11 +211,13 @@ switch ($Action) {
         if ((Get-FileHash -LiteralPath $setupCopy).Hash -ne $Sha256) { throw 'ADPI_INSTALLED_HASH' }
         $status = Invoke-GuestProcess $cli @('status', '--json') | ConvertFrom-Json
         $startup = Get-ItemProperty -LiteralPath $scmKey
+        Assert-LifecycleStartup $service ($startup.DelayedAutoStart -eq 1) $startupMode | Out-Null
         [pscustomobject]@{
             state = $status.state; pipeline = $status.pipeline; fatal = $status.fatal; version = $status.version
             windivert = $status.windivert; metrics = @{ driver_composition = $status.metrics.driver_composition }; applied = $status.applied
             processId = $service.ProcessId; startMode = $service.StartMode
             delayedAutoStart = $startup.DelayedAutoStart -eq 1
+            startupMode = $startupMode
             bootUtc = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
         }
     }

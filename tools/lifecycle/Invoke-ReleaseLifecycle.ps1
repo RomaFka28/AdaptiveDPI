@@ -17,7 +17,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Lifecycle.Checks.ps1')
-$guest = Join-Path $PSScriptRoot 'Lifecycle.Guest.ps1'
+$transport = Join-Path $PSScriptRoot 'Lifecycle.Transport.ps1'
 $runId = [guid]::NewGuid()
 $started = [datetime]::UtcNow
 if (Test-Path -LiteralPath $OutputDirectory) { throw 'ADPI_OUTPUT_ALREADY_EXISTS' }
@@ -34,12 +34,11 @@ $report = [ordered]@{
 if ($Scenario -eq 'Upgrade' -and $PreviousVersion -and $PreviousSha256) {
     $report.previous = @{ version = $PreviousVersion; sha256 = $PreviousSha256.ToLowerInvariant() }
 }
-$session = $null
 $mutex = $null
 $ownsLock = $false
 $checkpointRequested = $false
 $checkpointName = "AdaptiveDPI-Lifecycle-$runId"
-$context = @{ baseline = $null; installed = $null; config = $null; guestPath = $null }
+$context = @{ baseline = $null; installed = $null; config = $null; guestPath = $null; startup = $null }
 
 function Get-ErrorCode($Failure) {
     if ($Failure.Exception.Message -match '^ADPI_[A-Z0-9_]+$') { return $Failure.Exception.Message }
@@ -57,21 +56,37 @@ function Receive-LifecycleJob($Job, [int]$Timeout = $TimeoutSeconds) {
     } finally { Remove-Job -Job $Job -Force }
 }
 
-function Connect-LifecycleGuest([datetime]$Deadline) {
+function Invoke-Transport($Request, [int]$Seconds = $TimeoutSeconds) {
+    $Request.vmId = $VmId
+    $Request.credential = $Credential
+    Invoke-LifecycleWorker $transport $Request ($Seconds * 1000)
+}
+
+function Wait-Guest([string]$Action, [string]$PreviousBoot) {
+    $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
     do {
-        try { return (New-PSSession -VMId $VmId -Credential $Credential -ErrorAction Stop) }
+        try {
+            $remaining = [Math]::Max(1, [Math]::Min(15, [Math]::Floor(($deadline - [datetime]::UtcNow).TotalSeconds)))
+            $result = Invoke-Transport @{ operation = 'Guest'; arguments = @(
+                $VmId, $runId, $Action, '', '', '', $TimeoutSeconds, ''
+            ) } $remaining
+            if ($PreviousBoot) { Assert-LifecycleBoot $PreviousBoot $result }
+            return $result
+        }
         catch {
-            if ([datetime]::UtcNow -ge $Deadline) { throw 'ADPI_GUEST_CONNECT_TIMEOUT' }
+            if ((Get-ErrorCode $_) -notin @('ADPI_GUEST_CONNECT_FAILED', 'ADPI_GUEST_TRANSPORT_TIMEOUT', 'ADPI_BOOT_UNCHANGED')) { throw }
             Start-Sleep -Seconds 2
         }
-    } while ([datetime]::UtcNow -lt $Deadline)
+    } while ([datetime]::UtcNow -lt $deadline)
+    if ($PreviousBoot) { throw 'ADPI_BOOT_UNCONFIRMED' }
     throw 'ADPI_GUEST_CONNECT_TIMEOUT'
 }
 
-function Invoke-Guest([string]$Action, [string]$Slot = '', $Artifact = $null) {
-    Receive-LifecycleJob (Invoke-Command -Session $session -FilePath $guest -AsJob -ArgumentList @(
-        $VmId, $runId, $Action, $Slot, $Artifact.version, $Artifact.sha256, $TimeoutSeconds
-    )) ($TimeoutSeconds + 15)
+function Invoke-Guest([string]$Action, [string]$Slot = '', $Artifact = $null, [string]$ExpectedStartup = '') {
+    Invoke-Transport @{
+        operation = 'Guest'
+        arguments = @($VmId, $runId, $Action, $Slot, $Artifact.version, $Artifact.sha256, $TimeoutSeconds, $ExpectedStartup)
+    } ($TimeoutSeconds + 15)
 }
 
 function Test-Artifact([string]$Path, $Artifact) {
@@ -80,15 +95,18 @@ function Test-Artifact([string]$Path, $Artifact) {
 }
 
 function Add-GuestSetup([string]$Slot, [string]$Path) {
-    $destination = Join-Path $context.guestPath $Slot
-    Invoke-Command -Session $session -ScriptBlock { param($Path) New-Item -Type Directory -Path $Path -ErrorAction Stop } -ArgumentList $destination | Out-Null
-    Copy-Item -LiteralPath (Resolve-Path -LiteralPath $Path).ProviderPath -Destination (Join-Path $destination 'AdaptiveDPI-Setup.exe') -ToSession $session
+    Invoke-Transport @{
+        operation = 'Upload'; source = (Resolve-Path -LiteralPath $Path).ProviderPath
+        destination = Join-Path $context.guestPath $Slot
+    } | Out-Null
 }
 
 function Save-Snapshot([string]$Stage) {
-    $raw = Invoke-Guest Snapshot
-    $snapshot = $raw | Select-Object owned, shared, pending
+    $snapshot = Select-LifecycleSnapshot (Invoke-Guest Snapshot)
     $snapshot | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $snapshotPath "$Stage.json") -Encoding UTF8
+    if ($Stage -in @('Installed', 'Upgraded', 'Rebooted', 'SameVersion', 'Reinstalled')) {
+        Assert-LifecycleInstalled $snapshot
+    }
     $snapshot
 }
 
@@ -104,32 +122,16 @@ function Assert-GuestConfig {
     Assert-LifecycleConfig $context.config (Invoke-Guest CheckConfig)
 }
 
-function Get-GuestReadiness($Artifact, [string]$Mode = '') {
-    $status = Invoke-Guest Ready $Mode $Artifact
+function Get-GuestReadiness($Artifact, [string]$Mode = '', [string]$Startup = $context.startup) {
+    $status = Invoke-Guest Ready $Mode $Artifact $Startup
     Assert-LifecycleReady $status $Artifact.version
-    $status | Select-Object version, bootUtc, state, pipeline, windivert, fatal, applied, metrics, processId, startMode, delayedAutoStart
+    $status | Select-Object version, bootUtc, state, pipeline, windivert, fatal, applied, metrics, processId, startMode, delayedAutoStart, startupMode
 }
 
 function Restart-LifecycleGuest {
     $before = Invoke-Guest Boot
     Invoke-Guest Reboot | Out-Null
-    Remove-PSSession -Session $session
-    $script:session = $null
-    $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
-    do {
-        Start-Sleep -Seconds 3
-        $script:session = Connect-LifecycleGuest $deadline
-        try {
-            $after = Invoke-Guest Boot
-            Assert-LifecycleBoot $before $after
-            return @{ bootBeforeUtc = $before; bootAfterUtc = $after }
-        } catch {
-            if ((Get-ErrorCode $_) -notin @('ADPI_BOOT_UNCHANGED', 'ADPI_OPERATION_FAILED', 'ADPI_JOB_FAILED_OR_TIMED_OUT')) { throw }
-            Remove-PSSession -Session $session
-            $script:session = $null
-        }
-    } while ([datetime]::UtcNow -lt $deadline)
-    throw 'ADPI_BOOT_UNCONFIRMED'
+    @{ bootBeforeUtc = $before; bootAfterUtc = (Wait-Guest Boot $before) }
 }
 
 function Invoke-Phase([string]$Name, [scriptblock]$Operation) {
@@ -169,8 +171,7 @@ try {
     $checkpoint = Get-VMSnapshot -VM $vm -Name $checkpointName
     if (!$checkpoint) { throw 'ADPI_CHECKPOINT_MISSING' }
     Receive-LifecycleJob (Start-VM -VM $vm -AsJob) | Out-Null
-    $session = Connect-LifecycleGuest ([datetime]::UtcNow.AddSeconds($TimeoutSeconds))
-    $init = Invoke-Guest Init
+    $init = Wait-Guest Init
     $context.guestPath = $init.path
     foreach ($field in @('windowsVersion', 'windowsBuild', 'architecture')) { $report.environment[$field] = $init.$field }
 
@@ -190,6 +191,7 @@ try {
     Invoke-Phase Installed {
         Invoke-Guest Install $initialSlot $initialArtifact | Out-Null
         $status = Get-GuestReadiness $initialArtifact
+        $context.startup = $status.startupMode
         $context.installed = Save-Snapshot Installed
         $status
     }
@@ -203,9 +205,6 @@ try {
             Invoke-Guest Install Candidate $report.candidate | Out-Null
             $status = Get-GuestReadiness $report.candidate
             if ($old.processId -eq $status.processId) { throw 'ADPI_OLD_PROCESS_RETAINED' }
-            if ($old.startMode -ne $status.startMode -or $old.delayedAutoStart -ne $status.delayedAutoStart) {
-                throw 'ADPI_STARTUP_MODE_CHANGED'
-            }
             Assert-GuestConfig
             $context.installed = Save-Snapshot Upgraded
             $status
@@ -213,7 +212,6 @@ try {
         Add-NegativePass 'NEG-03'
     }
     Add-NegativePass 'NEG-13'
-    Add-NegativePass 'NEG-15'
     Invoke-Phase Rebooted {
         $boot = Restart-LifecycleGuest
         $boot.readiness = Get-GuestReadiness $report.candidate AfterReboot
@@ -226,6 +224,7 @@ try {
             Invoke-Guest Install Candidate $report.candidate | Out-Null
             $status = Get-GuestReadiness $report.candidate
             Assert-GuestConfig
+            $context.installed = Save-Snapshot SameVersion
             $status
         }
         Add-NegativePass 'NEG-02'
@@ -254,29 +253,21 @@ try {
         Assert-Restored (Save-Snapshot Final) Final
         $boot
     }
+    Add-NegativePass 'NEG-15'
     $report.status = 'PASS'
 } catch {
     $report.errors += Get-ErrorCode $_
     Write-Warning $_.Exception.Message
-    if ($session -and $context.guestPath) {
+    if ($context.guestPath) {
         try { Save-Snapshot Failure | Out-Null } catch { $report.errors += 'ADPI_FAILURE_SNAPSHOT_UNAVAILABLE' }
     }
 } finally {
-    if ($session -and $context.guestPath) {
+    if ($context.guestPath) {
         try {
-            $logs = @(Invoke-Command -Session $session -ScriptBlock {
-                param($Path)
-                Get-ChildItem -LiteralPath $Path -Filter '*.txt' -File | Where-Object {
-                    $_.Length -le 1048576 -and $_.Name -match '^[A-Za-z]+-[0-9a-f]{32}\.(out|err)\.txt$'
-                } | Select-Object -First 100 -ExpandProperty FullName
-            } -ArgumentList $context.guestPath)
-            if ($logs.Count) {
-                $private = New-Item -ItemType Directory -Path (Join-Path $outputPath 'private-logs')
-                foreach ($log in $logs) { Copy-Item -LiteralPath $log -FromSession $session -Destination $private.FullName }
-            }
+            $private = New-Item -ItemType Directory -Path (Join-Path $outputPath 'private-logs')
+            Invoke-Transport @{ operation = 'Logs'; source = $context.guestPath; destination = $private.FullName } 30 | Out-Null
         } catch { $report.errors += 'ADPI_PRIVATE_LOG_EXPORT_FAILED' }
     }
-    if ($session) { Remove-PSSession -Session $session -ErrorAction Continue }
     if ($checkpointRequested) {
         try {
             $vm = Get-VM -Id $VmId
