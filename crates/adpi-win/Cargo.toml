@@ -54,6 +54,7 @@ windows-sys = { version = "0.101", features = [
 
 [dev-dependencies]
 serde_json.workspace = true
+zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
 
 # Task 10 live harness. The source lives at the repository root so the pure
 # matrix types stay shared with adpi-core's live_site_matrix target. The live

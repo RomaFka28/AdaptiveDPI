@@ -68,6 +68,19 @@ fn healthy_system_reports_no_findings() {
 }
 
 #[test]
+fn doctor_reports_unavailable_dns_fallback_and_accepts_legacy_reports() {
+    let report = healthy_report();
+    let mut json: serde_json::Value = serde_json::from_str(&render_json(&report).unwrap()).unwrap();
+    assert_eq!(json["dns_fallback"], "no-observation-source");
+    assert!(render_text(&report).contains("dns fallback: no observation source"));
+
+    json.as_object_mut().unwrap().remove("dns_fallback");
+    let (code, text) = run_ipc(json, false).unwrap();
+    assert_eq!(code, ExitCode::Ok);
+    assert!(text.contains("dns fallback: unknown"));
+}
+
+#[test]
 fn missing_driver_is_an_error() {
     let probes = healthy().with_driver(DriverCheck::Missing);
     let report = run_doctor(&probes);

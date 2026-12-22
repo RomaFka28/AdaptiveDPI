@@ -1157,6 +1157,128 @@ pub fn read_install_record(path: &Path) -> Result<InstallRecord, ServiceControlE
     })
 }
 
+/// Recorded version and the authority behind it. This is not a running-image check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallationVersion {
+    /// Validated installer record in ProgramData.
+    Managed([u32; 3]),
+    /// Previous updater format used when no managed record exists.
+    Legacy([u32; 3]),
+}
+
+/// An unreadable legacy record or an installation that needs explicit recovery.
+#[derive(Debug)]
+pub enum InstallationVersionError {
+    /// The legacy record could not be read as a supported updater state.
+    InvalidLegacy(String),
+    /// The managed record is invalid or disagrees with its legacy mirror.
+    RecoveryRequired(String),
+}
+
+/// Reads the managed record as authority, with a read-only legacy fallback.
+///
+/// A legacy mirror may be absent, but if present alongside the managed record
+/// it must agree. Neither record is overwritten while resolving a conflict.
+///
+/// # Errors
+/// Returns an error when a record cannot be validated or the records disagree.
+pub fn read_installation_version(
+    root: &Path,
+    data_root: Option<&Path>,
+) -> Result<Option<InstallationVersion>, InstallationVersionError> {
+    use InstallationVersionError::{InvalidLegacy, RecoveryRequired};
+
+    let legacy_path = root.join(INSTALL_RECORD_FILE);
+    let legacy = record_present(&legacy_path)
+        .and_then(|present| {
+            present
+                .then(|| read_legacy_version(&legacy_path))
+                .transpose()
+        })
+        .map_err(|detail| {
+            InvalidLegacy(format!(
+                "{} is not a valid install state: {detail}",
+                legacy_path.display()
+            ))
+        })?;
+    let Some(data_root) = data_root else {
+        return Ok(legacy.map(InstallationVersion::Legacy));
+    };
+    let managed_path = data_root.join(INSTALL_RECORD_FILE);
+    let recovery = |detail| RecoveryRequired(format!("{}: {detail}", managed_path.display()));
+    if !record_present(&managed_path).map_err(&recovery)? {
+        return Ok(legacy.map(InstallationVersion::Legacy));
+    }
+    let managed =
+        read_install_record(&managed_path).map_err(|error| recovery(error.to_string()))?;
+    let options = InstallOptions {
+        source_dir: PathBuf::new(),
+        program_files_dir: root.parent().unwrap_or(Path::new("")).to_path_buf(),
+        program_data_dir: data_root.parent().unwrap_or(Path::new("")).to_path_buf(),
+    };
+    managed
+        .validate(&options)
+        .map_err(|error| recovery(error.to_string()))?;
+    if managed.install_root != root || managed.data_root != data_root {
+        return Err(recovery(
+            "record identifies a different installation".to_owned(),
+        ));
+    }
+    let version = parse_installation_version(&managed.product_version)
+        .ok_or_else(|| recovery("invalid product version".to_owned()))?;
+    if legacy.is_some_and(|legacy| legacy != version) {
+        return Err(recovery(format!(
+            "conflicting installed versions; keep both records and verify the installed service before repairing {}",
+            legacy_path.display()
+        )));
+    }
+    Ok(Some(InstallationVersion::Managed(version)))
+}
+
+fn record_present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() || is_reparse(&metadata) => {
+            Err("expected a regular file without reparse points".to_owned())
+        }
+        Ok(metadata) if metadata.len() > INSTALL_RECORD_MAX_BYTES => {
+            Err(format!("record exceeds {INSTALL_RECORD_MAX_BYTES} bytes"))
+        }
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn read_legacy_version(path: &Path) -> Result<[u32; 3], String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyRecord {
+        version: String,
+        channel: String,
+    }
+
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    let record: LegacyRecord = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if record.channel != "stable" {
+        return Err("unsupported release channel".to_owned());
+    }
+    parse_installation_version(&record.version).ok_or_else(|| "invalid product version".to_owned())
+}
+
+fn parse_installation_version(text: &str) -> Option<[u32; 3]> {
+    let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
+    let mut parts = text.split('.');
+    let mut version = [0; 3];
+    for component in &mut version {
+        let part = parts.next()?;
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *component = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(version)
+}
+
 /// Path of the temporary file used to publish `install.json`.
 ///
 /// The name is deterministic so rollback can remove a temporary file that this
@@ -2142,6 +2264,72 @@ pub fn valid_install_id(install_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn managed_installation_version_checks_legacy_mirror_without_rewriting_it() {
+        let directory = unique_dir("installation-version");
+        let options = super::InstallOptions {
+            source_dir: directory.join("source"),
+            program_files_dir: directory.join("program-files"),
+            program_data_dir: directory.join("program-data"),
+        };
+        let root = options.install_root();
+        let data = options.data_root();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let legacy = root.join(super::INSTALL_RECORD_FILE);
+        let managed = data.join(super::INSTALL_RECORD_FILE);
+        let matching = br#"{"version":"v1.2.3","channel":"stable"}"#;
+        std::fs::write(&legacy, matching).unwrap();
+        assert_eq!(
+            super::read_installation_version(&root, Some(&data)).unwrap(),
+            Some(super::InstallationVersion::Legacy([1, 2, 3]))
+        );
+
+        let record = super::InstallRecord {
+            schema_version: super::INSTALL_RECORD_SCHEMA_VERSION,
+            product_version: "1.2.3".to_owned(),
+            service_name: super::SERVICE_NAME.to_owned(),
+            install_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            install_root: root.clone(),
+            data_root: data.clone(),
+        };
+        let managed_bytes = serde_json::to_vec(&record).unwrap();
+        std::fs::write(&managed, &managed_bytes).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                super::read_installation_version(&root, Some(&data)).unwrap(),
+                Some(super::InstallationVersion::Managed([1, 2, 3]))
+            );
+            assert_eq!(std::fs::read(&legacy).unwrap(), matching);
+        }
+
+        let conflict = br#"{"version":"9.0.0","channel":"stable"}"#;
+        std::fs::write(&legacy, conflict).unwrap();
+        assert!(matches!(
+            super::read_installation_version(&root, Some(&data)),
+            Err(super::InstallationVersionError::RecoveryRequired(_))
+        ));
+        assert_eq!(std::fs::read(&managed).unwrap(), managed_bytes);
+        assert_eq!(std::fs::read(&legacy).unwrap(), conflict);
+
+        std::fs::remove_file(legacy).unwrap();
+        assert_eq!(
+            super::read_installation_version(&root, Some(&data)).unwrap(),
+            Some(super::InstallationVersion::Managed([1, 2, 3]))
+        );
+        std::fs::write(&managed, b"corrupt").unwrap();
+        assert!(matches!(
+            super::read_installation_version(&root, Some(&data)),
+            Err(super::InstallationVersionError::RecoveryRequired(_))
+        ));
+        std::fs::remove_file(managed).unwrap();
+        assert_eq!(
+            super::read_installation_version(&root, Some(&data)).unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     use super::*;
 
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

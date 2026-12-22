@@ -709,14 +709,9 @@ mod tests {
 
     #[test]
     fn absent_baseline_with_real_scm_never_mutates_without_a_verified_match() {
-        // Production restorer against the real SCM. The expected SYS path is
-        // deliberately bogus, so no registered service can verify as
-        // window-created: the outcome is `None` (already absent) or
-        // `Refused` (present but foreign), and the service is untouched.
-        // Read-only when absent; refusal performs no start/stop/delete.
-        let restorer = super::ScmRestorer::windivert(Duration::from_secs(1)).with_window_sys(
-            PathBuf::from(r"C:\Program Files\AdaptiveDPI-NoSuchWindow\WinDivert64.sys"),
-        );
+        // Without a verified SYS path the restorer must refuse any present
+        // service. No image path can authorize a stop or delete in this test.
+        let restorer = super::ScmRestorer::windivert(Duration::from_secs(1));
         let baseline = ServiceObservation::new(WindivertState::Absent);
         let before = super::ScmStateReader::windivert()
             .read()

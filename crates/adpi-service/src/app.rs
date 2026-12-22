@@ -86,13 +86,23 @@ impl Authority {
 pub fn command_requires_admin(command: &Command) -> bool {
     matches!(
         command,
-        Command::Config(ConfigCommand::Apply(_))
-            | Command::Domains(DomainCommand::Add(_) | DomainCommand::Remove(_))
+        Command::Config(
+            ConfigCommand::Apply(_)
+                | ConfigCommand::ApplyChecked { .. }
+                | ConfigCommand::ApplyInCalibration { .. }
+                | ConfigCommand::Preview(_)
+        ) | Command::Domains(DomainCommand::Add(_) | DomainCommand::Remove(_))
             | Command::Pause
             | Command::Resume
             | Command::AutoSwitch { .. }
             | Command::SetTestOverride { .. }
             | Command::ClearTestOverride
+            | Command::SetLeasedTestOverride { .. }
+            | Command::ClearLeasedTestOverride { .. }
+            | Command::BeginCalibration
+            | Command::CheckCalibration { .. }
+            | Command::EndCalibration { .. }
+            | Command::SetSessionTestOverride { .. }
             | Command::Shutdown
     )
 }
@@ -465,6 +475,41 @@ pub trait App: Send + Sync {
     fn set_test_override(&self, domain: &str, strategy: &str, ttl_secs: u64) -> AppResult;
     /// Сбрасывает активный тестовый override.
     fn clear_test_override(&self) -> AppResult;
+    /// Устанавливает эксклюзивный тестовый override.
+    fn set_leased_test_override(
+        &self,
+        _domain: &str,
+        _strategy: &str,
+        _ttl_secs: u64,
+    ) -> AppResult {
+        Err(error("test_override_unavailable", "leases are unavailable"))
+    }
+    /// Снимает override при совпадении секрета аренды.
+    fn clear_leased_test_override(&self, _lease: &str) -> AppResult {
+        Err(error("test_override_unavailable", "leases are unavailable"))
+    }
+    /// Начинает эксклюзивную сессию.
+    fn begin_calibration(&self) -> AppResult {
+        Err(error("calibration_unavailable", "sessions are unavailable"))
+    }
+    /// Проверяет владельца сессии.
+    fn check_calibration(&self, _session: &str) -> AppResult {
+        Err(error("calibration_unavailable", "sessions are unavailable"))
+    }
+    /// Завершает сессию владельца.
+    fn end_calibration(&self, _session: &str) -> AppResult {
+        Err(error("calibration_unavailable", "sessions are unavailable"))
+    }
+    /// Устанавливает override владельца сессии.
+    fn set_session_test_override(
+        &self,
+        _session: &str,
+        _domain: &str,
+        _strategy: &str,
+        _ttl_secs: u64,
+    ) -> AppResult {
+        Err(error("calibration_unavailable", "sessions are unavailable"))
+    }
     /// Возвращает последние строки локального лога.
     fn log_tail(&self, lines: u32) -> AppResult;
     /// Запрашивает терминальную остановку.
@@ -690,6 +735,21 @@ pub fn dispatch_for(app: &dyn App, request: &Request, authority: Authority) -> R
             ttl_secs,
         } => app.set_test_override(domain, strategy, *ttl_secs),
         Command::ClearTestOverride => app.clear_test_override(),
+        Command::SetLeasedTestOverride {
+            domain,
+            strategy,
+            ttl_secs,
+        } => app.set_leased_test_override(domain, strategy, *ttl_secs),
+        Command::ClearLeasedTestOverride { lease } => app.clear_leased_test_override(lease),
+        Command::BeginCalibration => app.begin_calibration(),
+        Command::CheckCalibration { session } => app.check_calibration(session),
+        Command::EndCalibration { session } => app.end_calibration(session),
+        Command::SetSessionTestOverride {
+            session,
+            domain,
+            strategy,
+            ttl_secs,
+        } => app.set_session_test_override(session, domain, strategy, *ttl_secs),
         Command::LogTail { lines } => app.log_tail(*lines),
         Command::Shutdown => app.shutdown(),
     };
@@ -804,7 +864,12 @@ impl App for FakeApp {
     fn config(&self, command: &ConfigCommand) -> AppResult {
         match command {
             ConfigCommand::Validate => self.record("config_validate"),
-            ConfigCommand::Apply(path) => self.record(format!("config_apply:{path}")),
+            ConfigCommand::Apply(path)
+            | ConfigCommand::ApplyChecked { path, .. }
+            | ConfigCommand::ApplyInCalibration { path, .. } => {
+                self.record(format!("config_apply:{path}"))
+            }
+            ConfigCommand::Preview(path) => self.record(format!("config_preview:{path}")),
         }
         Ok(json!({ "accepted": true }))
     }
@@ -1006,12 +1071,15 @@ fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
 pub struct ServiceApp {
     host: Mutex<ServiceHost<LocalControl>>,
     data_path: Mutex<Option<AttachedDataPath>>,
+    test_override_owner: Mutex<Option<TestOverrideOwner>>,
+    calibration_session: Mutex<Option<CalibrationSession>>,
     /// Serializes config apply from store write through live install/response.
     ///
     /// Without one gate, two concurrent candidates can interleave store
     /// versions and policy publications, so a request can report another
     /// request's installed snapshot or leave an older policy live.
     config_apply: Mutex<()>,
+    config_publication_failure: Mutex<Option<(u64, String)>>,
     /// Sticky terminal failure; reattach/start must never clear it.
     terminal_fatal: AtomicBool,
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
@@ -1030,6 +1098,28 @@ pub struct ServiceApp {
     pipe: Option<String>,
     ipc_requests: AtomicUsize,
     metrics: LocalMetrics,
+}
+
+/// Владелец единственной ячейки override. Секрет не публикуется в статусе.
+struct TestOverrideOwner {
+    lease: Option<String>,
+    expires: Instant,
+}
+
+struct CalibrationSession {
+    token: String,
+    expires: Instant,
+    override_lease: Option<String>,
+}
+
+impl TestOverrideOwner {
+    fn active_at(&self, now: Instant) -> bool {
+        now < self.expires
+    }
+
+    fn matches_at(&self, lease: &str, now: Instant) -> bool {
+        self.active_at(now) && self.lease.as_deref() == Some(lease)
+    }
 }
 
 /// Capture and queue settings baked into the adapter when it opens.
@@ -1180,13 +1270,60 @@ impl DnsPinSignature {
 }
 
 impl ServiceApp {
+    fn invalidate_calibration(&self, session: &mut Option<CalibrationSession>) {
+        *session = None;
+        *lock(&self.test_override_owner) = None;
+    }
+
+    fn reject_active_calibration(
+        &self,
+        session: &Option<CalibrationSession>,
+    ) -> Result<(), ErrorPayload> {
+        if session.as_ref().is_some_and(|s| Instant::now() < s.expires) {
+            Err(error(
+                "calibration_busy",
+                "another calibration session is active",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn release_session_override(&self, session: &CalibrationSession) {
+        let mut owner = lock(&self.test_override_owner);
+        if session
+            .override_lease
+            .as_ref()
+            .is_some_and(|lease| owner.as_ref().and_then(|o| o.lease.as_ref()) == Some(lease))
+        {
+            if let Some(status) = self.attached_status() {
+                status.clear_test_override();
+            }
+            *owner = None;
+        }
+    }
+
+    fn valid_session(session: &Option<CalibrationSession>, token: &str) -> bool {
+        session
+            .as_ref()
+            .is_some_and(|s| s.token == token && Instant::now() < s.expires)
+    }
+
+    fn refresh_session(session: &mut CalibrationSession) {
+        session.expires =
+            Instant::now() + Duration::from_secs(adpi_ipc::proto::CALIBRATION_SESSION_TTL_SECS);
+    }
+
     /// Создаёт остановленный сервис с необязательным именем pipe для Doctor.
     #[must_use]
     pub fn new(pipe: Option<String>) -> Self {
         Self {
             host: Mutex::new(ServiceHost::new(LocalControl::default())),
             data_path: Mutex::new(None),
+            test_override_owner: Mutex::new(None),
+            calibration_session: Mutex::new(None),
             config_apply: Mutex::new(()),
+            config_publication_failure: Mutex::new(None),
             terminal_fatal: AtomicBool::new(false),
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
@@ -1267,6 +1404,7 @@ impl ServiceApp {
                 .collect(),
         });
         let report = DoctorReport {
+            dns_fallback: Some(adpi_win::doctor::DNS_FALLBACK_NO_SOURCE.to_owned()),
             service,
             service_start_mode,
             driver,
@@ -1607,6 +1745,8 @@ impl ServiceApp {
     /// равно переходит в Stopped, но метод возвращает ошибку: нормальный
     /// Stopped с неизвестным handle не публикуется.
     pub fn service_stop(&self) -> Result<(), ServiceError> {
+        let mut session = lock(&self.calibration_session);
+        self.invalidate_calibration(&mut session);
         let fatal = self.stop_data_path();
         let stopped = lock(&self.host).stop();
         if let Some(message) = fatal {
@@ -1620,6 +1760,8 @@ impl ServiceApp {
 
     /// Выполняет терминальную остановку по запросу SCM.
     pub fn service_shutdown(&self) -> Result<(), ServiceError> {
+        let mut session = lock(&self.calibration_session);
+        self.invalidate_calibration(&mut session);
         let fatal = self.stop_data_path();
         let stopped = lock(&self.host).shutdown();
         self.shutdown.request();
@@ -1634,6 +1776,8 @@ impl ServiceApp {
 
     /// Включает maintenance direct mode по запросу SCM.
     pub fn service_pause(&self) -> Result<(), ServiceError> {
+        let mut session = lock(&self.calibration_session);
+        self.invalidate_calibration(&mut session);
         let paused = self.pause_data_path()?;
         if let Err(error) = lock(&self.host).pause() {
             if paused {
@@ -2014,6 +2158,7 @@ impl ServiceApp {
             "applied": report.applied && !paused,
             "fatal": report.fatal,
             "pipeline_version": report.snapshot_version,
+            "dns_fallback": adpi_win::doctor::DNS_FALLBACK_NO_SOURCE,
             "skipped_rules": skipped_rules.items,
             "skipped_rules_total": skipped_rules.total,
             "skipped_rules_truncated": skipped_rules.truncated,
@@ -2028,9 +2173,36 @@ impl ServiceApp {
             },
         });
         if self.config_store.is_some() {
+            let bundle = self.config_store.as_ref().map(|store| store.current());
+            let restart_required = bundle.as_ref().is_some_and(|bundle| {
+                lock(&self.opened_capture)
+                    .as_ref()
+                    .is_some_and(|opened| *opened != CaptureFilterSignature::of(&bundle.service))
+                    || lock(&self.started_dns_pin)
+                        .as_ref()
+                        .is_some_and(|started| *started != DnsPinSignature::of(bundle))
+            });
+            let failure = lock(&self.config_publication_failure)
+                .clone()
+                .filter(|(version, _)| Some(*version) == store_version)
+                .map(|(_, reason)| reason);
+            let state = if failure.is_some() {
+                "failed"
+            } else if restart_required {
+                "requires_restart"
+            } else if report.snapshot_version == store_version && report.applied && !paused {
+                "active"
+            } else {
+                "pending"
+            };
             status["config"] = json!({
                 "storage": "file",
                 "version": store_version,
+                "persisted_version": store_version,
+                "active_version": report.snapshot_version,
+                "state": state,
+                "restart_required": restart_required,
+                "failure": failure,
             });
         }
         // Clone into its own statement: a guard created in an if-let
@@ -2257,7 +2429,183 @@ fn metrics_scope(pipeline: &str) -> (&'static str, bool) {
     }
 }
 
+impl ServiceApp {
+    fn set_test_override_inner(&self, domain: &str, strategy: &str, ttl_secs: u64) -> AppResult {
+        let domain = DomainName::parse(domain)
+            .map_err(|error| self::error("invalid_domain", error.to_string()))?;
+        if !(MIN_TEST_OVERRIDE_TTL_SECS..=MAX_TEST_OVERRIDE_TTL_SECS).contains(&ttl_secs) {
+            return Err(error(
+                "invalid_test_override",
+                format!(
+                    "test override ttl_secs must be {MIN_TEST_OVERRIDE_TTL_SECS}..={MAX_TEST_OVERRIDE_TTL_SECS}"
+                ),
+            ));
+        }
+        let report = self.pipeline_report();
+        if report.pipeline != "attached" || report.fatal {
+            return Err(error(
+                "test_override_unavailable",
+                "test override can be set only while a healthy data path is attached",
+            ));
+        }
+        if self.maintenance_active() {
+            return Err(error(
+                "service_paused",
+                "test override is rejected while the service is paused",
+            ));
+        }
+        let status = self.attached_status().ok_or_else(|| {
+            error(
+                "test_override_unavailable",
+                "the attached data path does not support test overrides",
+            )
+        })?;
+        if status.is_paused() {
+            return Err(error(
+                "service_paused",
+                "test override is rejected while the data path is paused",
+            ));
+        }
+        status
+            .set_test_override(domain.as_str(), strategy, Duration::from_secs(ttl_secs))
+            .map_err(|message| error("test_override_failed", message))?;
+        self.record(format!(
+            "set-test-override domain={} strategy={} ttl_secs={}",
+            domain.as_str(),
+            strategy,
+            ttl_secs
+        ));
+        Ok(json!({
+            "domain": domain.as_str(),
+            "strategy": strategy,
+            "ttl_secs": ttl_secs,
+            "active": true,
+        }))
+    }
+}
+
+impl ServiceApp {
+    fn set_leased_override_inner(&self, domain: &str, strategy: &str, ttl_secs: u64) -> AppResult {
+        let mut owner = lock(&self.test_override_owner);
+        if owner
+            .as_ref()
+            .is_some_and(|entry| entry.active_at(Instant::now()))
+        {
+            return Err(error(
+                "test_override_busy",
+                "another test override is active",
+            ));
+        }
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| error("lease_unavailable", "secure random source unavailable"))?;
+        let lease = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let mut result = self.set_test_override_inner(domain, strategy, ttl_secs)?;
+        *owner = Some(TestOverrideOwner {
+            lease: Some(lease.clone()),
+            expires: Instant::now() + Duration::from_secs(ttl_secs),
+        });
+        result["lease"] = json!(lease);
+        Ok(result)
+    }
+}
+
 impl App for ServiceApp {
+    fn begin_calibration(&self) -> AppResult {
+        let mut session = lock(&self.calibration_session);
+        let report = self.pipeline_report();
+        if lock(&self.host).state() != ServiceState::Running
+            || report.pipeline != "attached"
+            || report.fatal
+            || self.maintenance_active()
+        {
+            return Err(error(
+                "calibration_unavailable",
+                "calibration requires a healthy, unpaused data path",
+            ));
+        }
+        self.reject_active_calibration(&session)?;
+        if let Some(old) = session.as_ref() {
+            self.release_session_override(old);
+        }
+        if lock(&self.test_override_owner)
+            .as_ref()
+            .is_some_and(|o| o.active_at(Instant::now()))
+        {
+            return Err(error(
+                "test_override_busy",
+                "another test override is active",
+            ));
+        }
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| error("lease_unavailable", "secure random source unavailable"))?;
+        let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        *session = Some(CalibrationSession {
+            token: token.clone(),
+            expires: Instant::now()
+                + Duration::from_secs(adpi_ipc::proto::CALIBRATION_SESSION_TTL_SECS),
+            override_lease: None,
+        });
+        Ok(json!({ "session": token, "version": self.current_store_version() }))
+    }
+
+    fn check_calibration(&self, token: &str) -> AppResult {
+        let mut session = lock(&self.calibration_session);
+        if !Self::valid_session(&session, token) {
+            return Err(error(
+                "calibration_expired",
+                "calibration session is no longer active",
+            ));
+        }
+        Self::refresh_session(session.as_mut().unwrap());
+        Ok(json!({ "active": true }))
+    }
+
+    fn end_calibration(&self, token: &str) -> AppResult {
+        let mut session = lock(&self.calibration_session);
+        if !Self::valid_session(&session, token) {
+            return Err(error(
+                "calibration_expired",
+                "calibration session is no longer active",
+            ));
+        }
+        self.release_session_override(session.as_ref().unwrap());
+        *session = None;
+        Ok(json!({ "ended": true }))
+    }
+
+    fn set_session_test_override(
+        &self,
+        token: &str,
+        domain: &str,
+        strategy: &str,
+        ttl_secs: u64,
+    ) -> AppResult {
+        let mut session = lock(&self.calibration_session);
+        if !Self::valid_session(&session, token) {
+            return Err(error(
+                "calibration_expired",
+                "calibration session is no longer active",
+            ));
+        }
+        let active = session.as_mut().unwrap();
+        Self::refresh_session(active);
+        if active.expires.saturating_duration_since(Instant::now()) < Duration::from_secs(ttl_secs)
+        {
+            return Err(error(
+                "calibration_expired",
+                "calibration session is near expiry",
+            ));
+        }
+        let result = self.set_leased_override_inner(domain, strategy, ttl_secs)?;
+        active.override_lease = result["lease"].as_str().map(str::to_owned);
+        Ok(result)
+    }
+
     fn status(&self) -> AppResult {
         Ok(self.status_json())
     }
@@ -2277,7 +2625,86 @@ impl App for ServiceApp {
                 "config_path_required",
                 "config validate needs a directory and is served by the local CLI",
             )),
-            ConfigCommand::Apply(path) => {
+            ConfigCommand::Preview(path) => {
+                let _apply_gate = lock(&self.config_apply);
+                let directory = canonical_config_directory(path)?;
+                let mut candidate = ConfigBundle::load(&directory).map_err(|_| {
+                    error(
+                        "invalid_config",
+                        "configuration candidate could not be loaded",
+                    )
+                })?;
+                candidate.service.resolve_learning();
+                let store = self.config_store.as_ref().ok_or_else(|| {
+                    error(
+                        "config_apply_unavailable",
+                        "config preview requires a file configuration store",
+                    )
+                })?;
+                let warnings = adpi_config::validate_bundle(&candidate)
+                    .map_err(|failure| error("invalid_config", failure.to_string()))?;
+                #[cfg(windows)]
+                adpi_win::build_runtime_policy(&candidate)
+                    .map_err(|failure| error("invalid_config", failure.to_string()))?;
+                let restart_required = lock(&self.opened_capture).as_ref().is_some_and(|opened| {
+                    *opened != CaptureFilterSignature::of(&candidate.service)
+                }) || lock(&self.started_dns_pin)
+                    .as_ref()
+                    .is_some_and(|started| *started != DnsPinSignature::of(&candidate));
+                Ok(json!({
+                    "expected_version": config_version(store.as_ref()),
+                    "changed": *store.current() != candidate,
+                    "restart_required": restart_required,
+                    "warnings": warnings,
+                }))
+            }
+            ConfigCommand::Apply(_)
+            | ConfigCommand::ApplyChecked { .. }
+            | ConfigCommand::ApplyInCalibration { .. } => {
+                let session = lock(&self.calibration_session);
+                match command {
+                    ConfigCommand::ApplyInCalibration { session: token, .. } => {
+                        if !session
+                            .as_ref()
+                            .is_some_and(|s| s.token == *token && Instant::now() < s.expires)
+                        {
+                            return Err(error(
+                                "calibration_expired",
+                                "calibration session is no longer active",
+                            ));
+                        }
+                    }
+                    _ if session.as_ref().is_some_and(|s| Instant::now() < s.expires) => {
+                        return Err(error("calibration_busy", "calibration session is active"))
+                    }
+                    _ => {}
+                }
+                #[cfg(windows)]
+                let mut owner = lock(&self.test_override_owner);
+                #[cfg(not(windows))]
+                let owner = lock(&self.test_override_owner);
+                if owner
+                    .as_ref()
+                    .is_some_and(|entry| entry.lease.is_some() && entry.active_at(Instant::now()))
+                {
+                    return Err(error(
+                        "test_override_busy",
+                        "configuration cannot be applied while a test override is active",
+                    ));
+                }
+                let (path, expected_version) = match command {
+                    ConfigCommand::Apply(path) => (path, None),
+                    ConfigCommand::ApplyChecked {
+                        path,
+                        expected_version,
+                    } => (path, Some(*expected_version)),
+                    ConfigCommand::ApplyInCalibration {
+                        path,
+                        expected_version,
+                        ..
+                    } => (path, Some(*expected_version)),
+                    _ => unreachable!(),
+                };
                 // One gate covers store.apply, live publication/install and
                 // response construction. Concurrent candidates therefore
                 // cannot mix store versions or report each other's snapshot.
@@ -2292,6 +2719,17 @@ impl App for ServiceApp {
                 let (report, (runtime_policy, restart_required, dns_pin_restart_required)) = store
                     .apply_prepared(
                         || {
+                            if let Some(expected) = expected_version {
+                                let actual = config_version(store.as_ref());
+                                if expected != actual {
+                                    return Err(error(
+                                        "config_generation_conflict",
+                                        format!(
+                                        "expected configuration version {expected}, found {actual}"
+                                    ),
+                                    ));
+                                }
+                            }
                             let mut candidate = ConfigBundle::load(&directory).map_err(
                                 |failure| match failure {
                                     ConfigError::Io { .. } => error(
@@ -2349,6 +2787,7 @@ impl App for ServiceApp {
                                 let no_op = new_version == report.old_version.get()
                                     && status.published_policy_version() == Some(new_version);
                                 status.clear_test_override();
+                                *owner = None;
                                 if !no_op {
                                     // Lock order: data_path has already been
                                     // released; the control policy lock is taken
@@ -2369,7 +2808,7 @@ impl App for ServiceApp {
                                             swap_failure = Some(error(
                                                 "policy_apply_failed",
                                                 format!(
-                                                    "{message}; the configuration store advanced to version {new_version} but the live pipeline kept its previous policy"
+                                                    "{message}; the configuration store advanced to version {new_version} but live publication was not confirmed"
                                                 ),
                                             ));
                                         }
@@ -2408,19 +2847,25 @@ impl App for ServiceApp {
                 // the previous candidate after a policy_apply_failed response.
                 self.replace_domains_from_bundle(&store.current());
                 if let Some(failure) = swap_failure {
+                    *lock(&self.config_publication_failure) =
+                        Some((new_version, failure.message.clone()));
                     return Err(failure);
                 }
                 let store_version = self.current_store_version();
                 let snapshot = self.pipeline_report_with_version(store_version);
                 if pipeline_attached && snapshot.pipeline != "attached" {
-                    return Err(error(
+                    let failure = error(
                         "policy_apply_failed",
                         format!(
-                            "the data path transitioned to {} during config apply; the configuration store advanced to version {new_version} but no live pipeline kept the policy",
+                            "the data path transitioned to {} during config apply; live publication of saved version {new_version} was not confirmed",
                             snapshot.pipeline
                         ),
-                    ));
+                    );
+                    *lock(&self.config_publication_failure) =
+                        Some((new_version, failure.message.clone()));
+                    return Err(failure);
                 }
+                *lock(&self.config_publication_failure) = None;
                 let installed_this_version = snapshot.snapshot_version == Some(new_version);
                 let applied = pipeline_attached
                     && snapshot.pipeline == "attached"
@@ -2447,6 +2892,10 @@ impl App for ServiceApp {
                     "old_version": report.old_version.get(),
                     "new_version": new_version,
                     "store_version": store_version,
+                    "persisted_version": new_version,
+                    "active_version": snapshot.snapshot_version,
+                    "restart_required": restart_required || dns_pin_restart_required,
+                    "state": if restart_required || dns_pin_restart_required { "requires_restart" } else if applied { "active" } else { "pending" },
                     "warnings": warnings,
                     "applied": applied,
                 });
@@ -2496,13 +2945,17 @@ impl App for ServiceApp {
             "local_state_only"
         };
         match control {
-            Some(control) => control
-                .pause()
-                .map_err(|message| error("service_state", message))?,
+            Some(control) => {
+                control
+                    .pause()
+                    .map_err(|message| error("service_state", message))?;
+                let mut session = lock(&self.calibration_session);
+                self.invalidate_calibration(&mut session);
+                if let Some(status) = self.attached_status() {
+                    status.clear_test_override();
+                }
+            }
             None => self.service_pause().map_err(Self::lifecycle_error)?,
-        }
-        if let Some(status) = self.attached_status() {
-            status.clear_test_override();
         }
         Ok(self.status_with_maintenance(scope))
     }
@@ -2574,62 +3027,76 @@ impl App for ServiceApp {
     }
 
     fn set_test_override(&self, domain: &str, strategy: &str, ttl_secs: u64) -> AppResult {
-        let domain = DomainName::parse(domain)
-            .map_err(|error| self::error("invalid_domain", error.to_string()))?;
-        if !(MIN_TEST_OVERRIDE_TTL_SECS..=MAX_TEST_OVERRIDE_TTL_SECS).contains(&ttl_secs) {
+        let session = lock(&self.calibration_session);
+        self.reject_active_calibration(&session)?;
+        let mut owner = lock(&self.test_override_owner);
+        if owner
+            .as_ref()
+            .is_some_and(|entry| entry.lease.is_some() && entry.active_at(Instant::now()))
+        {
             return Err(error(
-                "invalid_test_override",
-                format!(
-                    "test override ttl_secs must be {MIN_TEST_OVERRIDE_TTL_SECS}..={MAX_TEST_OVERRIDE_TTL_SECS}"
-                ),
+                "test_override_busy",
+                "another test override is active",
             ));
         }
-        let report = self.pipeline_report();
-        if report.pipeline != "attached" || report.fatal {
-            return Err(error(
-                "test_override_unavailable",
-                "test override can be set only while a healthy data path is attached",
-            ));
-        }
-        if self.maintenance_active() {
-            return Err(error(
-                "service_paused",
-                "test override is rejected while the service is paused",
-            ));
-        }
-        let status = self.attached_status().ok_or_else(|| {
-            error(
-                "test_override_unavailable",
-                "the attached data path does not support test overrides",
-            )
-        })?;
-        if status.is_paused() {
-            return Err(error(
-                "service_paused",
-                "test override is rejected while the data path is paused",
-            ));
-        }
-        status
-            .set_test_override(domain.as_str(), strategy, Duration::from_secs(ttl_secs))
-            .map_err(|message| error("test_override_failed", message))?;
-        self.record(format!(
-            "set-test-override domain={} strategy={} ttl_secs={}",
-            domain.as_str(),
-            strategy,
-            ttl_secs
-        ));
-        Ok(json!({
-            "domain": domain.as_str(),
-            "strategy": strategy,
-            "ttl_secs": ttl_secs,
-            "active": true,
-        }))
+        let result = self.set_test_override_inner(domain, strategy, ttl_secs)?;
+        *owner = Some(TestOverrideOwner {
+            lease: None,
+            expires: Instant::now() + Duration::from_secs(ttl_secs),
+        });
+        Ok(result)
     }
 
-    fn clear_test_override(&self) -> AppResult {
+    fn set_leased_test_override(&self, domain: &str, strategy: &str, ttl_secs: u64) -> AppResult {
+        let session = lock(&self.calibration_session);
+        self.reject_active_calibration(&session)?;
+        self.set_leased_override_inner(domain, strategy, ttl_secs)
+    }
+
+    fn clear_leased_test_override(&self, lease: &str) -> AppResult {
+        let mut session = lock(&self.calibration_session);
+        let mut owner = lock(&self.test_override_owner);
+        if !owner
+            .as_ref()
+            .is_some_and(|entry| entry.matches_at(lease, Instant::now()))
+        {
+            return Err(error(
+                "test_override_lease_mismatch",
+                "test override lease is expired or does not match",
+            ));
+        }
         if let Some(status) = self.attached_status() {
             status.clear_test_override();
         }
+        *owner = None;
+        if let Some(active) = session
+            .as_mut()
+            .filter(|s| Instant::now() < s.expires && s.override_lease.as_deref() == Some(lease))
+        {
+            active.override_lease = None;
+            Self::refresh_session(active);
+        }
+        self.record("clear-leased-test-override");
+        Ok(json!({ "cleared": true }))
+    }
+
+    fn clear_test_override(&self) -> AppResult {
+        let session = lock(&self.calibration_session);
+        self.reject_active_calibration(&session)?;
+        let mut owner = lock(&self.test_override_owner);
+        if owner
+            .as_ref()
+            .is_some_and(|entry| entry.lease.is_some() && entry.active_at(Instant::now()))
+        {
+            return Err(error(
+                "test_override_busy",
+                "an exclusive test override is active",
+            ));
+        }
+        if let Some(status) = self.attached_status() {
+            status.clear_test_override();
+        }
+        *owner = None;
         self.record("clear-test-override");
         Ok(json!({ "cleared": true }))
     }

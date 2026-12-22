@@ -1180,18 +1180,15 @@ impl ScriptFixture {
             std::fs::write(package.join(name), bytes).expect("package file");
         }
         let zip = root.join("synthetic.zip");
-        let status = Command::new(system_powershell_path().expect("PowerShell"))
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Compress-Archive -Path (Join-Path $env:ADPI_PKG '*') -DestinationPath $env:ADPI_ZIP -Force",
-            ])
-            .env("ADPI_PKG", &package)
-            .env("ADPI_ZIP", &zip)
-            .status()
-            .expect("synthetic zip");
-        assert!(status.success(), "synthetic zip is created");
+        let archive = std::fs::File::create(&zip).expect("synthetic zip file");
+        let mut writer = zip::ZipWriter::new(archive);
+        for (name, bytes) in PACKAGE_FILES {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("synthetic zip entry");
+            std::io::Write::write_all(&mut writer, bytes).expect("synthetic zip contents");
+        }
+        writer.finish().expect("finish synthetic zip");
         let mut anchor = pinned_windivert_trust_anchor().expect("pinned anchor");
         let (package_sha256, package_size) = sha256_file_hex(&zip).expect("zip digest");
         anchor.package_sha256 = package_sha256;
@@ -2287,7 +2284,8 @@ fn an_extracted_directory_package_removes_the_provided_staging_directory() {
 #[test]
 fn the_production_staging_sddl_is_valid_and_applies_a_protected_dacl() {
     let root = temp_dir("staging-sddl");
-    std::fs::create_dir_all(&root).expect("temp root");
+    // Never apply the staging DACL to a directory that already exists.
+    std::fs::create_dir(&root).expect("new temp root");
     set_dacl_sddl(&root, STAGING_ROOT_SDDL).expect("production staging SDDL parses");
     let security = read_path_security(&root).expect("staging security");
     assert!(security.protected, "the staging DACL must be protected");

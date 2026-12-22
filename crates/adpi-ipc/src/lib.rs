@@ -5,6 +5,7 @@
 pub mod endpoint;
 pub mod framing;
 pub mod proto;
+pub mod readiness;
 pub mod transport;
 
 pub use endpoint::{pipe_name, LocalEndpoint, PIPE_NAME_PREFIX};

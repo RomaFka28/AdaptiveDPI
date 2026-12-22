@@ -161,6 +161,15 @@ impl MockIpc {
 }
 
 impl CalibrateIpc for MockIpc {
+    fn begin_calibration(&mut self) -> Result<(), CliFailure> {
+        Ok(())
+    }
+    fn check_calibration(&mut self) -> Result<(), CliFailure> {
+        Ok(())
+    }
+    fn end_calibration(&mut self) -> Result<(), CliFailure> {
+        Ok(())
+    }
     fn status(&mut self) -> Result<Value, CliFailure> {
         self.events.push("status".to_owned());
         if let Some(action) = self.status_action.take() {
@@ -177,7 +186,7 @@ impl CalibrateIpc for MockIpc {
         domain: &str,
         strategy: &str,
         ttl_secs: u64,
-    ) -> Result<(), CliFailure> {
+    ) -> Result<String, CliFailure> {
         self.events
             .push(format!("set:{domain}:{strategy}:{ttl_secs}"));
         if self.fail_set_override {
@@ -188,10 +197,10 @@ impl CalibrateIpc for MockIpc {
             ));
         }
         self.active_override = Some(strategy.to_owned());
-        Ok(())
+        Ok("a".repeat(64))
     }
 
-    fn clear_test_override(&mut self) -> Result<(), CliFailure> {
+    fn clear_test_override(&mut self, _lease: &str) -> Result<(), CliFailure> {
         self.events.push("clear".to_owned());
         self.active_override = None;
         Ok(())
@@ -666,7 +675,7 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
 
     // 1. Ошибка валидации до записи на диск (несуществующая стратегия "tls_unknown_bad").
     let bad_target = TargetCalibration {
-        service: None,
+        service: Some(CalibrateService::YouTube),
         resolution: TargetResolution {
             domain: "youtube.com".to_owned(),
             dns_status: "match",
@@ -679,8 +688,22 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
         },
         direct_trial: None,
         direct_accessible: false,
-        strategy_trials: Vec::new(),
-        stage2_url: None,
+        strategy_trials: vec![StrategyTrial {
+            strategy: "tls_unknown_bad".to_owned(),
+            order_index: 0,
+            initial_successes: 2,
+            initial_attempts: 2,
+            recheck_successes: 2,
+            recheck_attempts: 2,
+            latencies_ms: vec![80],
+            errors: vec![],
+            stage2_verdict: Some(Stage2Verdict::Pass {
+                bytes_read: 4096,
+                content_length: Some(4096),
+                reached_cap: false,
+            }),
+        }],
+        stage2_url: CalibrateService::YouTube.stage2_url().map(str::to_owned),
         stage2_schannel_inconclusive: false,
         winner: Some("tls_unknown_bad".to_owned()),
         winner_median_ms: Some(50),
@@ -704,7 +727,7 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
 
     // 2. Ошибка IPC ConfigCommand::Apply -> файл откатывается к оригиналу.
     let good_target = TargetCalibration {
-        service: None,
+        service: Some(CalibrateService::YouTube),
         resolution: TargetResolution {
             domain: "youtube.com".to_owned(),
             dns_status: "match",
@@ -717,8 +740,22 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
         },
         direct_trial: None,
         direct_accessible: false,
-        strategy_trials: Vec::new(),
-        stage2_url: None,
+        strategy_trials: vec![StrategyTrial {
+            strategy: "tls_multidisorder".to_owned(),
+            order_index: 0,
+            initial_successes: 2,
+            initial_attempts: 2,
+            recheck_successes: 2,
+            recheck_attempts: 2,
+            latencies_ms: vec![80],
+            errors: vec![],
+            stage2_verdict: Some(Stage2Verdict::Pass {
+                bytes_read: 4096,
+                content_length: Some(4096),
+                reached_cap: false,
+            }),
+        }],
+        stage2_url: CalibrateService::YouTube.stage2_url().map(str::to_owned),
         stage2_schannel_inconclusive: false,
         winner: Some("tls_multidisorder".to_owned()),
         winner_median_ms: Some(80),
@@ -887,7 +924,7 @@ fn transport_ipc_sends_override_and_config_apply_wire_commands() {
     let (mut client, mut server) = MemoryTransport::pair();
     let handle = std::thread::spawn(move || {
         let mut commands = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..8 {
             let RecvFrame::Frame(frame) = server
                 .recv_frame_until(Instant::now() + Duration::from_secs(2))
                 .unwrap()
@@ -898,7 +935,10 @@ fn transport_ipc_sends_override_and_config_apply_wire_commands() {
                 Request::from_json(std::str::from_utf8(decode_frame(&frame).unwrap()).unwrap())
                     .unwrap();
             commands.push(req.command.clone());
-            let resp = Response::success(req.request_id, json!({ "ok": true }));
+            let resp = Response::success(
+                req.request_id,
+                json!({ "ok": true, "lease": "a".repeat(64), "session": "b".repeat(64), "version": 1 }),
+            );
             let encoded = encode_frame(resp.to_json().unwrap().as_bytes()).unwrap();
             server.send_frame(&encoded).unwrap();
         }
@@ -908,24 +948,48 @@ fn transport_ipc_sends_override_and_config_apply_wire_commands() {
     let dir = temp_config_dir("wire");
     {
         let mut ipc = TransportIpc::new(&mut client, Duration::from_secs(2));
+        ipc.begin_calibration().expect("begin calibration");
         ipc.status().expect("status");
-        ipc.set_test_override("youtube.com", "tls_fake_sni", 12)
+        let lease = ipc
+            .set_test_override("youtube.com", "tls_fake_sni", 12)
             .expect("set override");
-        ipc.clear_test_override().expect("clear override");
+        ipc.clear_test_override(&lease).expect("clear override");
         ipc.apply_config(&dir).expect("apply config");
+        ipc.end_calibration().expect("end calibration");
     }
     let seen = handle.join().unwrap();
-    assert_eq!(seen[0], Command::Status);
+    assert_eq!(seen[0], Command::BeginCalibration);
+    assert_eq!(seen[1], Command::Status);
     assert_eq!(
-        seen[1],
-        Command::SetTestOverride {
+        seen[3],
+        Command::SetSessionTestOverride {
+            session: "b".repeat(64),
             domain: "youtube.com".to_owned(),
             strategy: "tls_fake_sni".to_owned(),
             ttl_secs: 12,
         }
     );
-    assert_eq!(seen[2], Command::ClearTestOverride);
-    assert!(matches!(seen[3], Command::Config(ConfigCommand::Apply(_))));
+    assert_eq!(
+        seen[4],
+        Command::ClearLeasedTestOverride {
+            lease: "a".repeat(64)
+        }
+    );
+    assert!(matches!(seen[2], Command::CheckCalibration { .. }));
+    assert!(matches!(seen[5], Command::CheckCalibration { .. }));
+    assert!(matches!(
+        seen[6],
+        Command::Config(ConfigCommand::ApplyInCalibration {
+            expected_version: 1,
+            ..
+        })
+    ));
+    assert_eq!(
+        seen[7],
+        Command::EndCalibration {
+            session: "b".repeat(64)
+        }
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -977,10 +1041,17 @@ fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
             ],
         );
 
+        prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 4096,
+            content_length: Some(4096),
+            reached_cap: false,
+        }]);
+
         let mut reader = Cursor::new(answer.as_bytes());
         let mut writer = Vec::new();
         let result = run_with_interactive_deps(
-            &CalibrateTarget::Domain("youtube.com".to_owned()),
+            &CalibrateTarget::Service(CalibrateService::YouTube),
             ApplyMode::Ask,
             OutputFormat::Text,
             Some(&dir),
@@ -1001,8 +1072,8 @@ fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
             .filter(|ev| ev.starts_with("set:"))
             .count();
         assert_eq!(
-            set_calls, 4,
-            "calibration must run once (direct + 2 initial + 1 recheck): {:?}",
+            set_calls, 5,
+            "calibration must run once (direct + 2 initial + 1 recheck + HTTPS): {:?}",
             ipc.events
         );
         assert!(
@@ -1073,10 +1144,17 @@ fn ask_apply_declined_with_n_or_empty_leaves_domains_toml_untouched() {
             ],
         );
 
+        prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 4096,
+            content_length: Some(4096),
+            reached_cap: false,
+        }]);
+
         let mut reader = Cursor::new(answer.as_bytes());
         let mut writer = Vec::new();
         let result = run_with_interactive_deps(
-            &CalibrateTarget::Domain("youtube.com".to_owned()),
+            &CalibrateTarget::Service(CalibrateService::YouTube),
             ApplyMode::Ask,
             OutputFormat::Text,
             Some(&dir),
@@ -1216,10 +1294,17 @@ fn ask_apply_returns_runtime_error_and_rolls_back_when_apply_config_fails() {
         ],
     );
 
+    prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
+        status: 200,
+        bytes_read: 4096,
+        content_length: Some(4096),
+        reached_cap: false,
+    }]);
+
     let mut reader = Cursor::new(b"yes\n".as_slice());
     let mut writer = Vec::new();
     let result = run_with_interactive_deps(
-        &CalibrateTarget::Domain("youtube.com".to_owned()),
+        &CalibrateTarget::Service(CalibrateService::YouTube),
         ApplyMode::Ask,
         OutputFormat::Text,
         Some(&dir),
@@ -1444,7 +1529,7 @@ fn list_domain_backups(dir: &Path) -> Vec<PathBuf> {
 
 fn sample_winning_target(domain: &str, winner: &str) -> TargetCalibration {
     TargetCalibration {
-        service: None,
+        service: Some(CalibrateService::YouTube),
         resolution: TargetResolution {
             domain: domain.to_owned(),
             dns_status: "match",
@@ -1457,8 +1542,22 @@ fn sample_winning_target(domain: &str, winner: &str) -> TargetCalibration {
         },
         direct_trial: None,
         direct_accessible: false,
-        strategy_trials: Vec::new(),
-        stage2_url: None,
+        strategy_trials: vec![StrategyTrial {
+            strategy: winner.to_owned(),
+            order_index: 0,
+            initial_successes: 2,
+            initial_attempts: 2,
+            recheck_successes: 2,
+            recheck_attempts: 2,
+            latencies_ms: vec![55],
+            errors: vec![],
+            stage2_verdict: Some(Stage2Verdict::Pass {
+                bytes_read: 4096,
+                content_length: Some(4096),
+                reached_cap: false,
+            }),
+        }],
+        stage2_url: CalibrateService::YouTube.stage2_url().map(str::to_owned),
         stage2_schannel_inconclusive: false,
         winner: Some(winner.to_owned()),
         winner_median_ms: Some(55),
@@ -1556,7 +1655,7 @@ fn calibration_rejects_oversized_patch_before_ipc_or_disk_changes() {
     let base = "version = 1\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\"]\n";
     let base_path = dir.join(DOMAINS_FILE);
     let user_path = dir.join(DOMAINS_USER_FILE);
-    let mut user = "version = 1\n#".to_owned();
+    let mut user = "version = 1\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\"]\n#".to_owned();
     user.push_str(&"x".repeat(MAX_CONFIG_FILE_BYTES as usize - user.len()));
     fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
     fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
@@ -1574,11 +1673,8 @@ fn calibration_rejects_oversized_patch_before_ipc_or_disk_changes() {
     };
     let original_entries = entries();
 
-    let target = CalibrateTarget::Domain("new.example.com".to_owned());
-    let results = [sample_winning_target(
-        "new.example.com",
-        "tls_multidisorder",
-    )];
+    let target = CalibrateTarget::Domain("youtube.com".to_owned());
+    let results = [sample_winning_target("youtube.com", "tls_multidisorder")];
     let mut ipc = MockIpc::new(None);
     let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
 
@@ -1638,13 +1734,10 @@ fn calibration_edits_both_effective_sources_and_adds_to_existing_user_source() {
         "new.example.com",
         "tls_multidisorder",
     )];
-    let applied = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
-    assert!(applied.applied, "{:?}", applied.error);
-    assert_eq!(applied.added_patterns, ["new.example.com"]);
+    let rejected = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+    assert!(!rejected.applied);
     assert_eq!(fs::read_to_string(&base_path).unwrap(), base_after);
-    assert!(fs::read_to_string(&user_path)
-        .unwrap()
-        .contains("new.example.com"));
+    assert!(fs::read_to_string(&user_path).unwrap().contains(reordered));
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -2054,35 +2147,43 @@ fn setup_two_stage1_winners(prober: &mut MockProber, domain: &str) {
 }
 
 #[test]
-fn stage2_pass_over_20kb_and_clean_short_eof_under_16kb() {
-    assert_eq!(
+fn stage2_requires_complete_successful_response() {
+    assert!(matches!(
         classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
             status: 200,
             bytes_read: STAGE2_MAX_BODY_BYTES,
             content_length: Some(120_000),
             reached_cap: true,
         }),
-        Stage2Verdict::Pass {
-            bytes_read: STAGE2_MAX_BODY_BYTES,
-            content_length: Some(120_000),
-            reached_cap: true,
-        }
-    );
-
-    // Clean short EOF (<16 KB) without RST/timeout is ALWAYS a Pass.
-    assert_eq!(
+        Stage2Verdict::Fail { .. }
+    ));
+    assert!(matches!(
         classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
             status: 200,
             bytes_read: 4_096,
             content_length: Some(4_096),
             reached_cap: false,
         }),
-        Stage2Verdict::Pass {
-            bytes_read: 4_096,
+        Stage2Verdict::Pass { .. }
+    ));
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 512,
             content_length: Some(4_096),
             reached_cap: false,
-        }
-    );
+        }),
+        Stage2Verdict::Fail { .. }
+    ));
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::MidBodyTimeout {
+            status: 200,
+            bytes_read: 0,
+            content_length: Some(0),
+            reason: "timeout".to_owned(),
+        }),
+        Stage2Verdict::Fail { .. }
+    ));
 }
 
 #[test]
@@ -2101,9 +2202,9 @@ fn stage2_rejects_mid_body_rst_and_selects_second_candidate() {
         // #2 tls_fake_sni: passes (>20 KB cap reached)
         HttpsBodyProbeOutcome::Completed {
             status: 200,
-            bytes_read: STAGE2_MAX_BODY_BYTES,
-            content_length: Some(80_000),
-            reached_cap: true,
+            bytes_read: 4096,
+            content_length: Some(4096),
+            reached_cap: false,
         },
     ]);
 
@@ -2160,9 +2261,9 @@ fn stage2_text_report_shows_stage2_fail_status() {
         },
         HttpsBodyProbeOutcome::Completed {
             status: 200,
-            bytes_read: STAGE2_MAX_BODY_BYTES,
-            content_length: Some(80_000),
-            reached_cap: true,
+            bytes_read: 4096,
+            content_length: Some(4096),
+            reached_cap: false,
         },
     ]);
 
@@ -2314,9 +2415,9 @@ fn stage2_override_targets_exact_cdn_host_distinct_from_stage1_domain() {
     );
     prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
         status: 200,
-        bytes_read: STAGE2_MAX_BODY_BYTES,
-        content_length: Some(40_000),
-        reached_cap: true,
+        bytes_read: 4096,
+        content_length: Some(4096),
+        reached_cap: false,
     }]);
 
     let res = calibrate_one_domain(
@@ -2423,25 +2524,17 @@ fn stage2_treats_redirects_short_errors_and_empty_bodies_as_inconclusive() {
         Stage2Verdict::Inconclusive { .. }
     ));
 
-    // 403 with short body -> Inconclusive; 403 with >=20 KB -> Pass (proves traffic passed TSPU).
-    assert!(matches!(
-        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
-            status: 403,
-            bytes_read: 1_200,
-            content_length: Some(1_200),
-            reached_cap: false,
-        }),
-        Stage2Verdict::Inconclusive { .. }
-    ));
-    assert!(matches!(
-        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
-            status: 403,
-            bytes_read: 20 * 1024,
-            content_length: Some(40_000),
-            reached_cap: false,
-        }),
-        Stage2Verdict::Pass { .. }
-    ));
+    for length in [1_200, 20 * 1024] {
+        assert!(matches!(
+            classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+                status: 403,
+                bytes_read: length,
+                content_length: Some(length as u64),
+                reached_cap: false,
+            }),
+            Stage2Verdict::Inconclusive { .. }
+        ));
+    }
 
     // 204 or 200 with empty body -> Inconclusive.
     assert!(matches!(
@@ -2463,7 +2556,6 @@ fn stage2_treats_redirects_short_errors_and_empty_bodies_as_inconclusive() {
         Stage2Verdict::Inconclusive { .. }
     ));
 
-    // Mid-body error/timeout on non-2xx (302/403) -> Inconclusive.
     assert!(matches!(
         classify_stage2_outcome(&HttpsBodyProbeOutcome::MidBodyError {
             status: 302,
@@ -2482,21 +2574,15 @@ fn stage2_treats_redirects_short_errors_and_empty_bodies_as_inconclusive() {
         }),
         Stage2Verdict::Inconclusive { .. }
     ));
-
-    // Mid-body error on 200 OK after reading >= min(Content-Length, 20 KB) -> Pass.
-    assert_eq!(
+    assert!(matches!(
         classify_stage2_outcome(&HttpsBodyProbeOutcome::MidBodyError {
             status: 200,
             bytes_read: 20 * 1024,
             content_length: Some(80_000),
             reason: "reset after 20KB".to_owned(),
         }),
-        Stage2Verdict::Pass {
-            bytes_read: 20 * 1024,
-            content_length: Some(80_000),
-            reached_cap: false,
-        }
-    );
+        Stage2Verdict::Fail { .. }
+    ));
 
     // End-to-end: candidate #1 returns 302 (empty body) -> Inconclusive; candidate #2 returns 200 OK / 24 KB -> winner!
     let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
@@ -2511,9 +2597,9 @@ fn stage2_treats_redirects_short_errors_and_empty_bodies_as_inconclusive() {
         },
         HttpsBodyProbeOutcome::Completed {
             status: 200,
-            bytes_read: STAGE2_MAX_BODY_BYTES,
-            content_length: Some(100_000),
-            reached_cap: true,
+            bytes_read: 4096,
+            content_length: Some(4096),
+            reached_cap: false,
         },
     ]);
     let result = run_with_deps(
@@ -2530,4 +2616,115 @@ fn stage2_treats_redirects_short_errors_and_empty_bodies_as_inconclusive() {
     assert_eq!(target["winner"], "tls_fake_sni");
     assert_eq!(target["trials"][0]["stage2"]["status"], "inconclusive");
     assert_eq!(target["trials"][1]["stage2"]["status"], "pass");
+}
+
+#[test]
+fn transport_and_http_observations_do_not_authorize_apply() {
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let mut prober = MockProber::new().with_control_ok();
+    setup_two_stage1_winners(&mut prober, "youtube.com");
+    prober.push_stage2_outcomes(vec![
+        HttpsBodyProbeOutcome::Completed {
+            status: 503,
+            bytes_read: 4096,
+            content_length: Some(4096),
+            reached_cap: false,
+        },
+        HttpsBodyProbeOutcome::PreBodyError {
+            reason: "timeout".to_owned(),
+        },
+    ]);
+    let result = run_with_deps(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        ApplyMode::Apply,
+        OutputFormat::Json,
+        None,
+        &mut ipc,
+        &mut prober,
+    );
+    let doc: Value = serde_json::from_str(&result.stdout).expect("valid json");
+    assert_eq!(doc["targets"][0]["application_verified"], false);
+    assert_eq!(doc["apply"]["applied"], false);
+    assert!(!ipc.events.iter().any(|event| event.starts_with("apply:")));
+}
+
+#[test]
+fn application_gate_rejects_missing_or_mismatched_https_evidence() {
+    let valid = sample_winning_target("youtube.com", "tls_multidisorder");
+    assert!(super::apply::has_applicable_winners(std::slice::from_ref(
+        &valid
+    )));
+    let mut invalid = valid.clone();
+    invalid.stage2_url = None;
+    assert!(!super::apply::has_applicable_winners(std::slice::from_ref(
+        &invalid
+    )));
+    invalid = valid.clone();
+    invalid.stage2_url = Some("https://x.com/".to_owned());
+    assert!(!super::apply::has_applicable_winners(std::slice::from_ref(
+        &invalid
+    )));
+    invalid = valid.clone();
+    invalid.resolution.domain = "other.example".to_owned();
+    assert!(!super::apply::has_applicable_winners(std::slice::from_ref(
+        &invalid
+    )));
+    invalid = valid.clone();
+    invalid.strategy_trials[0].stage2_verdict = None;
+    assert!(!super::apply::has_applicable_winners(std::slice::from_ref(
+        &invalid
+    )));
+    invalid = valid.clone();
+    invalid.strategy_trials[0].stage2_verdict = Some(Stage2Verdict::Pass {
+        bytes_read: 4096,
+        content_length: None,
+        reached_cap: false,
+    });
+    assert!(!super::apply::has_applicable_winners(std::slice::from_ref(
+        &invalid
+    )));
+    invalid = valid;
+    invalid.winner = Some("other".to_owned());
+    assert!(!super::apply::has_applicable_winners(std::slice::from_ref(
+        &invalid
+    )));
+}
+
+#[test]
+fn partial_http_response_is_not_complete_evidence() {
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 206,
+            bytes_read: 4096,
+            content_length: Some(4096),
+            reached_cap: false,
+        }),
+        Stage2Verdict::Inconclusive { .. }
+    ));
+}
+
+#[test]
+fn non_success_status_with_body_failure_remains_inconclusive() {
+    for status in [403, 429, 503] {
+        let outcomes = [
+            HttpsBodyProbeOutcome::MidBodyError {
+                status,
+                bytes_read: 10,
+                content_length: Some(100),
+                reason: "reset".to_owned(),
+            },
+            HttpsBodyProbeOutcome::MidBodyTimeout {
+                status,
+                bytes_read: 0,
+                content_length: None,
+                reason: "timeout".to_owned(),
+            },
+        ];
+        for outcome in outcomes {
+            assert!(matches!(
+                classify_stage2_outcome(&outcome),
+                Stage2Verdict::Inconclusive { .. }
+            ));
+        }
+    }
 }

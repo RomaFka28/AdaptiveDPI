@@ -220,6 +220,15 @@ pub enum CliCommand {
     },
     /// Применить конфигурацию через сервис.
     ConfigApply(String),
+    /// Применить конфигурацию при совпадении ожидаемого поколения.
+    ConfigApplyChecked {
+        /// Каталог конфигурации.
+        path: String,
+        /// Ожидаемая сохранённая версия.
+        expected_version: u64,
+    },
+    /// Проверить кандидат и показать последствия применения через сервис.
+    ConfigPreview(String),
     /// Показать домены.
     DomainsList,
     /// Показать полное состояние выбора с трафиком постранично.
@@ -263,6 +272,8 @@ pub enum CliCommand {
         /// Только проверить релиз, ничего не устанавливать.
         check: bool,
     },
+    /// Recover a local update interrupted before file changes.
+    UpdateRecover,
 }
 
 /// Режим применения результатов автокалибровки (`adpi calibrate`).
@@ -331,6 +342,18 @@ where
         }
         "config" if rest.first().map(String::as_str) == Some("apply") && rest.len() == 2 => {
             CliCommand::ConfigApply(rest[1].clone())
+        }
+        "config" if rest.first().map(String::as_str) == Some("preview") && rest.len() == 2 => {
+            CliCommand::ConfigPreview(rest[1].clone())
+        }
+        "config" if rest.len() == 4 && rest[0] == "apply" && rest[2] == "--expected-version" => {
+            let expected_version = rest[3]
+                .parse::<u64>()
+                .map_err(|_| CliError::Usage("invalid --expected-version".to_owned()))?;
+            CliCommand::ConfigApplyChecked {
+                path: rest[1].clone(),
+                expected_version,
+            }
         }
         "dns" if rest.first().map(String::as_str) == Some("check") && rest.len() == 2 => {
             if rest[1].parse::<std::net::IpAddr>().is_ok() {
@@ -452,6 +475,7 @@ where
         "uninstall" if rest.is_empty() => CliCommand::Uninstall,
         "update" if rest.is_empty() => CliCommand::Update { check: false },
         "update" if rest.len() == 1 && rest[0] == "--check" => CliCommand::Update { check: true },
+        "update" if rest.len() == 1 && rest[0] == "--recover" => CliCommand::UpdateRecover,
         _ => {
             return Err(CliError::Usage(format!(
                 "unknown or malformed command: {name}"
@@ -821,6 +845,9 @@ pub fn render_help() -> String {
   doctor --local             local probes; cannot verify fail-open or a loaded driver
   config validate <dir>      local schema and semantic validation
   config apply <dir>         validate locally, then apply through the installed service
+  config apply <dir> --expected-version <n>
+                             apply only if the stored version is still <n>
+  config preview <dir>      show the expected version and whether a restart is required
   dns check <domain>         compare the system resolver with DoH; changes nothing
                              mismatch means answer sets differ (CDN/round-robin),
                              not necessarily a block
@@ -871,6 +898,7 @@ Service composition:
 
 Signed releases (GitHub):
   update --check             verify the signed release without installing it
+  update --recover           recover a local update interrupted before file changes
   update                     install the signed release from GitHub
 
 Output: results go to stdout and errors or config warnings go to stderr.
@@ -888,6 +916,8 @@ impl Cli {
             CliCommand::Doctor => Command::Doctor,
             CliCommand::ConfigValidate(_)
             | CliCommand::ConfigApply(_)
+            | CliCommand::ConfigApplyChecked { .. }
+            | CliCommand::ConfigPreview(_)
             | CliCommand::DnsCheck(_)
             | CliCommand::Diagnose(_)
             | CliCommand::DiagnoseSuite
@@ -919,7 +949,8 @@ impl Cli {
             | CliCommand::Start
             | CliCommand::Stop
             | CliCommand::Uninstall
-            | CliCommand::Update { .. } => {
+            | CliCommand::Update { .. }
+            | CliCommand::UpdateRecover => {
                 return Err(CliError::Usage("command has no IPC request".to_owned()))
             }
         };
@@ -1016,7 +1047,10 @@ pub fn run_with_streams_timeout(
         #[cfg(not(windows))]
         return platform_unavailable(cli.json);
     }
-    if let CliCommand::Update { .. } = &cli.command {
+    if matches!(
+        &cli.command,
+        CliCommand::Update { .. } | CliCommand::UpdateRecover
+    ) {
         #[cfg(windows)]
         {
             return update::production::run(&cli.command, cli.json);
@@ -1096,7 +1130,11 @@ pub fn run_with_streams_timeout(
         return calibrate::run(&target, apply_mode, format, transport, budget);
     }
 
-    if let CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) = &cli.command {
+    if let CliCommand::ConfigValidate(path)
+    | CliCommand::ConfigApply(path)
+    | CliCommand::ConfigApplyChecked { path, .. }
+    | CliCommand::ConfigPreview(path) = &cli.command
+    {
         let canonical = match canonical_config_path(path) {
             Ok(path) => path,
             Err(error) => {
@@ -1131,10 +1169,20 @@ pub fn run_with_streams_timeout(
                 )
             }
         };
+        let config_command = match &cli.command {
+            CliCommand::ConfigPreview(_) => ConfigCommand::Preview(wire),
+            CliCommand::ConfigApplyChecked {
+                expected_version, ..
+            } => ConfigCommand::ApplyChecked {
+                path: wire,
+                expected_version: *expected_version,
+            },
+            _ => ConfigCommand::Apply(wire),
+        };
         let request = Request {
             version: PROTOCOL_VERSION,
             request_id: REQUEST_ID,
-            command: Command::Config(ConfigCommand::Apply(wire)),
+            command: Command::Config(config_command),
         };
         let deadline = Instant::now() + budget;
         return match exchange(&request, transport, deadline, budget) {
@@ -1374,6 +1422,7 @@ fn render_status(value: &Value, text: &mut String) {
         "applied",
         "fatal",
         "pipeline_version",
+        "dns_fallback",
         "skipped_rules",
         "rule_counts",
         "maintenance_scope",
@@ -1450,7 +1499,7 @@ fn render_dns_pin(value: &Value, text: &mut String) {
     ));
 }
 
-/// Рендерит config store/version одной строкой, не печатая сырой JSON.
+/// Рендерит наблюдаемое состояние конфигурации и поддерживает старые отчёты.
 fn render_config(value: &Value, text: &mut String) {
     let Some(config) = value.get("config").filter(|config| config.is_object()) else {
         return;
@@ -1464,6 +1513,17 @@ fn render_config(value: &Value, text: &mut String) {
             text.push_str(&format!("config: storage={storage} version={version}\n"));
         }
         None => text.push_str(&format!("config: storage={storage}\n")),
+    }
+    for key in [
+        "state",
+        "persisted_version",
+        "active_version",
+        "restart_required",
+        "failure",
+    ] {
+        if let Some(field) = config.get(key).filter(|field| !field.is_null()) {
+            push_field(text, &format!("config.{key}"), field);
+        }
     }
 }
 

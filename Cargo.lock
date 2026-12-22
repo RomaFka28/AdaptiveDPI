@@ -69,6 +69,7 @@ dependencies = [
  "adpi-ipc",
  "adpi-model",
  "adpi-win",
+ "getrandom",
  "serde",
  "serde_json",
  "sha2",
@@ -79,6 +80,7 @@ dependencies = [
 name = "adpi-setup"
 version = "1.1.2"
 dependencies = [
+ "adpi-ipc",
  "adpi-win",
  "serde_json",
  "sha2",
@@ -110,6 +112,7 @@ dependencies = [
  "serde_json",
  "windows-service",
  "windows-sys 0.101.0",
+ "zip",
 ]
 
 [[package]]
