@@ -9,7 +9,7 @@ param(
 . (Join-Path $PSScriptRoot 'Doctor.ps1')
 
 # The CLI is invoked only by its explicit path, never via PATH.
-$cli = Join-Path $InstallRoot 'adpi-cli.exe'
+$cli = Get-DoctorCliPath $InstallRoot
 $status = Invoke-DoctorCli $cli 'status --json'
 $doctor = Invoke-DoctorCli $cli 'doctor --local --json'
 $installation = Get-DoctorInstallation $InstallRoot $DataRoot
@@ -18,15 +18,7 @@ $report = New-DoctorReport $status $doctor $installation
 if ($Json) {
     $report | ConvertTo-Json -Depth 6
 } else {
-    "AdaptiveDPI doctor | $($report.outcome)"
-    "Installed version (record): $($report.installation.version)"
-    "Running version: $($report.runtime.version)"
-    "SCM: $($report.service) | readiness: $($report.runtime.readiness) | config: $($report.configuration.validation) | activation: $($report.configuration.activation)"
-    "WinDivert: $($report.components.windivert) | BFE: $($report.components.bfe)"
-    "Windows Event Viewer > Windows Logs > $($report.log.channel), source $($report.log.source)"
-    foreach ($issue in $report.issues) {
-        "$($issue.id) - $($issue.action)"
-    }
+    Format-DoctorText $report
 }
 
 if ($report.outcome -eq 'ok') { exit 0 }

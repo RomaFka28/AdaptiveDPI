@@ -1,3 +1,17 @@
+function Get-DoctorCliPath {
+    param([string] $InstallRoot)
+
+    $preferred = Join-Path (Join-Path $InstallRoot 'service') 'adpi-cli.exe'
+    try {
+        $null = Get-Item -LiteralPath $preferred -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return (Join-Path $InstallRoot 'adpi-cli.exe')
+    } catch {
+        # Keep the preferred path so the probe can report why it is unavailable.
+    }
+    $preferred
+}
+
 function Invoke-DoctorCli {
     param([string] $Path, [string] $Arguments)
 
@@ -163,10 +177,15 @@ function New-DoctorReport {
         if ($activation -in @('failed', 'requires_restart', 'pending')) {
             @{ id = "configuration_${activation}"; action = 'Check status and the Windows events for the configuration activation state.' }
         }
+        if ($Status.exit_code -eq 0 -and (!$runningVersion -or $activation -notin @('active', 'failed', 'requires_restart', 'pending'))) {
+            @{ id = 'status_incomplete'; action = 'Check the running version and configuration activation in adpi-cli.exe status --json.' }
+        }
         if (!$verdict) {
             @{ id = 'local_doctor_unavailable'; action = 'Check that adpi-cli.exe can run from the installation directory.' }
         } elseif ($verdict -ne 'healthy') {
             @{ id = 'local_doctor_findings'; action = 'Read the full report with adpi-cli.exe doctor --local.' }
+        } elseif ($Doctor.exit_code -ne 0 -or $scm -ne 'running' -or $driver -ne 'ready' -or $validation -ne 'valid' -or $bfe -ne 'running') {
+            @{ id = 'local_doctor_incomplete'; action = 'Verify the service, driver, configuration and BFE in adpi-cli.exe doctor --local.' }
         }
     )
     $outcome = 'ok'
@@ -194,5 +213,23 @@ function New-DoctorReport {
         local_doctor = [ordered]@{ verdict = $verdict; query_error = $Doctor.error }
         log = [ordered]@{ channel = 'Application'; source = 'AdaptiveDPI' }
         issues = $issues
+    }
+}
+
+function Format-DoctorText {
+    param($Report)
+
+    "AdaptiveDPI doctor | $($Report.outcome)"
+    "Installed version (record): $($Report.installation.version)"
+    "Running version: $($Report.runtime.version)"
+    "SCM: $($Report.service) | readiness: $($Report.runtime.readiness) | config: $($Report.configuration.validation) | activation: $($Report.configuration.activation)"
+    "WinDivert: $($Report.components.windivert) | BFE: $($Report.components.bfe)"
+    if ($Report.runtime.readiness_reason) { "Readiness reason: $($Report.runtime.readiness_reason)" }
+    if ($Report.runtime.query_error) { "Status query: $($Report.runtime.query_error)" }
+    if ($Report.local_doctor.query_error) { "Local doctor query: $($Report.local_doctor.query_error)" }
+    if ($Report.configuration.problems.Count) { "Configuration problems: $($Report.configuration.problems -join ', ')" }
+    "Windows Event Viewer > Windows Logs > $($Report.log.channel), source $($Report.log.source)"
+    foreach ($issue in $Report.issues) {
+        "$($issue.id) - $($issue.action)"
     }
 }
