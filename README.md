@@ -11,7 +11,7 @@
 
 [English ↓](#english-summary) · [macOS ↓](#macos-apple-silicon-macos-140)
 
-DPI bypass for Windows — alternative to zapret / GoodbyeDPI. Обход блокировок YouTube, Discord, X и Roblox на уровне пакетов через WinDivert, без VPN и прокси.
+DPI bypass for Windows & macOS (Apple Silicon) — alternative to zapret / GoodbyeDPI. Обход блокировок YouTube, Discord, X и Roblox на уровне пакетов через WinDivert (Windows) и нативное приложение (macOS), без VPN и прокси.
 
 Нативное приложение для macOS (Apple Silicon, macOS 14.0+): см. раздел [macOS ↓](#macos-apple-silicon-macos-140).
 
@@ -44,7 +44,7 @@ without a VPN, proxy, or third-party servers.
   `domains.toml` (preserving comments, including multiline comments inside
   `strategy_candidates`) on `--apply` or interactive `--ask-apply`. Also
   available from the setup menu (`[8]` and single-pass `[9]`).
-- **Upgrading to v1.1.3:** use the new `AdaptiveDPI-Setup.exe` from v1.0.6.
+- **Upgrading to v1.1.4:** use the new `AdaptiveDPI-Setup.exe` from v1.0.6.
   From v1.1.0 onward, the built-in GitHub updater also supports the release
   configuration. Setup preserves existing TOML files.
 - **Fail-open & signed updates:** any parse/transform error falls back to direct
@@ -128,7 +128,7 @@ without a VPN, proxy, or third-party servers.
 
 ## Обновление
 
-Для перехода с v1.0.6 на v1.1.3 запустите новый `AdaptiveDPI-Setup.exe`.
+Для перехода с v1.0.6 на v1.1.4 запустите новый `AdaptiveDPI-Setup.exe`.
 Он обновит бинарники и сохранит существующие TOML. На v1.1.0 и новее
 можно воспользоваться пунктом `[4]` «Обновить с GitHub» или установщиком.
 Профиль `tls_fake_autottl` включён в поставляемом `strategies.toml` v1.1.1+,
@@ -272,7 +272,7 @@ WinDivert в репозиторий не входит. Нужен официал
 curl -fsSL https://raw.githubusercontent.com/RomaFka28/AdaptiveDPI/main/macos/scripts/install.sh | sh
 ```
 
-Скрипт скачивает последний релиз `AdaptiveDPI-macOS-arm64.zip`, проверяет `SHA256SUMS.txt`, обновляет `/Applications/AdaptiveDPI.app` с сохранением настроек в `~/Library/Application Support/AdaptiveDPI` и автоматически снимает карантин (`xattr -cr`).
+Скрипт скачивает последний релиз `AdaptiveDPI-macOS-arm64.zip`, проверяет `AdaptiveDPI-macOS-SHA256SUMS.txt`, обновляет `/Applications/AdaptiveDPI.app` с сохранением настроек в `~/Library/Application Support/AdaptiveDPI` и автоматически снимает карантин (`xattr -cr`).
 
 ### Сборка из исходников
 
