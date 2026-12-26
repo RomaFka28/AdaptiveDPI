@@ -266,6 +266,14 @@ WinDivert в репозиторий не входит. Нужен официал
 - **«Самостоятельно»** — системный прокси в один клик (`127.0.0.1:10808` + Tier 1 `10810`) с живым обнаружением перехвата прокси другими приложениями.
 - **«С Clash Verge»** — встроенный локальный авто-патчер `.yaml`, сохраняющий секреты.
 
+### Быстрая установка (одной командой в Терминале)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/RomaFka28/AdaptiveDPI/main/macos/scripts/install.sh | sh
+```
+
+Скрипт скачивает последний релиз `AdaptiveDPI-macOS-arm64.zip`, проверяет `SHA256SUMS.txt`, обновляет `/Applications/AdaptiveDPI.app` с сохранением настроек в `~/Library/Application Support/AdaptiveDPI` и автоматически снимает карантин (`xattr -cr`).
+
 ### Сборка из исходников
 
 ```sh

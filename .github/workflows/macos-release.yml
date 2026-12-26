@@ -3,10 +3,10 @@ name: macOS Build & Release
 on:
   workflow_dispatch:
   push:
-    branches: [macos/native]
+    branches: [main, macos/native]
     tags: ['macos-v*']
   pull_request:
-    branches: [macos/native]
+    branches: [main, macos/native]
     paths:
       - 'macos/**'
       - 'crates/adpi-macos/**'

@@ -21,6 +21,7 @@ public final class DoHResolver: Sendable {
     }
 
     private static let cacheTTLSeconds: TimeInterval = 600.0
+    private static let maxCacheEntries = 256
     private static let endpoints: [String] = [
         "https://1.1.1.1/dns-query",
         "https://8.8.8.8/dns-query"
@@ -148,6 +149,14 @@ public final class DoHResolver: Sendable {
             if let first = ips.first {
                 let expiry = Date().addingTimeInterval(Self.cacheTTLSeconds)
                 cache.withLock { entries in
+                    if entries[normalized] == nil && entries.count >= Self.maxCacheEntries {
+                        let now = Date()
+                        entries = entries.filter { $0.value.expiresAt > now }
+                        if entries.count >= Self.maxCacheEntries,
+                           let oldestKey = entries.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
+                            entries.removeValue(forKey: oldestKey)
+                        }
+                    }
                     entries[normalized] = CacheEntry(ip: first, expiresAt: expiry)
                 }
                 return first
