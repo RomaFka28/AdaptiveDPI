@@ -618,6 +618,63 @@ final class AdaptiveCoreTests: XCTestCase {
         XCTAssertEqual(second.patchedYAML, result.patchedYAML)
     }
 
+    func testIPv6LiteralGuardAndClashPatcherExtraDomains() throws {
+        XCTAssertTrue(ProxyTargetGuard.isIPv6Literal("2001:4860:4860::8888"))
+        XCTAssertTrue(ProxyTargetGuard.isIPv6Literal("[2001:db8::1]"))
+        XCTAssertFalse(ProxyTargetGuard.isIPv6Literal("1.1.1.1"))
+        XCTAssertFalse(ProxyTargetGuard.isIPv6Literal("discord.com"))
+
+        let extraDomains = ["soundcloud.com", "*.instagram.com", "discord.com", "127.0.0.1"]
+        let normalized = ClashConfigPatcher.normalizeExtraDomains(extraDomains)
+        XCTAssertEqual(normalized, ["soundcloud.com", "instagram.com"])
+
+        let input = """
+        mixed-port: 7897
+        proxies:
+          - name: 'My Secret Node'
+            type: 'vless'
+            server: 'secret.example.net'
+            port: 443
+            uuid: '12345678-1234-1234-1234-123456789abc'
+            password: 'super-secret-password-value'
+
+        proxy-groups:
+          - name: '🚀 Proxy'
+            type: 'select'
+            proxies:
+              - 'My Secret Node'
+
+        rules:
+          - 'MATCH,🚀 Proxy'
+        """
+
+        let patched = try ClashConfigPatcher.patch(input, extraDomains: extraDomains)
+        XCTAssertFalse(patched.alreadyPatched)
+        XCTAssertTrue(patched.patchedYAML.contains("uuid: '12345678-1234-1234-1234-123456789abc'"))
+        XCTAssertTrue(patched.patchedYAML.contains("password: 'super-secret-password-value'"))
+
+        let matchRange = try XCTUnwrap(patched.patchedYAML.range(of: "- 'MATCH,🚀 Proxy'"))
+        let scRange = try XCTUnwrap(patched.patchedYAML.range(of: "- 'DOMAIN-SUFFIX,soundcloud.com,🛡️ AdaptiveDPI'"))
+        let igRange = try XCTUnwrap(patched.patchedYAML.range(of: "- 'DOMAIN-SUFFIX,instagram.com,🛡️ AdaptiveDPI'"))
+        XCTAssertTrue(scRange.lowerBound < matchRange.lowerBound)
+        XCTAssertTrue(igRange.lowerBound < matchRange.lowerBound)
+        XCTAssertFalse(patched.patchedYAML.contains("DOMAIN-SUFFIX,127.0.0.1"))
+
+        let discordRule = "- 'DOMAIN-SUFFIX,discord.com,🛡️ AdaptiveDPI'"
+        let discordOccurrences = patched.patchedYAML.components(separatedBy: discordRule).count - 1
+        XCTAssertEqual(discordOccurrences, 1)
+
+        let repatched = try ClashConfigPatcher.patch(patched.patchedYAML, extraDomains: extraDomains)
+        XCTAssertTrue(repatched.alreadyPatched)
+        XCTAssertEqual(repatched.updatedRules, 0)
+        XCTAssertEqual(repatched.patchedYAML, patched.patchedYAML)
+
+        let manualSnippet = ClashConfigPatcher.snippet(extraDomains: extraDomains)
+        XCTAssertTrue(manualSnippet.contains("- 'DOMAIN-SUFFIX,soundcloud.com,🛡️ AdaptiveDPI'"))
+        XCTAssertTrue(manualSnippet.contains("- 'DOMAIN-SUFFIX,instagram.com,🛡️ AdaptiveDPI'"))
+        XCTAssertFalse(manualSnippet.contains("DOMAIN-SUFFIX,127.0.0.1"))
+    }
+
     func testServiceProbeNormalizeHost() {
         XCTAssertEqual(
             ServiceProbe.normalizeHost(from: "https://RuTracker.org/forum/index.php?t=1"),

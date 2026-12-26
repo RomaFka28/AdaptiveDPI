@@ -108,8 +108,13 @@ struct AdaptiveDPIApp: App {
                     ? "Уровень 1 (\(String(model.tier1Port))): активен"
                     : "Уровень 1 (\(String(model.tier1Port))): остановлен"
             )
-            Text("NE Transparent Proxy: BLOCKED")
-                .font(.caption)
+            Divider()
+            Button(model.operationMode == .standalone ? "✓ Режим: Самостоятельно" : "Режим: Самостоятельно") {
+                model.setOperationMode(.standalone)
+            }
+            Button(model.operationMode == .clashVerge ? "✓ Режим: С Clash Verge" : "Режим: С Clash Verge") {
+                model.setOperationMode(.clashVerge)
+            }
             Divider()
             Button(model.isProxyRunning ? "Остановить прокси" : "Включить прокси") {
                 model.toggleProxy()

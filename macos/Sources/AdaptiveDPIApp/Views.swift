@@ -456,6 +456,38 @@ struct ServicesView: View {
                     }
                 }
 
+                CardSurface {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Дополнительные сервисы (в 1 клик)")
+                            .font(.headline)
+                        Text("Включённые пакеты сразу добавляются в обход и в авто-патчер Clash Verge")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(AppViewModel.builtInServicePacks) { pack in
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(pack.name)
+                                        .font(.subheadline.weight(.medium))
+                                    Text(pack.subtitle)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Toggle(
+                                    "",
+                                    isOn: Binding(
+                                        get: { model.enabledServicePackIDs.contains(pack.id) },
+                                        set: { model.toggleServicePack(pack.id, enabled: $0) }
+                                    )
+                                )
+                                .toggleStyle(.switch)
+                                .labelsHidden()
+                                .accessibilityLabel(pack.name)
+                            }
+                        }
+                    }
+                }
+
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 12)], spacing: 12) {
                     ForEach(model.monitoredServices) { item in
                         let status = model.serviceProbeStates[item.host]

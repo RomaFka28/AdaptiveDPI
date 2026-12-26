@@ -6,6 +6,18 @@ import Network
 /// Parses IPv4/IPv6 with `inet_pton` so uncompressed, IPv4-mapped IPv6,
 /// multicast, reserved, and non-canonical numeric tricks cannot bypass checks.
 public enum ProxyTargetGuard {
+    public static func isIPv6Literal(_ host: String) -> Bool {
+        var cleaned = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
+            cleaned = String(cleaned.dropFirst().dropLast())
+        }
+        if let zone = cleaned.firstIndex(of: "%") {
+            cleaned = String(cleaned[..<zone])
+        }
+        var addr = in6_addr()
+        return cleaned.withCString { inet_pton(AF_INET6, $0, &addr) } == 1
+    }
+
     public static func isBlockedIPv4(_ address: String) -> Bool {
         var addr = in_addr()
         guard address.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else {
@@ -514,6 +526,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
         if shouldBypass,
            let t1Port = currentTier1ForwardPort(),
+           !ProxyTargetGuard.isIPv6Literal(target.host),
            !ProxyTargetGuard.isBlockedHost(target.host, allowLoopbackForTests: allowLoopback) {
             connectViaTier1Proxy(
                 client: client,
@@ -694,6 +707,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
         if shouldBypass,
            let t1Port = currentTier1ForwardPort(),
+           !ProxyTargetGuard.isIPv6Literal(target.host),
            !ProxyTargetGuard.isBlockedHost(target.host, allowLoopbackForTests: allowLoopback) {
             connectViaTier1Proxy(
                 client: client,

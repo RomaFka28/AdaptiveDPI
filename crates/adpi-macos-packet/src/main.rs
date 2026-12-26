@@ -876,7 +876,10 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
     use std::os::fd::AsRawFd;
 
-    const MAX_CONCURRENT_CONNS: usize = 64;
+    const MAX_CONCURRENT_CONNS: usize = 128;
+    const MAX_RETRY_BUDGET: Duration = Duration::from_secs(8);
+
+    type DohLocks = Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>;
 
     struct ConnGuard(Arc<AtomicUsize>);
     impl Drop for ConnGuard {
@@ -967,6 +970,7 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
     let last_save = Arc::new(Mutex::new(Instant::now()));
     let ip_health = Arc::new(Mutex::new(engine::IpHealthTable::new()));
     let dns_cache = Arc::new(Mutex::new(engine::DnsCache::new()));
+    let doh_locks: DohLocks = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let dns_ips = Arc::new(dns_ips);
     let egress_ip_atomic = Arc::new(AtomicU32::new(u32::from(egress_ip)));
@@ -1049,12 +1053,14 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
         alt_safe
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_ranked_candidates(
         host: &str,
         dst_port: u16,
         hinted_ip: Option<Ipv4Addr>,
         dns_ips: &[Ipv4Addr],
         dns_cache: &Mutex<engine::DnsCache>,
+        doh_locks: &DohLocks,
         ip_health: &Mutex<engine::IpHealthTable>,
         now: Duration,
     ) -> Result<Vec<Ipv4Addr>, ()> {
@@ -1070,23 +1076,45 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
             let pinned_ips = match cached.clone() {
                 Some(ips) if !ips.is_empty() => ips,
                 _ => {
-                    let doh_raw = proxy_fake::query_doh_ipv4s(host);
-                    let mut clean = filter_safe_ipv4s(&doh_raw, dns_ips);
-                    if clean.is_empty() {
-                        clean = discover_alternate_safe_ipv4s(host, dns_ips, ip_health);
-                    }
-                    if !clean.is_empty() {
-                        if let Ok(mut h) = ip_health.lock() {
-                            for &ip in &clean {
-                                h.remember_host_ip(host, ip);
+                    let host_lock = doh_locks.lock().ok().map(|mut map| {
+                        Arc::clone(
+                            map.entry(host.to_ascii_lowercase())
+                                .or_insert_with(|| Arc::new(Mutex::new(()))),
+                        )
+                    });
+                    let _singleflight = host_lock.as_ref().and_then(|l| l.lock().ok());
+                    let rechecked = dns_cache
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.get(host, now))
+                        .filter(|ips| !ips.is_empty());
+                    if let Some(ips) = rechecked {
+                        cached = Some(ips.clone());
+                        ips
+                    } else {
+                        let doh_raw = proxy_fake::query_doh_ipv4s(host);
+                        let mut clean = filter_safe_ipv4s(&doh_raw, dns_ips);
+                        if clean.is_empty() {
+                            clean = discover_alternate_safe_ipv4s(host, dns_ips, ip_health);
+                        }
+                        if !clean.is_empty() {
+                            if let Ok(mut h) = ip_health.lock() {
+                                for &ip in &clean {
+                                    h.remember_host_ip(host, ip);
+                                }
                             }
+                            if let Ok(mut cache) = dns_cache.lock() {
+                                cache.insert_with_ttl(
+                                    host,
+                                    clean.clone(),
+                                    engine::PINNED_DNS_CACHE_TTL,
+                                    now,
+                                );
+                            }
+                            cached = Some(clean.clone());
                         }
-                        if let Ok(mut cache) = dns_cache.lock() {
-                            cache.insert(host, clean.clone(), now);
-                        }
-                        cached = Some(clean.clone());
+                        clean
                     }
-                    clean
                 }
             };
             for ip in pinned_ips {
@@ -1460,9 +1488,23 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
         .map_err(|e| format!("set listener nonblocking: {e}"))?;
 
     let mut last_ip_check = Instant::now();
+    let mut active_if = default_if.clone();
     while !STOP.load(Ordering::Relaxed) {
         if last_ip_check.elapsed() >= Duration::from_secs(3) {
             last_ip_check = Instant::now();
+            let new_if = query_route_interface("1.1.1.1");
+            if !new_if.is_empty() && new_if != active_if {
+                let old_if = std::mem::replace(&mut active_if, new_if.clone());
+                if let Ok(mut cache) = dns_cache.lock() {
+                    cache.clear();
+                }
+                if let Ok(mut health) = ip_health.lock() {
+                    health.clear();
+                }
+                eprintln!(
+                    "{{\"event\":\"tier1_interface_changed\",\"old_if\":\"{old_if}\",\"new_if\":\"{new_if}\"}}"
+                );
+            }
             if let Some(new_ip) = probe_local_egress_ipv4() {
                 let current_ip = Ipv4Addr::from(egress_ip_atomic.load(Ordering::Relaxed));
                 if new_ip != current_ip {
@@ -1506,6 +1548,16 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
 
         if active_conns.fetch_add(1, Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
             active_conns.fetch_sub(1, Ordering::Relaxed);
+            let _ = client.set_nonblocking(false);
+            let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
+            let _ = client.set_write_timeout(Some(Duration::from_millis(50)));
+            let mut b = [0u8; 1];
+            let resp: &[u8] = if matches!(client.peek(&mut b), Ok(1)) && b[0] == 5 {
+                &[0x05, 0x01]
+            } else {
+                b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
+            };
+            let _ = client.write_all(resp);
             drop(client);
             continue;
         }
@@ -1518,6 +1570,7 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
         let conn_last_save = Arc::clone(&last_save);
         let conn_ip_health = Arc::clone(&ip_health);
         let conn_dns_cache = Arc::clone(&dns_cache);
+        let conn_doh_locks = Arc::clone(&doh_locks);
         let conn_dns = Arc::clone(&dns_ips);
         let conn_egress_ip = Arc::clone(&egress_ip_atomic);
         let conn_fixed = fixed_strategy.clone();
@@ -1526,6 +1579,7 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
             .name("adpi-proxy-conn".into())
             .spawn(move || {
                 let _guard = guard;
+                let conn_start = Instant::now();
                 let _ = client.set_nonblocking(false);
                 let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
@@ -1605,6 +1659,7 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
                         None,
                         &conn_dns,
                         &conn_dns_cache,
+                        &conn_doh_locks,
                         &conn_ip_health,
                         start.elapsed(),
                     ) else {
@@ -1673,6 +1728,7 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
                         hinted_ip,
                         &conn_dns,
                         &conn_dns_cache,
+                        &conn_doh_locks,
                         &conn_ip_health,
                         start.elapsed(),
                     ) else {
@@ -1763,20 +1819,22 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
                     if let Ok(mut cache) = conn_dns_cache.lock() {
                         cache.invalidate(&host);
                     }
-                    let mut retry_ip = conn_ip_health
-                        .lock()
-                        .ok()
-                        .and_then(|h| {
+                    let retry_ip = if conn_start.elapsed() < MAX_RETRY_BUDGET {
+                        let mut candidate = conn_ip_health.lock().ok().and_then(|h| {
                             candidate_ips[1..]
                                 .iter()
                                 .copied()
                                 .find(|&ip| !h.is_degraded(ip, now))
                         });
-                    if retry_ip.is_none() {
-                        let alt_safe =
-                            discover_alternate_safe_ipv4s(&host, &conn_dns, &conn_ip_health);
-                        retry_ip = alt_safe.into_iter().find(|&ip| ip != used_ip);
-                    }
+                        if candidate.is_none() {
+                            let alt_safe =
+                                discover_alternate_safe_ipv4s(&host, &conn_dns, &conn_ip_health);
+                            candidate = alt_safe.into_iter().find(|&ip| ip != used_ip);
+                        }
+                        candidate
+                    } else {
+                        None
+                    };
                     if let Some(next_ip) = retry_ip {
                         ip_retry = true;
                         if let Ok(mut retry_remote) = TcpStream::connect_timeout(
@@ -1835,7 +1893,7 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
                     if changed {
                         maybe_save_learned(&conn_adaptive, &conn_learned_path, &conn_last_save, false);
                     }
-                    if next_name != chosen_name {
+                    if next_name != chosen_name && conn_start.elapsed() < MAX_RETRY_BUDGET {
                         let retry_target_ip = conn_ip_health
                             .lock()
                             .ok()

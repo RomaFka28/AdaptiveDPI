@@ -93,6 +93,44 @@ final class AppViewModel {
     var metrics: MetricsSnapshot?
     var capabilities: CapabilitiesReport?
     var services: [ServiceStatusItem] = []
+    struct ServicePack: Identifiable, Sendable {
+        let id: String
+        let name: String
+        let subtitle: String
+        let domains: [String]
+    }
+
+    static let builtInServicePacks: [ServicePack] = [
+        ServicePack(
+            id: "instagram",
+            name: "Instagram / Meta",
+            subtitle: "instagram.com, cdninstagram.com, fbcdn.net",
+            domains: ["instagram.com", "cdninstagram.com", "fbcdn.net"]
+        ),
+        ServicePack(
+            id: "soundcloud",
+            name: "SoundCloud",
+            subtitle: "soundcloud.com, sndcdn.com",
+            domains: ["soundcloud.com", "sndcdn.com"]
+        ),
+        ServicePack(
+            id: "twitch",
+            name: "Twitch",
+            subtitle: "twitch.tv, ttvnw.net",
+            domains: ["twitch.tv", "ttvnw.net"]
+        ),
+        ServicePack(
+            id: "reddit",
+            name: "Reddit",
+            subtitle: "reddit.com, redd.it, redditstatic.com, redditmedia.com",
+            domains: ["reddit.com", "redd.it", "redditstatic.com", "redditmedia.com"]
+        ),
+    ]
+
+    var enabledServicePackIDs: Set<String> = Set(
+        UserDefaults.standard.stringArray(forKey: "AdaptiveDPI.enabledServicePacks") ?? []
+    )
+
     static let builtInMonitoredServices: [CustomServiceItem] = [
         CustomServiceItem(name: "Discord", host: "discord.com", isBuiltIn: true),
         CustomServiceItem(name: "YouTube", host: "www.youtube.com", isBuiltIn: true),
@@ -226,12 +264,38 @@ final class AppViewModel {
         }
     }
 
+    var extraBypassDomains: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        let candidates = monitoredServices.filter { !$0.isBuiltIn }.map(\.host)
+            + Self.builtInServicePacks
+                .filter { enabledServicePackIDs.contains($0.id) }
+                .flatMap(\.domains)
+        for raw in candidates {
+            let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lower.isEmpty, seen.insert(lower).inserted else { continue }
+            result.append(lower)
+        }
+        return result
+    }
+
+    func toggleServicePack(_ id: String, enabled: Bool) {
+        if enabled {
+            enabledServicePackIDs.insert(id)
+        } else {
+            enabledServicePackIDs.remove(id)
+        }
+        UserDefaults.standard.set(Array(enabledServicePackIDs).sorted(), forKey: "AdaptiveDPI.enabledServicePacks")
+        rebuildPolicyRulesWithCustomServices()
+        refreshPACScriptIfRunning()
+    }
+
     private func effectiveRulesTOML() -> String {
-        let customItems = monitoredServices.filter { !$0.isBuiltIn }
-        guard !customItems.isEmpty else { return baseRulesTOML }
+        let domains = extraBypassDomains
+        guard !domains.isEmpty else { return baseRulesTOML }
         var extra: [String] = []
-        for item in customItems {
-            let escaped = tomlEscape(item.host)
+        for host in domains {
+            let escaped = tomlEscape(host)
             extra.append("""
             [[rules]]
             pattern = "\(escaped)"
@@ -596,56 +660,12 @@ final class AppViewModel {
     }
 
     var clashVergeSnippet: String {
-        """
-        # 1. Добавьте в proxies:
-        proxies:
-          - name: '⚡ AdaptiveDPI'
-            type: 'socks5'
-            server: '127.0.0.1'
-            port: 10810
-            udp: false
-          - name: '⚡ AdaptiveDPI (Tier 0)'
-            type: 'socks5'
-            server: '127.0.0.1'
-            port: 10808
-            udp: false
-
-        # 2. Добавьте в proxy-groups:
-        proxy-groups:
-          - name: '🛡️ AdaptiveDPI'
-            type: 'fallback'
-            proxies:
-              - '⚡ AdaptiveDPI'
-              - '⚡ AdaptiveDPI (Tier 0)'
-              - '🚀 Proxy'
-            url: 'https://cp.cloudflare.com/generate_204'
-            interval: 30
-            timeout: 3000
-            max-failed-times: 2
-            lazy: false
-
-        # 3. Замените правила для нужных сервисов в rules:
-        rules:
-          - 'DOMAIN-SUFFIX,discord.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,discord.gg,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,discord.co,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,discordcdn.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,discordstatus.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,discordapp.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,discordapp.net,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,discord.media,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,roblox.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,rbxcdn.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,rbx.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN,roblox-api.arkoselabs.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,x.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,twitter.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN,t.co,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,twimg.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,github.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,githubusercontent.com,🛡️ AdaptiveDPI'
-          - 'DOMAIN-SUFFIX,githubassets.com,🛡️ AdaptiveDPI'
-        """
+        let tier0Port = UInt16(proxyPortText) ?? 10808
+        return ClashConfigPatcher.snippet(
+            tier1Port: tier1Port,
+            tier0Port: tier0Port,
+            extraDomains: extraBypassDomains
+        )
     }
 
     func copyTier1Command() {
@@ -723,7 +743,12 @@ final class AppViewModel {
             }
 
             let tier0Port = UInt16(proxyPortText) ?? 10808
-            let result = try ClashConfigPatcher.patch(raw, tier1Port: tier1Port, tier0Port: tier0Port)
+            let result = try ClashConfigPatcher.patch(
+                raw,
+                tier1Port: tier1Port,
+                tier0Port: tier0Port,
+                extraDomains: extraBypassDomains
+            )
 
             let savePanel = NSSavePanel()
             savePanel.title = "Сохранить настроенный конфиг Clash Verge"
@@ -874,7 +899,6 @@ final class AppViewModel {
                 guard let self else { return }
                 self.tier1ProxyActive = active
                 self.syncTier1Forwarding()
-                self.useTier1InPAC = true
                 let formatter = DateFormatter()
                 formatter.dateFormat = "HH:mm:ss"
                 let ts = formatter.string(from: Date())

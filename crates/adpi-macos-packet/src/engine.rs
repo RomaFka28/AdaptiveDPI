@@ -686,6 +686,9 @@ const MAX_HOST_IPS: usize = 8;
 /// TTL for cached hostname-to-IPv4 DNS resolutions in [`DnsCache`].
 pub const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// Extended TTL for DNS-pinned hosts resolved via DoH in [`DnsCache`].
+pub const PINNED_DNS_CACHE_TTL: Duration = Duration::from_secs(600);
+
 /// Maximum number of hostnames retained in [`DnsCache`].
 pub const DNS_CACHE_MAX_HOSTS: usize = 256;
 
@@ -695,11 +698,12 @@ pub const MAX_CONNECT_ATTEMPTS: usize = 3;
 #[derive(Debug, Clone)]
 struct DnsCacheEntry {
     ips: Vec<Ipv4Addr>,
-    inserted_at: Duration,
+    expires_at: Duration,
 }
 
 /// Bounded in-memory DNS cache keyed by hostname (case-insensitive) with a
-/// 60-second TTL and 256-host cap.
+/// 60-second default TTL (or custom TTL via [`DnsCache::insert_with_ttl`])
+/// and 256-host cap.
 #[derive(Debug, Default)]
 pub struct DnsCache {
     entries: HashMap<String, DnsCacheEntry>,
@@ -717,29 +721,39 @@ impl DnsCache {
     pub fn get(&self, host: &str, now: Duration) -> Option<Vec<Ipv4Addr>> {
         let key = host.to_ascii_lowercase();
         let entry = self.entries.get(&key)?;
-        if now.saturating_sub(entry.inserted_at) >= DNS_CACHE_TTL {
+        if now >= entry.expires_at {
             return None;
         }
         Some(entry.ips.clone())
     }
 
-    /// Inserts `ips` for `host` at timestamp `now`.
+    /// Inserts `ips` for `host` at timestamp `now` using [`DNS_CACHE_TTL`].
+    pub fn insert(&mut self, host: &str, ips: Vec<Ipv4Addr>, now: Duration) {
+        self.insert_with_ttl(host, ips, DNS_CACHE_TTL, now);
+    }
+
+    /// Inserts `ips` for `host` at timestamp `now` with an explicit `ttl`.
     ///
     /// Enforces [`DNS_CACHE_MAX_HOSTS`] by evicting expired entries first, then
-    /// the oldest recorded entry if still full.
-    pub fn insert(&mut self, host: &str, ips: Vec<Ipv4Addr>, now: Duration) {
+    /// the soonest-to-expire entry if still full.
+    pub fn insert_with_ttl(
+        &mut self,
+        host: &str,
+        ips: Vec<Ipv4Addr>,
+        ttl: Duration,
+        now: Duration,
+    ) {
         if ips.is_empty() {
             return;
         }
         let key = host.to_ascii_lowercase();
         if !self.entries.contains_key(&key) && self.entries.len() >= DNS_CACHE_MAX_HOSTS {
-            self.entries
-                .retain(|_, entry| now.saturating_sub(entry.inserted_at) < DNS_CACHE_TTL);
+            self.entries.retain(|_, entry| now < entry.expires_at);
             if self.entries.len() >= DNS_CACHE_MAX_HOSTS {
                 if let Some(oldest_key) = self
                     .entries
                     .iter()
-                    .min_by_key(|(_, entry)| entry.inserted_at)
+                    .min_by_key(|(_, entry)| entry.expires_at)
                     .map(|(k, _)| k.clone())
                 {
                     self.entries.remove(&oldest_key);
@@ -750,7 +764,7 @@ impl DnsCache {
             key,
             DnsCacheEntry {
                 ips,
-                inserted_at: now,
+                expires_at: now.saturating_add(ttl),
             },
         );
     }
@@ -1639,6 +1653,30 @@ mod tests {
             bounded.get("newest.example", Duration::from_secs(1000)),
             Some(vec![ip2])
         );
+    }
+
+    #[test]
+    fn dns_cache_insert_with_ttl_respects_pinned_and_default_ttls() {
+        let mut cache = DnsCache::new();
+        let ip_default = Ipv4Addr::new(203, 0, 113, 20);
+        let ip_pinned = Ipv4Addr::new(203, 0, 113, 21);
+        let t0 = Duration::from_secs(10);
+
+        cache.insert("regular.example", vec![ip_default], t0);
+        cache.insert_with_ttl("pinned.example", vec![ip_pinned], PINNED_DNS_CACHE_TTL, t0);
+
+        // Regular entry expires at 60s; pinned entry stays alive past 60s.
+        assert_eq!(cache.get("regular.example", t0 + DNS_CACHE_TTL), None);
+        assert_eq!(
+            cache.get("pinned.example", t0 + Duration::from_secs(120)),
+            Some(vec![ip_pinned])
+        );
+        // Pinned entry expires at 600s.
+        assert_eq!(
+            cache.get("pinned.example", t0 + Duration::from_secs(599)),
+            Some(vec![ip_pinned])
+        );
+        assert_eq!(cache.get("pinned.example", t0 + PINNED_DNS_CACHE_TTL), None);
     }
 
     #[test]

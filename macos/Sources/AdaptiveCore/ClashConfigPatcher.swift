@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct ClashPatchResult: Sendable, Equatable {
@@ -88,10 +89,83 @@ public enum ClashConfigPatcher {
         var type: String?
     }
 
+    public static func normalizeExtraDomains(_ extraDomains: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+
+        for raw in extraDomains {
+            var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if host.hasPrefix("*.") {
+                host = String(host.dropFirst(2))
+            }
+            while host.hasSuffix(".") {
+                host.removeLast()
+            }
+            guard !host.isEmpty,
+                  host.contains("."),
+                  !host.hasPrefix("."),
+                  !host.contains(where: { $0.isWhitespace }),
+                  !host.contains("/"),
+                  !host.contains(":") else {
+                continue
+            }
+            var v4 = in_addr()
+            if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+                continue
+            }
+            if ProxyTargetGuard.isIPv6Literal(host) {
+                continue
+            }
+
+            let coveredByBuiltin = targetRules.contains { rule in
+                let builtin = rule.domain.lowercased()
+                switch rule.type.uppercased() {
+                case "DOMAIN-SUFFIX":
+                    return host == builtin || host.hasSuffix("." + builtin)
+                case "DOMAIN":
+                    return host == builtin
+                default:
+                    return false
+                }
+            }
+            guard !coveredByBuiltin, seen.insert(host).inserted else {
+                continue
+            }
+            result.append(host)
+        }
+
+        return result
+    }
+
+    private static func combinedTargetRules(extraDomains: [String]) -> [(type: String, domain: String)] {
+        let extras = normalizeExtraDomains(extraDomains).map { (type: "DOMAIN-SUFFIX", domain: $0) }
+        return targetRules + extras
+    }
+
+    public static func snippet(
+        tier1Port: UInt16 = 10810,
+        tier0Port: UInt16 = 10808,
+        extraDomains: [String] = []
+    ) -> String {
+        var lines: [String] = ["proxies:"]
+        lines.append(contentsOf: buildLocalSOCKS5ProxyLines(name: tier1ProxyName, port: tier1Port))
+        lines.append(contentsOf: buildLocalSOCKS5ProxyLines(name: tier0ProxyName, port: tier0Port))
+        lines.append("")
+        lines.append("proxy-groups:")
+        lines.append(contentsOf: buildAdaptiveGroupLines(fallbackGroup: defaultFallbackGroup))
+        lines.append("")
+        lines.append("rules:")
+        for rule in combinedTargetRules(extraDomains: extraDomains) {
+            lines.append("  - '\(rule.type),\(rule.domain),\(escapeSingleQuoted(adaptiveGroupName))'")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     public static func patch(
         _ yaml: String,
         tier1Port: UInt16 = 10810,
-        tier0Port: UInt16 = 10808
+        tier0Port: UInt16 = 10808,
+        extraDomains: [String] = []
     ) throws -> ClashPatchResult {
         guard yaml.utf8.count <= maxInputBytes else {
             throw ClashPatchError.fileTooLarge
@@ -128,6 +202,7 @@ public enum ClashConfigPatcher {
             (proxiesSection.headerIndex, "proxies")
         ].sorted { $0.headerIndex > $1.headerIndex }
 
+        let activeRules = combinedTargetRules(extraDomains: extraDomains)
         var addedProxies = 0
         var addedGroup = false
         var updatedRules = 0
@@ -138,7 +213,7 @@ public enum ClashConfigPatcher {
                 guard let currentRulesSection = findTopLevelSection(named: "rules", in: lines) else {
                     continue
                 }
-                updatedRules = patchRules(in: &lines, section: currentRulesSection)
+                updatedRules = patchRules(in: &lines, section: currentRulesSection, rules: activeRules)
             case "proxy-groups":
                 if needsGroup,
                    let currentGroupsSection = findTopLevelSection(named: "proxy-groups", in: lines) {
@@ -364,8 +439,12 @@ public enum ClashConfigPatcher {
 
     // MARK: - Rules Patching
 
-    private static func patchRules(in lines: inout [String], section: SectionRange) -> Int {
-        let targetKeys = Set(targetRules.map { RuleKey(type: $0.type.uppercased(), domain: $0.domain.lowercased()) })
+    private static func patchRules(
+        in lines: inout [String],
+        section: SectionRange,
+        rules: [(type: String, domain: String)]
+    ) -> Int {
+        let targetKeys = Set(rules.map { RuleKey(type: $0.type.uppercased(), domain: $0.domain.lowercased()) })
         var existingKeys: Set<RuleKey> = []
         var firstMatchIndex: Int?
         var updatedCount = 0
@@ -409,7 +488,7 @@ public enum ClashConfigPatcher {
         }
 
         var missingLines: [String] = []
-        for rule in targetRules {
+        for rule in rules {
             let key = RuleKey(type: rule.type.uppercased(), domain: rule.domain.lowercased())
             if !existingKeys.contains(key) {
                 missingLines.append("  - '\(rule.type),\(rule.domain),\(escapeSingleQuoted(adaptiveGroupName))'")
