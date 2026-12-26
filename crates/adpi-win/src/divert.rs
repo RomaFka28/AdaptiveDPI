@@ -446,12 +446,6 @@ struct Channel {
     /// `WinDivertRecv` выполняется прямо сейчас (мьютекс при этом не
     /// удерживается). `close` ждёт снятия флага, прежде чем закрыть handle.
     recv_in_flight: bool,
-    /// Сторож потребовал закрыть handle из пути send.
-    ///
-    /// Закрытие выполняет вызывающий, уже отпустив мьютекс, чтобы применить
-    /// общий барьер recv: под мьютексом ждать возврата заблокированного
-    /// `WinDivertRecv` нельзя.
-    close_requested: bool,
     /// Закрытие сдалось по [`CLOSE_WAIT_TIMEOUT`].
     ///
     /// Handle в этом случае намеренно остаётся открытым: `WinDivertClose` под
@@ -463,8 +457,9 @@ struct Channel {
     pending: VecDeque<PacketRecord>,
     /// Остаток батча `WinDivertRecvEx`, ещё не переданный в `pipeline`.
     staged_batch: VecDeque<PacketRecord>,
-    /// Сторож систематических ошибок.
-    watchdog: Watchdog,
+    /// Успех в одном направлении не сбрасывает ошибки другого.
+    recv_watchdog: Watchdog,
+    send_watchdog: Watchdog,
     /// Счётчики.
     stats: AdapterStats,
     /// Opt-in приёмник настоящих потерь очереди.
@@ -572,7 +567,7 @@ impl Shared {
             let mut channel = self.lock();
             let absorbed = match received {
                 Ok(mut packets) => {
-                    channel.watchdog.feed(true);
+                    channel.recv_watchdog.feed(true);
                     let count = packets.len() as u64;
                     channel.stats.captured += count;
                     if packets.is_empty() {
@@ -599,7 +594,7 @@ impl Shared {
                         Absorbed::Done(Ok(None))
                     } else {
                         channel.stats.errors += 1;
-                        if channel.watchdog.feed(false) {
+                        if channel.recv_watchdog.feed(false) {
                             close_channel(&mut channel, false);
                         }
                         Absorbed::Done(Err(DivertError::Recv { code }))
@@ -952,7 +947,8 @@ impl WindowsPacketSink {
                 }
                 Err(error) => Err(error),
             };
-            let watchdog_close = std::mem::take(&mut channel.close_requested);
+            // Обе попытки — одна операция. Успех оригинала сбрасывает серию.
+            let watchdog_close = record_send_result(&mut channel, &result);
             // Разбудить close, который ждёт завершения чужого закрытия.
             self.shared.settled.notify_all();
             (result, watchdog_close)
@@ -1019,7 +1015,7 @@ impl PacketSink for WindowsPacketSink {
         let (result, watchdog_close) = {
             let mut channel = self.shared.lock();
             let result = send_one(&mut channel, packet);
-            let watchdog_close = std::mem::take(&mut channel.close_requested);
+            let watchdog_close = record_send_result(&mut channel, &result);
             self.shared.settled.notify_all();
             (result, watchdog_close)
         };
@@ -1034,7 +1030,7 @@ impl PacketSink for WindowsPacketSink {
         let (result, watchdog_close) = {
             let mut channel = self.shared.lock();
             let result = send_parts_one(&mut channel, bytes, addr);
-            let watchdog_close = std::mem::take(&mut channel.close_requested);
+            let watchdog_close = record_send_result(&mut channel, &result);
             self.shared.settled.notify_all();
             (result, watchdog_close)
         };
@@ -1083,12 +1079,12 @@ fn open_channel(
         closed: false,
         closing: false,
         recv_in_flight: false,
-        close_requested: false,
         close_failed: false,
         capacity: config.queue.capacity.max(1) as usize,
         pending: VecDeque::new(),
         staged_batch: VecDeque::new(),
-        watchdog: Watchdog::default(),
+        recv_watchdog: Watchdog::default(),
+        send_watchdog: Watchdog::default(),
         stats: AdapterStats::default(),
         metrics,
     };
@@ -1248,7 +1244,7 @@ fn absorb_recv(
                 return Absorbed::Done(Ok(None));
             }
             channel.stats.errors += 1;
-            if channel.watchdog.feed(false) {
+            if channel.recv_watchdog.feed(false) {
                 // Это поток recv: FFI уже вернулся, барьер не нужен.
                 close_channel(channel, false);
             }
@@ -1256,7 +1252,7 @@ fn absorb_recv(
         }
     };
 
-    channel.watchdog.feed(true);
+    channel.recv_watchdog.feed(true);
     channel.stats.captured += 1;
     let len = len.min(buffer.len());
     let packet = PacketRecord::new(&buffer[..len], addr::to_packet_addr(&address));
@@ -1302,13 +1298,14 @@ fn absorb_packet(channel: &mut Channel, packet: PacketRecord, drained: &mut usiz
     // остаться незамеченной: она попадает в stats и в opt-in
     // adapter.queue_drops. Успешный overflow-direct потерей не считается.
     // Пакет не изменялся — передаём passthrough=true без пересчёта чексумм.
-    if send_parts_one_with_mode(channel, &packet.bytes, &packet.addr, true).is_ok() {
+    let result = send_parts_one_with_mode(channel, &packet.bytes, &packet.addr, true);
+    if result.is_ok() {
         channel.stats.direct += 1;
     } else {
         channel.stats.lost_after_close += 1;
         count_lost_packet(channel);
     }
-    if std::mem::take(&mut channel.close_requested) {
+    if record_send_result(channel, &result) {
         // Сторож сработал на direct-отправке в потоке recv: FFI уже вернулся,
         // поэтому закрытие идёт на месте, без общего барьера (он бы ждал сам
         // себя).
@@ -1498,7 +1495,7 @@ fn send_one(channel: &mut Channel, packet: &PacketRecord) -> Result<(), DivertEr
 /// Снимать захват здесь не нужно: impostor-метка не совпадает с оригиналом ни
 /// по байтам, ни по `same_capture`, который сравнивает и флаг. Именно метка —
 /// защита; синтетический пакет без неё должен идти через `send`.
-/// Статистика и watchdog ведутся так же, как в `send`.
+/// Статистика ведётся по попыткам, сторож учитывает итог операции у вызывающего.
 fn send_parts_one(
     channel: &mut Channel,
     bytes: &[u8],
@@ -1519,19 +1516,22 @@ fn send_parts_one_with_mode(
 
     match transmit_with_mode(channel, bytes, addr, passthrough) {
         Ok(()) => {
-            channel.watchdog.feed(true);
             channel.stats.sent += 1;
             Ok(())
         }
         Err(error) => {
             channel.stats.errors += 1;
-            if channel.watchdog.feed(false) {
-                // Закрытие выполнит вызывающий, отпустив мьютекс: иначе
-                // WinDivertShutdown и барьер recv шли бы под ним.
-                channel.close_requested = true;
-            }
             Err(error)
         }
+    }
+}
+
+/// Возвращает запрос закрытия только по результату завершённой операции.
+fn record_send_result(channel: &mut Channel, result: &Result<(), DivertError>) -> bool {
+    match result {
+        Ok(()) => channel.send_watchdog.feed(true),
+        Err(DivertError::Send { .. }) => channel.send_watchdog.feed(false),
+        Err(_) => false,
     }
 }
 
@@ -1785,12 +1785,12 @@ mod tests {
             closed,
             closing: false,
             recv_in_flight: false,
-            close_requested: false,
             close_failed,
             capacity: 1,
             pending: VecDeque::new(),
             staged_batch: VecDeque::new(),
-            watchdog: Watchdog::default(),
+            recv_watchdog: Watchdog::default(),
+            send_watchdog: Watchdog::default(),
             stats: AdapterStats::default(),
             metrics,
         }

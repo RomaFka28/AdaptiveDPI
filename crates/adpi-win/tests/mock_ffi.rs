@@ -1754,6 +1754,132 @@ fn a_borrowed_fake_send_keeps_the_pending_original() {
 }
 
 #[test]
+fn alternating_recv_ok_send_error() {
+    let _serial = reset();
+    mock().plan.fail_send_forever = true;
+    let mut source = WindowsPacketSource::open(mock_binding(), &ServiceConfig::default()).unwrap();
+    let mut sink = source.sink();
+
+    for attempt in 1..=DEFAULT_FAILURE_LIMIT {
+        mock().plan.recv_queue.push_back((
+            tcp_packet(443, b"fail"),
+            capture_address(i64::from(attempt), 0),
+        ));
+        let packet = source.recv().unwrap().unwrap();
+        assert!(matches!(sink.send(&packet), Err(DivertError::Send { .. })));
+        assert_eq!(source.is_open(), attempt < DEFAULT_FAILURE_LIMIT);
+    }
+
+    assert_eq!(source.stats().captured, u64::from(DEFAULT_FAILURE_LIMIT));
+    // Close also tries to reinject each undelivered original once.
+    assert_eq!(
+        sends(&mock().events).len(),
+        2 * DEFAULT_FAILURE_LIMIT as usize
+    );
+    assert_single_shutdown_and_close(&mut source);
+}
+
+fn assert_single_shutdown_and_close(source: &mut WindowsPacketSource) {
+    assert!(!source.is_open());
+    assert_eq!(source.recv(), Ok(None));
+    source.close();
+    let state = mock();
+    let cleanup: Vec<_> = state
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::Shutdown(_) | Event::Close))
+        .collect();
+    assert_eq!(
+        cleanup,
+        [&Event::Shutdown(binding::shutdown::RECV), &Event::Close]
+    );
+}
+
+#[test]
+fn overflow_send_errors_survive_successful_receives() {
+    let _serial = reset();
+    let mut config = ServiceConfig::default();
+    config.queue.capacity = 1;
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).unwrap();
+    {
+        let mut state = mock();
+        state.plan.fail_send_forever = true;
+        for index in 0..=DEFAULT_FAILURE_LIMIT {
+            state.plan.recv_queue.push_back((
+                tcp_packet(443, b"overflow"),
+                capture_address(i64::from(index), 0),
+            ));
+        }
+    }
+    let _held = source.recv().unwrap().unwrap();
+    assert_eq!(source.recv(), Ok(None));
+    let count = u64::from(DEFAULT_FAILURE_LIMIT) + 1;
+    assert_eq!(source.stats().captured, count);
+    assert_eq!(source.stats().lost_after_close, count);
+    assert_eq!(sends(&mock().events).len(), count as usize);
+    assert_single_shutdown_and_close(&mut source);
+}
+
+#[test]
+fn watchdog_counts_fallback_once_and_resets_on_original_success() {
+    let _serial = reset();
+    let mut source = WindowsPacketSource::open(mock_binding(), &ServiceConfig::default()).unwrap();
+    let mut sink = source.sink();
+    let original = PacketRecord::new(
+        tcp_packet(443, b"original"),
+        adpi_model::PacketAddr::outbound(),
+    );
+    let mut modified = original.clone();
+    modified.bytes_mut()[40] ^= 0xff;
+
+    mock().plan.send_failures = 2 * (DEFAULT_FAILURE_LIMIT - 1) + 1;
+    for _ in 1..DEFAULT_FAILURE_LIMIT {
+        assert!(matches!(
+            sink.send_with_fallback(&original, &modified),
+            Err(DivertError::Send { .. })
+        ));
+        assert!(source.is_open());
+    }
+    sink.send_with_fallback(&original, &modified)
+        .expect("original accepted");
+    assert!(source.is_open());
+    assert_eq!(source.stats().sent, 1);
+    assert_eq!(
+        source.stats().errors,
+        u64::from(2 * DEFAULT_FAILURE_LIMIT - 1)
+    );
+    mock().plan.fail_send_forever = true;
+    for attempt in 1..=DEFAULT_FAILURE_LIMIT {
+        assert!(matches!(
+            sink.send_with_fallback(&original, &modified),
+            Err(DivertError::Send { .. })
+        ));
+        assert_eq!(source.is_open(), attempt < DEFAULT_FAILURE_LIMIT);
+    }
+    assert_eq!(
+        sends(&mock().events).len(),
+        4 * DEFAULT_FAILURE_LIMIT as usize
+    );
+    assert_single_shutdown_and_close(&mut source);
+}
+
+#[test]
+fn successful_send_does_not_reset_recv_errors() {
+    let _serial = reset();
+    let mut source = WindowsPacketSource::open(mock_binding(), &ServiceConfig::default()).unwrap();
+    let mut sink = source.sink();
+    let packet = PacketRecord::new(tcp_packet(443, b"send"), adpi_model::PacketAddr::outbound());
+    mock().plan.fail_recv_forever = true;
+    for attempt in 1..=DEFAULT_FAILURE_LIMIT {
+        sink.send(&packet).unwrap();
+        assert!(matches!(source.recv(), Err(DivertError::Recv { .. })));
+        assert_eq!(source.is_open(), attempt < DEFAULT_FAILURE_LIMIT);
+    }
+    assert_eq!(source.stats().errors, u64::from(DEFAULT_FAILURE_LIMIT));
+    assert_single_shutdown_and_close(&mut source);
+}
+
+#[test]
 fn watchdog_send_failures_close_the_handle_once() {
     let _serial = reset();
     mock().plan.fail_send_forever = true;
