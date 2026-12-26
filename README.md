@@ -199,7 +199,7 @@ $env:ADPI_WINDIVERT_VERIFIER = 'C:\path\to\package\verify-windivert-package.ps1'
 
 ### Сборка из исходников
 
-Требования: Windows 10/11, Rust 1.85+ (MSRV; репозиторий дополнительно пинит
+Требования: Windows 10/11, Rust 1.89+ (MSRV; репозиторий дополнительно пинит
 тулчейн в `rust-toolchain.toml`), target `x86_64-pc-windows-gnu`.
 
 ```powershell
