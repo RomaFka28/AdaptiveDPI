@@ -741,6 +741,80 @@ pub fn query_doh_ipv4s(host: &str) -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
+pub const HOSTS_PIN_BEGIN: &str = "# BEGIN AdaptiveDPI";
+pub const HOSTS_PIN_END: &str = "# END AdaptiveDPI";
+pub const DEFAULT_HOSTS_PIN_DOMAINS: [&str; 2] = ["tr.rbxcdn.com", "yt3.ggpht.com"];
+
+/// Strips the `# BEGIN AdaptiveDPI` .. `# END AdaptiveDPI` block from an
+/// `/etc/hosts` string, removing a single blank separator line immediately
+/// preceding the block if present. Fails safely if a begin marker has no
+/// matching end marker.
+pub fn strip_hosts_pin_block(content: &str) -> Result<String, &'static str> {
+    let trailing_newline = content.ends_with('\n');
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_block = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if in_block {
+            if trimmed == HOSTS_PIN_END {
+                in_block = false;
+            }
+            continue;
+        }
+        if trimmed == HOSTS_PIN_BEGIN {
+            if kept.last().is_some_and(|prev| prev.trim().is_empty()) {
+                kept.pop();
+            }
+            in_block = true;
+            continue;
+        }
+        kept.push(line);
+    }
+
+    if in_block {
+        return Err("unterminated AdaptiveDPI hosts block");
+    }
+
+    let mut out = kept.join("\n");
+    if trailing_newline && !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Inserts or replaces the `# BEGIN AdaptiveDPI` .. `# END AdaptiveDPI` block
+/// in an `/etc/hosts` string. When `entries` is empty, returns the stripped
+/// content unchanged.
+pub fn upsert_hosts_pin_block(
+    content: &str,
+    entries: &[(Ipv4Addr, &str)],
+) -> Result<String, &'static str> {
+    let mut out = strip_hosts_pin_block(content)?;
+    if entries.is_empty() {
+        return Ok(out);
+    }
+    for &(_, host) in entries {
+        if !is_valid_hostname(host) {
+            return Err("invalid hosts pin hostname");
+        }
+    }
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str(HOSTS_PIN_BEGIN);
+    out.push('\n');
+    for &(ip, host) in entries {
+        out.push_str(&format!("{ip} {host}\n"));
+    }
+    out.push_str(HOSTS_PIN_END);
+    out.push('\n');
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1206,6 +1280,46 @@ mod tests {
         assert!(
             parse_doh_json_ipv4s(r#"{"Answer": [{"type": 5, "data": "alias.example."}]}"#)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn hosts_pin_block_insert_update_strip_and_unterminated_error() {
+        let base = "##\n# Host Database\n127.0.0.1\tlocalhost\n::1\tlocalhost\n";
+        let entries_v1 = [
+            (Ipv4Addr::new(18, 172, 170, 93), "tr.rbxcdn.com"),
+            (Ipv4Addr::new(142, 250, 74, 206), "yt3.ggpht.com"),
+        ];
+
+        let inserted = upsert_hosts_pin_block(base, &entries_v1).unwrap();
+        assert_eq!(
+            inserted,
+            "##\n# Host Database\n127.0.0.1\tlocalhost\n::1\tlocalhost\n\n# BEGIN AdaptiveDPI\n18.172.170.93 tr.rbxcdn.com\n142.250.74.206 yt3.ggpht.com\n# END AdaptiveDPI\n"
+        );
+
+        let entries_v2 = [(Ipv4Addr::new(1, 2, 3, 4), "tr.rbxcdn.com")];
+        let updated = upsert_hosts_pin_block(&inserted, &entries_v2).unwrap();
+        assert_eq!(
+            updated,
+            "##\n# Host Database\n127.0.0.1\tlocalhost\n::1\tlocalhost\n\n# BEGIN AdaptiveDPI\n1.2.3.4 tr.rbxcdn.com\n# END AdaptiveDPI\n"
+        );
+
+        let stripped = strip_hosts_pin_block(&updated).unwrap();
+        assert_eq!(stripped, base);
+
+        let emptied = upsert_hosts_pin_block(&updated, &[]).unwrap();
+        assert_eq!(emptied, base);
+
+        let bad_host = [(Ipv4Addr::new(1, 2, 3, 4), "bad host/name")];
+        assert_eq!(
+            upsert_hosts_pin_block(base, &bad_host),
+            Err("invalid hosts pin hostname")
+        );
+
+        let unterminated = format!("{base}\n{HOSTS_PIN_BEGIN}\n1.2.3.4 tr.rbxcdn.com\n");
+        assert_eq!(
+            strip_hosts_pin_block(&unterminated),
+            Err("unterminated AdaptiveDPI hosts block")
         );
     }
 }

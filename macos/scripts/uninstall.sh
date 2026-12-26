@@ -52,3 +52,28 @@ else
   remove_path "$USER_CONFIG_DIR/tier1-learned.json"
   echo "PRESERVED user config: $USER_CONFIG_DIR"
 fi
+
+HOSTS_FILE="/etc/hosts"
+if [ -f "$HOSTS_FILE" ] && grep -q '^# BEGIN AdaptiveDPI$' "$HOSTS_FILE" 2>/dev/null; then
+  if [ "$APPLY" -eq 0 ]; then
+    echo "DRY-RUN would remove AdaptiveDPI block from $HOSTS_FILE"
+  elif [ -w "$HOSTS_FILE" ]; then
+    TMP_HOSTS="/etc/.hosts.adpi.tmp.$$"
+    awk '
+      /^# BEGIN AdaptiveDPI$/ { skip = 1; if (prev_blank) { has_prev = 0; prev_blank = 0 } next }
+      /^# END AdaptiveDPI$/ { skip = 0; next }
+      skip { next }
+      {
+        if (has_prev) { print prev }
+        prev = $0
+        has_prev = 1
+        prev_blank = ($0 ~ /^[[:space:]]*$/)
+      }
+      END { if (has_prev) { print prev } }
+    ' "$HOSTS_FILE" > "$TMP_HOSTS" && chmod 0644 "$TMP_HOSTS" && mv "$TMP_HOSTS" "$HOSTS_FILE"
+    rm -f "$TMP_HOSTS"
+    echo "REMOVED AdaptiveDPI block from $HOSTS_FILE"
+  else
+    echo "NOTE: run 'sudo /Applications/AdaptiveDPI.app/Contents/MacOS/adpi-macos-packet --clean-hosts' to remove the AdaptiveDPI block from $HOSTS_FILE"
+  fi
+fi

@@ -71,6 +71,8 @@ enum CliMode {
     ProxyFake {
         port: u16,
     },
+    #[cfg(target_os = "macos")]
+    CleanHosts,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -277,7 +279,7 @@ fn resolve_hosts_to_cidrs(hosts: &[String], dns_ips: &[Ipv4Addr]) -> Result<Vec<
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
-    let usage = "usage: adpi-macos-packet --dry-run <domains.toml> [--strategy <adaptive|direct|tls_record_split|fake_tls|fake_tls_sni|fake_tls_seq0|fake_tls_ttl5|fake_tls_ttl64|fake_tls_md5|fake_tls_autottl>] [--resolve-hosts host1,host2,...] | --run <domains.toml> [--strategy <adaptive|direct|tls_record_split|fake_tls|fake_tls_sni|fake_tls_seq0|fake_tls_ttl5|fake_tls_ttl64|fake_tls_md5|fake_tls_autottl>] [--resolve-hosts host1,host2,...] | --proxy-fake <port> [--strategy <adaptive|direct|tls_record_split|fake_tls|fake_tls_sni|fake_tls_seq0|fake_tls_ttl5|fake_tls_ttl64|fake_tls_md5|fake_tls_autottl>]";
+    let usage = "usage: adpi-macos-packet --dry-run <domains.toml> [--strategy <adaptive|direct|tls_record_split|fake_tls|fake_tls_sni|fake_tls_seq0|fake_tls_ttl5|fake_tls_ttl64|fake_tls_md5|fake_tls_autottl>] [--resolve-hosts host1,host2,...] | --run <domains.toml> [--strategy <adaptive|direct|tls_record_split|fake_tls|fake_tls_sni|fake_tls_seq0|fake_tls_ttl5|fake_tls_ttl64|fake_tls_md5|fake_tls_autottl>] [--resolve-hosts host1,host2,...] | --proxy-fake <port> [--strategy <adaptive|direct|tls_record_split|fake_tls|fake_tls_sni|fake_tls_seq0|fake_tls_ttl5|fake_tls_ttl64|fake_tls_md5|fake_tls_autottl>] | --clean-hosts";
     let mut mode: Option<CliMode> = None;
     let mut path: Option<String> = None;
     let mut strategy: String = DEFAULT_STRATEGY.to_owned();
@@ -322,6 +324,15 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
                 mode = Some(CliMode::ProxyFake { port });
                 path = Some(String::new());
                 i += 2;
+            }
+            #[cfg(target_os = "macos")]
+            "--clean-hosts" => {
+                if mode.is_some() {
+                    return Err(usage.into());
+                }
+                mode = Some(CliMode::CleanHosts);
+                path = Some(String::new());
+                i += 1;
             }
             "--strategy" => {
                 if i + 1 >= args.len() {
@@ -771,6 +782,95 @@ fn run_live(path: &str, strategy_name: &str, resolve_hosts: &[String]) -> Result
 }
 
 #[cfg(target_os = "macos")]
+fn filter_safe_ipv4s(ips: &[Ipv4Addr], dns_ips: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let mut safe_ips = Vec::new();
+    for &ip in ips {
+        if !safe_ips.contains(&ip) {
+            if let Ok(cidr) = Ipv4Cidr::parse(&format!("{ip}/32")) {
+                if route_guard::validate_scoped_cidr(cidr, dns_ips).is_ok() {
+                    safe_ips.push(ip);
+                }
+            }
+        }
+    }
+    safe_ips
+}
+
+#[cfg(target_os = "macos")]
+fn flush_dns_cache() {
+    let _ = std::process::Command::new("/usr/bin/dscacheutil")
+        .arg("-flushcache")
+        .status();
+    let _ = std::process::Command::new("/usr/bin/killall")
+        .args(["-HUP", "mDNSResponder"])
+        .status();
+}
+
+#[cfg(target_os = "macos")]
+fn write_hosts_atomic(content: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_path = format!("/etc/.hosts.adpi.tmp.{}", std::process::id());
+    let write_res = (|| -> Result<(), String> {
+        let mut file =
+            std::fs::File::create(&tmp_path).map_err(|e| format!("create {tmp_path}: {e}"))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("chmod {tmp_path}: {e}"))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("write {tmp_path}: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("sync {tmp_path}: {e}"))?;
+        drop(file);
+        std::fs::rename(&tmp_path, "/etc/hosts")
+            .map_err(|e| format!("rename {tmp_path} -> /etc/hosts: {e}"))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+#[cfg(target_os = "macos")]
+fn apply_hosts_pins(dns_ips: &[Ipv4Addr]) -> usize {
+    let mut entries: Vec<(Ipv4Addr, &'static str)> = Vec::new();
+    for host in proxy_fake::DEFAULT_HOSTS_PIN_DOMAINS {
+        let raw = proxy_fake::query_doh_ipv4s(host);
+        let safe = filter_safe_ipv4s(&raw, dns_ips);
+        if let Some(&ip) = safe.first() {
+            entries.push((ip, host));
+        }
+    }
+    if entries.is_empty() {
+        return 0;
+    }
+    let Ok(existing) = std::fs::read_to_string("/etc/hosts") else {
+        return 0;
+    };
+    let Ok(updated) = proxy_fake::upsert_hosts_pin_block(&existing, &entries) else {
+        return 0;
+    };
+    if write_hosts_atomic(&updated).is_err() {
+        return 0;
+    }
+    flush_dns_cache();
+    entries.len()
+}
+
+#[cfg(target_os = "macos")]
+fn clean_hosts_pins() -> Result<(), String> {
+    let existing =
+        std::fs::read_to_string("/etc/hosts").map_err(|e| format!("read /etc/hosts: {e}"))?;
+    let stripped = proxy_fake::strip_hosts_pin_block(&existing).map_err(str::to_owned)?;
+    if stripped != existing {
+        write_hosts_atomic(&stripped)?;
+        flush_dns_cache();
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
     use std::io::Write;
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -824,6 +924,8 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
 
+    let hosts_pinned = apply_hosts_pins(&dns_ips);
+
     let uid = std::env::var("SUDO_UID")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
@@ -855,7 +957,7 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
         .unwrap_or(0);
 
     eprintln!(
-        "{{\"event\":\"tier1_proxy_fake_started\",\"listen\":\"127.0.0.1:{port}\",\"egress\":\"{default_if}\",\"egress_ip\":\"{egress_ip}\",\"strategy\":\"{strategy_name}\",\"udp_voice\":\"passive_bpf_voice_fake_enabled\",\"dropped_to_uid\":{uid},\"learned_loaded\":{learned_loaded}}}"
+        "{{\"event\":\"tier1_proxy_fake_started\",\"listen\":\"127.0.0.1:{port}\",\"egress\":\"{default_if}\",\"egress_ip\":\"{egress_ip}\",\"strategy\":\"{strategy_name}\",\"udp_voice\":\"passive_bpf_voice_fake_enabled\",\"dropped_to_uid\":{uid},\"learned_loaded\":{learned_loaded},\"hosts_pinned\":{hosts_pinned}}}"
     );
 
     let synack = Arc::new((Mutex::new(proxy_fake::SynAckTable::new()), Condvar::new()));
@@ -913,20 +1015,6 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
         fake_ttl: u8,
         fake_tx: u64,
         raw_err: u64,
-    }
-
-    fn filter_safe_ipv4s(ips: &[Ipv4Addr], dns_ips: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
-        let mut safe_ips = Vec::new();
-        for &ip in ips {
-            if !safe_ips.contains(&ip) {
-                if let Ok(cidr) = Ipv4Cidr::parse(&format!("{ip}/32")) {
-                    if route_guard::validate_scoped_cidr(cidr, dns_ips).is_ok() {
-                        safe_ips.push(ip);
-                    }
-                }
-            }
-        }
-        safe_ips
     }
 
     fn resolve_safe_ipv4s(
@@ -1888,6 +1976,8 @@ fn main() -> ExitCode {
         CliMode::Run => run_live(&cli.path, &cli.strategy, &cli.resolve_hosts),
         #[cfg(target_os = "macos")]
         CliMode::ProxyFake { port } => run_proxy_fake(port, &cli.strategy),
+        #[cfg(target_os = "macos")]
+        CliMode::CleanHosts => clean_hosts_pins(),
     });
     if let Err(err) = res {
         eprintln!("{err}");
@@ -2191,6 +2281,18 @@ resolver #2
                 "config/domains.toml".into(),
             ];
             assert!(parse_cli_args(&conflict).is_err());
+
+            let clean_hosts = vec!["--clean-hosts".into()];
+            let parsed = parse_cli_args(&clean_hosts).unwrap();
+            assert_eq!(parsed.mode, CliMode::CleanHosts);
+            assert!(parsed.path.is_empty());
+
+            let clean_conflict = vec![
+                "--clean-hosts".into(),
+                "--dry-run".into(),
+                "config/domains.toml".into(),
+            ];
+            assert!(parse_cli_args(&clean_conflict).is_err());
         }
 
         let bad_args = vec![
