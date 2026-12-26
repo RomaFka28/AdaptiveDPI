@@ -211,9 +211,11 @@ jobs:
       - name: Upload macOS assets to release
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPO: ${{ github.repository }}
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           gh release upload "$TAG" \
             dist/AdaptiveDPI-macOS-arm64.zip \
             dist/AdaptiveDPI-macOS-SHA256SUMS.txt \
+            --repo "$GITHUB_REPO" \
             --clobber
