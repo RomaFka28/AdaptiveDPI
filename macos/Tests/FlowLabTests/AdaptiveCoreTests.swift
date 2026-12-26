@@ -529,6 +529,31 @@ final class AdaptiveCoreTests: XCTestCase {
         XCTAssertEqual(escaped, "do shell script \"echo \\\"a\\\\b\\\"\" with administrator privileges")
     }
 
+    func testTier1LauncherCleanHostsCommandAndHostsPinDetection() throws {
+        let safeBin = "/Applications/AdaptiveDPI.app/Contents/MacOS/adpi-macos-packet"
+        XCTAssertEqual(
+            try Tier1Launcher.buildCleanHostsShellCommand(binaryPath: safeBin),
+            "'\(safeBin)' --clean-hosts"
+        )
+        XCTAssertThrowsError(try Tier1Launcher.buildCleanHostsShellCommand(binaryPath: "/tmp/bad;cmd"))
+        XCTAssertThrowsError(try Tier1Launcher.buildCleanHostsShellCommand(binaryPath: "/tmp/../bin/adpi"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+        let withoutPin = tempDir.appendingPathComponent("hosts-without-pin-\(UUID().uuidString)")
+        let withPin = tempDir.appendingPathComponent("hosts-with-pin-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: withoutPin)
+            try? FileManager.default.removeItem(at: withPin)
+        }
+
+        try "127.0.0.1 localhost\n".write(to: withoutPin, atomically: true, encoding: .utf8)
+        XCTAssertFalse(Tier1Launcher.hasAdaptiveDPIHostsPin(hostsPath: withoutPin.path))
+
+        try "127.0.0.1 localhost\n# BEGIN AdaptiveDPI\n3.174.141.11 tr.rbxcdn.com\n# END AdaptiveDPI\n"
+            .write(to: withPin, atomically: true, encoding: .utf8)
+        XCTAssertTrue(Tier1Launcher.hasAdaptiveDPIHostsPin(hostsPath: withPin.path))
+    }
+
     func testClashConfigPatcherPreservesSecretsAndIsIdempotent() throws {
         let input = """
         mixed-port: 7897

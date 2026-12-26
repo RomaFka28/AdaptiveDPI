@@ -1,6 +1,6 @@
 # Журнал реализации · 26.12.2026
 
-**Автономный прототип macOS (`macOS 14.0+ arm64`) с подтверждённым live-обходом на домашнем провайдере (`macOS 27.3.1 arm64`).** Ветка `macos/native`, HEAD `3d15275`. Правки `adpi-config`, профиль и исследования находятся в рабочем дереве. Старый [срез окружения](research/environment.md) не является текущим baseline. Системное расширение `NETransparentProxyProvider`, `.dmg` и notarization заблокированы без Apple Developer Team; физический boot-тест на macOS 14, Roblox gameplay UDP, Windows runner и soak не тестировались.
+**Автономный прототип macOS (`macOS 14.0+ arm64`) с подтверждённым live-обходом на домашнем провайдере (`macOS 27.3.1 arm64`).** Ветка `macos/native`, HEAD `0e90454`. Правки `adpi-config`, профиль и исследования находятся в рабочем дереве. Старый [срез окружения](research/environment.md) не является текущим baseline. Системное расширение `NETransparentProxyProvider`, `.dmg` и notarization заблокированы без Apple Developer Team; физический запуск на macOS 14 Sonoma, Roblox игровой UDP (RakNet 49152–65535), сон/пробуждение Mac и смена Wi-Fi, Windows runner и soak не тестировались.
 
 | Этап | Результат | Доказательство или предел |
 |---|---|---|
@@ -33,11 +33,15 @@
 | XNU spike · macOS 27.3.1 (`en0`, `arm64`) | PASS | [`macos/spike/xnu_spike.c`](../../macos/spike/xnu_spike.c) проверен на реальном железе: `sigkill_if_gone=true`, `sigkill_route_purged=true`, `priv_drop_ok=true`, `reescalate_blocked=true`, `raw_hdrincl_ok=true`, `raw_bound_ok=true`, `badsum_preserved=true` (`0x1826` → `0x1826` на BPF, `errno=0`), `raw_udp_rc=36`, `raw_frag1_rc=28`/`raw_frag2_rc=28`, `BASELINE_DRIFT=NONE`. |
 | Уровень 0 · flow-стратегии + PAC (без `root`) | PASS | `crates/adpi-macos`: `27/27` Rust unit-тестов + `3/3` `test_diagnostics.py` (`sh macos/check-offline.sh` — **PASS**). Swift (`AdaptiveCore`, `FlowLab`, `AdaptiveDPIApp`): `31/31` XCTest — **PASS** (`0.035s`, 0 предупреждений). `tls_split.rs` (`macos_tlsrec_midsld`, `macos_tlsrec_sniext`), `pac.rs`, `PACServer.swift`, `LocalProxyServer.swift` (`TCP_NODELAY` + 2 TLS records), автозагрузка `config/domains.toml`. |
 | Портируемость (`macOS 14.0+ arm64`) | PASS автономно (boot `NOT TESTED`) | Deployment target `macOS 14.0+ (arm64)` (`Package.swift`, `Info.plist`, `MACOSX_DEPLOYMENT_TARGET=14.0`), динамическое определение интерфейса маршрута по умолчанию в `SystemPACManager`, отсутствие захардкоженных путей пользователя. Физический boot-тест на macOS 14 — `NOT TESTED` (проверено на уровне compile/SDK availability и Mach-O `LC_BUILD_VERSION minos 14.0`). |
-| Офлайн-сьюты (текущий срез) | PASS | `adpi-macos`: `27/27` Rust + `3/3` Python (`test_diagnostics.py`). `adpi-macos-packet`: `42/42` Rust. Swift `AdaptiveCore` / `AdaptiveDPIApp`: `39/39` XCTest (`arm64e-apple-macos14.0`, заменены 2 использования macOS 15+ `Synchronization.Mutex` на macOS 13+ `OSAllocatedUnfairLock`). |
-| Уровень 1 · `adpi-macos-packet` (`--proxy-fake` и `utun` + `IP_HDRINCL`) | PASS (`--proxy-fake` + passive BPF `voice_fake` live; `utun --run` NOT TESTED) | Автономный крейт `crates/adpi-macos-packet` (Windows workspace не затронут): `42/42` Rust unit-тестов (включая SOCKS5 CONNECT, `IpHealthTable` multi-IP failover, RFC 1035 alternate-IP discovery и passive BPF `voice_fake`; `rustfmt --check`, `cargo check`, `clippy -D warnings`, Release build — **PASS**; непривилегированный `--dry-run` — **PASS**). Live-проверка выполнена через zero-`utun` / zero-route / zero-PF режим `--proxy-fake 10810 --strategy adaptive` и passive BPF `voice_fake`; режим `--run` (`utun`) не запускался live. |
+| Офлайн-сьюты (текущий срез) | PASS | `adpi-macos`: `27/27` Rust + `3/3` Python (`test_diagnostics.py`). `adpi-macos-packet`: `46/46` Rust (`rustfmt`, `clippy -D warnings`, Release build). Swift `AdaptiveCore` / `AdaptiveDPIApp`: `42/42` XCTest (`arm64e-apple-macos14.0`, заменены 2 использования macOS 15+ `Synchronization.Mutex` на macOS 13+ `OSAllocatedUnfairLock`). |
+| Уровень 1 · `adpi-macos-packet` (`--proxy-fake` и `utun` + `IP_HDRINCL`) | PASS (`--proxy-fake` + passive BPF `voice_fake` live; `utun --run` NOT TESTED) | Автономный крейт `crates/adpi-macos-packet` (Windows workspace не затронут): `46/46` Rust unit-тестов (включая SOCKS5 CONNECT, `IpHealthTable` multi-IP failover, RFC 1035 alternate-IP discovery, passive BPF `voice_fake`, `DoHResolver` и `/etc/hosts` DoH pin; `rustfmt --check`, `cargo check`, `clippy -D warnings`, Release build — **PASS**; непривилегированный `--dry-run` — **PASS**). Live-проверка выполнена через zero-`utun` / zero-route / zero-PF режим `--proxy-fake 10810 --strategy adaptive` и passive BPF `voice_fake`; режим `--run` (`utun`) не запускался live. |
+| Зашифрованный DoH в Tier 1 (`b360afc` / `a1bb754`) | PASS | `DoHResolver` (`https://1.1.1.1/dns-query` / `8.8.8.8`, кеш `600s`, SSRF guard) + шифрованный DoH внутри Tier 1 (`adpi-macos-packet`) для `tr.rbxcdn.com`, `*.rbxcdn.com`, `yt3.ggpht.com`. |
+| Обратимый `/etc/hosts` DoH pin и футер версии (`a285d7f`) | PASS | Обратимый блок `# BEGIN AdaptiveDPI ... # END AdaptiveDPI` в `/etc/hosts`, флаг `--clean-hosts`, очистка в `uninstall.sh`, футер версии сборки в сайдбаре (`v1.1.3 (<MMdd-HHmm>)`). |
+| Детектор перехвата системного прокси (`0e90454`) | PASS | Детектирование live-перехвата системного прокси в режиме Standalone (`SystemProxyLiveStatus`, `inspectSystemHTTPProxyStatus`), перепроверка при фокусе окна / пробуждении / обновлении. |
 | Подпись `NETransparentProxyProvider`, `.systemextension`, `.dmg`, notarization | BLOCKED | `0 valid identities`, нет платного Apple Developer Program team / provisioning profiles. |
-| Физический boot-тест macOS 14 | NOT TESTED | Проверено только на уровне compile/SDK availability и Mach-O `LC_BUILD_VERSION minos 14.0`. |
-| Roblox gameplay UDP, регрессия Windows runner, soak-бенчмарки | NOT TESTED | Discord Voice call и screen stream проверены live через passive BPF `voice_fake`. Roblox gameplay UDP, Windows runner и длительные soak-прогоны не запускались. |
+| Физический запуск на macOS 14 Sonoma | NOT TESTED | Проверено только на уровне compile/SDK availability и Mach-O `LC_BUILD_VERSION minos 14.0`. |
+| Сон/пробуждение Mac и смена Wi-Fi | NOT TESTED | Не тестировались на живом железе. |
+| Roblox игровой UDP (RakNet 49152–65535), регрессия Windows runner, soak-бенчмарки | NOT TESTED | Discord Voice call и screen stream проверены live через passive BPF `voice_fake`. Roblox игровой UDP (RakNet 49152–65535), Windows runner и длительные soak-прогоны не запускались. |
 
 ### Живая проверка · macOS 27.3.1 (`arm64`, `en0`)
 
@@ -49,6 +53,9 @@
 |---|---|---|
 | Режим «Самостоятельно» (Standalone) | PASS | Системный HTTP/HTTPS/SOCKS прокси `127.0.0.1:10808` + строгий `default direct` + проброс `10808 -> 10810` (Tier 1). |
 | Нативный `Discord.app` | PASS | Updater + chat/friends/avatars + Voice call & screen stream через zero-`utun` passive BPF `voice_fake`. |
+| Нативный `Roblox.app` (главная страница, аватарки друзей, обложки игр) | PASS | Через обратимый `/etc/hosts` DoH pin (`3.174.141.11 tr.rbxcdn.com` + `142.251.154.13 yt3.ggpht.com`, `a285d7f`), подтверждено `dscacheutil` + live-скриншот. |
+| `DoHResolver` / шифрованный DoH в Tier 1 (`b360afc` / `a1bb754`) | PASS | `https://1.1.1.1/dns-query` / `8.8.8.8` (кеш `600s`, SSRF guard) для `tr.rbxcdn.com`, `*.rbxcdn.com`, `yt3.ggpht.com`. |
+| Детектор перехвата системного прокси в Standalone (`0e90454`) | PASS | `SystemProxyLiveStatus` / `inspectSystemHTTPProxyStatus`, перепроверка при фокусе окна / пробуждении / обновлении. |
 | `discord.com` | PASS | `HTTP/2 200`, `9 172 B`, `synack_ttl=52` через Tier 1 `--proxy-fake 10810 --strategy adaptive` (`raw_err=0`, `ip_retry=false`). |
 | `gateway.discord.gg` | PASS | `HTTP/2 404` на `/`, `3 561 B`, `synack_ttl=50` через Tier 1 `--proxy-fake 10810 --strategy adaptive` (нормальный ответ TLS+HTTP/2 для WebSocket gateway). |
 | `x.com` | PASS | `HTTP/2 200`, `11 800 B` через Tier 1 `--proxy-fake 10810 --strategy adaptive` + полная загрузка в Brave >2,3 МБ (включая ресурсы `1 575 443 B` и `678 576 B`). |
@@ -59,8 +66,9 @@
 | Совместимость с Clash Verge | PASS | Coexistence без поломки системного прокси Clash Verge + локальный авто-патчер `.yaml`. |
 | Эмпирическая граница TTL | PASS | `fake_ttl = 8, 9` проходили `x.com` 4/4 раз, `fake_ttl = 7` завершался неудачей — DPI провайдера расположен около 8-го хопа. |
 | `NETransparentProxyProvider` / `.systemextension` / `.dmg` / notarization | BLOCKED | Требуется платный Apple Developer Program team. |
-| Физический boot-тест на macOS 14 | NOT TESTED | Проверено на уровне compile/SDK availability и Mach-O `LC_BUILD_VERSION minos 14.0`. |
-| Roblox gameplay UDP / Windows runner / soak | NOT TESTED | Не проверялись. |
+| Физический запуск на macOS 14 Sonoma | NOT TESTED | Проверено на уровне compile/SDK availability и Mach-O `LC_BUILD_VERSION minos 14.0`. |
+| Сон/пробуждение Mac и смена Wi-Fi | NOT TESTED | Не проверялись. |
+| Roblox игровой UDP (RakNet 49152–65535) / Windows runner / soak | NOT TESTED | Не проверялись. |
 
 #### Примечание о кампусном Wi-Fi (`10.15.31.115`)
 

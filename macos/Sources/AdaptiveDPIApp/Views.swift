@@ -180,6 +180,19 @@ struct DashboardView: View {
                             }
                         }
 
+                        VStack(alignment: .leading, spacing: 2) {
+                            Toggle(
+                                "Запускать усиленный обход вместе с прокси (1 клик)",
+                                isOn: Binding(
+                                    get: { model.autoStartTier1WithProxy },
+                                    set: { model.setAutoStartTier1WithProxy($0) }
+                                )
+                            )
+                            Text("При переключении «Самостоятельно ↔ С Clash Verge» пароль повторно не запрашивается")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
                         Divider()
 
                         VStack(alignment: .leading, spacing: 6) {
@@ -708,6 +721,36 @@ struct RulesView: View {
                         Text("Chrome/Brave/Edge: включите Secure DNS (DoH) и при необходимости отключите QUIC в chrome://flags/#enable-quic. Firefox: Use system proxy settings + network.http.http3.enable = false")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                    }
+                }
+
+                CardSurface {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("DNS-пин /etc/hosts (Roblox и YouTube)")
+                                .font(.headline)
+                            let badgeColor: Color = model.hostsPinActive ? .green : .secondary
+                            Text(model.hostsPinActive ? "Активен в /etc/hosts" : "Не установлен")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(badgeColor.opacity(0.16), in: Capsule())
+                                .foregroundStyle(badgeColor)
+                        }
+                        Text("Уровень 1 добавляет обратимый блок # BEGIN AdaptiveDPI для tr.rbxcdn.com и yt3.ggpht.com")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            Button("Очистить /etc/hosts") {
+                                model.cleanHostsPin()
+                            }
+                            .disabled(!model.hostsPinActive || model.isCleaningHostsPin)
+                            if !model.hostsPinStatusNote.isEmpty {
+                                Text(model.hostsPinStatusNote)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
 

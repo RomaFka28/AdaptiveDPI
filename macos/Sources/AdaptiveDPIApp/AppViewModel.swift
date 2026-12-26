@@ -72,6 +72,10 @@ final class AppViewModel {
     var tier1ProbeNote: String = ""
     var useTier1InPAC: Bool = true
     var isStartingTier1: Bool = false
+    var autoStartTier1WithProxy: Bool = (UserDefaults.standard.object(forKey: "AdaptiveDPI.autoStartTier1WithProxy") as? Bool) ?? true
+    var hostsPinActive: Bool = false
+    var hostsPinStatusNote: String = ""
+    var isCleaningHostsPin: Bool = false
     var clashPatchStatus: String = ""
     var clashPatchError: String? = nil
     let tier1Port: UInt16 = 10810
@@ -453,6 +457,7 @@ final class AppViewModel {
                 self.scheduleRefresh()
             }
         }
+        hostsPinActive = Tier1Launcher.hasAdaptiveDPIHostsPin()
         refresh()
         probeTier1Loopback()
     }
@@ -529,6 +534,7 @@ final class AppViewModel {
     }
 
     func refresh() {
+        hostsPinActive = Tier1Launcher.hasAdaptiveDPIHostsPin()
         metrics = policy?.metricsSnapshot()
         services = DiagnosticsService.defaultServices { [weak self] host in
             (try? self?.policy?.reason(host)) ?? .invalid
@@ -751,6 +757,40 @@ final class AppViewModel {
         }
     }
 
+    func setAutoStartTier1WithProxy(_ enabled: Bool) {
+        autoStartTier1WithProxy = enabled
+        UserDefaults.standard.set(enabled, forKey: "AdaptiveDPI.autoStartTier1WithProxy")
+    }
+
+    func cleanHostsPin() {
+        guard !isCleaningHostsPin else { return }
+        isCleaningHostsPin = true
+        hostsPinStatusNote = ""
+        let launcher = tier1Launcher
+        let binary = tier1BinaryPath
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try launcher.cleanHosts(binaryPath: binary)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isCleaningHostsPin = false
+                    self.hostsPinActive = Tier1Launcher.hasAdaptiveDPIHostsPin()
+                    self.hostsPinStatusNote = "Блок AdaptiveDPI удалён из /etc/hosts"
+                    self.appendLog(category: "hosts", message: "Removed AdaptiveDPI dns_pin block from /etc/hosts")
+                }
+            } catch {
+                let message = error.localizedDescription
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isCleaningHostsPin = false
+                    self.hostsPinActive = Tier1Launcher.hasAdaptiveDPIHostsPin()
+                    self.hostsPinStatusNote = message
+                    self.appendLog(category: "error", message: "Failed to clean /etc/hosts: \(message)")
+                }
+            }
+        }
+    }
+
     func startTier1OneClick() {
         guard !isStartingTier1 else { return }
         isStartingTier1 = true
@@ -962,6 +1002,9 @@ final class AppViewModel {
             try server.start()
             proxyServer = server
             syncTier1Forwarding()
+            if autoStartTier1WithProxy && !tier1ProxyActive && !isStartingTier1 {
+                startTier1OneClick()
+            }
             if let pacPort = UInt16(pacPortText), pacPort >= 1024 {
                 let pacScript = buildPACScript()
                 let pac = PACServer(port: pacPort, initialPAC: pacScript) { [weak self] state in

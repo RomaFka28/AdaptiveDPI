@@ -55,6 +55,50 @@ public struct Tier1Launcher: Sendable {
         return true
     }
 
+    public static func hasAdaptiveDPIHostsPin(hostsPath: String = "/etc/hosts") -> Bool {
+        guard let content = try? String(contentsOfFile: hostsPath, encoding: .utf8) else {
+            return false
+        }
+        return content.contains("# BEGIN AdaptiveDPI")
+    }
+
+    public static func buildCleanHostsShellCommand(binaryPath: String) throws -> String {
+        guard isSafeExecutablePath(binaryPath) else {
+            throw Tier1LauncherError.unsafeBinaryPath
+        }
+        return "'\(binaryPath)' --clean-hosts"
+    }
+
+    public func cleanHosts(binaryPath: String) throws {
+        guard FileManager.default.isExecutableFile(atPath: binaryPath) else {
+            throw Tier1LauncherError.binaryNotFound
+        }
+        let shellCommand = try Self.buildCleanHostsShellCommand(binaryPath: binaryPath)
+        let script = Self.buildAppleScriptSource(shellCommand: shellCommand)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script]
+
+        let stderrPipe = Pipe()
+        process.standardOutput = Pipe()
+        process.standardError = stderrPipe
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            throw Tier1LauncherError.launchCancelledOrFailed(error.localizedDescription)
+        }
+
+        if process.terminationStatus != 0 {
+            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            let errText = String(data: errData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw Tier1LauncherError.launchCancelledOrFailed(errText)
+        }
+    }
+
     public static func buildAuthorizedShellCommand(
         binaryPath: String,
         port: UInt16,
