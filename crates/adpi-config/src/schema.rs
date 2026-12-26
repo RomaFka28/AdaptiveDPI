@@ -1392,7 +1392,9 @@ mod tests {
 
     #[test]
     fn load_checks_and_merges_optional_user_rules() {
-        let dir = std::env::temp_dir().join(format!("adpi-user-domains-{}", std::process::id()));
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("adpi-user-domains-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for name in [SERVICE_FILE, DOMAINS_FILE, STRATEGIES_FILE] {
             std::fs::write(dir.join(name), SERVICE).unwrap();
@@ -1481,7 +1483,9 @@ catalog = "strict"
         let err = super::read_document(unc, DOMAINS_FILE).expect_err("UNC must be rejected");
         assert!(matches!(err, ConfigError::Io { .. }), "{err}");
 
-        let dir = std::env::temp_dir().join(format!("adpi-schema-cap-{}", std::process::id()));
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("adpi-schema-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create dir");
         let oversized = vec![b'#'; (super::MAX_CONFIG_FILE_BYTES as usize) + 1];
