@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "adpi-macos-packet"
+description = "Safe personal-use macOS 27 (arm64) utun + IP_HDRINCL packet engine reusing adpi-core/adpi-packet/adpi-strategies"
+version = "1.1.3"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+adpi-config = { path = "../adpi-config" }
+adpi-core = { path = "../adpi-core" }
+adpi-model = { path = "../adpi-model" }
+adpi-packet = { path = "../adpi-packet" }
+adpi-strategies = { path = "../adpi-strategies" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

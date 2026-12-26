@@ -124,7 +124,9 @@ impl TestDir {
     fn new(name: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        // macOS /var is a symlink; the store rejects symlink traversal.
+        let base = fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir");
+        let path = base.join(format!(
             "adpi-config-{}-{name}-{sequence}",
             std::process::id()
         ));

@@ -1,0 +1,11 @@
+sh macos/test-integration.sh --l1-recovery
+Ran 7 tests in 0.004s
+test bridge::tests::lease_retains_timeouts_across_reload_and_store_shutdown ... ok
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Ran 3 tests in 0.040s
+Test Case '-[FlowLabTests.SessionTests testConnectionLossBlocksNewWorkUntilPathReturns]' passed (0.000 seconds).
+Test Case '-[FlowLabTests.SessionTests testOneFreeSlotSurvivesLossAndLateCallbacks]' passed (0.000 seconds).
+Test Case '-[FlowLabTests.SessionTests testReloadWhileOfflineRechecksAdmission]' passed (0.000 seconds).
+Test Case '-[FlowLabTests.SessionTests testRepeatedCloseAndRecoveryNeverAccumulateLeases]' passed (0.001 seconds).
+{"event":"policy_checked","abi":1,"generation":2,"decision":"direct","network_tested":false}
+Executed 20 tests, with 0 failures (0 unexpected) in 0.018 (0.019) seconds

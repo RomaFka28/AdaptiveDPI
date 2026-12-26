@@ -1,0 +1,7 @@
+test policy::tests::lower_limit_preserves_existing_leases ... ok
+test policy::tests::competing_flows_never_exceed_capacity ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Test Case '-[FlowLabTests.PolicyTests testFixtureCapacityAndPinnedGeneration]' passed (0.000 seconds).
+{"event":"policy_checked","abi":1,"generation":2,"decision":"direct","network_tested":false}
+	 Executed 10 tests, with 0 failures (0 unexpected) in 0.020 (0.021) seconds
+1a678534749ba3d970ee85e46648c7dba8d43593040433caa7c14bca0040f37b  macos/.build/rust/libadpi_macos.a

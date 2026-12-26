@@ -438,14 +438,9 @@ impl RuleIndex {
             .map(|rule| rule.candidates.as_slice())
     }
 
-    /// Returns the candidates of the longest matching IPv4 allow prefix.
-    ///
-    /// Returns None when an exclude prefix contains `ip` or nothing matches.
+    /// Returns whether any IPv4 exclusion covers this address, even without an allow.
     #[must_use]
-    pub fn ipv4_candidates(&self, ip: Ipv4Addr) -> Option<&[StrategyId]> {
-        if self.ipv4_prefixes == 0 {
-            return None;
-        }
+    pub fn is_ipv4_excluded(&self, ip: Ipv4Addr) -> bool {
         let bits = u32::from(ip);
         let mut excludes = self.ipv4_exclude_prefixes;
         while excludes != 0 {
@@ -455,9 +450,21 @@ impl RuleIndex {
                 .ipv4_excludes
                 .contains(&(prefix, bits & prefix_mask(prefix)))
             {
-                return None;
+                return true;
             }
         }
+        false
+    }
+
+    /// Returns the candidates of the longest matching IPv4 allow prefix.
+    ///
+    /// Returns None when an exclude prefix contains `ip` or nothing matches.
+    #[must_use]
+    pub fn ipv4_candidates(&self, ip: Ipv4Addr) -> Option<&[StrategyId]> {
+        if self.ipv4_prefixes == 0 || self.is_ipv4_excluded(ip) {
+            return None;
+        }
+        let bits = u32::from(ip);
         let mut allows = self.ipv4_prefixes;
         while allows != 0 {
             let prefix = (63 - allows.leading_zeros()) as u8;

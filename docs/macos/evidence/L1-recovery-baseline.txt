@@ -1,0 +1,7 @@
+python3 macos/check-loopback.py RELEASE_SHA256
+2026-12-26T02:36:57.262162+00:00 sha256 bc8ace5eb8d1e726f1f3526e32b5ee7787506ac0ce51792c69aeffcb43058f53
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T02:36:57.292569+00:00 exit 0
+process reaped, no TCP sockets for PID
+2026-12-26T02:36:57.321746+00:00 changed [] seconds 0.06
+{"downstream_bytes": 65537, "eof": true, "event": "loopback_complete", "generation": 2, "upstream_bytes": 65537, "verified_bytes": 65537}

@@ -1,0 +1,81 @@
+name: macOS Build & Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, macos/native]
+    tags: ['macos-v*']
+  pull_request:
+    branches: [main, macos/native]
+    paths:
+      - 'macos/**'
+      - 'crates/adpi-macos/**'
+      - 'crates/adpi-macos-packet/**'
+      - '.github/workflows/macos-release.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: rustfmt, clippy
+
+      - name: Run adpi-macos offline checks
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: sh macos/check-offline.sh
+
+      - name: Run adpi-macos-packet offline checks
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: sh macos/check-packet-offline.sh
+
+      - name: Run Swift tests (macOS 14.0 target)
+        run: swift test --disable-sandbox --package-path macos --scratch-path target/mac-swift
+
+      - name: Build unsigned AdaptiveDPI.app
+        run: sh macos/scripts/build-app.sh
+
+      - name: Verify Mach-O minos 14.0
+        run: otool -l target/mac-app/AdaptiveDPI.app/Contents/MacOS/AdaptiveDPIApp | grep -q "minos 14.0"
+
+      - name: Package ZIP and SHA256SUMS
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent target/mac-app/AdaptiveDPI.app dist/AdaptiveDPI-macOS-arm64.zip
+          cd dist && shasum -a 256 AdaptiveDPI-macOS-arm64.zip > SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdaptiveDPI-macOS-arm64
+          path: dist/
+
+  release:
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/macos-v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AdaptiveDPI-macOS-arm64
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/AdaptiveDPI-macOS-arm64.zip dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPO" \
+            --title "AdaptiveDPI $GITHUB_REF_NAME" \
+            --generate-notes

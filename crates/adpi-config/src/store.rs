@@ -438,7 +438,7 @@ pub struct DirectoryLock {
     #[cfg(windows)]
     _file: Option<File>,
     #[cfg(not(windows))]
-    nonce: String,
+    file: Option<File>,
 }
 
 impl DirectoryLock {
@@ -493,28 +493,44 @@ impl DirectoryLock {
         }
         #[cfg(not(windows))]
         {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let stamp = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |elapsed| elapsed.as_nanos());
-                    let nonce = format!(
-                        "{}-{stamp}-{}",
-                        process::id(),
-                        LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-                    );
-                    if let Err(source) = writeln!(file, "pid {}\nnonce {nonce}", process::id()) {
-                        drop(file);
-                        let _ = fs::remove_file(&path);
-                        return Err(ConfigError::Io { path, source });
-                    }
-                    Ok(Self { path, nonce })
+            // An OS advisory lock on the open file, like share_mode(0) on
+            // Windows, so a file left by a crashed writer never blocks.
+            let mut file = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(source) => return Err(ConfigError::Io { path, source }),
+            };
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => return Err(ConfigError::Locked { path }),
+                Err(fs::TryLockError::Error(source)) => {
+                    return Err(ConfigError::Io { path, source });
                 }
-                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-                    Err(ConfigError::Locked { path })
-                }
-                Err(source) => Err(ConfigError::Io { path, source }),
             }
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let nonce = format!(
+                "{}-{stamp}-{}",
+                process::id(),
+                LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            );
+            if let Err(source) = file
+                .set_len(0)
+                .and_then(|()| writeln!(file, "pid {}\nnonce {nonce}", process::id()))
+            {
+                let _ = fs::remove_file(&path);
+                return Err(ConfigError::Io { path, source });
+            }
+            Ok(Self {
+                path,
+                file: Some(file),
+            })
         }
     }
 }
@@ -528,10 +544,8 @@ impl Drop for DirectoryLock {
         }
         #[cfg(not(windows))]
         {
-            let expected = format!("pid {}\nnonce {}\n", process::id(), self.nonce);
-            if fs::read_to_string(&self.path).ok().as_deref() == Some(expected.as_str()) {
-                let _ = fs::remove_file(&self.path);
-            }
+            let _ = fs::remove_file(&self.path);
+            drop(self.file.take());
         }
     }
 }
