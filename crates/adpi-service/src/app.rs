@@ -2607,7 +2607,12 @@ impl App for ServiceApp {
     }
 
     fn status(&self) -> AppResult {
-        Ok(self.status_json())
+        // Observe the lease without disclosing the session token or owner.
+        let mut status = self.status_json();
+        status["calibration_active"] = json!(lock(&self.calibration_session)
+            .as_ref()
+            .is_some_and(|session| Instant::now() < session.expires));
+        Ok(status)
     }
 
     fn doctor(&self) -> AppResult {

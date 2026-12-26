@@ -790,23 +790,7 @@ fn run_settings_menu(source: &CliSource) {
                         continue;
                     }
                 };
-                let result = apply_voice_change(
-                    &data_dir,
-                    &raw,
-                    &updated,
-                    || status_document(source.path(), Instant::now() + STATUS_TIMEOUT),
-                    || matches!(scm_state(), Ok(ServiceState::Stopped)),
-                    |version| apply_voice_config(source.path(), &data_dir, version),
-                );
-                match result {
-                    Ok(VoiceOutcome::Restart) => source.restart(RestartMode::Automatic),
-                    Ok(VoiceOutcome::Active) => println!("Настройки UDP применены."),
-                    Ok(VoiceOutcome::Offline) => {
-                        println!("Настройки UDP сохранены до запуска службы.")
-                    }
-                    Ok(VoiceOutcome::Restored) => println!("Исходный service.toml восстановлен."),
-                    Err(error) => println!("{error}"),
-                }
+                source.apply_settings(&data_dir, Some((&raw, &updated)));
                 pause_before_redraw();
             }
             Some(SettingsChoice::ApplyDomains) => {
@@ -818,11 +802,7 @@ fn run_settings_menu(source: &CliSource) {
                         continue;
                     }
                 };
-                let data_dir_str = data_dir.to_string_lossy();
-                let _ = source.run_inherited(
-                    &["config", "apply", &data_dir_str],
-                    "применение пользовательских доменов",
-                );
+                source.apply_settings(&data_dir, None);
                 pause_before_redraw();
             }
             Some(SettingsChoice::Back) => return,
@@ -860,14 +840,14 @@ fn open_settings_folder() {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum VoiceOutcome {
+enum ConfigOutcome {
     Active,
     Offline,
     Restored,
-    Restart,
+    Restarted,
 }
 
-fn apply_voice_config(cli: &Path, dir: &Path, version: Option<u64>) -> Option<Value> {
+fn apply_config(cli: &Path, dir: &Path, version: Option<u64>) -> Option<Value> {
     let mut command = Command::new(cli);
     command.args(["config", "apply"]).arg(dir).arg("--json");
     // The CLI's stopped-service path only supports unconditional apply.
@@ -880,15 +860,16 @@ fn apply_voice_config(cli: &Path, dir: &Path, version: Option<u64>) -> Option<Va
     } else {
         output.stderr
     };
-    serde_json::from_slice(&bytes).ok()
+    let reply: Value = serde_json::from_slice(&bytes).ok()?;
+    (output.status.success() || reply["status"] == "error").then_some(reply)
 }
 
-fn voice_store(dir: &Path) -> Result<FileConfigStore, SetupError> {
+fn config_store(dir: &Path) -> Result<FileConfigStore, SetupError> {
     FileConfigStore::open(dir, std::sync::Arc::new(SystemClock::new()))
         .map_err(|error| setup_invalid_data(format!("Не удалось проверить active.toml: {error}")))
 }
 
-fn voice_lock(dir: &Path) -> Result<DirectoryLock, SetupError> {
+fn config_lock(dir: &Path) -> Result<DirectoryLock, SetupError> {
     for file in [LOCK_FILE_NAME, ACTIVE_FILE_NAME, SERVICE_FILE] {
         validate_local_config_path(&dir.join(file))
             .map_err(|error| setup_invalid_data(error.to_string()))?;
@@ -896,7 +877,7 @@ fn voice_lock(dir: &Path) -> Result<DirectoryLock, SetupError> {
     DirectoryLock::acquire(dir).map_err(|error| setup_invalid_data(error.to_string()))
 }
 
-fn voice_snapshot(dir: &Path) -> io::Result<Option<Vec<u8>>> {
+fn config_snapshot(dir: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(dir.join(ACTIVE_FILE_NAME)) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -904,35 +885,38 @@ fn voice_snapshot(dir: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn apply_voice_change(
+fn apply_config_change(
     dir: &Path,
-    raw: &str,
-    updated: &str,
-    mut status: impl FnMut() -> Option<String>,
+    voice: Option<(&str, &str)>,
+    mut status: impl FnMut(Instant) -> Option<Value>,
     stopped: impl FnOnce() -> bool,
     apply: impl FnOnce(Option<u64>) -> Option<Value>,
-) -> Result<VoiceOutcome, SetupError> {
-    let read_status = |raw: String| serde_json::from_str::<Value>(&raw).ok();
-    let before = status().and_then(read_status).unwrap_or_default();
+    restart: impl FnOnce() -> bool,
+) -> Result<ConfigOutcome, SetupError> {
+    let before = status(Instant::now() + STATUS_TIMEOUT).unwrap_or_default();
     let offline = before.is_null() && stopped();
     let path = dir.join(SERVICE_FILE);
     let (version, baseline, bundle, target) = {
-        let _lock = voice_lock(dir)?;
-        let store = voice_store(dir)?;
+        let _lock = config_lock(dir)?;
+        let store = config_store(dir)?;
         let version = store.current_version().get();
-        if (!offline && before["config"]["persisted_version"] != version)
-            || fs::read(&path)? != raw.as_bytes()
-        {
+        let stale_voice = match voice {
+            Some((raw, _)) => fs::read(&path)? != raw.as_bytes(),
+            None => false,
+        };
+        if (!offline && before["config"]["persisted_version"] != version) || stale_voice {
             return Err(setup_invalid_data(
                 "Конфигурация изменилась. Обновите меню настроек.",
             ));
         }
         let mut bundle =
             ConfigBundle::load(dir).map_err(|error| setup_invalid_data(error.to_string()))?;
-        (bundle.service, _) =
-            migrate_service_toml(updated).map_err(|error| setup_invalid_data(error.to_string()))?;
-        bundle.service.resolve_learning();
-        let baseline = voice_snapshot(dir)?;
+        if let Some((_, updated)) = voice {
+            (bundle.service, _) = migrate_service_toml(updated)
+                .map_err(|error| setup_invalid_data(error.to_string()))?;
+            bundle.service.resolve_learning();
+        }
+        let baseline = config_snapshot(dir)?;
         // Offline apply opens a fresh store from our updated source when active.toml
         // is absent. Its first reload persists that same bundle at the initial version.
         let target = if (offline && baseline.is_none()) || store.current().as_ref() == &bundle {
@@ -942,81 +926,189 @@ fn apply_voice_change(
                 .checked_add(1)
                 .ok_or_else(|| setup_invalid_data("Исчерпан диапазон версий конфигурации."))?
         };
-        write_file_atomic(&path, updated)?;
+        if let Some((_, updated)) = voice.filter(|(raw, updated)| raw != updated) {
+            write_file_atomic(&path, updated)?;
+        }
         (version, baseline, bundle, target)
     };
 
     // Never hold the writer lock across IPC: the service acquires it during apply.
     let reply = apply((!offline).then_some(version)).unwrap_or_default();
-    let after = status().and_then(read_status).unwrap_or_default();
-    let config = &after["config"];
-    let _lock = voice_lock(dir)?;
-    if fs::read(&path)? != updated.as_bytes() {
-        return Err(setup_invalid_data(
-            "Изменения service.toml другого процесса сохранены. Проверьте настройки UDP.",
-        ));
-    }
-    let current = voice_snapshot(dir)?;
-    // A missing reply or an unchanged version alone cannot rule out a late commit.
-    if matches!(
-        reply["code"].as_str(),
-        Some(
-            "calibration_busy"
-                | "test_override_busy"
-                | "invalid_config"
-                | "config_unreadable"
-                | "config_locked"
-                | "config_stale"
-                | "config_apply_unavailable"
-                | "config_generation_conflict"
-                | "access_denied"
-                | "invalid_request"
-                | "unknown_command"
-                | "version_mismatch"
-        )
-    ) && reply["status"] == "error"
-        && config["persisted_version"] == version
-        && config["state"] == "active"
-        && config["active_version"] == version
-        && current == baseline
-    {
-        write_file_atomic(&path, raw)?;
-        return Ok(VoiceOutcome::Restored);
-    }
-    if current.is_some() {
-        let store = voice_store(dir)?;
-        if store.current_version().get() == target && store.current().as_ref() == &bundle {
-            if offline && reply["scope"] == "offline" && reply["new_version"] == target {
-                return Ok(VoiceOutcome::Offline);
-            }
-            if config["persisted_version"] == target {
-                match config["state"].as_str() {
-                    Some("active")
-                        if config["active_version"] == target
-                            && config["restart_required"] != true =>
-                    {
-                        return Ok(VoiceOutcome::Active)
-                    }
-                    Some("requires_restart")
-                        if before["state"] == "running"
-                            && reply["new_version"] == target
-                            && reply["state"] == "requires_restart" =>
-                    {
-                        return Ok(VoiceOutcome::Restart)
-                    }
-                    Some("failed") => {
-                        return Err(setup_invalid_data(
-                            "Настройки UDP сохранены, но службе не удалось их применить.",
-                        ))
-                    }
-                    _ => {}
-                }
-            }
+    let deadline = Instant::now() + STATUS_TIMEOUT;
+    let after = (!offline).then(|| status(deadline)).flatten();
+    let config = &after.as_ref().unwrap_or(&Value::Null)["config"];
+    if let Some((raw, updated)) = voice {
+        let _lock = config_lock(dir)?;
+        if fs::read(&path)? != updated.as_bytes() {
+            return Err(setup_invalid_data(
+                "Изменения service.toml другого процесса сохранены. Проверьте настройки UDP.",
+            ));
+        }
+        let current = config_snapshot(dir)?;
+        // A missing reply or an unchanged version alone cannot rule out a late commit.
+        if matches!(
+            reply["code"].as_str(),
+            Some(
+                "calibration_busy"
+                    | "test_override_busy"
+                    | "invalid_config"
+                    | "config_unreadable"
+                    | "config_locked"
+                    | "config_stale"
+                    | "config_apply_unavailable"
+                    | "config_generation_conflict"
+                    | "access_denied"
+                    | "invalid_request"
+                    | "unknown_command"
+                    | "version_mismatch"
+            )
+        ) && reply["status"] == "error"
+            && config["persisted_version"] == version
+            && config["state"] == "active"
+            && config["active_version"] == version
+            && current == baseline
+        {
+            write_file_atomic(&path, raw)?;
+            return Ok(ConfigOutcome::Restored);
         }
     }
-    Err(setup_invalid_data(
-        "Результат применения UDP не подтверждён. Проверьте состояние службы и service.toml.",
-    ))
+    let verify = || verify_config(dir, target, Some(&bundle));
+    if offline {
+        verify()?;
+        if reply["scope"] == "offline" && reply["new_version"] == target {
+            return Ok(ConfigOutcome::Offline);
+        }
+        return Err(unconfirmed_config());
+    }
+    let mut first = Some(after);
+    confirm_config(
+        &before,
+        target,
+        target != version
+            && reply["new_version"] == target
+            && reply["persisted_version"] == target
+            && reply["state"] == "requires_restart"
+            && reply["restart_required"] == true,
+        deadline,
+        |until| first.take().unwrap_or_else(|| status(until)),
+        verify,
+        restart,
+    )
+}
+
+fn unconfirmed_config() -> SetupError {
+    setup_invalid_data(
+        "Не удалось подтвердить применение конфигурации. Проверьте состояние службы.",
+    )
+}
+
+fn verify_config(
+    dir: &Path,
+    target: u64,
+    expected: Option<&ConfigBundle>,
+) -> Result<(), SetupError> {
+    let _lock = config_lock(dir)?;
+    let store = config_store(dir)?;
+    let source = ConfigBundle::load(dir).map_err(|error| setup_invalid_data(error.to_string()))?;
+    if !dir.join(ACTIVE_FILE_NAME).is_file()
+        || store.current_version().get() != target
+        || store.current().as_ref() != &source
+        || expected.is_some_and(|bundle| bundle != &source)
+    {
+        return Err(setup_invalid_data(
+            "Конфигурация изменилась. Обновите меню настроек.",
+        ));
+    }
+    Ok(())
+}
+
+fn calibration_restart_allowed(
+    preflight: CalibratePreflight,
+    before: &Value,
+    summary: &Value,
+    target: u64,
+) -> bool {
+    preflight == CalibratePreflight::Ready
+        && before["config"]["persisted_version"]
+            .as_u64()
+            .and_then(|old| old.checked_add(1))
+            == Some(target)
+        && summary["saved"] == true
+        && summary["state"] == "requires_restart"
+        && summary["restart_required"] == true
+}
+
+fn allows_restart(status: &Value) -> bool {
+    status["paused"] == false
+        && status["calibration_active"] == false
+        && serde_json::from_value::<ServiceReadiness>(status.clone())
+            .is_ok_and(|ready| ready.is_ready())
+}
+
+fn confirm_config(
+    before: &Value,
+    target: u64,
+    may_restart: bool,
+    mut deadline: Instant,
+    mut status: impl FnMut(Instant) -> Option<Value>,
+    verify: impl Fn() -> Result<(), SetupError>,
+    restart: impl FnOnce() -> bool,
+) -> Result<ConfigOutcome, SetupError> {
+    let mut restart = Some(restart);
+    let mut rechecking = false;
+    while Instant::now() < deadline {
+        let current = status(deadline).ok_or_else(unconfirmed_config)?;
+        let config = &current["config"];
+        if config["persisted_version"] != target || Instant::now() >= deadline {
+            return Err(unconfirmed_config());
+        }
+        match config["state"].as_str() {
+            Some("active")
+                if config["active_version"] == target && config["restart_required"] == false =>
+            {
+                verify()?;
+                return Ok(if restart.is_some() {
+                    ConfigOutcome::Active
+                } else {
+                    ConfigOutcome::Restarted
+                });
+            }
+            Some("pending") if config["restart_required"] == false => {
+                rechecking = false;
+                std::thread::sleep(
+                    Duration::from_millis(100)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Some("requires_restart")
+                if config["restart_required"] == true
+                    && may_restart
+                    && allows_restart(before)
+                    && allows_restart(&current) =>
+            {
+                if restart.is_none() {
+                    return Err(unconfirmed_config());
+                }
+                verify()?;
+                if !rechecking {
+                    rechecking = true;
+                    continue;
+                }
+                let restart_once = restart.take().ok_or_else(unconfirmed_config)?;
+                if Instant::now() >= deadline || !restart_once() {
+                    return Err(unconfirmed_config());
+                }
+                deadline = Instant::now() + STATUS_TIMEOUT;
+            }
+            Some("failed") => {
+                return Err(setup_invalid_data(
+                    "Настройки сохранены, но службе не удалось их применить.",
+                ))
+            }
+            _ => return Err(unconfirmed_config()),
+        }
+    }
+    Err(unconfirmed_config())
 }
 
 fn read_service_toml() -> Option<String> {
@@ -1223,7 +1315,7 @@ impl CliSource {
         }
     }
 
-    fn restart(&self, mode: RestartMode) {
+    fn restart(&self, mode: RestartMode) -> bool {
         let result = restart_and_verify(
             mode,
             scm_state(),
@@ -1235,6 +1327,7 @@ impl CliSource {
             || self.wait_for_service_ready(STATUS_TIMEOUT),
         );
         match result {
+            Ok(()) if mode == RestartMode::Automatic => {}
             Ok(()) => println!("Служба перезапущена и готова к работе."),
             Err(RestartError::Skipped) => {
                 println!("Служба не работает. Автоматический перезапуск пропущен.")
@@ -1245,6 +1338,33 @@ impl CliSource {
             Err(RestartError::NotReady) => {
                 println!("Служба не подтвердила готовность в отведённое время.")
             }
+        }
+        result.is_ok()
+    }
+
+    fn config_status(&self, deadline: Instant) -> Option<Value> {
+        serde_json::from_str(&status_document(self.path(), deadline)?).ok()
+    }
+
+    fn apply_settings(&self, dir: &Path, voice: Option<(&str, &str)>) {
+        let result = apply_config_change(
+            dir,
+            voice,
+            |until| self.config_status(until),
+            || matches!(scm_state(), Ok(ServiceState::Stopped)),
+            |version| apply_config(self.path(), dir, version),
+            || self.restart(RestartMode::Automatic),
+        );
+        Self::report_config(result);
+    }
+
+    fn report_config(result: Result<ConfigOutcome, SetupError>) {
+        match result {
+            Ok(ConfigOutcome::Active) => println!("Настройки применены."),
+            Ok(ConfigOutcome::Restarted) => println!("Служба перезапущена. Настройки применены."),
+            Ok(ConfigOutcome::Offline) => println!("Настройки сохранены до запуска службы."),
+            Ok(ConfigOutcome::Restored) => println!("Исходный service.toml восстановлен."),
+            Err(error) => println!("{error}"),
         }
     }
 
@@ -1291,7 +1411,50 @@ impl CliSource {
         );
         match preflight {
             CalibratePreflight::Ready | CalibratePreflight::StartedAndReady => {
-                let _ = self.run_inherited(calibrate_menu_args(), "калибровку");
+                let before = self
+                    .config_status(Instant::now() + STATUS_TIMEOUT)
+                    .unwrap_or_default();
+                let result = Command::new(self.path())
+                    .args(calibrate_menu_args())
+                    .env("ADPI_SETUP_CALIBRATION_RESULT", "1")
+                    .stdin(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .output();
+                let summary = match result {
+                    Ok(output) if output.status.success() => {
+                        serde_json::from_slice::<Value>(&output.stdout).ok()
+                    }
+                    _ => {
+                        println!("Не удалось завершить калибровку.");
+                        return;
+                    }
+                };
+                let Some(summary) = summary else {
+                    println!("Не удалось подтвердить результат калибровки.");
+                    return;
+                };
+                if summary["saved"] != true {
+                    return;
+                }
+                let Some(target) = summary["new_version"].as_u64() else {
+                    println!("{}", unconfirmed_config());
+                    return;
+                };
+                let Ok(dir) = data_root() else {
+                    println!("{}", unconfirmed_config());
+                    return;
+                };
+                // The CLI has exited and released its lease. Require a fresh status
+                // without another session before asking SCM to stop the service.
+                Self::report_config(confirm_config(
+                    &before,
+                    target,
+                    calibration_restart_allowed(preflight, &before, &summary, target),
+                    Instant::now() + STATUS_TIMEOUT,
+                    |until| self.config_status(until),
+                    || verify_config(&dir, target, None),
+                    || self.restart(RestartMode::Automatic),
+                ));
             }
             CalibratePreflight::StartFailed => {
                 println!("Не удалось запустить службу AdaptiveDPI; калибровка отменена.");
@@ -1635,7 +1798,7 @@ mod tests {
         apply: impl FnOnce(&std::path::Path, &adpi_config::FileConfigStore) -> Option<serde_json::Value>,
         after: &str,
     ) -> (
-        Result<super::VoiceOutcome, crate::payload::SetupError>,
+        Result<super::ConfigOutcome, crate::payload::SetupError>,
         String,
         String,
         String,
@@ -1649,18 +1812,29 @@ mod tests {
         let path = dir.join("service.toml");
         let raw = fs::read_to_string(&path).unwrap();
         let updated = toggle_voice_in_service_toml(&raw, false).unwrap();
-        let mut statuses = [Some(r#"{"state":"running","config":{"persisted_version":1,"active_version":1,"state":"active"}}"#), Some(after)].into_iter();
-        let result = super::apply_voice_change(
+        let mut second: serde_json::Value = serde_json::from_str(after).unwrap();
+        let mut document = apply_status("active", 1);
+        document["config"] = second["config"].take();
+        document["config"]["restart_required"] =
+            (document["config"]["state"] == "requires_restart").into();
+        let mut statuses = [
+            apply_status("active", 1),
+            document.clone(),
+            document,
+            apply_status("active", 2),
+        ]
+        .into_iter();
+        let result = super::apply_config_change(
             &dir,
-            &raw,
-            &updated,
-            || statuses.next().flatten().map(str::to_owned),
+            Some((&raw, &updated)),
+            |_| statuses.next(),
             || false,
             |version| {
                 assert_eq!(version, Some(1));
                 assert_eq!(fs::read_to_string(&path).unwrap(), updated);
                 apply(&dir, &store)
             },
+            || true,
         );
         let actual = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(dir).unwrap();
@@ -1689,7 +1863,7 @@ mod tests {
                 r#"{"config":{"persisted_version":1,"state":"active","active_version":1}}"#,
             );
             assert!(
-                matches!(result, Ok(super::VoiceOutcome::Restored)),
+                matches!(result, Ok(super::ConfigOutcome::Restored)),
                 "{code}: {result:?}"
             );
             assert_eq!(actual, raw, "{code}");
@@ -1702,17 +1876,16 @@ mod tests {
         let path = dir.join("service.toml");
         let raw = fs::read_to_string(&path).unwrap();
         let updated = toggle_voice_in_service_toml(&raw, false).unwrap();
-        let result = super::apply_voice_change(
+        let result = super::apply_config_change(
             &dir,
-            &raw,
-            &updated,
-            || None,
+            Some((&raw, &updated)),
+            |_| None,
             || true,
             |version| {
                 assert_eq!(version, None);
                 assert!(!dir.join(adpi_config::ACTIVE_FILE_NAME).exists());
                 assert_eq!(fs::read_to_string(&path).unwrap(), updated);
-                let store = super::voice_store(&dir).unwrap();
+                let store = super::config_store(&dir).unwrap();
                 let report = store
                     .reload_from_sources_checked(|_| Ok(()), |error| error)
                     .unwrap();
@@ -1721,8 +1894,9 @@ mod tests {
                     serde_json::json!({"scope":"offline","new_version":report.new_version.get(),"applied":false}),
                 )
             },
+            || panic!("unexpected restart"),
         );
-        assert_eq!(result.unwrap(), super::VoiceOutcome::Offline);
+        assert_eq!(result.unwrap(), super::ConfigOutcome::Offline);
         assert!(dir.join(adpi_config::ACTIVE_FILE_NAME).is_file());
         assert_eq!(fs::read_to_string(&path).unwrap(), updated);
         fs::remove_dir_all(dir).unwrap();
@@ -1754,7 +1928,7 @@ mod tests {
             },
             r#"{"config":{"persisted_version":2,"state":"active","active_version":2}}"#,
         );
-        assert_eq!(result.unwrap(), super::VoiceOutcome::Active);
+        assert_eq!(result.unwrap(), super::ConfigOutcome::Active);
         assert_eq!(actual, updated);
     }
 
@@ -1827,12 +2001,184 @@ mod tests {
     }
 
     #[test]
+    fn domains_apply_once_then_verify_without_touching_user_files() {
+        use adpi_config::{ConfigStore, ConfigVersionProvider};
+        let dir = voice_fixture("domains-apply");
+        let store = super::config_store(&dir).unwrap();
+        store.reload_from_sources().unwrap();
+        let path = dir.join("domains.toml");
+        let edited = fs::read_to_string(&path)
+            .unwrap()
+            .replacen("discord.com", "example.org", 1);
+        fs::write(&path, &edited).unwrap();
+        for old in [1, 2] {
+            let mut statuses = [
+                apply_status("active", old),
+                apply_status("requires_restart", 2),
+                apply_status("requires_restart", 2),
+                apply_status("active", 2),
+            ]
+            .into_iter();
+            let mut restarts = 0;
+            let result = super::apply_config_change(
+                &dir,
+                None,
+                |_| statuses.next(),
+                || false,
+                |expected| {
+                    assert_eq!(expected, Some(old));
+                    store.reload_from_sources().unwrap();
+                    Some(
+                        serde_json::json!({"state":"requires_restart","new_version":2,
+                        "persisted_version":2,"restart_required":true,"applied":true}),
+                    )
+                },
+                || {
+                    restarts += 1;
+                    true
+                },
+            );
+            assert_eq!(store.current_version().get(), 2);
+            assert_eq!(result.is_ok(), old == 1);
+            assert_eq!(restarts, u32::from(old == 1));
+            assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn calibration_restart_needs_a_saved_change_and_a_previously_running_service() {
+        let before = apply_status("active", 1);
+        let mut summary = serde_json::json!({"saved":true,"new_version":2,"restart_required":true,"state":"requires_restart"});
+        assert!(super::calibration_restart_allowed(
+            super::CalibratePreflight::Ready,
+            &before,
+            &summary,
+            2
+        ));
+        assert!(!super::calibration_restart_allowed(
+            super::CalibratePreflight::StartedAndReady,
+            &before,
+            &summary,
+            2
+        ));
+        assert!(!super::calibration_restart_allowed(
+            super::CalibratePreflight::Ready,
+            &before,
+            &summary,
+            1
+        ));
+        summary["saved"] = false.into();
+        assert!(!super::calibration_restart_allowed(
+            super::CalibratePreflight::Ready,
+            &before,
+            &summary,
+            2
+        ));
+    }
+
+    fn apply_status(state: &str, version: u64) -> serde_json::Value {
+        serde_json::json!({
+            "state":"running","paused":false,"calibration_active":false,"fatal":false,
+            "pipeline":"attached","applied":true,
+            "config":{"persisted_version":version,"active_version":version,
+                      "state":state,"restart_required":state=="requires_restart"}
+        })
+    }
+
+    #[test]
+    fn config_restart_needs_current_permission_and_active_target_afterwards() {
+        let initial = apply_status("active", 1);
+        let required = apply_status("requires_restart", 2);
+        let active = apply_status("active", 2);
+        for (field, value) in [
+            ("paused", serde_json::json!(true)),
+            ("state", serde_json::json!("paused")),
+            ("state", serde_json::json!("stopped")),
+            ("calibration_active", serde_json::json!(true)),
+            ("calibration_active", serde_json::Value::Null),
+            ("fatal", serde_json::json!(true)),
+        ] {
+            let mut last = required.clone();
+            last[field] = value;
+            let mut statuses = [required.clone(), last].into_iter();
+            let result = super::confirm_config(
+                &initial,
+                2,
+                true,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                |_| statuses.next(),
+                || Ok(()),
+                || panic!("forbidden restart: {field}"),
+            );
+            assert!(result.is_err());
+        }
+        for (last, ok) in [
+            (active.clone(), true),
+            (apply_status("active", 3), false),
+            (required.clone(), false),
+        ] {
+            let mut statuses = [required.clone(), required.clone(), last].into_iter();
+            let mut count = 0;
+            let result = super::confirm_config(
+                &initial,
+                2,
+                true,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                |_| statuses.next(),
+                || Ok(()),
+                || {
+                    count += 1;
+                    true
+                },
+            );
+            assert_eq!(count, 1);
+            assert_eq!(result.is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn config_waits_for_pending_but_never_restarts_on_timeout_or_version_drift() {
+        let initial = apply_status("active", 1);
+        let pending = apply_status("pending", 2);
+        for (next, ok) in [
+            (apply_status("active", 2), true),
+            (apply_status("requires_restart", 3), false),
+            (apply_status("failed", 2), false),
+        ] {
+            let mut statuses = [pending.clone(), next].into_iter();
+            let result = super::confirm_config(
+                &initial,
+                2,
+                true,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                |_| statuses.next(),
+                || Ok(()),
+                || panic!("unexpected restart"),
+            );
+            assert_eq!(result.is_ok(), ok);
+        }
+        let result = super::confirm_config(
+            &initial,
+            2,
+            true,
+            std::time::Instant::now(),
+            |_| panic!("expired"),
+            || Ok(()),
+            || panic!("unexpected restart"),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn voice_restart_requires_successful_reply_and_matching_store() {
         use adpi_config::ConfigStore;
         for (name, reply, expected_restart) in [
             (
                 "restart",
-                Some(serde_json::json!({"new_version":2,"state":"requires_restart"})),
+                Some(
+                    serde_json::json!({"new_version":2,"persisted_version":2,"state":"requires_restart","restart_required":true}),
+                ),
                 true,
             ),
             ("no-restart", None, false),
@@ -1846,7 +2192,7 @@ mod tests {
                 r#"{"config":{"persisted_version":2,"state":"requires_restart","active_version":1}}"#,
             );
             assert_eq!(
-                matches!(result, Ok(super::VoiceOutcome::Restart)),
+                matches!(result, Ok(super::ConfigOutcome::Restarted)),
                 expected_restart
             );
             assert_eq!(actual, updated);
@@ -1858,13 +2204,13 @@ mod tests {
         let dir = voice_fixture("stale-voice");
         let path = dir.join("service.toml");
         let raw = fs::read_to_string(&path).unwrap();
-        let result = super::apply_voice_change(
+        let result = super::apply_config_change(
             &dir,
-            "outdated",
-            "",
-            || Some(r#"{"config":{"persisted_version":1}}"#.to_owned()),
+            Some(("outdated", "")),
+            |_| Some(apply_status("active", 1)),
             || false,
             |_| panic!("unexpected apply"),
+            || panic!("unexpected restart"),
         );
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), raw);

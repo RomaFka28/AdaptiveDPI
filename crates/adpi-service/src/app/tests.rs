@@ -540,7 +540,9 @@ fn exclusive_override_rejects_other_clients_and_late_release() {
 
     assert!(app.begin_calibration().is_err());
     app.service_start().unwrap();
+    assert_eq!(app.status().unwrap()["calibration_active"], false);
     let first_session = app.begin_calibration().unwrap();
+    assert_eq!(app.status().unwrap()["calibration_active"], true);
     let first_session = first_session["session"].as_str().unwrap();
     assert!(app.begin_calibration().is_err());
     assert!(app
@@ -556,6 +558,7 @@ fn exclusive_override_rejects_other_clients_and_late_release() {
     lock(&app.calibration_session).as_mut().unwrap().expires =
         Instant::now() - Duration::from_secs(1);
     assert!(app.check_calibration(first_session).is_err());
+    assert_eq!(app.status().unwrap()["calibration_active"], false);
     let second_session = app.begin_calibration().unwrap();
     let second_session = second_session["session"].as_str().unwrap();
     let current = app
