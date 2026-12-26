@@ -98,7 +98,7 @@ use crate::watchdog::Watchdog;
 pub const RECV_BUFFER_LEN: usize = 65_535;
 
 /// Максимальный размер батча для `WinDivertRecvEx`.
-pub const MAX_BATCH_SIZE: usize = 64;
+pub const MAX_BATCH_SIZE: usize = adpi_config::QueueConfig::MAX_BATCH_SIZE as usize;
 
 /// Win32 `ERROR_INVALID_PARAMETER`: используется для сужения fallback-фильтра.
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -818,11 +818,7 @@ impl WindowsPacketSource {
             }
             Err(error) => return Err(error),
         };
-        let batch_size = if config.queue.max_wait_micros == 0 {
-            1
-        } else {
-            (config.queue.batch_size as usize).clamp(1, MAX_BATCH_SIZE)
-        };
+        let batch_size = config.queue.effective_batch_size() as usize;
         let buffer_len = RECV_BUFFER_LEN.max(batch_size * 2048);
         Ok(Self {
             shared: Arc::new(Shared {
@@ -1998,6 +1994,48 @@ mod tests {
         );
         assert_eq!(channel.stats.captured, 1);
         assert_eq!(channel.stats.lost_after_close, 1);
+    }
+
+    #[test]
+    fn queue_settings_limit_receive_slots_without_a_wait_deadline() {
+        extern "C" fn open(
+            _: *const std::ffi::c_char,
+            _: binding::Layer,
+            _: i16,
+            _: u64,
+        ) -> Handle {
+            std::ptr::dangling_mut::<u8>().cast()
+        }
+
+        extern "C" fn get_version(_: Handle, param: Param, value: *mut u64) -> binding::Bool {
+            let version = match param {
+                binding::param::VERSION_MAJOR => SUPPORTED_VERSION_MAJOR,
+                binding::param::VERSION_MINOR => SUPPORTED_VERSION_MINOR,
+                _ => return binding::FALSE,
+            };
+            // SAFETY: get_param supplies a writable u64 for this synchronous call.
+            unsafe { *value = version };
+            binding::TRUE
+        }
+
+        extern "C" fn set(_: Handle, _: Param, _: u64) -> binding::Bool {
+            binding::TRUE
+        }
+
+        let mut ffi = unused_binding();
+        ffi.open = open;
+        ffi.get_param = get_version;
+        ffi.set_param = set;
+        let mut config = ServiceConfig::default();
+        config.queue.capacity = 4096;
+        for (requested, expected) in [(1, 1), (64, 64), (65, 64)] {
+            config.queue.batch_size = requested;
+            for wait in [0, 1, 2000, 20_000] {
+                config.queue.max_wait_micros = wait;
+                let source = WindowsPacketSource::open(ffi, &config).unwrap();
+                assert_eq!(source.addrs.len(), if wait == 0 { 1 } else { expected });
+            }
+        }
     }
 
     #[test]

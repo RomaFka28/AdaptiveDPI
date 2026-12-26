@@ -475,17 +475,31 @@ pub struct QueueConfig {
     /// passes to WinDivert to `WINDIVERT_PARAM_QUEUE_LENGTH` (32..=16384), so a
     /// larger configured capacity only raises the adapter's in-flight bound.
     pub capacity: u32,
-    /// Maximum number of packets processed per batch.
+    /// Requested packets per WinDivert receive call, capped at 64 by the adapter.
     pub batch_size: u32,
-    /// Maximum time a packet may wait before the flow falls back to direct.
+    /// Legacy setting (1..=20000). Positive values set no timer or fallback deadline.
     pub max_wait_micros: u64,
+}
+
+impl QueueConfig {
+    /// Maximum number of address slots per WinDivert receive call.
+    pub const MAX_BATCH_SIZE: u32 = 64;
+
+    /// Receive slots for the Windows adapter, including unvalidated input.
+    #[must_use]
+    pub fn effective_batch_size(&self) -> u32 {
+        if self.max_wait_micros == 0 {
+            return 1;
+        }
+        self.batch_size.clamp(1, Self::MAX_BATCH_SIZE)
+    }
 }
 
 impl Default for QueueConfig {
     fn default() -> Self {
         Self {
             capacity: 4096,
-            batch_size: 64,
+            batch_size: Self::MAX_BATCH_SIZE,
             max_wait_micros: 2_000,
         }
     }
