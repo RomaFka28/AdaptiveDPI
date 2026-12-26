@@ -1,6 +1,7 @@
 //! CLI parser, IPC mapping and safe lifecycle plans.
 
 mod calibrate;
+mod clash;
 mod diagnose;
 pub mod service;
 pub mod update;
@@ -274,6 +275,15 @@ pub enum CliCommand {
     },
     /// Recover a local update interrupted before file changes.
     UpdateRecover,
+    /// Patch a Clash Verge `.yaml` profile with local AdaptiveDPI `DIRECT` rules.
+    ClashPatch {
+        /// Path to the input Clash Verge `.yaml` file.
+        input: String,
+        /// Path to the output `.yaml` file (`-o` / `--output`).
+        output: String,
+        /// Optional explicit path to `domains.toml` (`--domains`).
+        domains: Option<String>,
+    },
 }
 
 /// Режим применения результатов автокалибровки (`adpi calibrate`).
@@ -476,6 +486,7 @@ where
         "update" if rest.is_empty() => CliCommand::Update { check: false },
         "update" if rest.len() == 1 && rest[0] == "--check" => CliCommand::Update { check: true },
         "update" if rest.len() == 1 && rest[0] == "--recover" => CliCommand::UpdateRecover,
+        "clash" => parse_clash(rest)?,
         _ => {
             return Err(CliError::Usage(format!(
                 "unknown or malformed command: {name}"
@@ -504,6 +515,75 @@ where
         command,
         json,
         local,
+    })
+}
+
+fn parse_clash(rest: &[String]) -> Result<CliCommand, CliError> {
+    let Some((sub, args)) = rest.split_first() else {
+        return Err(CliError::Usage(
+            "expected: clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]"
+                .to_owned(),
+        ));
+    };
+    if sub != "patch" {
+        return Err(CliError::Usage(format!(
+            "unknown clash subcommand: {sub} (expected: patch)"
+        )));
+    }
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut domains: Option<String> = None;
+    let mut index = 0_usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-o" | "--output" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| CliError::Usage("missing value for -o/--output".to_owned()))?;
+                if output.replace(value.clone()).is_some() {
+                    return Err(CliError::Usage("duplicate -o/--output flag".to_owned()));
+                }
+                index += 2;
+            }
+            "--domains" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| CliError::Usage("missing value for --domains".to_owned()))?;
+                if domains.replace(value.clone()).is_some() {
+                    return Err(CliError::Usage("duplicate --domains flag".to_owned()));
+                }
+                index += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected clash patch flag: {flag}"
+                )));
+            }
+            positional => {
+                if input.replace(positional.to_owned()).is_some() {
+                    return Err(CliError::Usage(
+                        "clash patch accepts a single <input.yaml> path".to_owned(),
+                    ));
+                }
+                index += 1;
+            }
+        }
+    }
+    let input = input.ok_or_else(|| {
+        CliError::Usage(
+            "missing <input.yaml> (usage: clash patch <input.yaml> -o <output.yaml>)".to_owned(),
+        )
+    })?;
+    let output = output.ok_or_else(|| {
+        CliError::Usage(
+            "missing -o <output.yaml> (usage: clash patch <input.yaml> -o <output.yaml>)"
+                .to_owned(),
+        )
+    })?;
+    Ok(CliCommand::ClashPatch {
+        input,
+        output,
+        domains,
     })
 }
 
@@ -856,6 +936,8 @@ pub fn render_help() -> String {
   calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply]
                              active strategy calibration via SetTestOverride; --apply updates domains.toml,
                              --ask-apply prompts before applying discovered strategies
+  clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]
+                             idempotently insert DIRECT rules for AdaptiveDPI domains at the top of rules:
 
   domains list
   domains list --selection [--offset N] [--limit N]
@@ -950,7 +1032,8 @@ impl Cli {
             | CliCommand::Stop
             | CliCommand::Uninstall
             | CliCommand::Update { .. }
-            | CliCommand::UpdateRecover => {
+            | CliCommand::UpdateRecover
+            | CliCommand::ClashPatch { .. } => {
                 return Err(CliError::Usage("command has no IPC request".to_owned()))
             }
         };
@@ -1066,6 +1149,15 @@ pub fn run_with_streams_timeout(
                 ),
             );
         }
+    }
+
+    if let CliCommand::ClashPatch {
+        input,
+        output,
+        domains,
+    } = &cli.command
+    {
+        return clash::run_patch(input, output, domains.as_deref(), cli.json);
     }
 
     if let CliCommand::DnsCheck(domain) = &cli.command {
