@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use adpi_config::{
+    migrate_service_toml, validate_local_config_path, ConfigBundle, ConfigStore,
+    ConfigVersionProvider, DirectoryLock, FileConfigStore, SystemClock, ACTIVE_FILE_NAME,
+    LOCK_FILE_NAME, SERVICE_FILE,
+};
 use adpi_ipc::readiness::ServiceReadiness;
 use adpi_win::installer_windows::system_powershell;
 use adpi_win::service_manager::{
@@ -478,7 +483,7 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), SetupError> {
         .unwrap_or("service.toml");
     let tmp_path = parent.join(format!("{file_name}.tmp-{}", std::process::id()));
     let write_result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
+        let mut file = fs::File::create_new(&tmp_path)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -486,7 +491,9 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), SetupError> {
         Ok(())
     })();
     if let Err(error) = write_result {
-        let _ = fs::remove_file(&tmp_path);
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(&tmp_path);
+        }
         return Err(SetupError::Io(error));
     }
     Ok(())
@@ -735,7 +742,8 @@ fn run_settings_menu(source: &CliSource) {
         println!("AdaptiveDPI {} — настройки", display_version());
         println!();
         let autostart_enabled = query_autostart_enabled(source.path());
-        let voice_enabled = read_service_toml()
+        let service_toml = read_service_toml();
+        let voice_enabled = service_toml
             .as_deref()
             .and_then(parse_voice_enabled_from_toml);
         print!(
@@ -769,14 +777,10 @@ fn run_settings_menu(source: &CliSource) {
                         continue;
                     }
                 };
-                let service_toml_path = data_dir.join("service.toml");
-                let raw = match fs::read_to_string(&service_toml_path) {
-                    Ok(raw) => raw,
-                    Err(error) => {
-                        println!("Не удалось прочитать service.toml: {error}");
-                        pause_before_redraw();
-                        continue;
-                    }
+                let Some(raw) = service_toml else {
+                    println!("Не удалось прочитать service.toml.");
+                    pause_before_redraw();
+                    continue;
                 };
                 let updated = match toggle_voice_in_service_toml(&raw, enable) {
                     Ok(updated) => updated,
@@ -786,32 +790,22 @@ fn run_settings_menu(source: &CliSource) {
                         continue;
                     }
                 };
-                if let Err(error) = write_file_atomic(&service_toml_path, &updated) {
-                    println!("Не удалось сохранить service.toml: {error}");
-                    pause_before_redraw();
-                    continue;
-                }
-                let was_running = status_document(source.path(), Instant::now() + STATUS_TIMEOUT)
-                    .as_deref()
-                    .and_then(service_state)
-                    .as_deref()
-                    == Some("running");
-                let data_dir_str = data_dir.to_string_lossy();
-                let applied = source.run_inherited(
-                    &["config", "apply", &data_dir_str],
-                    "применение конфигурации",
+                let result = apply_voice_change(
+                    &data_dir,
+                    &raw,
+                    &updated,
+                    || status_document(source.path(), Instant::now() + STATUS_TIMEOUT),
+                    || matches!(scm_state(), Ok(ServiceState::Stopped)),
+                    |version| apply_voice_config(source.path(), &data_dir, version),
                 );
-                if !applied {
-                    if let Err(error) = write_file_atomic(&service_toml_path, &raw) {
-                        println!(
-                            "Не удалось откатить service.toml после ошибки применения: {error}"
-                        );
-                    } else {
-                        println!("Изменения service.toml откачены к исходному состоянию.");
+                match result {
+                    Ok(VoiceOutcome::Restart) => source.restart(RestartMode::Automatic),
+                    Ok(VoiceOutcome::Active) => println!("Настройки UDP применены."),
+                    Ok(VoiceOutcome::Offline) => {
+                        println!("Настройки UDP сохранены до запуска службы.")
                     }
-                } else if was_running {
-                    println!("Перезапуск службы для применения фильтра захвата...");
-                    source.restart(RestartMode::Automatic);
+                    Ok(VoiceOutcome::Restored) => println!("Исходный service.toml восстановлен."),
+                    Err(error) => println!("{error}"),
                 }
                 pause_before_redraw();
             }
@@ -863,6 +857,151 @@ fn open_settings_folder() {
     if let Err(error) = Command::new(&explorer).arg(&folder).spawn() {
         println!("Не удалось открыть папку настроек: {error}");
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VoiceOutcome {
+    Active,
+    Offline,
+    Restored,
+    Restart,
+}
+
+fn apply_voice_config(cli: &Path, dir: &Path, version: Option<u64>) -> Option<Value> {
+    let mut command = Command::new(cli);
+    command.args(["config", "apply"]).arg(dir).arg("--json");
+    // The CLI's stopped-service path only supports unconditional apply.
+    if let Some(version) = version {
+        command.arg("--expected-version").arg(version.to_string());
+    }
+    let output = command.stdin(Stdio::null()).output().ok()?;
+    let bytes = if output.status.success() {
+        output.stdout
+    } else {
+        output.stderr
+    };
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn voice_store(dir: &Path) -> Result<FileConfigStore, SetupError> {
+    FileConfigStore::open(dir, std::sync::Arc::new(SystemClock::new()))
+        .map_err(|error| setup_invalid_data(format!("Не удалось проверить active.toml: {error}")))
+}
+
+fn voice_lock(dir: &Path) -> Result<DirectoryLock, SetupError> {
+    for file in [LOCK_FILE_NAME, ACTIVE_FILE_NAME, SERVICE_FILE] {
+        validate_local_config_path(&dir.join(file))
+            .map_err(|error| setup_invalid_data(error.to_string()))?;
+    }
+    DirectoryLock::acquire(dir).map_err(|error| setup_invalid_data(error.to_string()))
+}
+
+fn voice_snapshot(dir: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(dir.join(ACTIVE_FILE_NAME)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn apply_voice_change(
+    dir: &Path,
+    raw: &str,
+    updated: &str,
+    mut status: impl FnMut() -> Option<String>,
+    stopped: impl FnOnce() -> bool,
+    apply: impl FnOnce(Option<u64>) -> Option<Value>,
+) -> Result<VoiceOutcome, SetupError> {
+    let read_status = |raw: String| serde_json::from_str::<Value>(&raw).ok();
+    let before = status().and_then(read_status).unwrap_or_default();
+    let offline = before.is_null() && stopped();
+    let path = dir.join(SERVICE_FILE);
+    let (version, baseline, bundle, target) = {
+        let _lock = voice_lock(dir)?;
+        let store = voice_store(dir)?;
+        let version = store.current_version().get();
+        if (!offline && before["config"]["persisted_version"] != version)
+            || fs::read(&path)? != raw.as_bytes()
+        {
+            return Err(setup_invalid_data(
+                "Конфигурация изменилась. Обновите меню настроек.",
+            ));
+        }
+        let mut bundle =
+            ConfigBundle::load(dir).map_err(|error| setup_invalid_data(error.to_string()))?;
+        (bundle.service, _) =
+            migrate_service_toml(updated).map_err(|error| setup_invalid_data(error.to_string()))?;
+        bundle.service.resolve_learning();
+        let target = if store.current().as_ref() == &bundle {
+            version
+        } else {
+            version
+                .checked_add(1)
+                .ok_or_else(|| setup_invalid_data("Исчерпан диапазон версий конфигурации."))?
+        };
+        let baseline = voice_snapshot(dir)?;
+        write_file_atomic(&path, updated)?;
+        (version, baseline, bundle, target)
+    };
+
+    // Never hold the writer lock across IPC: the service acquires it during apply.
+    let reply = apply((!offline).then_some(version)).unwrap_or_default();
+    let after = status().and_then(read_status).unwrap_or_default();
+    let config = &after["config"];
+    let _lock = voice_lock(dir)?;
+    if fs::read(&path)? != updated.as_bytes() {
+        return Err(setup_invalid_data(
+            "Изменения service.toml другого процесса сохранены. Проверьте настройки UDP.",
+        ));
+    }
+    let current = voice_snapshot(dir)?;
+    // A missing reply or an unchanged version alone cannot rule out a late commit.
+    if matches!(
+        reply["code"].as_str(),
+        Some("invalid_config" | "config_unreadable" | "config_locked")
+    ) && reply["status"] == "error"
+        && config["persisted_version"] == version
+        && config["state"] == "active"
+        && config["active_version"] == version
+        && current == baseline
+    {
+        write_file_atomic(&path, raw)?;
+        return Ok(VoiceOutcome::Restored);
+    }
+    if current.is_some() {
+        let store = voice_store(dir)?;
+        if store.current_version().get() == target && store.current().as_ref() == &bundle {
+            if offline && reply["scope"] == "offline" && reply["new_version"] == target {
+                return Ok(VoiceOutcome::Offline);
+            }
+            if config["persisted_version"] == target {
+                match config["state"].as_str() {
+                    Some("active")
+                        if config["active_version"] == target
+                            && config["restart_required"] != true =>
+                    {
+                        return Ok(VoiceOutcome::Active)
+                    }
+                    Some("requires_restart")
+                        if before["state"] == "running"
+                            && reply["new_version"] == target
+                            && reply["state"] == "requires_restart" =>
+                    {
+                        return Ok(VoiceOutcome::Restart)
+                    }
+                    Some("failed") => {
+                        return Err(setup_invalid_data(
+                            "Настройки UDP сохранены, но службе не удалось их применить.",
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Err(setup_invalid_data(
+        "Результат применения UDP не подтверждён. Проверьте состояние службы и service.toml.",
+    ))
 }
 
 fn read_service_toml() -> Option<String> {
@@ -1460,6 +1599,211 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("scratch directory");
         dir
+    }
+
+    fn voice_fixture(name: &str) -> PathBuf {
+        let dir = scratch(name);
+        for file in ["service.toml", "domains.toml", "strategies.toml"] {
+            fs::copy(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../config")
+                    .join(file),
+                dir.join(file),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    fn voice_change_case(
+        name: &str,
+        apply: impl FnOnce(&std::path::Path, &adpi_config::FileConfigStore) -> Option<serde_json::Value>,
+        after: &str,
+    ) -> (
+        Result<super::VoiceOutcome, crate::payload::SetupError>,
+        String,
+        String,
+        String,
+    ) {
+        let dir = voice_fixture(name);
+        let store = adpi_config::FileConfigStore::open(
+            &dir,
+            std::sync::Arc::new(adpi_config::SystemClock::new()),
+        )
+        .unwrap();
+        let path = dir.join("service.toml");
+        let raw = fs::read_to_string(&path).unwrap();
+        let updated = toggle_voice_in_service_toml(&raw, false).unwrap();
+        let mut statuses = [Some(r#"{"state":"running","config":{"persisted_version":1,"active_version":1,"state":"active"}}"#), Some(after)].into_iter();
+        let result = super::apply_voice_change(
+            &dir,
+            &raw,
+            &updated,
+            || statuses.next().flatten().map(str::to_owned),
+            || false,
+            |version| {
+                assert_eq!(version, Some(1));
+                assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+                apply(&dir, &store)
+            },
+        );
+        let actual = fs::read_to_string(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        (result, actual, raw, updated)
+    }
+
+    #[test]
+    fn voice_pre_commit_rejection_restores_original() {
+        let (result, actual, raw, _) = voice_change_case(
+            "reject",
+            |_, _| Some(serde_json::json!({"status":"error","code":"invalid_config"})),
+            r#"{"config":{"persisted_version":1,"state":"active","active_version":1}}"#,
+        );
+        assert_eq!(result.unwrap(), super::VoiceOutcome::Restored);
+        assert_eq!(actual, raw);
+    }
+
+    #[test]
+    fn voice_publish_failure_keeps_advanced_store() {
+        use adpi_config::ConfigStore;
+        let (result, actual, _, updated) = voice_change_case(
+            "publish",
+            |_, store| {
+                store.reload_from_sources().unwrap();
+                Some(serde_json::json!({"status":"error","code":"policy_apply_failed"}))
+            },
+            r#"{"config":{"persisted_version":2,"state":"failed","active_version":1}}"#,
+        );
+        assert!(result.is_err());
+        assert_eq!(actual, updated);
+    }
+
+    #[test]
+    fn voice_active_after_lost_reply() {
+        use adpi_config::ConfigStore;
+        let (result, actual, _, updated) = voice_change_case(
+            "lost",
+            |_, store| {
+                store.reload_from_sources().unwrap();
+                None
+            },
+            r#"{"config":{"persisted_version":2,"state":"active","active_version":2}}"#,
+        );
+        assert_eq!(result.unwrap(), super::VoiceOutcome::Active);
+        assert_eq!(actual, updated);
+    }
+
+    #[test]
+    fn voice_active_version_must_match_the_candidate() {
+        use adpi_config::ConfigStore;
+        let (result, actual, _, updated) = voice_change_case(
+            "other-candidate",
+            |dir, store| {
+                let mut other = adpi_config::ConfigBundle::load(dir).unwrap();
+                other.service.limits.max_data_packets = 1;
+                store.apply(other).unwrap();
+                None
+            },
+            r#"{"config":{"persisted_version":2,"state":"active","active_version":2}}"#,
+        );
+        assert!(result.is_err());
+        assert_eq!(actual, updated);
+    }
+
+    #[test]
+    fn third_party_edit_survives_lost_reply() {
+        let (result, actual, _, _) = voice_change_case(
+            "third",
+            |dir, _| {
+                fs::write(dir.join("service.toml"), "# third party\r\n").unwrap();
+                None
+            },
+            r#"{"config":{"persisted_version":1,"state":"active","active_version":1}}"#,
+        );
+        assert_eq!(actual, "# third party\r\n");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn voice_rollback_checks_source_and_snapshot_under_lock() {
+        for (name, file) in [
+            ("edited-source", "service.toml"),
+            ("edited-store", "active.toml"),
+        ] {
+            let (result, actual, _, updated) = voice_change_case(
+                name,
+                |dir, _| {
+                    fs::write(dir.join(file), "# other writer\r\n").unwrap();
+                    Some(serde_json::json!({"status":"error","code":"invalid_config"}))
+                },
+                r#"{"config":{"persisted_version":1,"state":"active","active_version":1}}"#,
+            );
+            assert!(result.is_err());
+            assert_eq!(
+                actual,
+                if file == "service.toml" {
+                    "# other writer\r\n"
+                } else {
+                    &updated
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn voice_lost_reply_without_commit_evidence_keeps_candidate() {
+        let (result, actual, _, updated) = voice_change_case(
+            "uncertain",
+            |_, _| None,
+            r#"{"config":{"persisted_version":1,"state":"active","active_version":1}}"#,
+        );
+        assert!(result.is_err());
+        assert_eq!(actual, updated);
+    }
+
+    #[test]
+    fn voice_restart_requires_successful_reply_and_matching_store() {
+        use adpi_config::ConfigStore;
+        for (name, reply, expected_restart) in [
+            (
+                "restart",
+                Some(serde_json::json!({"new_version":2,"state":"requires_restart"})),
+                true,
+            ),
+            ("no-restart", None, false),
+        ] {
+            let (result, actual, _, updated) = voice_change_case(
+                name,
+                |_, store| {
+                    store.reload_from_sources().unwrap();
+                    reply
+                },
+                r#"{"config":{"persisted_version":2,"state":"requires_restart","active_version":1}}"#,
+            );
+            assert_eq!(
+                matches!(result, Ok(super::VoiceOutcome::Restart)),
+                expected_restart
+            );
+            assert_eq!(actual, updated);
+        }
+    }
+
+    #[test]
+    fn voice_rejects_stale_initial_bytes() {
+        let dir = voice_fixture("stale-voice");
+        let path = dir.join("service.toml");
+        let raw = fs::read_to_string(&path).unwrap();
+        let result = super::apply_voice_change(
+            &dir,
+            "outdated",
+            "",
+            || Some(r#"{"config":{"persisted_version":1}}"#.to_owned()),
+            || false,
+            |_| panic!("unexpected apply"),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
