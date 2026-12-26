@@ -2,7 +2,8 @@
 # Offline verification for Tier 1 adpi-macos-packet (no sudo, no network changes).
 set -eu
 cd "$(dirname "$0")/.."
-export CARGO_BUILD_TARGET=aarch64-apple-darwin CARGO_NET_OFFLINE=true
+export CARGO_BUILD_TARGET="${CARGO_BUILD_TARGET:-aarch64-apple-darwin}"
+export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 export CARGO_TARGET_DIR="$PWD/target/mac-packet-offline"

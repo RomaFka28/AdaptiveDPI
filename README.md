@@ -9,9 +9,11 @@
 [![Downloads](https://img.shields.io/github/downloads/RomaFka28/AdaptiveDPI/total)](https://github.com/RomaFka28/AdaptiveDPI/releases)
 [![License: MIT](https://img.shields.io/github/license/RomaFka28/AdaptiveDPI)](LICENSE)
 
-[English ↓](#english-summary)
+[English ↓](#english-summary) · [macOS ↓](#macos-apple-silicon-macos-140)
 
 DPI bypass for Windows — alternative to zapret / GoodbyeDPI. Обход блокировок YouTube, Discord, X и Roblox на уровне пакетов через WinDivert, без VPN и прокси.
+
+Нативное приложение для macOS (Apple Silicon, macOS 14.0+): см. раздел [macOS ↓](#macos-apple-silicon-macos-140).
 
 </div>
 
@@ -243,6 +245,55 @@ WinDivert в репозиторий не входит. Нужен официал
 `domains remove` установленной службой не принимаются — правьте TOML-файлы и
 применяйте их через `config apply`.
 
+## macOS (Apple Silicon, macOS 14.0+)
+
+Нативное SwiftUI + Menu Bar приложение (`AdaptiveDPI.app`) для Apple Silicon (macOS 14.0+), работающее на базе Rust-крейтов Tier 0 (`adpi-macos`) и Tier 1 (`adpi-macos-packet`). Без внешнего VPN, без TLS MITM, со строгой политикой `default direct` (неперечисленный трафик идёт напрямую).
+
+### Проверенные сервисы
+
+| Сервис | Детали |
+|--------|--------|
+| **Discord** | Чат + Voice/стрим через пассивный BPF `voice_fake` |
+| **Roblox** | Нативное приложение, аватары и превью через обратимый DoH-пин в `/etc/hosts`, игровой UDP RakNet `49152-65535` |
+| **YouTube** | `youtube.com` + `yt3.ggpht.com` |
+| **X (Twitter)** | `x.com` |
+| **Instagram / Meta и SoundCloud** | Включены по умолчанию |
+| **Twitch и Reddit** | Пакеты в один клик |
+| **GitHub** | Доступ из коробки |
+
+### Режимы работы
+
+- **«Самостоятельно»** — системный прокси в один клик (`127.0.0.1:10808` + Tier 1 `10810`) с живым обнаружением перехвата прокси другими приложениями.
+- **«С Clash Verge»** — встроенный локальный авто-патчер `.yaml`, сохраняющий секреты.
+
+### Сборка из исходников
+
+```sh
+sh macos/check-offline.sh
+sh macos/check-packet-offline.sh
+sh macos/scripts/build-app.sh
+```
+
+### Первый запуск (неподписанная сборка)
+
+```sh
+xattr -cr /Applications/AdaptiveDPI.app
+```
+
+Альтернатива: «Системные настройки» → «Конфиденциальность и безопасность» → «Открыть всё равно».
+
+### Удаление
+
+```sh
+sh macos/scripts/uninstall.sh --apply
+```
+
+Для отката записей в `/etc/hosts` используйте флаг `--clean-hosts` или соответствующую кнопку в разделе «Правила».
+
+### Известные ограничения
+
+- `NETransparentProxyProvider`, `.systemextension`, подписанный `.dmg` и нотаризация требуют Apple Developer Program Team (`BLOCKED`).
+
 ## Как это работает
 
 1. Служба перехватывает через WinDivert исходящий IPv4 TCP-трафик на портах
@@ -272,6 +323,8 @@ WinDivert в репозиторий не входит. Нужен официал
 | `adpi-cli` | install/start/stop/uninstall, status, doctor, config apply |
 | `adpi-setup` | установщик: встроенный проверенный payload, главное меню, ярлыки, обновление с GitHub |
 | `adpi-window` | dev-only: контролируемое live-окно проверки (preflight, staging, evidence); в поставку не входит |
+| `adpi-macos` | macOS Tier 0: локальный прокси и интеграция с нативным приложением `AdaptiveDPI.app` |
+| `adpi-macos-packet` | macOS Tier 1: пакетный контур и BPF `voice_fake` / UDP для macOS |
 
 ## Документация
 
@@ -281,6 +334,8 @@ WinDivert в репозиторий не входит. Нужен официал
 - [Чеклист релиза](docs/release-checklist.md)
 - [Состояние проекта](docs/status.md)
 - [Инструкция установщика](installer/README.setup.txt)
+- [Состояние macOS-версии](docs/macos/STATUS.md)
+- [Архитектура macOS-версии](docs/macos/ARCHITECTURE.md)
 
 ## Лицензия
 
