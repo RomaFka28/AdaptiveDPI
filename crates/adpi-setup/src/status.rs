@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use adpi_ipc::readiness::ServiceReadiness;
 use adpi_win::installer_windows::system_powershell;
-use adpi_win::service_manager::{ServiceControl, ServiceState};
+use adpi_win::service_manager::{
+    ServiceControl, ServiceControlError, ServiceState, SERVICE_WAIT_TIMEOUT,
+};
 use adpi_win::service_manager_windows::WindowsScm;
 use serde_json::Value;
 use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
@@ -557,6 +559,71 @@ fn probe_readiness(cli: &Path, deadline: Instant) -> Readiness {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartMode {
+    Explicit,
+    Automatic,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestartError {
+    Skipped,
+    StopFailed,
+    StopTimeout,
+    StartFailed,
+    NotReady,
+}
+
+fn restart_and_verify(
+    mode: RestartMode,
+    state: Result<ServiceState, String>,
+    stop: impl FnOnce() -> Result<ServiceState, ServiceControlError>,
+    start: impl FnOnce() -> bool,
+    wait_ready: impl FnOnce() -> bool,
+) -> Result<(), RestartError> {
+    let state = state.map_err(|_| RestartError::StopFailed)?;
+    if mode == RestartMode::Automatic && state != ServiceState::Running {
+        return Err(RestartError::Skipped);
+    }
+    if state != ServiceState::Stopped {
+        match stop() {
+            Ok(ServiceState::Stopped) => {}
+            Err(ServiceControlError::StopTimeout(_)) => return Err(RestartError::StopTimeout),
+            _ => return Err(RestartError::StopFailed),
+        }
+    }
+    if !start() {
+        return Err(RestartError::StartFailed);
+    }
+    if !wait_ready() {
+        return Err(RestartError::NotReady);
+    }
+    Ok(())
+}
+
+fn wait_until_ready(
+    timeout: Duration,
+    now: impl Fn() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    mut ready: impl FnMut(Instant) -> bool,
+) -> bool {
+    let deadline = now() + timeout;
+    loop {
+        let current = now();
+        if current >= deadline {
+            return false;
+        }
+        if ready((current + STATUS_TIMEOUT).min(deadline)) {
+            return now() < deadline;
+        }
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return false;
+        }
+        sleep(Duration::from_millis(200).min(remaining));
+    }
+}
+
 fn ensure_service_ready<FCheck, FStart, FWait>(
     mut is_running: FCheck,
     mut start_service: FStart,
@@ -627,10 +694,7 @@ pub fn run_menu() -> Result<(), SetupFailure> {
                 pause_before_redraw();
             }
             Some(MenuChoice::Restart) => {
-                source.run_action("stop");
-                std::thread::sleep(MENU_ACTION_DELAY);
-                source.run_action("start");
-                std::thread::sleep(MENU_ACTION_DELAY);
+                source.restart(RestartMode::Explicit);
                 pause_before_redraw();
             }
             Some(MenuChoice::Update) => {
@@ -747,10 +811,7 @@ fn run_settings_menu(source: &CliSource) {
                     }
                 } else if was_running {
                     println!("Перезапуск службы для применения фильтра захвата...");
-                    source.run_action("stop");
-                    std::thread::sleep(MENU_ACTION_DELAY);
-                    source.run_action("start");
-                    std::thread::sleep(MENU_ACTION_DELAY);
+                    source.restart(RestartMode::Automatic);
                 }
                 pause_before_redraw();
             }
@@ -997,23 +1058,35 @@ impl CliSource {
         }
     }
 
-    fn wait_for_service_ready(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
+    fn restart(&self, mode: RestartMode) {
+        let result = restart_and_verify(
+            mode,
+            scm_state(),
+            || {
+                let scm = WindowsScm::new()?;
+                ServiceControl::new(&scm).stop(SERVICE_WAIT_TIMEOUT)
+            },
+            || self.run_action("start"),
+            || self.wait_for_service_ready(STATUS_TIMEOUT),
+        );
+        match result {
+            Ok(()) => println!("Служба перезапущена и готова к работе."),
+            Err(RestartError::Skipped) => {
+                println!("Служба не работает. Автоматический перезапуск пропущен.")
             }
-            let probe_deadline = (now + STATUS_TIMEOUT).min(deadline);
-            if probe_readiness(&self.path, probe_deadline) == Readiness::Ready {
-                return true;
+            Err(RestartError::StopFailed) => println!("Не удалось подтвердить остановку службы."),
+            Err(RestartError::StopTimeout) => println!("Истекло время ожидания остановки службы."),
+            Err(RestartError::StartFailed) => println!("Не удалось запустить службу."),
+            Err(RestartError::NotReady) => {
+                println!("Служба не подтвердила готовность в отведённое время.")
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(200).min(remaining));
         }
+    }
+
+    fn wait_for_service_ready(&self, timeout: Duration) -> bool {
+        wait_until_ready(timeout, Instant::now, std::thread::sleep, |deadline| {
+            probe_readiness(&self.path, deadline) == Readiness::Ready
+        })
     }
 
     /// Runs `adpi-cli.exe` with inherited stdin/stdout/stderr so live progress
@@ -1143,6 +1216,129 @@ mod tests {
         toggle_voice_in_service_toml, validate_voice_toml_invariants, MenuChoice, SettingsChoice,
         MAX_STATUS_BYTES,
     };
+
+    #[test]
+    fn restart_stops_on_failure() {
+        use super::{
+            restart_and_verify, RestartError, RestartMode, ServiceControlError, ServiceState,
+        };
+
+        let mut starts = 0;
+        for (stop_result, expected) in [
+            (
+                Err(ServiceControlError::AdminRequired),
+                RestartError::StopFailed,
+            ),
+            (
+                Err(ServiceControlError::StopTimeout(ServiceState::StopPending)),
+                RestartError::StopTimeout,
+            ),
+            (Ok(ServiceState::StopPending), RestartError::StopFailed),
+        ] {
+            assert_eq!(
+                restart_and_verify(
+                    RestartMode::Explicit,
+                    Ok(ServiceState::Running),
+                    || stop_result,
+                    || {
+                        starts += 1;
+                        true
+                    },
+                    || panic!("unexpected readiness probe"),
+                ),
+                Err(expected)
+            );
+        }
+        assert_eq!(starts, 0);
+    }
+
+    #[test]
+    fn restart_respects_manual_stop() {
+        use super::{restart_and_verify, RestartError, RestartMode, ServiceState};
+
+        for mode in [RestartMode::Explicit, RestartMode::Automatic] {
+            let mut starts = 0;
+            let result = restart_and_verify(
+                mode,
+                Ok(ServiceState::Stopped),
+                || panic!("already stopped"),
+                || {
+                    starts += 1;
+                    true
+                },
+                || true,
+            );
+            match mode {
+                RestartMode::Explicit => {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(starts, 1);
+                }
+                RestartMode::Automatic => {
+                    assert_eq!(result, Err(RestartError::Skipped));
+                    assert_eq!(starts, 0);
+                }
+            }
+        }
+        assert_eq!(
+            restart_and_verify(
+                RestartMode::Automatic,
+                Err("SCM unavailable".to_owned()),
+                || panic!("unexpected stop"),
+                || panic!("unexpected start"),
+                || panic!("unexpected readiness probe"),
+            ),
+            Err(RestartError::StopFailed)
+        );
+        assert_eq!(
+            restart_and_verify(
+                RestartMode::Explicit,
+                Ok(ServiceState::Stopped),
+                || panic!("already stopped"),
+                || false,
+                || panic!("unexpected readiness probe"),
+            ),
+            Err(RestartError::StartFailed)
+        );
+    }
+
+    #[test]
+    fn restart_waits_for_ready() {
+        use super::{
+            restart_and_verify, wait_until_ready, RestartError, RestartMode, ServiceState,
+        };
+        use std::cell::Cell;
+
+        for (delay, expected) in [(600, Ok(())), (1000, Err(RestartError::NotReady))] {
+            let clock = Cell::new(Instant::now());
+            let stopped = clock.get() + Duration::from_secs(3);
+            let ready = stopped + Duration::from_millis(delay);
+            let mut starts = 0;
+            let result = restart_and_verify(
+                RestartMode::Automatic,
+                Ok(ServiceState::Running),
+                || {
+                    clock.set(stopped);
+                    Ok(ServiceState::Stopped)
+                },
+                || {
+                    assert_eq!(clock.get(), stopped);
+                    starts += 1;
+                    true
+                },
+                || {
+                    wait_until_ready(
+                        Duration::from_secs(1),
+                        || clock.get(),
+                        |duration| clock.set(clock.get() + duration),
+                        |_| clock.get() >= ready,
+                    )
+                },
+            );
+            assert_eq!(result, expected);
+            assert_eq!(starts, 1);
+            assert_eq!(clock.get(), ready);
+        }
+    }
 
     fn status_stub(script: &str) -> Command {
         let mut command = Command::new(system_powershell().expect("system PowerShell").powershell);
