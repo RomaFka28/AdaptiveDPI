@@ -306,24 +306,45 @@ fn apply_activates_and_persists_a_new_version() {
 
 #[test]
 fn legacy_active_queue_keeps_the_requested_batch_and_reports_the_adapter_limit() {
-    let dir = TestDir::new("legacy-queue");
-    let store = open(&dir);
-    let mut candidate = (*store.current()).clone();
-    candidate.service.queue.capacity = 4096;
-    candidate.service.queue.batch_size = 65;
-    let report = store.apply(candidate).unwrap();
-    drop(store);
+    // Schema v1 snapshot from before queue warnings (3291c3d), with default sections omitted.
+    const LEGACY_ACTIVE: &str = r#"version = 2
 
+[config.service]
+version = 1
+
+[config.service.queue]
+capacity = 4096
+batch_size = 65
+max_wait_micros = 2000
+
+[[config.domains]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[config.strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[config.strategies.parameters]
+split_offset = 1
+"#;
+    let dir = TestDir::new("legacy-queue");
     let path = dir.path().join(ACTIVE_FILE_NAME);
-    let original = fs::read(&path).unwrap();
+    fs::write(&path, LEGACY_ACTIVE).unwrap();
     let (reopened, warnings) =
         FileConfigStore::open_with_warnings(dir.path(), fake_clock()).unwrap();
+    assert_eq!(reopened.current().service.queue.capacity, 4096);
     assert_eq!(reopened.current().service.queue.batch_size, 65);
     assert_eq!(reopened.current().service.queue.max_wait_micros, 2000);
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].code, "queue.batch_size_clamped");
+    assert_eq!(fs::read(path).unwrap(), LEGACY_ACTIVE.as_bytes());
+
+    let report = reopened.apply(changed(&reopened.current())).unwrap();
     assert_eq!(report.warnings, warnings);
-    assert_eq!(fs::read(path).unwrap(), original);
 }
 
 #[test]
