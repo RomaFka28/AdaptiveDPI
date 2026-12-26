@@ -69,7 +69,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.1.3</string>
+  <string>1.1.4</string>
   <key>CFBundleVersion</key>
   <string>__BUILD_STAMP__</string>
   <key>LSMinimumSystemVersion</key>

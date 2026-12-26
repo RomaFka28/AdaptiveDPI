@@ -13,7 +13,7 @@ cat > "$manifest" <<'TOML'
 [workspace]
 [package]
 name="adpi-macos"
-version="1.1.3"
+version="1.1.4"
 edition="2021"
 autobins=false
 [lib]

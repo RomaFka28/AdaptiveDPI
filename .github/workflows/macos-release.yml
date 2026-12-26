@@ -50,7 +50,7 @@ jobs:
         run: |
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent target/mac-app/AdaptiveDPI.app dist/AdaptiveDPI-macOS-arm64.zip
-          cd dist && shasum -a 256 AdaptiveDPI-macOS-arm64.zip > SHA256SUMS.txt
+          cd dist && shasum -a 256 AdaptiveDPI-macOS-arm64.zip > AdaptiveDPI-macOS-SHA256SUMS.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -75,7 +75,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/AdaptiveDPI-macOS-arm64.zip dist/SHA256SUMS.txt \
+          gh release create "$GITHUB_REF_NAME" dist/AdaptiveDPI-macOS-arm64.zip dist/AdaptiveDPI-macOS-SHA256SUMS.txt \
             --repo "$GITHUB_REPO" \
             --title "AdaptiveDPI $GITHUB_REF_NAME" \
             --generate-notes
