@@ -100,9 +100,10 @@ impl<'a> ReplayContext<'a> {
 
     /// Writes a packet to the fake sink.
     ///
-    /// The result is the sink result, not a replay decision: a handler may
-    /// report the error, and the runner also fail-opens the original packet
-    /// after observing a sink error, so a failed write never loses traffic.
+    /// Returns the sink result. After a sink error, the runner attempts to
+    /// forward the original only if no real output has reached the sink for
+    /// this capture. Even one delivered real fragment prevents a retry of the
+    /// original. Synthetic impostor packets still allow fallback.
     pub fn inject(&mut self, packet: &PacketRecord) -> Result<(), FakeSinkError> {
         self.sink.send(packet)
     }
