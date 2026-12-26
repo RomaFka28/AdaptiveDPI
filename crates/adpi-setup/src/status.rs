@@ -932,14 +932,16 @@ fn apply_voice_change(
         (bundle.service, _) =
             migrate_service_toml(updated).map_err(|error| setup_invalid_data(error.to_string()))?;
         bundle.service.resolve_learning();
-        let target = if store.current().as_ref() == &bundle {
+        let baseline = voice_snapshot(dir)?;
+        // Offline apply opens a fresh store from our updated source when active.toml
+        // is absent. Its first reload persists that same bundle at the initial version.
+        let target = if (offline && baseline.is_none()) || store.current().as_ref() == &bundle {
             version
         } else {
             version
                 .checked_add(1)
                 .ok_or_else(|| setup_invalid_data("Исчерпан диапазон версий конфигурации."))?
         };
-        let baseline = voice_snapshot(dir)?;
         write_file_atomic(&path, updated)?;
         (version, baseline, bundle, target)
     };
@@ -958,7 +960,20 @@ fn apply_voice_change(
     // A missing reply or an unchanged version alone cannot rule out a late commit.
     if matches!(
         reply["code"].as_str(),
-        Some("invalid_config" | "config_unreadable" | "config_locked")
+        Some(
+            "calibration_busy"
+                | "test_override_busy"
+                | "invalid_config"
+                | "config_unreadable"
+                | "config_locked"
+                | "config_stale"
+                | "config_apply_unavailable"
+                | "config_generation_conflict"
+                | "access_denied"
+                | "invalid_request"
+                | "unknown_command"
+                | "version_mismatch"
+        )
     ) && reply["status"] == "error"
         && config["persisted_version"] == version
         && config["state"] == "active"
@@ -1654,13 +1669,63 @@ mod tests {
 
     #[test]
     fn voice_pre_commit_rejection_restores_original() {
-        let (result, actual, raw, _) = voice_change_case(
-            "reject",
-            |_, _| Some(serde_json::json!({"status":"error","code":"invalid_config"})),
-            r#"{"config":{"persisted_version":1,"state":"active","active_version":1}}"#,
+        for code in [
+            "calibration_busy",
+            "test_override_busy",
+            "invalid_config",
+            "config_unreadable",
+            "config_locked",
+            "config_stale",
+            "config_apply_unavailable",
+            "config_generation_conflict",
+            "access_denied",
+            "invalid_request",
+            "unknown_command",
+            "version_mismatch",
+        ] {
+            let (result, actual, raw, _) = voice_change_case(
+                code,
+                |_, _| Some(serde_json::json!({"status":"error","code":code})),
+                r#"{"config":{"persisted_version":1,"state":"active","active_version":1}}"#,
+            );
+            assert!(
+                matches!(result, Ok(super::VoiceOutcome::Restored)),
+                "{code}: {result:?}"
+            );
+            assert_eq!(actual, raw, "{code}");
+        }
+    }
+
+    #[test]
+    fn voice_offline_first_save_persists_initial_version() {
+        let dir = voice_fixture("offline-first");
+        let path = dir.join("service.toml");
+        let raw = fs::read_to_string(&path).unwrap();
+        let updated = toggle_voice_in_service_toml(&raw, false).unwrap();
+        let result = super::apply_voice_change(
+            &dir,
+            &raw,
+            &updated,
+            || None,
+            || true,
+            |version| {
+                assert_eq!(version, None);
+                assert!(!dir.join(adpi_config::ACTIVE_FILE_NAME).exists());
+                assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+                let store = super::voice_store(&dir).unwrap();
+                let report = store
+                    .reload_from_sources_checked(|_| Ok(()), |error| error)
+                    .unwrap();
+                assert_eq!(report.new_version.get(), 1);
+                Some(
+                    serde_json::json!({"scope":"offline","new_version":report.new_version.get(),"applied":false}),
+                )
+            },
         );
-        assert_eq!(result.unwrap(), super::VoiceOutcome::Restored);
-        assert_eq!(actual, raw);
+        assert_eq!(result.unwrap(), super::VoiceOutcome::Offline);
+        assert!(dir.join(adpi_config::ACTIVE_FILE_NAME).is_file());
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
