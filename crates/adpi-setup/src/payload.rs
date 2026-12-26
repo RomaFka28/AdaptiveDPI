@@ -207,10 +207,10 @@ fn extract_into_with_limit(
     let mut total_extracted: u64 = 0;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let raw_name = entry.name().to_owned();
+        let raw_name = entry.name()?.into_owned();
         let enclosed = entry
             .enclosed_name()
-            .ok_or_else(|| SetupError::UnsafeEntry(raw_name.clone()))?;
+            .ok_or(SetupError::UnsafeEntry(raw_name))?;
         let out_path = dir.join(&enclosed);
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)?;

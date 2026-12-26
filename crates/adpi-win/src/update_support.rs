@@ -309,11 +309,11 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
     if text.is_empty() {
         return Err("value is empty".to_owned());
     }
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(format!("{} hex characters is not a whole byte", text.len()));
     }
     let mut bytes = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
+    for pair in text.as_bytes().as_chunks::<2>().0 {
         let high = hex_digit(pair[0])?;
         let low = hex_digit(pair[1])?;
         bytes.push((high << 4) | low);

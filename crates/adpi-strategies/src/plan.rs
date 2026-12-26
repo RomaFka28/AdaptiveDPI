@@ -264,7 +264,7 @@ pub(crate) fn rebuild_tcp_with(
     let ip_header_len = usize::from(packet.ipv4().header_len);
     let tcp_header_len = match overrides.options {
         Some(options) => {
-            if options.len() > 40 || options.len() % 4 != 0 {
+            if options.len() > 40 || !options.len().is_multiple_of(4) {
                 return None;
             }
             TCP_MIN_HEADER_LEN.checked_add(options.len())?

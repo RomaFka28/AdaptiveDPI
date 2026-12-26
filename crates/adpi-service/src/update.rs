@@ -155,7 +155,10 @@ impl Sha256Digest {
             )));
         }
         let mut bytes = [0u8; 32];
-        for (slot, pair) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        for (slot, pair) in bytes
+            .iter_mut()
+            .zip(text.as_bytes().as_chunks::<2>().0.iter())
+        {
             let high = hex_value(pair[0])?;
             let low = hex_value(pair[1])?;
             *slot = (high << 4) | low;

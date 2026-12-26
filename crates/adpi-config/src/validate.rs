@@ -393,7 +393,7 @@ fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valida
     }
     if quic.fragment_bytes != 0
         && (!(QUIC_FRAGMENT_MIN_BYTES..=QUIC_FRAGMENT_MAX_BYTES).contains(&quic.fragment_bytes)
-            || quic.fragment_bytes % QUIC_FRAGMENT_UNIT_BYTES != 0)
+            || !quic.fragment_bytes.is_multiple_of(QUIC_FRAGMENT_UNIT_BYTES))
     {
         push(
             issues,

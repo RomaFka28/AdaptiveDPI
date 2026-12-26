@@ -99,7 +99,7 @@ fn version_resource(major: u16, minor: u16, build: u16, revision: u16) -> Vec<u8
     for unit in "VS_VERSION_INFO\0".encode_utf16() {
         version.extend_from_slice(&unit.to_le_bytes());
     }
-    while version.len() % 4 != 0 {
+    while !version.len().is_multiple_of(4) {
         version.push(0);
     }
     let file_version_ms = (u32::from(major) << 16) | u32::from(minor);

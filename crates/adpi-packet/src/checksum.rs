@@ -157,17 +157,15 @@ fn transport_checksum(
 /// `2^61 * 2^64` still fits into 128 bits, so nothing overflows.
 fn add_bytes(acc: u64, data: &[u8]) -> u64 {
     let mut sum = u128::from(acc);
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let mut block = [0_u8; 8];
-        block.copy_from_slice(chunk);
-        sum += u128::from(u64::from_be_bytes(block));
+    let (chunks, remaining) = data.as_chunks::<8>();
+    for chunk in chunks {
+        sum += u128::from(u64::from_be_bytes(*chunk));
     }
-    let mut words = chunks.remainder().chunks_exact(2);
-    for chunk in &mut words {
-        sum += u128::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let (words, remainder) = remaining.as_chunks::<2>();
+    for chunk in words {
+        sum += u128::from(u16::from_be_bytes(*chunk));
     }
-    if let [tail] = words.remainder() {
+    if let [tail] = remainder {
         sum += u128::from(*tail) << 8;
     }
     fold128(sum)
@@ -234,11 +232,11 @@ mod tests {
     /// Independent RFC 1071 reference: one big-endian 16-bit word at a time.
     fn reference(data: &[u8]) -> u16 {
         let mut acc: u32 = 0;
-        let mut chunks = data.chunks_exact(2);
-        for chunk in &mut chunks {
-            acc += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        let (chunks, remainder) = data.as_chunks::<2>();
+        for chunk in chunks {
+            acc += u32::from(u16::from_be_bytes(*chunk));
         }
-        if let [tail] = chunks.remainder() {
+        if let [tail] = remainder {
             acc += u32::from(*tail) << 8;
         }
         while acc > u32::from(u16::MAX) {

@@ -23,7 +23,9 @@ fn hex(text: &str) -> Vec<u8> {
         "hex string must have an even number of digits"
     );
     digits
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let pair = core::str::from_utf8(pair).expect("hex digits are ASCII");
             u8::from_str_radix(pair, 16).expect("hex digit pair")
