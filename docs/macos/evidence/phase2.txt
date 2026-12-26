@@ -1,0 +1,9 @@
+test bridge::tests::rejects_invalid_buffers ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Test Case '-[FlowLabTests.PolicyTests testIndependentOwnersAndLengthBoundaries]' passed (0.001 seconds).
+Test Case '-[FlowLabTests.PolicyTests testLabGate]' passed (0.000 seconds).
+Test Case '-[FlowLabTests.PolicyTests testRealRustPolicy]' passed (0.000 seconds).
+Test Case '-[FlowLabTests.PolicyTests testUserOverrideAndRollback]' passed (0.019 seconds).
+{"event":"policy_checked","abi":1,"decision":"direct","network_tested":false}
+	 Executed 8 tests, with 0 failures (0 unexpected) in 0.021 (0.022) seconds
+a814e466b399f276a3524fef61e821103d211f4e72f8b1c5049a98358fe22fd7  macos/.build/rust/libadpi_macos.a

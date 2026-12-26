@@ -1,0 +1,6 @@
+2026-12-26T01:48:36.500531+00:00 baseline
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T01:48:36.527040+00:00 sha256 911956baadd8a61ce53026b64216bd0486b01d2c15c142a63c90c753f0256d25
+2026-12-26T01:48:37.164758+00:00 exit 0 PASS loopback TCP echo + EOF bytes=65537
+process reaped; lsof exit 1 output bytes 0 stderr bytes 0
+2026-12-26T01:48:37.212380+00:00 changed [] seconds 0.712
