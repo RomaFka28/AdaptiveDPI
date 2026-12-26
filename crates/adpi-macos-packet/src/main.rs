@@ -964,23 +964,46 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
     fn resolve_ranked_candidates(
         host: &str,
         dst_port: u16,
+        hinted_ip: Option<Ipv4Addr>,
         dns_ips: &[Ipv4Addr],
         dns_cache: &Mutex<engine::DnsCache>,
         ip_health: &Mutex<engine::IpHealthTable>,
         now: Duration,
     ) -> Result<Vec<Ipv4Addr>, ()> {
+        let mut priority_ips = Vec::new();
+        let mut queried_alt = false;
+        if let Some(ip) = hinted_ip {
+            if !filter_safe_ipv4s(&[ip], dns_ips).is_empty() {
+                priority_ips.push(ip);
+            }
+        } else if proxy_fake::is_dns_pinned_host(host) {
+            queried_alt = true;
+            for ip in discover_alternate_safe_ipv4s(host, dns_ips, ip_health) {
+                if !priority_ips.contains(&ip) {
+                    priority_ips.push(ip);
+                }
+            }
+        }
+
         let cached = dns_cache.lock().ok().and_then(|c| c.get(host, now));
         let safe_ips = match cached {
             Some(ips) => ips,
-            None => {
-                let resolved = resolve_safe_ipv4s(host, dst_port, dns_ips)?;
-                if !resolved.is_empty() {
-                    if let Ok(mut cache) = dns_cache.lock() {
-                        cache.insert(host, resolved.clone(), now);
+            None => match resolve_safe_ipv4s(host, dst_port, dns_ips) {
+                Ok(resolved) => {
+                    if !resolved.is_empty() {
+                        if let Ok(mut cache) = dns_cache.lock() {
+                            cache.insert(host, resolved.clone(), now);
+                        }
                     }
+                    resolved
                 }
-                resolved
-            }
+                Err(()) => {
+                    if !priority_ips.is_empty() {
+                        return Ok(priority_ips);
+                    }
+                    return Err(());
+                }
+            },
         };
         let mut candidate_ips = ip_health
             .lock()
@@ -991,7 +1014,7 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
                 .lock()
                 .map(|h| candidate_ips.iter().all(|&ip| h.is_degraded(ip, now)))
                 .unwrap_or(false);
-        if candidate_ips.is_empty() || all_degraded {
+        if !queried_alt && (candidate_ips.is_empty() || all_degraded) {
             let alt_safe = discover_alternate_safe_ipv4s(host, dns_ips, ip_health);
             if !alt_safe.is_empty() {
                 candidate_ips = ip_health
@@ -1007,6 +1030,15 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
                         merged
                     });
             }
+        }
+        if !priority_ips.is_empty() {
+            let mut merged = priority_ips;
+            for ip in candidate_ips {
+                if !merged.contains(&ip) {
+                    merged.push(ip);
+                }
+            }
+            return Ok(merged);
         }
         Ok(candidate_ips)
     }
@@ -1460,6 +1492,7 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
                     let Ok(candidate_ips) = resolve_ranked_candidates(
                         &host,
                         dst_port,
+                        None,
                         &conn_dns,
                         &conn_dns_cache,
                         &conn_ip_health,
@@ -1522,10 +1555,12 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
                         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
                         return;
                     };
+                    let hinted_ip = proxy_fake::parse_connect_resolved_ip(&hdr);
 
                     let Ok(candidate_ips) = resolve_ranked_candidates(
                         &host,
                         dst_port,
+                        hinted_ip,
                         &conn_dns,
                         &conn_dns_cache,
                         &conn_ip_health,

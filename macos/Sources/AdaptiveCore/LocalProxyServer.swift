@@ -286,6 +286,7 @@ public final class LocalProxyServer: @unchecked Sendable {
     private let config: Config
     private let queue = DispatchQueue(label: "com.adaptivedpi.mac.local-proxy")
     private let dnsQueue = DispatchQueue(label: "com.adaptivedpi.mac.local-proxy.dns", attributes: .concurrent)
+    private let dohResolver = DoHResolver()
     private let lock = NSLock()
     private var listener: NWListener?
     private var tier1ForwardPort: UInt16?
@@ -462,14 +463,20 @@ public final class LocalProxyServer: @unchecked Sendable {
                 return
             }
             self.dnsQueue.async { [weak self] in
-                let resolvedIP = ProxyTargetGuard.resolveValidatedAddress(
-                    host: target.host,
-                    port: target.port,
-                    allowLoopbackForTests: allowLoopback
-                )
                 guard let self else {
                     client.cancel()
                     return
+                }
+                let resolvedIP: String?
+                if DoHResolver.isDNSPinnedHost(target.host),
+                   let pinnedIP = self.dohResolver.resolvePinnedIPv4(for: target.host) {
+                    resolvedIP = pinnedIP
+                } else {
+                    resolvedIP = ProxyTargetGuard.resolveValidatedAddress(
+                        host: target.host,
+                        port: target.port,
+                        allowLoopbackForTests: allowLoopback
+                    )
                 }
                 self.queue.async { [weak self] in
                     guard let self else {
@@ -630,14 +637,20 @@ public final class LocalProxyServer: @unchecked Sendable {
                 return
             }
             self.dnsQueue.async { [weak self] in
-                let resolvedIP = ProxyTargetGuard.resolveValidatedAddress(
-                    host: target.host,
-                    port: target.port,
-                    allowLoopbackForTests: allowLoopback
-                )
                 guard let self else {
                     client.cancel()
                     return
+                }
+                let resolvedIP: String?
+                if DoHResolver.isDNSPinnedHost(target.host),
+                   let pinnedIP = self.dohResolver.resolvePinnedIPv4(for: target.host) {
+                    resolvedIP = pinnedIP
+                } else {
+                    resolvedIP = ProxyTargetGuard.resolveValidatedAddress(
+                        host: target.host,
+                        port: target.port,
+                        allowLoopbackForTests: allowLoopback
+                    )
                 }
                 self.queue.async { [weak self] in
                     guard let self else {
@@ -732,68 +745,90 @@ public final class LocalProxyServer: @unchecked Sendable {
         onReady: @escaping @Sendable (NWConnection) -> Void,
         onFallback: @escaping @Sendable () -> Void
     ) {
-        guard let nwPort = NWEndpoint.Port(rawValue: tier1Port) else {
-            onFallback()
-            return
-        }
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.noDelay = true
-        let params = NWParameters(tls: nil, tcp: tcpOptions)
-        let outbound = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: nwPort, using: params)
-        let doneOnce = OnceFlag()
-        let requestSentOnce = OnceFlag()
-        let connectTimer = TimeoutHandle(queue: queue, after: 2.0) {
-            if doneOnce.fire() {
-                outbound.cancel()
+        let openConnection: @Sendable (String?) -> Void = { [weak self] hintIP in
+            guard let self, let nwPort = NWEndpoint.Port(rawValue: tier1Port) else {
                 onFallback()
+                return
             }
-        }
-        outbound.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                guard requestSentOnce.fire() else { return }
-                let request = Data("CONNECT \(host):\(port) HTTP/1.1\r\nHost: \(host):\(port)\r\n\r\n".utf8)
-                outbound.send(content: request, completion: .contentProcessed { sendErr in
-                    if sendErr != nil {
-                        if doneOnce.fire() {
-                            connectTimer.cancel()
-                            outbound.cancel()
-                            onFallback()
-                        }
-                        return
-                    }
-                    outbound.receive(minimumIncompleteLength: 1, maximumLength: 1_024) { data, _, _, recvErr in
-                        guard doneOnce.fire() else { return }
-                        connectTimer.cancel()
-                        guard recvErr == nil,
-                              let data,
-                              !data.isEmpty,
-                              let text = String(data: data, encoding: .utf8),
-                              let firstLine = text.components(separatedBy: "\r\n").first,
-                              firstLine.contains(" 200 ") else {
-                            outbound.cancel()
-                            onFallback()
-                            return
-                        }
-                        onReady(outbound)
-                    }
-                })
-            case .failed:
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
+            let outbound = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: nwPort, using: params)
+            let doneOnce = OnceFlag()
+            let requestSentOnce = OnceFlag()
+            let connectTimer = TimeoutHandle(queue: self.queue, after: 2.0) {
                 if doneOnce.fire() {
-                    connectTimer.cancel()
                     outbound.cancel()
                     onFallback()
                 }
-            case .cancelled:
-                if doneOnce.fire() {
-                    connectTimer.cancel()
-                    onFallback()
-                }
-            default:
-                break
             }
+            outbound.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    guard requestSentOnce.fire() else { return }
+                    var requestText = "CONNECT \(host):\(port) HTTP/1.1\r\nHost: \(host):\(port)\r\n"
+                    if let hintIP {
+                        requestText += "X-AdaptiveDPI-Resolved-IP: \(hintIP)\r\n"
+                    }
+                    requestText += "\r\n"
+                    let request = Data(requestText.utf8)
+                    outbound.send(content: request, completion: .contentProcessed { sendErr in
+                        if sendErr != nil {
+                            if doneOnce.fire() {
+                                connectTimer.cancel()
+                                outbound.cancel()
+                                onFallback()
+                            }
+                            return
+                        }
+                        outbound.receive(minimumIncompleteLength: 1, maximumLength: 1_024) { data, _, _, recvErr in
+                            guard doneOnce.fire() else { return }
+                            connectTimer.cancel()
+                            guard recvErr == nil,
+                                  let data,
+                                  !data.isEmpty,
+                                  let text = String(data: data, encoding: .utf8),
+                                  let firstLine = text.components(separatedBy: "\r\n").first,
+                                  firstLine.contains(" 200 ") else {
+                                outbound.cancel()
+                                onFallback()
+                                return
+                            }
+                            onReady(outbound)
+                        }
+                    })
+                case .failed:
+                    if doneOnce.fire() {
+                        connectTimer.cancel()
+                        outbound.cancel()
+                        onFallback()
+                    }
+                case .cancelled:
+                    if doneOnce.fire() {
+                        connectTimer.cancel()
+                        onFallback()
+                    }
+                default:
+                    break
+                }
+            }
+            outbound.start(queue: self.queue)
         }
-        outbound.start(queue: queue)
+
+        if DoHResolver.isDNSPinnedHost(host) {
+            dnsQueue.async { [weak self] in
+                guard let self else {
+                    onFallback()
+                    return
+                }
+                let hintIP = self.dohResolver.resolvePinnedIPv4(for: host)
+                self.queue.async {
+                    openConnection(hintIP)
+                }
+            }
+        } else {
+            openConnection(nil)
+        }
     }
 
     private func connectUpstream(

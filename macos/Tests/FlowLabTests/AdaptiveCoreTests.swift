@@ -547,4 +547,36 @@ final class AdaptiveCoreTests: XCTestCase {
         XCTAssertNil(ServiceProbe.normalizeHost(from: "not a host"))
         XCTAssertNil(ServiceProbe.normalizeHost(from: "no-dot"))
     }
+
+    func testDoHResolverPinnedHostMatchingAndJSONParser() {
+        XCTAssertTrue(DoHResolver.isDNSPinnedHost("tr.rbxcdn.com"))
+        XCTAssertTrue(DoHResolver.isDNSPinnedHost("t0.rbxcdn.com"))
+        XCTAssertTrue(DoHResolver.isDNSPinnedHost("TR.RBXCDN.COM."))
+        XCTAssertTrue(DoHResolver.isDNSPinnedHost("yt3.ggpht.com"))
+
+        XCTAssertFalse(DoHResolver.isDNSPinnedHost("roblox.com"))
+        XCTAssertFalse(DoHResolver.isDNSPinnedHost("example.com"))
+        XCTAssertFalse(DoHResolver.isDNSPinnedHost("rbxcdn.com"))
+        XCTAssertFalse(DoHResolver.isDNSPinnedHost("evil-rbxcdn.com"))
+
+        let json = """
+        {
+          "Status": 0,
+          "Answer": [
+            {"name": "tr.rbxcdn.com.", "type": 5, "data": "edge.rbxcdn.com."},
+            {"name": "edge.rbxcdn.com.", "type": 1, "data": "127.0.0.1"},
+            {"name": "edge.rbxcdn.com.", "type": 1, "data": "10.0.0.1"},
+            {"name": "edge.rbxcdn.com.", "type": 1, "data": "192.168.1.1"},
+            {"name": "edge.rbxcdn.com.", "type": 1, "data": "169.254.169.254"},
+            {"name": "edge.rbxcdn.com.", "type": 1, "data": "128.116.123.3"},
+            {"name": "edge.rbxcdn.com.", "type": 1, "data": "128.116.123.3"},
+            {"name": "edge.rbxcdn.com.", "type": 1, "data": "142.250.185.78"}
+          ]
+        }
+        """
+        XCTAssertEqual(
+            DoHResolver.parseDoHJSONIPv4s(Data(json.utf8)),
+            ["128.116.123.3", "142.250.185.78"]
+        )
+    }
 }

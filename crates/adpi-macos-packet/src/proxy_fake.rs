@@ -243,6 +243,48 @@ pub fn parse_connect_request(buf: &[u8]) -> Option<(String, u16)> {
     Some((host.to_ascii_lowercase(), port))
 }
 
+/// Returns `true` for hosts whose system DNS is commonly poisoned and should
+/// prefer an alternate DNS resolver (`1.1.1.1`/`8.8.8.8`) when no valid
+/// `X-AdaptiveDPI-Resolved-IP` header is provided.
+#[must_use]
+pub fn is_dns_pinned_host(host: &str) -> bool {
+    let normalized = host
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    normalized == "tr.rbxcdn.com"
+        || normalized == "yt3.ggpht.com"
+        || normalized.ends_with(".rbxcdn.com")
+}
+
+/// Parses an optional `X-AdaptiveDPI-Resolved-IP: <ipv4>` header from an HTTP
+/// `CONNECT` request header block. Stops scanning at the first blank line.
+#[must_use]
+pub fn parse_connect_resolved_ip(buf: &[u8]) -> Option<Ipv4Addr> {
+    let mut lines = buf.split(|&b| b == b'\n');
+    // Skip request line.
+    lines.next()?;
+    for raw_line in lines {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            break;
+        }
+        let Ok(line_str) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let Some((name, value)) = line_str.split_once(':') else {
+            continue;
+        };
+        if name
+            .trim()
+            .eq_ignore_ascii_case("x-adaptivedpi-resolved-ip")
+        {
+            return value.trim().parse::<Ipv4Addr>().ok();
+        }
+    }
+    None
+}
+
 /// Parses a SOCKS5 client greeting `[0x05, nmethods, methods...]`.
 /// Returns `Some(true)` if No-Auth (`0x00`) is offered, `Some(false)` if valid
 /// SOCKS5 without No-Auth, or `None` if malformed/incomplete.
@@ -922,5 +964,43 @@ mod tests {
         assert!(parse_dns_a_response(&resp[..10], txid).is_empty());
         assert!(parse_dns_a_response(&resp[..resp.len() - 2], txid).len() == 2);
         assert!(parse_dns_a_response(&resp[..20], txid).is_empty());
+    }
+
+    #[test]
+    fn dns_pinned_host_matches_expected_domains() {
+        assert!(is_dns_pinned_host("tr.rbxcdn.com"));
+        assert!(is_dns_pinned_host("t0.rbxcdn.com"));
+        assert!(is_dns_pinned_host("TR.RBXCDN.COM."));
+        assert!(is_dns_pinned_host("yt3.ggpht.com"));
+        assert!(!is_dns_pinned_host("roblox.com"));
+        assert!(!is_dns_pinned_host("rbxcdn.com"));
+        assert!(!is_dns_pinned_host("evil-rbxcdn.com"));
+        assert!(!is_dns_pinned_host("example.com"));
+    }
+
+    #[test]
+    fn parse_connect_resolved_ip_handles_valid_case_invalid_missing_and_blank_line() {
+        let req = b"CONNECT tr.rbxcdn.com:443 HTTP/1.1\r\nHost: tr.rbxcdn.com:443\r\nX-AdaptiveDPI-Resolved-IP: 18.172.170.93\r\n\r\n";
+        assert_eq!(
+            parse_connect_resolved_ip(req),
+            Some(Ipv4Addr::new(18, 172, 170, 93))
+        );
+
+        let mixed_case =
+            b"CONNECT yt3.ggpht.com:443 HTTP/1.1\nx-ADAPTIVEDPI-resolved-ip:  142.250.74.206 \n\n";
+        assert_eq!(
+            parse_connect_resolved_ip(mixed_case),
+            Some(Ipv4Addr::new(142, 250, 74, 206))
+        );
+
+        let invalid =
+            b"CONNECT tr.rbxcdn.com:443 HTTP/1.1\r\nX-AdaptiveDPI-Resolved-IP: not-an-ip\r\n\r\n";
+        assert_eq!(parse_connect_resolved_ip(invalid), None);
+
+        let missing = b"CONNECT tr.rbxcdn.com:443 HTTP/1.1\r\nHost: tr.rbxcdn.com:443\r\n\r\n";
+        assert_eq!(parse_connect_resolved_ip(missing), None);
+
+        let after_blank = b"CONNECT tr.rbxcdn.com:443 HTTP/1.1\r\nHost: tr.rbxcdn.com:443\r\n\r\nX-AdaptiveDPI-Resolved-IP: 18.172.170.93\r\n";
+        assert_eq!(parse_connect_resolved_ip(after_blank), None);
     }
 }
