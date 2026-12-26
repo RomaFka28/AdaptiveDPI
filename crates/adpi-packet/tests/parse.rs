@@ -75,11 +75,11 @@ const DST_IP: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
 /// Independent RFC 1071 reference used to verify the production checksums.
 fn ones_sum(data: &[u8]) -> u16 {
     let mut acc: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for chunk in chunks.by_ref() {
-        acc += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for chunk in chunks {
+        acc += u32::from(u16::from_be_bytes(*chunk));
     }
-    if let [tail] = chunks.remainder() {
+    if let [tail] = remainder {
         acc += u32::from(*tail) << 8;
     }
     while acc > u32::from(u16::MAX) {

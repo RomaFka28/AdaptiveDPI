@@ -672,7 +672,7 @@ pub(crate) fn expand_random(mut state: u64) -> [u8; 32] {
         state = 0x9e37_79b9_7f4a_7c15;
     }
     let mut random = [0_u8; 32];
-    for chunk in random.chunks_exact_mut(8) {
+    for chunk in random.as_chunks_mut::<8>().0 {
         state ^= state >> 12;
         state ^= state << 25;
         state ^= state >> 27;
@@ -895,7 +895,7 @@ fn option_spans(options: &[u8]) -> Option<Vec<(usize, usize)>> {
 
 /// Дополняет область опций NOP-байтами до кратности четырём.
 fn pad_options(mut options: Vec<u8>) -> Vec<u8> {
-    while options.len() % 4 != 0 {
+    while !options.len().is_multiple_of(4) {
         options.push(TCP_OPTION_NOP);
     }
     options

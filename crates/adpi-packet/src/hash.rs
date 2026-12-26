@@ -21,17 +21,14 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 #[must_use]
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = FNV_OFFSET_BASIS;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let block = [
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ];
-        for byte in block {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        for &byte in chunk {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(FNV_PRIME);
         }
     }
-    for byte in chunks.remainder() {
+    for byte in remainder {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(FNV_PRIME);
     }

@@ -62,8 +62,8 @@ const SHA256_INIT: [u32; 8] = [
 /// Compresses one 64-byte block into the SHA-256 state.
 fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
     let mut w = [0u32; 64];
-    for (word, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*chunk);
     }
     for t in 16..64 {
         let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
@@ -108,24 +108,23 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
 #[must_use]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut state = SHA256_INIT;
-    let mut blocks = data.chunks_exact(64);
-    for block in &mut blocks {
+    let (blocks, remainder) = data.as_chunks::<64>();
+    for block in blocks {
         sha256_compress(&mut state, block);
     }
 
-    let remainder = blocks.remainder();
     let mut tail = [0u8; 128];
     let tail_len = if remainder.len() < 56 { 64 } else { 128 };
     tail[..remainder.len()].copy_from_slice(remainder);
     tail[remainder.len()] = 0x80;
     let bit_len = (data.len() as u64).wrapping_mul(8);
     tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
-    for block in tail[..tail_len].chunks_exact(64) {
+    for block in tail[..tail_len].as_chunks::<64>().0 {
         sha256_compress(&mut state, block);
     }
 
     let mut digest = [0u8; 32];
-    for (chunk, word) in digest.chunks_exact_mut(4).zip(state) {
+    for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         chunk.copy_from_slice(&word.to_be_bytes());
     }
     digest
@@ -224,8 +223,8 @@ const fn aes_xtime(byte: u8) -> u8 {
 
 /// Mixes the columns of the AES state.
 fn aes_mix_columns(state: &mut [u8; 16]) {
-    for column in state.chunks_exact_mut(4) {
-        let [a0, a1, a2, a3] = [column[0], column[1], column[2], column[3]];
+    for column in state.as_chunks_mut::<4>().0 {
+        let [a0, a1, a2, a3] = *column;
         column[0] = aes_xtime(a0 ^ a1) ^ a1 ^ a2 ^ a3;
         column[1] = aes_xtime(a1 ^ a2) ^ a2 ^ a3 ^ a0;
         column[2] = aes_xtime(a2 ^ a3) ^ a3 ^ a0 ^ a1;
@@ -235,7 +234,7 @@ fn aes_mix_columns(state: &mut [u8; 16]) {
 
 /// XORs the round key into the AES state.
 fn aes_add_round_key(state: &mut [u8; 16], round_keys: &[u32; 44], round: usize) {
-    for (index, chunk) in state.chunks_exact_mut(4).enumerate() {
+    for (index, chunk) in state.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let word = round_keys[round * 4 + index].to_be_bytes();
         chunk[0] ^= word[0];
         chunk[1] ^= word[1];
@@ -248,8 +247,8 @@ fn aes_add_round_key(state: &mut [u8; 16], round_keys: &[u32; 44], round: usize)
 fn aes128_expand_key(key: &[u8; 16]) -> [u32; 44] {
     const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
     let mut words = [0u32; 44];
-    for (word, chunk) in words.iter_mut().zip(key.chunks_exact(4)) {
-        *word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (word, chunk) in words.iter_mut().zip(key.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*chunk);
     }
     for index in 4..44 {
         let mut temp = words[index - 1];
@@ -338,11 +337,10 @@ fn ghash_block(bytes: &[u8]) -> u128 {
 
 /// Absorbs `data`, zero-padded to 16-byte blocks, into the GHASH accumulator.
 fn ghash_absorb(accumulator: &mut u128, h: u128, data: &[u8]) {
-    let mut blocks = data.chunks_exact(16);
-    for block in &mut blocks {
+    let (blocks, remainder) = data.as_chunks::<16>();
+    for block in blocks {
         *accumulator = ghash_mul(*accumulator ^ ghash_block(block), h);
     }
-    let remainder = blocks.remainder();
     if !remainder.is_empty() {
         *accumulator = ghash_mul(*accumulator ^ ghash_block(remainder), h);
     }

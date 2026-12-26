@@ -44,11 +44,11 @@ const SERVER_IPV6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0
 fn checksum16(chunks: &[&[u8]]) -> u16 {
     let mut sum = 0u32;
     for chunk in chunks {
-        let mut pairs = chunk.chunks_exact(2);
-        for pair in pairs.by_ref() {
-            sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+        let (pairs, remainder) = chunk.as_chunks::<2>();
+        for pair in pairs {
+            sum += u32::from(u16::from_be_bytes(*pair));
         }
-        if let [tail] = pairs.remainder() {
+        if let [tail] = remainder {
             sum += u32::from(*tail) << 8;
         }
     }

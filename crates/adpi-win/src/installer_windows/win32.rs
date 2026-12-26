@@ -124,7 +124,9 @@ pub(super) fn registry_string_of_type(
         return Err(registry_error("RegQueryValueExW", status));
     }
     let words: Vec<u16> = data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     let text = String::from_utf16_lossy(&words);

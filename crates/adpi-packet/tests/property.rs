@@ -13,11 +13,11 @@ use proptest::prelude::*;
 /// Independent RFC 1071 reference implementation for the assertions below.
 fn ones_sum(data: &[u8]) -> u16 {
     let mut acc: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for chunk in chunks.by_ref() {
-        acc += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for chunk in chunks {
+        acc += u32::from(u16::from_be_bytes(*chunk));
     }
-    if let [tail] = chunks.remainder() {
+    if let [tail] = remainder {
         acc += u32::from(*tail) << 8;
     }
     while acc > u32::from(u16::MAX) {

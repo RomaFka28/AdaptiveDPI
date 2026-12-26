@@ -150,7 +150,7 @@ pub fn extract_sni_from_partial_handshake(message: &[u8]) -> Option<&str> {
     }
     hello.skip(session_id_len).ok()?;
     let cipher_suites_len = usize::from(hello.u16().ok()?);
-    if cipher_suites_len == 0 || cipher_suites_len % 2 != 0 {
+    if cipher_suites_len == 0 || !cipher_suites_len.is_multiple_of(2) {
         return None;
     }
     hello.skip(cipher_suites_len).ok()?;
@@ -296,7 +296,7 @@ fn parse_client_hello_message(
     hello.skip(session_id_len)?;
 
     let cipher_suites_len = usize::from(hello.u16()?);
-    if cipher_suites_len == 0 || cipher_suites_len % 2 != 0 {
+    if cipher_suites_len == 0 || !cipher_suites_len.is_multiple_of(2) {
         return Err(TlsError::Malformed);
     }
     hello.skip(cipher_suites_len)?;

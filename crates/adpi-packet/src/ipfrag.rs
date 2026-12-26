@@ -62,7 +62,7 @@ pub struct Ipv4FragmentPair {
 pub const fn valid_fragment_bytes(fragment_bytes: usize) -> bool {
     fragment_bytes >= IPV4_FRAGMENT_MIN_BYTES
         && fragment_bytes <= IPV4_FRAGMENT_MAX_BYTES
-        && fragment_bytes % FRAGMENT_UNIT_BYTES == 0
+        && fragment_bytes.is_multiple_of(FRAGMENT_UNIT_BYTES)
 }
 
 /// Splits one IPv4/UDP datagram into two IPv4 fragments.
