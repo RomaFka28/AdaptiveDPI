@@ -1083,6 +1083,38 @@ impl ConfigBundle {
     }
 }
 
+/// Parses and checks a standalone `domains.toml` document.
+pub fn parse_domains_file(raw: &str) -> ConfigResult<DomainsFile> {
+    check_document_version(DOMAINS_FILE, raw)?;
+    let document: DomainsFile =
+        toml::from_str(raw).map_err(|error| ConfigError::parse(DOMAINS_FILE, error, raw))?;
+    crate::validate::validate_unique_patterns(&document.rules).map_err(ConfigError::Validation)?;
+    Ok(document)
+}
+
+/// Loads and validates a `domains.toml` file from a local path.
+pub fn load_domains_file(path: &Path) -> ConfigResult<DomainsFile> {
+    validate_local_config_path(path)?;
+    let meta = std::fs::metadata(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("configuration file exceeds {MAX_CONFIG_FILE_BYTES} bytes"),
+            ),
+        });
+    }
+    let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    parse_domains_file(&raw)
+}
+
 /// Reads the optional user source with the same checks as required documents.
 pub fn read_user_domains(directory: &Path) -> ConfigResult<Option<String>> {
     match read_document(directory, DOMAINS_USER_FILE) {
