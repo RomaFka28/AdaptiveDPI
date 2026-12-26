@@ -577,7 +577,7 @@ enum RestartError {
 fn restart_and_verify(
     mode: RestartMode,
     state: Result<ServiceState, String>,
-    stop: impl FnOnce() -> Result<ServiceState, ServiceControlError>,
+    stop: impl FnOnce(RestartMode) -> Result<ServiceState, ServiceControlError>,
     start: impl FnOnce() -> bool,
     wait_ready: impl FnOnce() -> bool,
 ) -> Result<(), RestartError> {
@@ -586,7 +586,7 @@ fn restart_and_verify(
         return Err(RestartError::Skipped);
     }
     if state != ServiceState::Stopped {
-        match stop() {
+        match stop(mode) {
             Ok(ServiceState::Stopped) => {}
             Err(ServiceControlError::StopTimeout(_)) => return Err(RestartError::StopTimeout),
             _ => return Err(RestartError::StopFailed),
@@ -1058,13 +1058,24 @@ impl CliSource {
         }
     }
 
+    fn stop_for_restart(
+        mode: RestartMode,
+        scm: &dyn adpi_win::service_manager::Scm,
+    ) -> Result<ServiceState, ServiceControlError> {
+        let control = ServiceControl::new(scm);
+        match mode {
+            RestartMode::Automatic => control.stop_running_for_restart(SERVICE_WAIT_TIMEOUT),
+            RestartMode::Explicit => control.stop(SERVICE_WAIT_TIMEOUT),
+        }
+    }
+
     fn restart(&self, mode: RestartMode) {
         let result = restart_and_verify(
             mode,
             scm_state(),
-            || {
+            |mode| {
                 let scm = WindowsScm::new()?;
-                ServiceControl::new(&scm).stop(SERVICE_WAIT_TIMEOUT)
+                Self::stop_for_restart(mode, &scm)
             },
             || self.run_action("start"),
             || self.wait_for_service_ready(STATUS_TIMEOUT),
@@ -1239,7 +1250,7 @@ mod tests {
                 restart_and_verify(
                     RestartMode::Explicit,
                     Ok(ServiceState::Running),
-                    || stop_result,
+                    |_| stop_result,
                     || {
                         starts += 1;
                         true
@@ -1253,6 +1264,72 @@ mod tests {
     }
 
     #[test]
+    fn automatic_restart_requires_our_stop_to_be_accepted() {
+        use super::{
+            restart_and_verify, CliSource, RestartError, RestartMode, ServiceControlError,
+            ServiceState,
+        };
+        use adpi_win::service_manager::Scm;
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        struct ManualStop(Mutex<ServiceState>);
+        impl Scm for ManualStop {
+            fn is_elevated(&self) -> Result<bool, ServiceControlError> {
+                Ok(true)
+            }
+
+            fn query(&self) -> Result<ServiceState, ServiceControlError> {
+                let mut state = self.0.lock().unwrap();
+                let observed = *state;
+                if observed == ServiceState::StopPending {
+                    *state = ServiceState::Stopped;
+                }
+                Ok(observed)
+            }
+
+            fn stop(&self) -> Result<(), ServiceControlError> {
+                // A manual stop wins after the last Running query.
+                *self.0.lock().unwrap() = ServiceState::Stopped;
+                Err(ServiceControlError::Scm("already stopped".into()))
+            }
+
+            fn start(&self) -> Result<(), ServiceControlError> {
+                panic!("unexpected SCM start")
+            }
+
+            fn create(&self, _: &Path) -> Result<(), ServiceControlError> {
+                panic!("unexpected create")
+            }
+
+            fn delete(&self) -> Result<(), ServiceControlError> {
+                panic!("unexpected delete")
+            }
+        }
+
+        for state in [
+            ServiceState::Stopped,
+            ServiceState::StopPending,
+            ServiceState::Running,
+        ] {
+            let scm = ManualStop(Mutex::new(state));
+            let mut starts = 0;
+            let result = restart_and_verify(
+                RestartMode::Automatic,
+                Ok(ServiceState::Running),
+                |mode| CliSource::stop_for_restart(mode, &scm),
+                || {
+                    starts += 1;
+                    true
+                },
+                || true,
+            );
+            assert_eq!(starts, 0, "{state:?}");
+            assert_eq!(result, Err(RestartError::StopFailed));
+        }
+    }
+
+    #[test]
     fn restart_respects_manual_stop() {
         use super::{restart_and_verify, RestartError, RestartMode, ServiceState};
 
@@ -1261,7 +1338,7 @@ mod tests {
             let result = restart_and_verify(
                 mode,
                 Ok(ServiceState::Stopped),
-                || panic!("already stopped"),
+                |_| panic!("already stopped"),
                 || {
                     starts += 1;
                     true
@@ -1283,7 +1360,7 @@ mod tests {
             restart_and_verify(
                 RestartMode::Automatic,
                 Err("SCM unavailable".to_owned()),
-                || panic!("unexpected stop"),
+                |_| panic!("unexpected stop"),
                 || panic!("unexpected start"),
                 || panic!("unexpected readiness probe"),
             ),
@@ -1293,7 +1370,7 @@ mod tests {
             restart_and_verify(
                 RestartMode::Explicit,
                 Ok(ServiceState::Stopped),
-                || panic!("already stopped"),
+                |_| panic!("already stopped"),
                 || false,
                 || panic!("unexpected readiness probe"),
             ),
@@ -1316,7 +1393,7 @@ mod tests {
             let result = restart_and_verify(
                 RestartMode::Automatic,
                 Ok(ServiceState::Running),
-                || {
+                |_| {
                     clock.set(stopped);
                     Ok(ServiceState::Stopped)
                 },
