@@ -55,6 +55,16 @@ public final class DoHResolver: Sendable {
         return normalized == "tr.rbxcdn.com"
             || normalized == "yt3.ggpht.com"
             || normalized.hasSuffix(".rbxcdn.com")
+            || normalized == "instagram.com"
+            || normalized.hasSuffix(".instagram.com")
+            || normalized == "cdninstagram.com"
+            || normalized.hasSuffix(".cdninstagram.com")
+            || normalized == "fbcdn.net"
+            || normalized.hasSuffix(".fbcdn.net")
+            || normalized == "soundcloud.com"
+            || normalized.hasSuffix(".soundcloud.com")
+            || normalized == "sndcdn.com"
+            || normalized.hasSuffix(".sndcdn.com")
     }
 
     /// Parses a DoH JSON response and returns deduplicated, globally routable IPv4 literals.

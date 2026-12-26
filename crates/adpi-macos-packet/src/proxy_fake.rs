@@ -255,6 +255,16 @@ pub fn is_dns_pinned_host(host: &str) -> bool {
     normalized == "tr.rbxcdn.com"
         || normalized == "yt3.ggpht.com"
         || normalized.ends_with(".rbxcdn.com")
+        || normalized == "instagram.com"
+        || normalized.ends_with(".instagram.com")
+        || normalized == "cdninstagram.com"
+        || normalized.ends_with(".cdninstagram.com")
+        || normalized == "fbcdn.net"
+        || normalized.ends_with(".fbcdn.net")
+        || normalized == "soundcloud.com"
+        || normalized.ends_with(".soundcloud.com")
+        || normalized == "sndcdn.com"
+        || normalized.ends_with(".sndcdn.com")
 }
 
 /// Parses an optional `X-AdaptiveDPI-Resolved-IP: <ipv4>` header from an HTTP
@@ -1211,9 +1221,17 @@ mod tests {
         assert!(is_dns_pinned_host("t0.rbxcdn.com"));
         assert!(is_dns_pinned_host("TR.RBXCDN.COM."));
         assert!(is_dns_pinned_host("yt3.ggpht.com"));
+        assert!(is_dns_pinned_host("instagram.com"));
+        assert!(is_dns_pinned_host("www.instagram.com"));
+        assert!(is_dns_pinned_host("scontent.cdninstagram.com"));
+        assert!(is_dns_pinned_host("scontent.fbcdn.net"));
+        assert!(is_dns_pinned_host("soundcloud.com"));
+        assert!(is_dns_pinned_host("a-v2.sndcdn.com"));
         assert!(!is_dns_pinned_host("roblox.com"));
         assert!(!is_dns_pinned_host("rbxcdn.com"));
         assert!(!is_dns_pinned_host("evil-rbxcdn.com"));
+        assert!(!is_dns_pinned_host("notinstagram.com"));
+        assert!(!is_dns_pinned_host("fakesoundcloud.com"));
         assert!(!is_dns_pinned_host("example.com"));
     }
 

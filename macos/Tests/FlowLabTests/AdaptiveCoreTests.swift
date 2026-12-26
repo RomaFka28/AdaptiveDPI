@@ -700,11 +700,18 @@ final class AdaptiveCoreTests: XCTestCase {
         XCTAssertTrue(DoHResolver.isDNSPinnedHost("t0.rbxcdn.com"))
         XCTAssertTrue(DoHResolver.isDNSPinnedHost("TR.RBXCDN.COM."))
         XCTAssertTrue(DoHResolver.isDNSPinnedHost("yt3.ggpht.com"))
+        XCTAssertTrue(DoHResolver.isDNSPinnedHost("instagram.com"))
+        XCTAssertTrue(DoHResolver.isDNSPinnedHost("www.instagram.com"))
+        XCTAssertTrue(DoHResolver.isDNSPinnedHost("scontent.cdninstagram.com"))
+        XCTAssertTrue(DoHResolver.isDNSPinnedHost("soundcloud.com"))
+        XCTAssertTrue(DoHResolver.isDNSPinnedHost("a-v2.sndcdn.com"))
 
         XCTAssertFalse(DoHResolver.isDNSPinnedHost("roblox.com"))
         XCTAssertFalse(DoHResolver.isDNSPinnedHost("example.com"))
         XCTAssertFalse(DoHResolver.isDNSPinnedHost("rbxcdn.com"))
         XCTAssertFalse(DoHResolver.isDNSPinnedHost("evil-rbxcdn.com"))
+        XCTAssertFalse(DoHResolver.isDNSPinnedHost("notinstagram.com"))
+        XCTAssertFalse(DoHResolver.isDNSPinnedHost("fakesoundcloud.com"))
 
         let json = """
         {
