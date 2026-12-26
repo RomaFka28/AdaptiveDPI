@@ -7,6 +7,7 @@ struct CardSurface<Content: View>: View {
 
     var body: some View {
         content
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
             .background {
                 if reduceTransparency {
@@ -60,9 +61,10 @@ struct DashboardView: View {
                                 systemImage: model.isProxyRunning ? "stop.circle.fill" : "play.circle.fill"
                             )
                             .font(.headline)
-                            .frame(minWidth: 148, minHeight: 40)
+                            .frame(minWidth: 132)
                         }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                         .tint(model.isProxyRunning ? .red : .accentColor)
                         .accessibilityIdentifier("toggleProxyButton")
                         .accessibilityLabel(model.isProxyRunning ? "Остановить локальный прокси" : "Включить локальный прокси")
@@ -90,6 +92,7 @@ struct DashboardView: View {
                             }
                             .pickerStyle(.segmented)
                             .labelsHidden()
+                            .frame(maxWidth: 360)
                             .accessibilityLabel("Режим работы")
 
                             Text(
@@ -133,13 +136,14 @@ struct DashboardView: View {
                                             model.overrideForeignSystemProxy()
                                         }
                                         .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
+                                        .controlSize(.regular)
                                         Button("Настройки сети") {
                                             model.openNetworkProxySettings()
                                         }
-                                        .controlSize(.small)
+                                        .controlSize(.regular)
                                         .accessibilityLabel("Открыть системные настройки сети")
                                     }
+                                    .padding(.top, 2)
                                 }
                             }
                         }
@@ -210,7 +214,7 @@ struct DashboardView: View {
                 }
 
                 // Honest backend separation grid
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 120), spacing: 12), count: 4), spacing: 12) {
                     metricCard(
                         title: "System Extension",
                         value: model.extensionLifecycle.state.isTransparentReady ? "Активно" : "BLOCKED",
@@ -666,13 +670,19 @@ struct RulesView: View {
                             .font(.headline)
                         Toggle("Автовыбор стратегий (AdaptiveDPI)", isOn: $model.adaptiveModeEnabled)
                             .accessibilityLabel("Автовыбор стратегий per-domain с пассивным failover")
-                        Picker("Фиксированная стратегия (override):", selection: $model.selectedStrategy) {
-                            ForEach(MacFlowStrategy.allCases) { s in
-                                Text(s.displayName).tag(s)
+                        HStack(spacing: 10) {
+                            Text("Фиксированная стратегия (override):")
+                            Picker("Фиксированная стратегия (override):", selection: $model.selectedStrategy) {
+                                ForEach(MacFlowStrategy.allCases) { s in
+                                    Text(s.displayName).tag(s)
+                                }
                             }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: 280)
+                            .disabled(model.adaptiveModeEnabled)
+                            Spacer()
                         }
-                        .pickerStyle(.menu)
-                        .disabled(model.adaptiveModeEnabled)
                         HStack {
                             Text("Порт 127.0.0.1:")
                             TextField("10808", text: $model.proxyPortText)
