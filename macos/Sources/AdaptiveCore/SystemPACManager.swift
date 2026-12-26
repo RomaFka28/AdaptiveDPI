@@ -10,6 +10,13 @@ public struct AutoProxyState: Equatable, Sendable {
     }
 }
 
+public enum SystemProxyLiveStatus: Equatable, Sendable {
+    case activeOnOwnProxy(serviceName: String)
+    case hijackedByForeignProxy(serviceName: String, endpoint: String)
+    case disabled(serviceName: String)
+    case unavailable
+}
+
 public struct SystemPACRollbackRecord: Codable, Sendable, Equatable {
     public let serviceName: String
     public let wasEnabled: Bool
@@ -223,6 +230,31 @@ public struct SystemPACManager: Sendable {
         return port.isEmpty ? server : "\(server):\(port)"
     }
 
+    public static func evaluateLiveProxyStatus(
+        serviceName: String,
+        ownPort: UInt16,
+        webOutput: String,
+        secureWebOutput: String,
+        socksOutput: String
+    ) -> SystemProxyLiveStatus {
+        let ownEndpoint = "127.0.0.1:\(ownPort)"
+        let web = parseManualProxyConflict(output: webOutput)
+        let secure = parseManualProxyConflict(output: secureWebOutput)
+        let socks = parseManualProxyConflict(output: socksOutput)
+
+        for candidate in [web, secure, socks] {
+            if let foreign = candidate, foreign != ownEndpoint {
+                return .hijackedByForeignProxy(serviceName: serviceName, endpoint: foreign)
+            }
+        }
+
+        if web == ownEndpoint && secure == ownEndpoint {
+            return .activeOnOwnProxy(serviceName: serviceName)
+        }
+
+        return .disabled(serviceName: serviceName)
+    }
+
     public static func isValidLocalPACURL(_ url: String) -> Bool {
         guard !url.isEmpty else { return false }
         let hasInvalidChar = url.unicodeScalars.contains {
@@ -356,6 +388,35 @@ public struct SystemPACManager: Sendable {
         }
 
         return serviceName
+    }
+
+    public func inspectSystemHTTPProxyStatus(ownPort: UInt16, device: String? = nil) -> SystemProxyLiveStatus {
+        do {
+            let targetDevice = device ?? detectActiveInterface()
+            let orderOutput = try runNetworkSetup(["-listnetworkserviceorder"])
+            let resolvedService = Self.parseServiceName(orderOutput: orderOutput, device: targetDevice)
+                ?? (device == nil
+                    ? (Self.parseServiceName(orderOutput: orderOutput, device: "en0")
+                        ?? Self.parseFirstActiveEthernetOrWiFiService(orderOutput: orderOutput))
+                    : nil)
+            guard let serviceName = resolvedService else {
+                return .unavailable
+            }
+
+            let webOutput = try runNetworkSetup(["-getwebproxy", serviceName])
+            let secureWebOutput = try runNetworkSetup(["-getsecurewebproxy", serviceName])
+            let socksOutput = try runNetworkSetup(["-getsocksfirewallproxy", serviceName])
+
+            return Self.evaluateLiveProxyStatus(
+                serviceName: serviceName,
+                ownPort: ownPort,
+                webOutput: webOutput,
+                secureWebOutput: secureWebOutput,
+                socksOutput: socksOutput
+            )
+        } catch {
+            return .unavailable
+        }
     }
 
     public func restoreSystemPAC() throws {

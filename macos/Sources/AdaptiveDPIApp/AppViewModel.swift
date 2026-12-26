@@ -133,6 +133,8 @@ final class AppViewModel {
     @ObservationIgnored private let tier1Launcher = Tier1Launcher()
     @ObservationIgnored private var willTerminateObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var didBecomeActiveObserver: NSObjectProtocol?
+    @ObservationIgnored private var lastSystemProxyCheckAt: Date = .distantPast
     @ObservationIgnored private var pendingRefreshTask: Task<Void, Never>?
     private var baseRulesTOML: String = "version = 1\n"
 
@@ -423,6 +425,15 @@ final class AppViewModel {
             }
         }
         refreshLaunchAtLoginStatus()
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.verifySystemProxyStatus(force: true)
+            }
+        }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
@@ -437,6 +448,7 @@ final class AppViewModel {
                 if self.useTier1InPAC {
                     self.refreshPACScriptIfRunning()
                 }
+                self.verifySystemProxyStatus(force: true)
                 self.appendLog(category: "power", message: "System woke from sleep; Tier 1 active: \(active)")
                 self.scheduleRefresh()
             }
@@ -448,6 +460,9 @@ final class AppViewModel {
     deinit {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        if let didBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(didBecomeActiveObserver)
         }
     }
 
@@ -535,6 +550,38 @@ final class AppViewModel {
             )
         )
         doctorChecks = checks
+        verifySystemProxyStatus(force: false)
+    }
+
+    func verifySystemProxyStatus(force: Bool = false) {
+        guard operationMode == .standalone && isProxyRunning else { return }
+        if !force && Date().timeIntervalSince(lastSystemProxyCheckAt) < 3.0 { return }
+        lastSystemProxyCheckAt = Date()
+
+        let manager = systemPACManager
+        let port = UInt16(proxyPortText) ?? 10808
+        Task.detached(priority: .utility) { [weak self] in
+            let status = manager.inspectSystemHTTPProxyStatus(ownPort: port)
+            await MainActor.run { [weak self] in
+                guard let self, self.operationMode == .standalone && self.isProxyRunning else { return }
+                switch status {
+                case .activeOnOwnProxy(let service):
+                    self.systemPACEnabled = true
+                    self.systemProxyConflict = false
+                    self.systemPACNote = "Системный прокси включён на «\(service)» (выключится при остановке)"
+                case .hijackedByForeignProxy(_, let endpoint):
+                    self.systemPACEnabled = false
+                    self.systemProxyConflict = true
+                    self.systemPACNote = "Системный прокси перехвачен (\(endpoint)) — нажмите «Заменить прокси» или выберите «С Clash Verge»"
+                case .disabled(let service):
+                    self.systemPACEnabled = false
+                    self.systemProxyConflict = true
+                    self.systemPACNote = "Системный прокси отключён на «\(service)» — нажмите «Заменить прокси на AdaptiveDPI»"
+                case .unavailable:
+                    break
+                }
+            }
+        }
     }
 
     func refreshDoctor() {

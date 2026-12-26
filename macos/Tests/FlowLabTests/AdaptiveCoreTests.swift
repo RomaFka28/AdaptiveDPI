@@ -413,6 +413,71 @@ final class AdaptiveCoreTests: XCTestCase {
         XCTAssertFalse(legacyDecoded.managedHTTPProxy)
     }
 
+    func testEvaluateLiveProxyStatusDetectsOwnHijackedAndDisabled() {
+        let ownActive = """
+        Enabled: Yes
+        Server: 127.0.0.1
+        Port: 10808
+        Authenticated Proxy Enabled: 0
+        """
+        let clashActive = """
+        Enabled: Yes
+        Server: 127.0.0.1
+        Port: 7897
+        Authenticated Proxy Enabled: 0
+        """
+        let disabled = """
+        Enabled: No
+        Server: 127.0.0.1
+        Port: 10808
+        Authenticated Proxy Enabled: 0
+        """
+
+        XCTAssertEqual(
+            SystemPACManager.evaluateLiveProxyStatus(
+                serviceName: "Wi-Fi",
+                ownPort: 10808,
+                webOutput: ownActive,
+                secureWebOutput: ownActive,
+                socksOutput: ownActive
+            ),
+            .activeOnOwnProxy(serviceName: "Wi-Fi")
+        )
+
+        XCTAssertEqual(
+            SystemPACManager.evaluateLiveProxyStatus(
+                serviceName: "Wi-Fi",
+                ownPort: 10808,
+                webOutput: clashActive,
+                secureWebOutput: ownActive,
+                socksOutput: ownActive
+            ),
+            .hijackedByForeignProxy(serviceName: "Wi-Fi", endpoint: "127.0.0.1:7897")
+        )
+
+        XCTAssertEqual(
+            SystemPACManager.evaluateLiveProxyStatus(
+                serviceName: "Wi-Fi",
+                ownPort: 10808,
+                webOutput: ownActive,
+                secureWebOutput: ownActive,
+                socksOutput: clashActive
+            ),
+            .hijackedByForeignProxy(serviceName: "Wi-Fi", endpoint: "127.0.0.1:7897")
+        )
+
+        XCTAssertEqual(
+            SystemPACManager.evaluateLiveProxyStatus(
+                serviceName: "Wi-Fi",
+                ownPort: 10808,
+                webOutput: disabled,
+                secureWebOutput: disabled,
+                socksOutput: disabled
+            ),
+            .disabled(serviceName: "Wi-Fi")
+        )
+    }
+
     func testTier1LauncherCommandBuilderAndPathValidation() throws {
         let safeBin = "/Applications/AdaptiveDPI.app/Contents/MacOS/adpi-macos-packet"
         let safePID = "/Users/example/Library/Application Support/AdaptiveDPI/tier1.pid"
