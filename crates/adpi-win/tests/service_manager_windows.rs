@@ -1,19 +1,33 @@
 //! Contract tests for the Windows SCM backend.
 //!
-//! Only the pure registration data and the SCM state translation are exercised:
-//! the test process never opens, creates, starts, stops or deletes a service, so
-//! it needs neither administrator rights nor a service entry in the SCM database.
+//! The default suite is offline. The ignored maintenance-window checks only
+//! read the installed service's configuration after an operator action.
 
 #![cfg(windows)]
 
 use std::ffi::OsString;
 use std::path::Path;
 
-use adpi_win::service_manager::ServiceState;
+use adpi_win::service_manager::{ServiceStartMode, ServiceState};
 use adpi_win::service_manager_windows::{
-    manager_access, map_service_state, service_info, ManagerScope, ScmServiceState,
-    ServiceErrorControl, ServiceManagerAccess, ServiceStartType, ServiceType,
+    manager_access, map_service_state, service_autostart, service_info, ManagerScope,
+    ScmServiceState, ServiceErrorControl, ServiceManagerAccess, ServiceStartType, ServiceType,
 };
+
+/// Run after fresh setup, explicit disable, ordinary start and reinstall with
+/// autostart off. Each step must independently report manual start in SCM.
+#[test]
+#[ignore = "requires an approved maintenance window and an elevated SCM read"]
+fn scm_reports_demand_after_fresh_install_or_explicit_disable() {
+    assert_eq!(service_autostart(None), Ok(ServiceStartMode::Demand));
+}
+
+/// Run after enabling autostart, then again after ordinary start and reinstall.
+#[test]
+#[ignore = "requires an approved maintenance window and an elevated SCM read"]
+fn scm_reports_delayed_auto_after_opt_in() {
+    assert_eq!(service_autostart(None), Ok(ServiceStartMode::DelayedAuto));
+}
 
 #[test]
 fn existing_service_operations_request_connect_only() {
