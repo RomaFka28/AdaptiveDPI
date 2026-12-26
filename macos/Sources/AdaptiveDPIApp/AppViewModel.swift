@@ -128,7 +128,7 @@ final class AppViewModel {
     ]
 
     var enabledServicePackIDs: Set<String> = Set(
-        UserDefaults.standard.stringArray(forKey: "AdaptiveDPI.enabledServicePacks") ?? []
+        UserDefaults.standard.stringArray(forKey: "AdaptiveDPI.enabledServicePacks") ?? ["instagram", "soundcloud"]
     )
 
     static let builtInMonitoredServices: [CustomServiceItem] = [
