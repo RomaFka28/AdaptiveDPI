@@ -1027,6 +1027,88 @@ fn a_panicking_metrics_sink_does_not_break_close_with_a_lost_packet() {
     );
 }
 
+fn queue_three_captures() {
+    let mut state = mock();
+    for id in 1_u8..=3 {
+        state
+            .plan
+            .recv_queue
+            .push_back((tcp_packet(443, &[id]), capture_address(i64::from(id), 0)));
+    }
+}
+
+#[test]
+fn fallback_partial_delivery_and_close_preserve_capture_order() {
+    let _serial = reset();
+    queue_three_captures();
+    let mut source = WindowsPacketSource::open(mock_binding(), &ServiceConfig::default()).unwrap();
+    let mut sink = source.sink();
+    let first = source.recv().unwrap().unwrap();
+    let second = source.recv().unwrap().unwrap();
+    let third = source.recv().unwrap().unwrap();
+    let mut modified = first.clone();
+    modified.bytes_mut()[40] ^= 0xff;
+    mock().plan.send_failures = 1;
+    sink.send_with_fallback(&first, &modified).unwrap();
+
+    let mut fragment = second.clone();
+    fragment.bytes_mut()[40] ^= 0xff;
+    sink.send(&fragment).unwrap();
+    mock().plan.send_failures = 1;
+    assert!(matches!(sink.send(&second), Err(DivertError::Send { .. })));
+    source.close();
+
+    let attempts = sends(&mock().events);
+    let observed: Vec<_> = attempts
+        .iter()
+        .map(|p| (p.timestamp, p.bytes.as_slice()))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (1, modified.bytes()),
+            (1, first.bytes()),
+            (2, fragment.bytes()),
+            (2, second.bytes()),
+            (3, third.bytes()),
+        ]
+    );
+    let stats = source.stats();
+    assert_eq!(stats.captured, 3);
+    assert_eq!(stats.sent, 2);
+    assert_eq!(stats.errors, 2);
+    assert_eq!(stats.reinjected_on_close, 1);
+    assert_eq!(stats.lost_after_close, 0);
+    assert_single_shutdown_and_close(&mut source);
+}
+
+#[test]
+fn close_counts_only_the_rejected_capture_once() {
+    let _serial = reset();
+    let counter = Arc::new(CountingMetrics::default());
+    let mut source = WindowsPacketSource::open_with_metrics(
+        mock_binding(),
+        &ServiceConfig::default(),
+        counter.clone(),
+    )
+    .unwrap();
+    queue_three_captures();
+    for _ in 0..3 {
+        source.recv().unwrap().unwrap();
+    }
+    mock().plan.send_failures = 1;
+    source.close();
+    assert_single_shutdown_and_close(&mut source);
+    let attempts = sends(&mock().events);
+    assert_eq!(
+        attempts.iter().map(|p| p.timestamp).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(source.stats().reinjected_on_close, 2);
+    assert_eq!(source.stats().lost_after_close, 1);
+    assert_eq!(counter.queue_drops(), 1);
+}
+
 #[test]
 fn send_failure_falls_back_to_the_original_packet() {
     let _serial = reset();
@@ -1861,6 +1943,30 @@ fn watchdog_counts_fallback_once_and_resets_on_original_success() {
         4 * DEFAULT_FAILURE_LIMIT as usize
     );
     assert_single_shutdown_and_close(&mut source);
+}
+
+#[test]
+fn recv_success_resets_the_recv_failure_streak() {
+    let _serial = reset();
+    let mut source = WindowsPacketSource::open(mock_binding(), &ServiceConfig::default()).unwrap();
+    mock().plan.recv_failures = DEFAULT_FAILURE_LIMIT - 1;
+    mock()
+        .plan
+        .recv_queue
+        .push_back((tcp_packet(443, b"reset"), capture_address(1, 0)));
+    for _ in 1..DEFAULT_FAILURE_LIMIT {
+        assert!(matches!(source.recv(), Err(DivertError::Recv { .. })));
+    }
+    let packet = source.recv().unwrap().unwrap();
+    mock().plan.fail_recv_forever = true;
+    for attempt in 1..=DEFAULT_FAILURE_LIMIT {
+        assert!(matches!(source.recv(), Err(DivertError::Recv { .. })));
+        assert_eq!(source.is_open(), attempt < DEFAULT_FAILURE_LIMIT);
+    }
+    assert_single_shutdown_and_close(&mut source);
+    let attempts = sends(&mock().events);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].bytes, packet.bytes());
 }
 
 #[test]
