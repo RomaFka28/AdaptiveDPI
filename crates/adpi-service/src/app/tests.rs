@@ -325,6 +325,25 @@ impl DataPathStatus for ManySkippedRules {
 }
 
 #[test]
+fn status_treats_busy_calibration_gate_as_active_without_waiting_for_apply() {
+    let app = Arc::new(ServiceApp::new(None));
+    let gate = lock(&app.calibration_session);
+    let client = Arc::clone(&app);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let _ = tx.send(client.status().unwrap());
+    });
+    let status = rx.recv_timeout(std::time::Duration::from_secs(2));
+    drop(gate);
+    reader.join().unwrap();
+    assert_eq!(
+        status.expect("status blocked on apply")["calibration_active"],
+        true
+    );
+    assert_eq!(app.status().unwrap()["calibration_active"], false);
+}
+
+#[test]
 fn status_with_many_skipped_rules_stays_within_the_frame_limit() {
     let total = 10_000_usize;
     let rules = (0..total)

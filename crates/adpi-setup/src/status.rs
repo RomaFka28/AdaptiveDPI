@@ -972,7 +972,9 @@ fn apply_config_change(
             return Ok(ConfigOutcome::Restored);
         }
     }
-    let verify = || verify_config(dir, target, Some(&bundle));
+    // Online apply_prepared skips the first snapshot for an unchanged candidate.
+    let require_snapshot = offline || baseline.is_some() || target != version;
+    let verify = || verify_config(dir, target, Some(&bundle), require_snapshot);
     if offline {
         verify()?;
         if reply["scope"] == "offline" && reply["new_version"] == target {
@@ -1006,11 +1008,12 @@ fn verify_config(
     dir: &Path,
     target: u64,
     expected: Option<&ConfigBundle>,
+    require_snapshot: bool,
 ) -> Result<(), SetupError> {
     let _lock = config_lock(dir)?;
     let store = config_store(dir)?;
     let source = ConfigBundle::load(dir).map_err(|error| setup_invalid_data(error.to_string()))?;
-    if !dir.join(ACTIVE_FILE_NAME).is_file()
+    if (require_snapshot && !dir.join(ACTIVE_FILE_NAME).is_file())
         || store.current_version().get() != target
         || store.current().as_ref() != &source
         || expected.is_some_and(|bundle| bundle != &source)
@@ -1020,6 +1023,11 @@ fn verify_config(
         ));
     }
     Ok(())
+}
+
+fn supports_calibration_result(command: &mut Command) -> bool {
+    capture_status_result(command, Instant::now() + STATUS_TIMEOUT)
+        .is_ok_and(|reply| reply.trim() == "calibration-result-v1")
 }
 
 fn calibration_restart_allowed(
@@ -1039,10 +1047,11 @@ fn calibration_restart_allowed(
 }
 
 fn allows_restart(status: &Value) -> bool {
-    status["paused"] == false
-        && status["calibration_active"] == false
-        && serde_json::from_value::<ServiceReadiness>(status.clone())
-            .is_ok_and(|ready| ready.is_ready())
+    status["paused"] == false && status["calibration_active"] == false && service_ready(status)
+}
+
+fn service_ready(status: &Value) -> bool {
+    serde_json::from_value::<ServiceReadiness>(status.clone()).is_ok_and(|ready| ready.is_ready())
 }
 
 fn confirm_config(
@@ -1064,7 +1073,9 @@ fn confirm_config(
         }
         match config["state"].as_str() {
             Some("active")
-                if config["active_version"] == target && config["restart_required"] == false =>
+                if config["active_version"] == target
+                    && config["restart_required"] == false
+                    && service_ready(&current) =>
             {
                 verify()?;
                 return Ok(if restart.is_some() {
@@ -1411,6 +1422,14 @@ impl CliSource {
         );
         match preflight {
             CalibratePreflight::Ready | CalibratePreflight::StartedAndReady => {
+                // Older CLIs prompt on stdout. Keep that stream visible unless the
+                // executable explicitly supports the machine-readable result.
+                if !supports_calibration_result(
+                    Command::new(self.path()).arg("--setup-capabilities"),
+                ) {
+                    self.run_inherited(calibrate_menu_args(), "калибровку");
+                    return;
+                }
                 let before = self
                     .config_status(Instant::now() + STATUS_TIMEOUT)
                     .unwrap_or_default();
@@ -1452,7 +1471,7 @@ impl CliSource {
                     calibration_restart_allowed(preflight, &before, &summary, target),
                     Instant::now() + STATUS_TIMEOUT,
                     |until| self.config_status(until),
-                    || verify_config(&dir, target, None),
+                    || verify_config(&dir, target, None, true),
                     || self.restart(RestartMode::Automatic),
                 ));
             }
@@ -1926,7 +1945,7 @@ mod tests {
                 store.reload_from_sources().unwrap();
                 None
             },
-            r#"{"config":{"persisted_version":2,"state":"active","active_version":2}}"#,
+            &apply_status("active", 2).to_string(),
         );
         assert_eq!(result.unwrap(), super::ConfigOutcome::Active);
         assert_eq!(actual, updated);
@@ -1998,6 +2017,76 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(actual, updated);
+    }
+
+    #[test]
+    fn domains_online_noop_without_initial_snapshot_is_active() {
+        let dir = voice_fixture("domains-noop");
+        let store = super::config_store(&dir).unwrap();
+        let snapshot = dir.join(adpi_config::ACTIVE_FILE_NAME);
+        assert!(!snapshot.exists());
+        let result = super::apply_config_change(
+            &dir,
+            None,
+            |_| Some(apply_status("active", 1)),
+            || false,
+            |expected| {
+                assert_eq!(expected, Some(1));
+                let (report, ()) = store
+                    .apply_prepared(
+                        || {
+                            adpi_config::ConfigBundle::load(&dir)
+                                .map(|bundle| (bundle, ()))
+                                .map_err(|error| error.to_string())
+                        },
+                        |error| error.to_string(),
+                    )
+                    .unwrap();
+                assert_eq!(report.old_version, report.new_version);
+                assert_eq!(report.new_version.get(), 1);
+                assert!(!snapshot.exists());
+                Some(serde_json::json!({"state":"active","new_version":1,"persisted_version":1}))
+            },
+            || panic!("unexpected restart"),
+        );
+        assert_eq!(result.unwrap(), super::ConfigOutcome::Active);
+        assert!(!snapshot.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn domains_missing_snapshot_rejected_after_offline_apply_or_snapshot_deletion() {
+        use adpi_config::ConfigStore;
+        for offline in [true, false] {
+            let dir = voice_fixture(if offline {
+                "offline-missing"
+            } else {
+                "deleted-snapshot"
+            });
+            let snapshot = dir.join(adpi_config::ACTIVE_FILE_NAME);
+            if !offline {
+                super::config_store(&dir)
+                    .unwrap()
+                    .reload_from_sources()
+                    .unwrap();
+                assert!(snapshot.is_file());
+            }
+            let result = super::apply_config_change(
+                &dir,
+                None,
+                |_| (!offline).then(|| apply_status("active", 1)),
+                || offline,
+                |_| {
+                    if !offline {
+                        fs::remove_file(&snapshot).unwrap();
+                    }
+                    Some(serde_json::json!({"scope":"offline","new_version":1}))
+                },
+                || panic!("unexpected restart"),
+            );
+            assert!(result.is_err());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -2084,6 +2173,30 @@ mod tests {
             "config":{"persisted_version":version,"active_version":version,
                       "state":state,"restart_required":state=="requires_restart"}
         })
+    }
+
+    #[test]
+    fn config_active_requires_a_ready_service() {
+        for field in [
+            serde_json::json!({"fatal":true}),
+            serde_json::json!({"state":"stopping"}),
+        ] {
+            let mut status = apply_status("active", 1);
+            status
+                .as_object_mut()
+                .unwrap()
+                .extend(field.as_object().unwrap().clone());
+            assert!(super::confirm_config(
+                &apply_status("active", 1),
+                1,
+                false,
+                Instant::now() + Duration::from_secs(2),
+                |_| Some(status.clone()),
+                || Ok(()),
+                || panic!("unexpected restart"),
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -2592,6 +2705,24 @@ repeats = {repeats}
     #[test]
     fn calibrate_menu_args_uses_single_pass_ask_apply() {
         assert_eq!(calibrate_menu_args(), &["calibrate", "--ask-apply"]);
+    }
+
+    #[test]
+    fn calibration_capture_requires_explicit_cli_support() {
+        for (script, supported) in [
+            ("Write-Output 'calibration-result-v1'", true),
+            (
+                "Write-Output 'unknown option --setup-capabilities'; exit 2",
+                false,
+            ),
+            ("Write-Output 'calibration-result-v1-extra'", false),
+            ("Write-Output 'calibration-result-v1'; exit 1", false),
+        ] {
+            assert_eq!(
+                super::supports_calibration_result(&mut status_stub(script)),
+                supported
+            );
+        }
     }
 
     #[test]

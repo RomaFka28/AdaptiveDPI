@@ -2607,11 +2607,14 @@ impl App for ServiceApp {
     }
 
     fn status(&self) -> AppResult {
-        // Observe the lease without disclosing the session token or owner.
+        // Apply holds this gate while publishing and can re-enter status.
+        // On contention or poison, deny automatic restart without blocking IPC.
         let mut status = self.status_json();
-        status["calibration_active"] = json!(lock(&self.calibration_session)
-            .as_ref()
-            .is_some_and(|session| Instant::now() < session.expires));
+        let calibration_active = match self.calibration_session.try_lock() {
+            Ok(session) => session.as_ref().is_some_and(|s| Instant::now() < s.expires),
+            Err(_) => true,
+        };
+        status["calibration_active"] = json!(calibration_active);
         Ok(status)
     }
 
