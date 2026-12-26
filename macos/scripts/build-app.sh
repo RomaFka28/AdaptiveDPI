@@ -47,6 +47,8 @@ fi
 
 touch "target/mac-app/.metadata_never_index"
 
+BUILD_STAMP="$(date +%m%d-%H%M)"
+
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -69,7 +71,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key>
   <string>1.1.3</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>__BUILD_STAMP__</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
@@ -77,6 +79,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+sed -i '' "s/__BUILD_STAMP__/${BUILD_STAMP}/g" "$APP/Contents/Info.plist"
 
 echo "Built unsigned local bundle: $APP"
 echo "NOTE: Network Extension signing/notarization/DMG are BLOCKED until an Apple Developer Team & profile are configured."

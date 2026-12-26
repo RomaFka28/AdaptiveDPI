@@ -576,6 +576,171 @@ pub fn query_alternate_ipv4s(host: &str) -> Vec<Ipv4Addr> {
     ips
 }
 
+fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t' | b'\r' | b'\n') {
+        idx += 1;
+    }
+    idx
+}
+
+fn find_json_field_value_start(obj: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\"");
+    let bytes = obj.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = obj[search_from..].find(&needle) {
+        let after_key = skip_json_ws(bytes, search_from + rel + needle.len());
+        if bytes.get(after_key) == Some(&b':') {
+            return Some(skip_json_ws(bytes, after_key + 1));
+        }
+        search_from += rel + needle.len();
+    }
+    None
+}
+
+fn json_object_has_a_record_type(obj: &str) -> bool {
+    let Some(start) = find_json_field_value_start(obj, "type") else {
+        return false;
+    };
+    let bytes = obj.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if &bytes[start..end] != b"1" {
+        return false;
+    }
+    let after = skip_json_ws(bytes, end);
+    after == bytes.len() || matches!(bytes[after], b',' | b'}')
+}
+
+fn extract_json_string_field<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let start = find_json_field_value_start(obj, key)?;
+    let bytes = obj.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let content_start = start + 1;
+    let mut idx = content_start;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'\\' => idx = idx.saturating_add(2),
+            b'"' => return obj.get(content_start..idx),
+            _ => idx += 1,
+        }
+    }
+    None
+}
+
+/// Parses IPv4 `A` records from an RFC 8484 JSON (`application/dns-json`)
+/// response body (e.g. from `1.1.1.1` or `8.8.8.8`) without external crates.
+#[must_use]
+pub fn parse_doh_json_ipv4s(body: &str) -> Vec<Ipv4Addr> {
+    let Some(answer_start) = find_json_field_value_start(body, "Answer") else {
+        return Vec::new();
+    };
+    let bytes = body.as_bytes();
+    if bytes.get(answer_start) != Some(&b'[') {
+        return Vec::new();
+    }
+
+    let mut ips = Vec::new();
+    let mut idx = answer_start + 1;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut obj_start: Option<usize> = None;
+    let mut obj_depth: usize = 0;
+
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => {
+                if obj_depth == 0 {
+                    obj_start = Some(idx + 1);
+                }
+                obj_depth += 1;
+            }
+            b'}' => {
+                if obj_depth > 0 {
+                    obj_depth -= 1;
+                    if obj_depth == 0 {
+                        if let Some(start) = obj_start.take() {
+                            if let Some(obj) = body.get(start..idx) {
+                                if json_object_has_a_record_type(obj) {
+                                    if let Some(data) = extract_json_string_field(obj, "data") {
+                                        if let Ok(ip) = data.parse::<Ipv4Addr>() {
+                                            if !ips.contains(&ip) {
+                                                ips.push(ip);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            b']' if obj_depth == 0 => break,
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    ips
+}
+
+/// Queries DNS-over-HTTPS JSON endpoints (`1.1.1.1`, falling back to `8.8.8.8`)
+/// via `/usr/bin/curl` for IPv4 `A` records. Fails open with an empty `Vec`.
+#[must_use]
+pub fn query_doh_ipv4s(host: &str) -> Vec<Ipv4Addr> {
+    if !is_valid_hostname(host) {
+        return Vec::new();
+    }
+    let endpoints = [
+        format!("https://1.1.1.1/dns-query?name={host}&type=A"),
+        format!("https://8.8.8.8/dns-query?name={host}&type=A"),
+    ];
+    for url in &endpoints {
+        let Ok(output) = std::process::Command::new("/usr/bin/curl")
+            .args([
+                "-sS",
+                "--noproxy",
+                "*",
+                "--max-time",
+                "3",
+                "-H",
+                "Accept: application/dns-json",
+                url,
+            ])
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let Ok(body) = std::str::from_utf8(&output.stdout) else {
+            continue;
+        };
+        let ips = parse_doh_json_ipv4s(body);
+        if !ips.is_empty() {
+            return ips;
+        }
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,5 +1167,45 @@ mod tests {
 
         let after_blank = b"CONNECT tr.rbxcdn.com:443 HTTP/1.1\r\nHost: tr.rbxcdn.com:443\r\n\r\nX-AdaptiveDPI-Resolved-IP: 18.172.170.93\r\n";
         assert_eq!(parse_connect_resolved_ip(after_blank), None);
+    }
+
+    #[test]
+    fn parse_doh_json_ipv4s_handles_cloudflare_google_cname_dedup_and_malformed() {
+        let cloudflare = r#"{"Status":0,"Answer":[{"name":"tr.rbxcdn.com","type":1,"TTL":60,"data":"18.172.170.93"},{"name":"tr.rbxcdn.com","type":1,"TTL":60,"data":"18.172.170.94"}]}"#;
+        assert_eq!(
+            parse_doh_json_ipv4s(cloudflare),
+            vec![
+                Ipv4Addr::new(18, 172, 170, 93),
+                Ipv4Addr::new(18, 172, 170, 94),
+            ]
+        );
+
+        let google = r#"{
+            "Status": 0,
+            "Answer": [
+                { "name": "tr.rbxcdn.com.", "type": 5, "TTL": 300, "data": "d1.cloudfront.net." },
+                { "name": "d1.cloudfront.net.", "type": 1, "TTL": 60, "data": "18.172.170.93" },
+                { "name": "d1.cloudfront.net.", "type": 1, "TTL": 60, "data": "18.172.170.93" },
+                { "name": "d1.cloudfront.net.", "type": 1, "TTL": 60, "data": "not-an-ip" },
+                { "name": "d1.cloudfront.net.", "type": 16, "TTL": 60, "data": "1.2.3.4" },
+                { "name": "d1.cloudfront.net.", "type": 1, "TTL": 60, "data": "142.250.74.206" }
+            ]
+        }"#;
+        assert_eq!(
+            parse_doh_json_ipv4s(google),
+            vec![
+                Ipv4Addr::new(18, 172, 170, 93),
+                Ipv4Addr::new(142, 250, 74, 206),
+            ]
+        );
+
+        assert!(parse_doh_json_ipv4s("").is_empty());
+        assert!(parse_doh_json_ipv4s("{}").is_empty());
+        assert!(parse_doh_json_ipv4s(r#"{"Answer": "not-an-array"}"#).is_empty());
+        assert!(parse_doh_json_ipv4s(r#"{"Answer": [{"type": 1, "data": "1.2.3.4""#).is_empty());
+        assert!(
+            parse_doh_json_ipv4s(r#"{"Answer": [{"type": 5, "data": "alias.example."}]}"#)
+                .is_empty()
+        );
     }
 }

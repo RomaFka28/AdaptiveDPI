@@ -49,12 +49,25 @@ struct AdaptiveDPIApp: App {
     @Environment(\.openWindow) private var openWindow
     @State private var model = AppViewModel()
 
+    private var appVersionLabel: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+        return "v\(short) (\(build))"
+    }
+
     var body: some Scene {
         Window("AdaptiveDPI", id: "main") {
             NavigationSplitView {
                 List(AppViewModel.Tab.allCases, selection: $model.selectedTab) { tab in
                     Label(tab.rawValue, systemImage: tab.icon)
                         .tag(tab)
+                }
+                .safeAreaInset(edge: .bottom, alignment: .leading, spacing: 0) {
+                    Text(appVersionLabel)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
                 }
                 .navigationSplitViewColumnWidth(min: 190, ideal: 210)
             } detail: {

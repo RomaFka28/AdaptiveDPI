@@ -970,6 +970,7 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
         ip_health: &Mutex<engine::IpHealthTable>,
         now: Duration,
     ) -> Result<Vec<Ipv4Addr>, ()> {
+        let mut cached = dns_cache.lock().ok().and_then(|c| c.get(host, now));
         let mut priority_ips = Vec::new();
         let mut queried_alt = false;
         if let Some(ip) = hinted_ip {
@@ -978,14 +979,35 @@ fn run_proxy_fake(port: u16, strategy_name: &str) -> Result<(), String> {
             }
         } else if proxy_fake::is_dns_pinned_host(host) {
             queried_alt = true;
-            for ip in discover_alternate_safe_ipv4s(host, dns_ips, ip_health) {
+            let pinned_ips = match cached.clone() {
+                Some(ips) if !ips.is_empty() => ips,
+                _ => {
+                    let doh_raw = proxy_fake::query_doh_ipv4s(host);
+                    let mut clean = filter_safe_ipv4s(&doh_raw, dns_ips);
+                    if clean.is_empty() {
+                        clean = discover_alternate_safe_ipv4s(host, dns_ips, ip_health);
+                    }
+                    if !clean.is_empty() {
+                        if let Ok(mut h) = ip_health.lock() {
+                            for &ip in &clean {
+                                h.remember_host_ip(host, ip);
+                            }
+                        }
+                        if let Ok(mut cache) = dns_cache.lock() {
+                            cache.insert(host, clean.clone(), now);
+                        }
+                        cached = Some(clean.clone());
+                    }
+                    clean
+                }
+            };
+            for ip in pinned_ips {
                 if !priority_ips.contains(&ip) {
                     priority_ips.push(ip);
                 }
             }
         }
 
-        let cached = dns_cache.lock().ok().and_then(|c| c.get(host, now));
         let safe_ips = match cached {
             Some(ips) => ips,
             None => match resolve_safe_ipv4s(host, dst_port, dns_ips) {
