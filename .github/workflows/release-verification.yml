@@ -77,21 +77,21 @@ jobs:
             [[ "$run_id" =~ ^[0-9]+$ ]] || exit 1
           done
       - name: Retrieve candidate installer and checksum
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.candidate_run_id }}
           name: release-candidate
           path: ${{ runner.temp }}/candidate
       - name: Retrieve Lifecycle reports
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.lifecycle_run_id }}
           name: lifecycle-evidence
           path: ${{ runner.temp }}/lifecycle
       - name: Retrieve staged installer
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.staging_run_id }}
