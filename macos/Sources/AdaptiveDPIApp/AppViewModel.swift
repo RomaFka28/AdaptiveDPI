@@ -762,6 +762,17 @@ final class AppViewModel {
         UserDefaults.standard.set(enabled, forKey: "AdaptiveDPI.autoStartTier1WithProxy")
     }
 
+    func setTier1Toggle(_ enabled: Bool) {
+        setAutoStartTier1WithProxy(enabled)
+        if enabled {
+            if (isProxyRunning || proxyServer != nil) && !tier1ProxyActive && !isStartingTier1 {
+                startTier1OneClick()
+            }
+        } else if tier1ProxyActive {
+            stopTier1OneClick()
+        }
+    }
+
     func cleanHostsPin() {
         guard !isCleaningHostsPin else { return }
         isCleaningHostsPin = true

@@ -160,37 +160,22 @@ struct DashboardView: View {
                                         color: model.tier1ProxyActive ? .green : .secondary
                                     )
                                 }
-                                Text("Fake-TLS + Discord Voice / Roblox UDP через пассивный BPF")
+                                Text("Fake-TLS + Discord Voice / Roblox UDP · при смене режима пароль не запрашивается")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if model.tier1ProxyActive {
-                                Button("Остановить") {
-                                    model.stopTier1OneClick()
-                                }
-                                .accessibilityLabel("Остановить усиленный обход")
-                            } else {
-                                Button("Включить") {
-                                    model.startTier1OneClick()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(model.isStartingTier1)
-                                .accessibilityLabel("Включить усиленный обход")
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 2) {
                             Toggle(
-                                "Запускать усиленный обход вместе с прокси (1 клик)",
+                                "",
                                 isOn: Binding(
                                     get: { model.autoStartTier1WithProxy },
-                                    set: { model.setAutoStartTier1WithProxy($0) }
+                                    set: { model.setTier1Toggle($0) }
                                 )
                             )
-                            Text("При переключении «Самостоятельно ↔ С Clash Verge» пароль повторно не запрашивается")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .disabled(model.isStartingTier1)
+                            .accessibilityLabel("Усиленный обход (Discord / X / Голос)")
                         }
 
                         Divider()
