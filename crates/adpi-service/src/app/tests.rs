@@ -427,6 +427,54 @@ fn doctor_preserves_conflict_probe_observation() {
 }
 
 #[test]
+fn recovery_replaces_control_invalidates_calibration_and_stops_after_one_attempt() {
+    struct Owner {
+        control: Arc<dyn DataPathStatus>,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl DataPathOwner for Owner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            self.control.clone()
+        }
+        fn stop(&mut self) {}
+        fn worker_finished(&self) -> Option<bool> {
+            Some(true)
+        }
+        fn restart(&mut self, cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
+            assert!(!cancelled());
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.control = Arc::new(ManySkippedRules {
+                rules: vec!["active".into()],
+            });
+            Ok(true)
+        }
+    }
+    let app = ServiceApp::new(None);
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    app.attach_data_path(Box::new(Owner {
+        control: Arc::new(ManySkippedRules { rules: Vec::new() }),
+        attempts: attempts.clone(),
+    }))
+    .unwrap();
+    app.service_start().unwrap();
+    let session = app.begin_calibration().unwrap();
+    let token = session["session"].as_str().unwrap();
+    *lock(&app.test_override_owner) = Some(TestOverrideOwner {
+        lease: Some("old".into()),
+        expires: Instant::now() + Duration::from_secs(30),
+    });
+    assert!(!app.recover_data_path(&|| true).unwrap());
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    assert!(app.recover_data_path(&|| false).unwrap());
+    assert!(app.check_calibration(token).is_err());
+    assert!(lock(&app.test_override_owner).is_none());
+    assert_eq!(app.attached_status().unwrap().skipped_rules(), ["active"]);
+    assert!(app.recover_data_path(&|| false).is_err());
+    assert!(app.data_path_failed());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
     struct HealthyOwner(Arc<dyn DataPathStatus>);
     impl DataPathOwner for HealthyOwner {

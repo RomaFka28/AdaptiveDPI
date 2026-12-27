@@ -47,6 +47,42 @@ use crate::owner::{resolve_validated_owner_sid, OWNER_SID_ENV};
 /// Result of the data-path startup hook: owner plus the policy snapshot version.
 type DataPathStart = Result<Option<(Box<dyn DataPathOwner>, Option<u64>)>, String>;
 
+struct RuntimePath {
+    path: production::DataPath,
+    config: Option<DataPathConfig>,
+    metrics: adpi_win::metrics::LocalMetrics,
+    control: ControlHandle,
+}
+
+impl DataPathOwner for RuntimePath {
+    fn status(&self) -> Arc<dyn crate::app::DataPathStatus> {
+        Arc::new(self.path.control())
+    }
+
+    fn stop(&mut self) {
+        self.path.stop();
+    }
+
+    fn worker_finished(&self) -> Option<bool> {
+        Some(self.path.worker_finished())
+    }
+
+    fn restart(&mut self, cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
+        let config = self
+            .config
+            .take()
+            .ok_or("data path recovery already attempted")?;
+        let restarted = self
+            .path
+            .restart_after_failure(config, self.metrics.clone(), cancelled)
+            .map_err(|error| error.to_string())?;
+        if restarted {
+            self.control.watch_network(&self.path.control());
+        }
+        Ok(restarted)
+    }
+}
+
 /// Set once the service body returns any failure.
 static SERVICE_FAILED: AtomicFlag = AtomicFlag::new(false);
 
@@ -157,6 +193,7 @@ struct WindowsLifecycle {
     /// Set after a successful start, so a later failure is a runtime failure.
     started: Arc<AtomicFlag>,
     cancelled: Arc<AtomicFlag>,
+    worker_grace_used: AtomicFlag,
 }
 
 impl WindowsLifecycle {
@@ -188,6 +225,7 @@ impl WindowsLifecycle {
             event_log,
             started: Arc::new(AtomicFlag::new(false)),
             cancelled: Arc::new(AtomicFlag::new(false)),
+            worker_grace_used: AtomicFlag::new(false),
         }
     }
 
@@ -374,7 +412,7 @@ impl WindowsLifecycle {
                     log_dir,
                     learned: learned_seed,
                 };
-                let path = production::start(config, metrics)
+                let path = production::start(config.clone(), metrics.clone())
                     .map_err(|error| format!("data path: {error}"))?;
                 control.watch_network(&path.control());
                 check_startup(&cancelled)?;
@@ -401,7 +439,12 @@ impl WindowsLifecycle {
                     *pin_thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
                 }
                 Ok(Some((
-                    Box::new(path) as Box<dyn DataPathOwner>,
+                    Box::new(RuntimePath {
+                        path,
+                        config: Some(config),
+                        metrics,
+                        control,
+                    }) as Box<dyn DataPathOwner>,
                     Some(bundle_version),
                 )))
             },
@@ -876,19 +919,38 @@ impl Lifecycle for WindowsLifecycle {
         Ok(())
     }
 
+    fn check_worker(&mut self, stopping: &dyn Fn() -> bool) {
+        if let Some(app) = &self.app {
+            match app.recover_data_path(stopping) {
+                Ok(true) => app.record("data path restarted after worker exit"),
+                Ok(false) => {}
+                Err(reason) => {
+                    let message = format!("data path recovery failed: {reason}");
+                    app.record(&message);
+                    self.event(EventLevel::Error, SERVICE_ERROR_EVENT_ID, &message);
+                }
+            }
+        }
+    }
+
     fn check_network(&mut self, _reason: service::NetworkEvent) {
         // Check the local adapter only, even when it has received no packets.
         if let Some(app) = &self.app {
-            if app.data_path_failed() {
+            if app.data_path_failed() && !app.worker_can_recover() {
                 app.shutdown_signal().request();
             }
         }
     }
 
     fn shutdown_requested(&self) -> bool {
-        self.app
-            .as_ref()
-            .is_some_and(|app| app.shutdown_requested() || app.data_path_failed())
+        self.app.as_ref().is_some_and(|app| {
+            // A close may be published just before thread exit, or between
+            // poll_worker and this check. Allow at most one more SCM tick.
+            app.shutdown_requested()
+                || (app.data_path_failed()
+                    && (!app.worker_can_recover()
+                        || self.worker_grace_used.swap(true, AtomicOrdering::SeqCst)))
+        })
     }
 
     fn terminal_stop_code(&self) -> Option<u32> {
@@ -1770,6 +1832,53 @@ mod tests {
         let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
         lifecycle.app = Some(Arc::clone(&app));
         (lifecycle, app, status)
+    }
+
+    #[test]
+    fn worker_exit_between_polls_gets_one_tick_to_finish_before_shutdown() {
+        struct ExitingOwner {
+            finished: Arc<AtomicBool>,
+            failed: Arc<AtomicBool>,
+        }
+        impl DataPathOwner for ExitingOwner {
+            fn status(&self) -> Arc<dyn DataPathStatus> {
+                if self.failed.load(Ordering::SeqCst) {
+                    Arc::new(AlreadyClosedStatus)
+                } else {
+                    Arc::new(LiveStatus)
+                }
+            }
+            fn worker_finished(&self) -> Option<bool> {
+                Some(self.finished.load(Ordering::SeqCst))
+            }
+            fn restart(&mut self, cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
+                assert!(!cancelled());
+                self.failed.store(false, Ordering::SeqCst);
+                self.finished.store(false, Ordering::SeqCst);
+                Ok(true)
+            }
+            fn stop(&mut self) {}
+        }
+        for exits in [false, true] {
+            let finished = Arc::new(AtomicBool::new(false));
+            let failed = Arc::new(AtomicBool::new(true));
+            let app = Arc::new(ServiceApp::new(None));
+            app.attach_owned_data_path(Box::new(ExitingOwner {
+                finished: finished.clone(),
+                failed: failed.clone(),
+            }))
+            .unwrap();
+            let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+            lifecycle.app = Some(app.clone());
+            lifecycle.check_worker(&|| false);
+            assert!(!lifecycle.shutdown_requested());
+            assert!(failed.load(Ordering::SeqCst));
+            finished.store(exits, Ordering::SeqCst);
+            lifecycle.check_worker(&|| false);
+            assert_eq!(lifecycle.shutdown_requested(), !exits);
+            assert_eq!(app.data_path_failed(), !exits);
+            assert_eq!(failed.load(Ordering::SeqCst), !exits);
+        }
     }
 
     #[test]

@@ -257,6 +257,8 @@ pub trait Lifecycle {
     fn running(&mut self) {}
     /// Проверяет рабочий канал в сервисном цикле после стабилизации сети.
     fn check_network(&mut self, _reason: NetworkEvent) {}
+    /// Проверяет завершение рабочего потока и учитывает Stop во время закрытия.
+    fn check_worker(&mut self, _stopping: &dyn Fn() -> bool) {}
     /// Возвращает true, если IPC запросил остановку.
     fn shutdown_requested(&self) -> bool {
         false
@@ -387,6 +389,21 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
     #[must_use]
     pub fn shutdown_requested(&self) -> bool {
         self.lifecycle.shutdown_requested()
+    }
+
+    /// Остановка, принятая до или во время проверки, имеет приоритет.
+    pub fn poll_worker(&mut self) {
+        let stopping = || {
+            self.terminal_request.as_ref().is_some_and(|request| {
+                request
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some()
+            })
+        };
+        if matches!(self.state, RuntimeState::Running | RuntimeState::Paused) && !stopping() {
+            self.lifecycle.check_worker(&stopping);
+        }
     }
 
     /// Выполняет отложенную проверку в том же потоке, что и переходы SCM.
@@ -925,6 +942,7 @@ where
         // An IPC shutdown request or an SCM stop can arrive while the loop is
         // processing another message; check every iteration, not only on
         // receive timeout.
+        driver.poll_worker();
         if driver.shutdown_requested() {
             stopping.store(true, Ordering::Release);
             if let Err(error) = driver.handle(ControlEvent::Shutdown) {
@@ -1012,6 +1030,10 @@ mod tests {
     }
 
     impl Lifecycle for RecordingLifecycle {
+        fn check_worker(&mut self, stopping: &dyn Fn() -> bool) {
+            assert!(!stopping());
+            self.calls.push("worker");
+        }
         fn check_network(&mut self, _reason: NetworkEvent) {
             self.calls.push("check");
         }
@@ -1070,6 +1092,22 @@ mod tests {
         lifecycle: RecordingLifecycle,
     ) -> LifecycleDriver<RecordingReporter, RecordingLifecycle> {
         LifecycleDriver::new(RecordingReporter::default(), lifecycle)
+    }
+
+    #[test]
+    fn worker_check_needs_no_network_event_and_yields_to_stop() {
+        let mut driver =
+            LifecycleDriver::new(RecordingReporter::default(), RecordingLifecycle::default());
+        driver.begin().unwrap();
+        driver.poll_worker();
+        driver.handle(ControlEvent::Pause).unwrap();
+        driver.poll_worker();
+        driver.terminal_request = Some(Arc::new(Mutex::new(Some(ControlEvent::Stop))));
+        driver.poll_worker();
+        assert_eq!(
+            driver.lifecycle().calls,
+            ["start", "worker", "pause", "worker"]
+        );
     }
 
     #[test]

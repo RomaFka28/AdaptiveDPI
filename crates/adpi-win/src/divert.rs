@@ -438,8 +438,10 @@ struct Channel {
     ffi: WinDivertBinding,
     /// Сырой handle; 0 означает «закрыт».
     handle: usize,
-    /// Handle закрыт и больше не используется.
+    /// Канал больше не используется. Результат закрытия хранится отдельно.
     closed: bool,
+    /// Ошибка WinDivertClose или тайм-аут, в том числе при закрытии watchdog.
+    sticky_close_failure: Arc<AtomicBool>,
     /// Закрытие уже началось: повторный `close` и новые `recv`/`send`
     /// не должны трогать handle.
     closing: bool,
@@ -480,10 +482,18 @@ struct Shared {
     /// когда recv всё-таки вернулся и довершил закрытие, этот флаг не
     /// сбрасывается никогда. Композиция обязана видеть отказ даже тогда, когда
     /// следующий `try_close` уже отвечает `AlreadyClosed`.
-    sticky_close_failure: AtomicBool,
+    sticky_close_failure: Arc<AtomicBool>,
 }
 
 impl Shared {
+    fn new(channel: Channel) -> Self {
+        Self {
+            sticky_close_failure: Arc::clone(&channel.sticky_close_failure),
+            inner: Mutex::new(channel),
+            settled: Condvar::new(),
+        }
+    }
+
     fn mark_close_failed_sticky(&self) {
         self.sticky_close_failure.store(true, Ordering::SeqCst);
     }
@@ -650,6 +660,9 @@ impl Shared {
             let mut channel = self.lock();
             loop {
                 if channel.closed {
+                    if channel.handle != 0 {
+                        return CloseOutcome::Failed;
+                    }
                     return CloseOutcome::AlreadyClosed;
                 }
                 if channel.close_failed {
@@ -715,7 +728,11 @@ impl Shared {
         }
         finish_close(&mut channel, wake);
         self.settled.notify_all();
-        CloseOutcome::Closed
+        if channel.handle == 0 {
+            CloseOutcome::Closed
+        } else {
+            CloseOutcome::Failed
+        }
     }
 }
 
@@ -821,11 +838,7 @@ impl WindowsPacketSource {
         let batch_size = config.queue.effective_batch_size() as usize;
         let buffer_len = RECV_BUFFER_LEN.max(batch_size * 2048);
         Ok(Self {
-            shared: Arc::new(Shared {
-                inner: Mutex::new(channel),
-                settled: Condvar::new(),
-                sticky_close_failure: AtomicBool::new(false),
-            }),
+            shared: Arc::new(Shared::new(channel)),
             buffer: vec![0; buffer_len],
             addrs: vec![Address::default(); batch_size],
             filter,
@@ -1076,6 +1089,7 @@ fn open_channel(
         closing: false,
         recv_in_flight: false,
         close_failed: false,
+        sticky_close_failure: Arc::new(AtomicBool::new(false)),
         capacity: config.queue.capacity.max(1) as usize,
         pending: VecDeque::new(),
         staged_batch: VecDeque::new(),
@@ -1662,8 +1676,11 @@ fn drop_handle(channel: &mut Channel, already_shut_down: bool) {
         }
     }
     // SAFETY: handle закрывается ровно один раз; после вызова поле обнуляется.
-    let _ = unsafe { (ffi.close)(handle) };
-    channel.handle = 0;
+    if unsafe { (ffi.close)(handle) } == binding::TRUE {
+        channel.handle = 0;
+    } else {
+        channel.sticky_close_failure.store(true, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -1782,6 +1799,7 @@ mod tests {
             closing: false,
             recv_in_flight: false,
             close_failed,
+            sticky_close_failure: Arc::new(AtomicBool::new(false)),
             capacity: 1,
             pending: VecDeque::new(),
             staged_batch: VecDeque::new(),
@@ -1858,6 +1876,21 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_native_close_blocks_reopening_even_after_a_watchdog_close() {
+        for watchdog in [false, true] {
+            let mut channel = closed_channel(false, false);
+            channel.handle = 1;
+            let shared = Shared::new(channel);
+            if watchdog {
+                close_channel(&mut shared.lock(), false);
+            }
+            assert_eq!(shared.close_shared(), CloseOutcome::Failed);
+            assert!(shared.close_failed_sticky());
+            assert_eq!(shared.close_shared(), CloseOutcome::Failed);
+        }
+    }
+
+    #[test]
     fn a_failed_pending_reinject_on_close_counts_one_queue_drop() {
         let counter = Arc::new(CountingMetrics::default());
         let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
@@ -1890,11 +1923,7 @@ mod tests {
                 .pending
                 .push_back(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
         }
-        let shared = Shared {
-            inner: Mutex::new(channel),
-            settled: Condvar::new(),
-            sticky_close_failure: AtomicBool::new(false),
-        };
+        let shared = Shared::new(channel);
 
         let started = Instant::now();
         assert_eq!(shared.close_shared(), CloseOutcome::Failed);
