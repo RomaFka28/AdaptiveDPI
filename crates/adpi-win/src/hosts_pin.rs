@@ -20,6 +20,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -108,6 +109,8 @@ pub enum HostsPinError {
     MalformedBlock,
     /// The hosts file is not valid UTF-8 and was left untouched.
     NotUtf8,
+    /// The proposed rewrite failed the independent safety guard.
+    UnsafeRewrite,
     /// Reading, writing, backing up or replacing the file failed.
     Io(io::Error),
 }
@@ -129,6 +132,9 @@ impl fmt::Display for HostsPinError {
             Self::NotUtf8 => {
                 f.write_str("the hosts file is not valid UTF-8; it was left untouched")
             }
+            Self::UnsafeRewrite => f.write_str(
+                "hosts rewrite failed the safety guard; refusing to modify unrelated entries",
+            ),
             Self::Io(error) => write!(f, "hosts file operation failed: {error}"),
         }
     }
@@ -218,6 +224,114 @@ pub fn clear() -> Result<bool, HostsPinError> {
     apply(&[])
 }
 
+/// Independent guard verifying that a hosts rewrite only touches our managed
+/// block and `managed_hosts`, while preserving loopback entries outside the
+/// block.
+#[must_use]
+pub fn is_safe_hosts_rewrite(
+    original: &str,
+    updated: &str,
+    managed_hosts: &BTreeSet<String>,
+) -> bool {
+    let managed: BTreeSet<String> = managed_hosts
+        .iter()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    let Ok((orig_outside, _orig_inside)) = parse_hosts_entries(original) else {
+        return false;
+    };
+    let Ok((upd_outside, upd_inside)) = parse_hosts_entries(updated) else {
+        return false;
+    };
+
+    // 1. Every non-comment 127.0.0.1 / ::1 entry outside our block must survive.
+    for ((ip, host), &orig_count) in &orig_outside {
+        if ip == "127.0.0.1" || ip == "::1" {
+            let upd_count = upd_outside
+                .get(&(ip.clone(), host.clone()))
+                .copied()
+                .unwrap_or(0);
+            if upd_count < orig_count {
+                return false;
+            }
+        }
+    }
+
+    // 2. Any removed non-comment entry outside our block must target managed_hosts.
+    for ((ip, host), &orig_count) in &orig_outside {
+        let upd_count = upd_outside
+            .get(&(ip.clone(), host.clone()))
+            .copied()
+            .unwrap_or(0);
+        if upd_count < orig_count && !managed.contains(host) {
+            return false;
+        }
+    }
+
+    // 3. No non-comment entry may be added outside our managed block.
+    for ((ip, host), &upd_count) in &upd_outside {
+        let orig_count = orig_outside
+            .get(&(ip.clone(), host.clone()))
+            .copied()
+            .unwrap_or(0);
+        if upd_count > orig_count {
+            return false;
+        }
+    }
+
+    // 4. Every non-comment entry inside our managed block must target managed_hosts.
+    for (_ip, host) in upd_inside.keys() {
+        if !managed.contains(host) {
+            return false;
+        }
+    }
+
+    true
+}
+
+type HostsEntryCounts = BTreeMap<(String, String), usize>;
+
+fn parse_hosts_entries(text: &str) -> Result<(HostsEntryCounts, HostsEntryCounts), HostsPinError> {
+    let mut outside = HostsEntryCounts::new();
+    let mut inside = HostsEntryCounts::new();
+    let mut in_block = false;
+    for line in text.lines() {
+        let content = line.trim_start_matches('\u{feff}').trim();
+        if content == BLOCK_BEGIN {
+            if in_block {
+                return Err(HostsPinError::MalformedBlock);
+            }
+            in_block = true;
+            continue;
+        }
+        if content == BLOCK_END {
+            if !in_block {
+                return Err(HostsPinError::MalformedBlock);
+            }
+            in_block = false;
+            continue;
+        }
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        let content = content.split('#').next().unwrap_or("").trim();
+        let mut fields = content.split_whitespace();
+        let Some(ip) = fields.next() else {
+            continue;
+        };
+        let ip = ip.to_ascii_lowercase();
+        let map = if in_block { &mut inside } else { &mut outside };
+        for host in fields {
+            let key = (ip.clone(), host.trim_end_matches('.').to_ascii_lowercase());
+            *map.entry(key).or_insert(0) += 1;
+        }
+    }
+    if in_block {
+        return Err(HostsPinError::MalformedBlock);
+    }
+    Ok((outside, inside))
+}
+
 /// Applies `pins` to the hosts file at `path`.
 ///
 /// Returns true when the file content changed. The original file is backed up
@@ -236,6 +350,17 @@ pub fn apply_at(path: &Path, pins: &[HostPin]) -> Result<bool, HostsPinError> {
     let updated = rewrite(&text, pins)?;
     if updated == text {
         return Ok(false);
+    }
+    let mut managed_hosts: BTreeSet<String> = parse_hosts_entries(&text)
+        .map(|(_, inside)| inside.into_keys().map(|(_, host)| host).collect())
+        .unwrap_or_default();
+    for pin in pins {
+        if let Ok(normalized) = normalize_host(&pin.host) {
+            managed_hosts.insert(normalized);
+        }
+    }
+    if !is_safe_hosts_rewrite(&text, &updated, &managed_hosts) {
+        return Err(HostsPinError::UnsafeRewrite);
     }
     if !pins.is_empty() {
         backup_once(path, &original)?;
@@ -828,6 +953,62 @@ mod tests {
         let same = pin("cdn.example", "192.0.2.10");
         let text = rewrite("", &[same.clone(), same]).unwrap();
         assert_eq!(text.matches("192.0.2.10 cdn.example").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn safe_hosts_rewrite_preserves_loopback_and_blocks_unmanaged_changes() {
+        let managed: BTreeSet<String> = ["yt3.ggpht.com".to_owned()].into_iter().collect();
+        let original = "127.0.0.1 localhost\n::1 localhost\n10.0.0.1 corp.internal\n";
+        let updated_ok = rewrite(original, &[pin("yt3.ggpht.com", "74.125.131.198")]).unwrap();
+        assert!(is_safe_hosts_rewrite(original, &updated_ok, &managed));
+
+        // Removing the managed pin block is allowed.
+        let cleared = rewrite(&updated_ok, &[]).unwrap();
+        assert!(is_safe_hosts_rewrite(&updated_ok, &cleared, &managed));
+
+        // Deleting 127.0.0.1 localhost must be rejected.
+        let dropped_v4 = "::1 localhost\n10.0.0.1 corp.internal\n";
+        assert!(!is_safe_hosts_rewrite(original, dropped_v4, &managed));
+
+        // Deleting ::1 localhost must be rejected.
+        let dropped_v6 = "127.0.0.1 localhost\n10.0.0.1 corp.internal\n";
+        assert!(!is_safe_hosts_rewrite(original, dropped_v6, &managed));
+
+        // Deleting an unrelated host must be rejected.
+        let dropped_corp = "127.0.0.1 localhost\n::1 localhost\n";
+        assert!(!is_safe_hosts_rewrite(original, dropped_corp, &managed));
+
+        // Adding an unmanaged entry outside the managed block must be rejected.
+        let added_outside =
+            "127.0.0.1 localhost\n::1 localhost\n10.0.0.1 corp.internal\n1.2.3.4 evil.test\n";
+        assert!(!is_safe_hosts_rewrite(original, added_outside, &managed));
+
+        // Adding an unmanaged host inside the managed block must be rejected.
+        let added_inside = format!("{original}{BLOCK_BEGIN}\n1.2.3.4 evil.test\n{BLOCK_END}\n");
+        assert!(!is_safe_hosts_rewrite(original, &added_inside, &managed));
+
+        // Alias handling: deleting an alias on a 127.0.0.1 line must be rejected.
+        let orig_alias = "127.0.0.1 localhost myalias.local\n";
+        let dropped_alias = "127.0.0.1 localhost\n";
+        assert!(!is_safe_hosts_rewrite(orig_alias, dropped_alias, &managed));
+
+        // Adding an extra alias outside the managed block must be rejected.
+        let added_alias_outside = "127.0.0.1 localhost myalias.local evil.test\n";
+        assert!(!is_safe_hosts_rewrite(
+            orig_alias,
+            added_alias_outside,
+            &managed
+        ));
+
+        // Adding an unmanaged alias on a managed line inside the block must be rejected.
+        let added_alias_inside = format!(
+            "{original}{BLOCK_BEGIN}\n74.125.131.198 yt3.ggpht.com evil.test\n{BLOCK_END}\n"
+        );
+        assert!(!is_safe_hosts_rewrite(
+            original,
+            &added_alias_inside,
+            &managed
+        ));
     }
 
     #[test]

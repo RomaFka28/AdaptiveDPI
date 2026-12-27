@@ -5,7 +5,7 @@
 //! [`DoctorReport`] через [`from_ipc_value`], поэтому вердикт и exit code
 //! считаются одинаково для локального и IPC-пути.
 
-use adpi_win::doctor::{DoctorProbes, DoctorReport, DNS_FALLBACK_NO_SOURCE};
+use adpi_win::doctor::{DoctorProbes, DoctorReport, DoctorVerdict, DNS_FALLBACK_NO_SOURCE};
 use serde_json::Value;
 
 use super::ExitCode;
@@ -65,8 +65,190 @@ pub fn render_text(report: &DoctorReport) -> String {
             ));
         }
     }
-    text.push_str(&format!("verdict: {}\n", report.verdict()));
+    if let Some(env) = &report.environment {
+        text.push_str(&format!(
+            "environment: {} ({})\n",
+            env.status(),
+            env.summary()
+        ));
+    }
+    if let Some(event_log) = &report.event_log {
+        text.push_str(&format!(
+            "event-log: {} ({})\n",
+            event_log.status(),
+            event_log.summary()
+        ));
+    }
+    let verdict = report.verdict();
+    let cause = report
+        .primary_cause
+        .unwrap_or_else(|| report.classify_cause());
+    if verdict != DoctorVerdict::Healthy {
+        text.push_str(&format!(
+            "primary cause: {} ({})\n",
+            cause.label(),
+            cause.summary()
+        ));
+        text.push_str("hint: run 'adpi doctor --issue' for a redacted GitHub issue report\n");
+    }
+    text.push_str(&format!("verdict: {verdict}\n"));
     text
+}
+
+/// Redacts Windows/Unix user profile directory names from diagnostic text.
+#[must_use]
+pub fn redact_user_paths(input: &str) -> String {
+    let out = redact_windows_drive_users(input);
+    redact_prefix_segment(&out, "/home/", "~")
+}
+
+fn redact_windows_drive_users(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let remaining = &input[i..];
+        let is_drive_users = bytes.len() - i >= 9
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
+            && matches!(bytes[i + 8], b'\\' | b'/');
+        if is_drive_users {
+            let after_prefix = &input[i + 9..];
+            let seg_end = after_prefix
+                .find(['\\', '/', ' ', '\t', '\r', '\n', '"', '\'', ';', ')'])
+                .unwrap_or(after_prefix.len());
+            if seg_end > 0 {
+                out.push_str("%USERPROFILE%");
+                i += 9 + seg_end;
+                continue;
+            }
+        }
+        let ch = remaining.chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_prefix_segment(input: &str, prefix: &str, replacement: &str) -> String {
+    let lower_prefix = prefix.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower_rest = rest.to_ascii_lowercase();
+        let Some(pos) = lower_rest.find(&lower_prefix) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let after_prefix = &rest[pos + prefix.len()..];
+        let seg_end = after_prefix
+            .find(['\\', '/', ' ', '\t', '\r', '\n', '"', '\'', ';', ')'])
+            .unwrap_or(after_prefix.len());
+        if seg_end > 0 {
+            out.push_str(replacement);
+            rest = &after_prefix[seg_end..];
+        } else {
+            out.push_str(&rest[pos..pos + prefix.len()]);
+            rest = after_prefix;
+        }
+    }
+    out
+}
+
+/// Renders a compact, redacted Markdown summary safe for GitHub Issues.
+///
+/// Omits user names/profiles, IPs, raw XML, secrets, and user domain names.
+#[must_use]
+pub fn render_issue_report(report: &DoctorReport) -> String {
+    let cause = report
+        .primary_cause
+        .unwrap_or_else(|| report.classify_cause());
+    let mut md = String::from("## AdaptiveDPI Doctor Report\n\n```text\n");
+    md.push_str(&format!("verdict: {}\n", report.verdict()));
+    md.push_str(&format!(
+        "primary_cause: {} ({})\n",
+        cause.label(),
+        cause.summary()
+    ));
+    md.push_str(&format!("service: {}\n", report.service.status()));
+    if let Some(mode) = report.service_start_mode {
+        md.push_str(&format!(
+            "service_start_mode: {} ({})\n",
+            report.service_start_status(),
+            mode.label()
+        ));
+    }
+    md.push_str(&format!("driver: {}\n", report.driver.status()));
+    md.push_str(&format!("config: {}\n", report.config.status()));
+    md.push_str(&format!("conflicts: {}\n", report.conflicts.status()));
+    if let Some(bfe) = report.bfe {
+        md.push_str(&format!(
+            "bfe: {} ({})\n",
+            report.bfe_status(),
+            bfe.summary()
+        ));
+    }
+    md.push_str(&format!("fail_open: {}\n", report.fail_open.status()));
+    if let Some(env) = &report.environment {
+        if !env.motw_files.is_empty() {
+            md.push_str(&format!("motw_files: {}\n", env.motw_files.join(", ")));
+        }
+        if !env.path_issues.is_empty() {
+            let labels: Vec<&str> = env.path_issues.iter().map(|i| i.label()).collect();
+            md.push_str(&format!("path_issues: {}\n", labels.join(", ")));
+        }
+    }
+    if let Some(event_log) = &report.event_log {
+        md.push_str(&format!("event_log_available: {}\n", event_log.available));
+        if !event_log.scm_events.is_empty() {
+            let summary: Vec<String> = event_log
+                .scm_events
+                .iter()
+                .map(|event| match event.decoded_error {
+                    Some(decoded) => format!("{}({})", event.event_id, decoded.name),
+                    None => event.event_id.to_string(),
+                })
+                .collect();
+            md.push_str(&format!("scm_events: {}\n", summary.join(", ")));
+        }
+        if !event_log.defender_events.is_empty() {
+            let ids: Vec<String> = event_log
+                .defender_events
+                .iter()
+                .map(|event| event.event_id.to_string())
+                .collect();
+            md.push_str(&format!("defender_events: {}\n", ids.join(", ")));
+        }
+    }
+    if let Some(selection) = &report.selection {
+        md.push_str(&format!(
+            "selection: auto_switch={} tracked_domains={}\n",
+            selection.auto_switch,
+            selection.domains.len()
+        ));
+    }
+    md.push_str("```\n");
+    redact_user_paths(&md)
+}
+
+/// Renders an IPC doctor report as a redacted GitHub Issue Markdown block.
+///
+/// # Errors
+///
+/// Returned when `value` does not match the [`DoctorReport`] schema.
+pub fn run_ipc_issue(value: Value) -> Result<(ExitCode, String), serde_json::Error> {
+    let report = from_ipc_value(value)?;
+    Ok((exit_code(&report), render_issue_report(&report)))
+}
+
+/// Runs local doctor probes and renders a redacted GitHub Issue Markdown block.
+#[must_use]
+pub fn run_issue(probes: &dyn DoctorProbes) -> (ExitCode, String) {
+    let report = adpi_win::doctor::run(probes);
+    (exit_code(&report), render_issue_report(&report))
 }
 
 /// Сериализует отчёт в JSON и добавляет итоговый `verdict`.
