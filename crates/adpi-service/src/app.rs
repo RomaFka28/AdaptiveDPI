@@ -29,8 +29,8 @@ use adpi_ipc::{
 use adpi_model::DomainName;
 use adpi_win::audit::{bound_tail, read_tail, LOG_TAIL_MAX_BYTES};
 use adpi_win::doctor::{
-    ConfigCheck, ConflictReport, DoctorReport, DriverCheck, SelectionCheck, SelectionDomainCheck,
-    SelectionQuarantinedCheck, ServiceCheck,
+    ConfigCheck, ConflictReport, DoctorProbes, DoctorReport, DriverCheck, EnvironmentCheck,
+    EventLogReport, SelectionCheck, SelectionDomainCheck, SelectionQuarantinedCheck, ServiceCheck,
 };
 use adpi_win::metrics::LocalMetrics;
 #[cfg(windows)]
@@ -1387,6 +1387,8 @@ impl ServiceApp {
         conflicts: ConflictReport,
         service_start_mode: Option<adpi_win::service_manager::ServiceStartMode>,
         bfe: Option<ServiceCheck>,
+        environment: Option<EnvironmentCheck>,
+        event_log: Option<EventLogReport>,
     ) -> AppResult {
         let service = match lock(&self.host).state() {
             ServiceState::Running => ServiceCheck::Running,
@@ -1433,7 +1435,7 @@ impl ServiceApp {
                 })
                 .collect(),
         });
-        let report = DoctorReport {
+        let mut report = DoctorReport {
             dns_fallback: Some(adpi_win::doctor::DNS_FALLBACK_NO_SOURCE.to_owned()),
             service,
             service_start_mode,
@@ -1443,10 +1445,11 @@ impl ServiceApp {
             bfe,
             fail_open,
             selection,
-            environment: None,
-            event_log: None,
+            environment,
+            event_log,
             primary_cause: None,
         };
+        report.primary_cause = Some(report.classify_cause());
         serde_json::to_value(report)
             .map_err(|_| error("internal", "doctor report serialization failed"))
     }
@@ -2815,11 +2818,14 @@ impl App for ServiceApp {
     }
 
     fn doctor(&self) -> AppResult {
+        let probes = adpi_win::doctor::SystemProbes::discover();
         self.doctor_with_probes(
-            adpi_win::doctor::probe_installed_driver(),
-            adpi_win::doctor::probe_conflicts(),
-            adpi_win::doctor::probe_service_start_mode(),
-            Some(adpi_win::doctor::probe_bfe()),
+            probes.driver(),
+            probes.conflicts(),
+            probes.service_start_mode(),
+            probes.bfe(),
+            probes.environment(),
+            probes.event_log(),
         )
     }
 

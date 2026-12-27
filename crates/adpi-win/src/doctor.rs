@@ -374,6 +374,18 @@ pub fn probe_bfe() -> ServiceCheck {
     ServiceCheck::Unknown
 }
 
+/// Проверяет окружение установки (проблемы пути и метки Mark of the Web).
+#[must_use]
+pub fn probe_environment() -> Option<EnvironmentCheck> {
+    SystemProbes::discover().environment()
+}
+
+/// Читает сводку журналов событий Windows (SCM и Defender) для службы.
+#[must_use]
+pub fn probe_event_log() -> Option<EventLogReport> {
+    SystemProbes::discover().event_log()
+}
+
 /// Собирает наблюдение fail-open из состояния службы и ёмкости очереди.
 ///
 /// `adapter_observed` должен быть `true` только когда служба через IPC
