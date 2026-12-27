@@ -737,8 +737,11 @@ fn win32_error(operation: &str) -> ServiceControlError {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::time::Duration;
 
-    use windows_service::service::{ServiceFailureActions, ServiceFailureResetPeriod};
+    use windows_service::service::{
+        ServiceActionType, ServiceFailureActions, ServiceFailureResetPeriod,
+    };
     use windows_service::Error as ScmError;
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
@@ -750,16 +753,51 @@ mod tests {
     };
     use crate::service_manager::ServiceControlError;
 
-    #[test]
-    fn recovery_registration_preserves_external_policy_and_rolls_back_errors() {
-        let empty = || ServiceFailureActions {
-            reset_period: ServiceFailureResetPeriod::After(std::time::Duration::ZERO),
+    fn empty_recovery() -> ServiceFailureActions {
+        ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::ZERO),
             reboot_msg: None,
             command: None,
             actions: None,
-        };
+        }
+    }
+
+    #[test]
+    fn recovery_registration_writes_the_crash_plan_once_and_keeps_the_service() {
+        let mut writes = Vec::new();
         finish_registration(
-            Ok((empty(), true)),
+            Ok((empty_recovery(), false)),
+            |policy| {
+                writes.push(policy);
+                Ok(())
+            },
+            || panic!("successful registration must keep the service"),
+        )
+        .unwrap();
+        assert_eq!(writes.len(), 1);
+        let policy = &writes[0];
+        assert_eq!(
+            policy.reset_period,
+            ServiceFailureResetPeriod::After(Duration::from_secs(86_400))
+        );
+        let actions = policy.actions.as_ref().unwrap();
+        assert_eq!(
+            actions
+                .iter()
+                .map(|action| (action.action_type, action.delay))
+                .collect::<Vec<_>>(),
+            [
+                (ServiceActionType::Restart, Duration::from_secs(10)),
+                (ServiceActionType::Restart, Duration::from_secs(60)),
+                (ServiceActionType::None, Duration::ZERO),
+            ]
+        );
+    }
+
+    #[test]
+    fn recovery_registration_preserves_external_policy_and_rolls_back_errors() {
+        finish_registration(
+            Ok((empty_recovery(), true)),
             |_| panic!("external configuration must be preserved"),
             || panic!("existing policy is a success"),
         )
@@ -780,7 +818,7 @@ mod tests {
         );
 
         let error = finish_registration(
-            Ok((empty(), false)),
+            Ok((empty_recovery(), false)),
             |_| Err(ServiceControlError::Scm("write failed".into())),
             || Err(ServiceControlError::Scm("delete failed".into())),
         )
