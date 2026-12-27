@@ -14,6 +14,7 @@ pub mod composite;
 pub mod direct;
 pub mod fake_tls;
 pub mod hostfakesplit;
+pub mod ipfrag;
 pub mod mss;
 pub mod plan;
 pub mod quic_fake;
@@ -21,6 +22,7 @@ pub mod seqovl_pattern;
 pub mod split_position;
 pub mod tcp_split;
 pub mod tls_record_split;
+pub mod udplen;
 pub mod voice_fake;
 pub mod wssize;
 
@@ -32,12 +34,14 @@ use adpi_packet::PacketView;
 pub use composite::CompositeProfile;
 pub use fake_tls::{AutoTtl, FakeTlsOptions, FakeTlsProfile};
 pub use hostfakesplit::{HostFakeSplitOptions, HostFakeSplitProfile};
+pub use ipfrag::IpFragProfile;
 pub use plan::{OutPacket, OutPacketKind, TransformPlan};
 pub use quic_fake::QuicFakeProfile;
 pub use seqovl_pattern::SeqOvlPattern;
 pub use split_position::TlsSplitPosition;
 pub use tcp_split::TcpSplitProfile;
 pub use tls_record_split::TlsRecordSplitProfile;
+pub use udplen::UdpLenProfile;
 pub use voice_fake::VoiceFakeProfile;
 
 /// Ошибка проверки параметров профиля стратегии.
@@ -84,6 +88,12 @@ pub enum ProfileError {
     InvalidHostFakeSplit,
     /// Выбран шаблон `seqovl_pattern != real` при `seqovl == 0`.
     SeqOvlPatternWithoutSeqOvl,
+    /// Одновременно заданы `tcp_seq_offset` и `seq_offset > 0`.
+    SeqOffsetConflict,
+    /// Недопустимые параметры IPv4-фрагментации (`ipfrag`).
+    InvalidIpFrag,
+    /// Недопустимые параметры UDP-паддинга (`udplen`).
+    InvalidUdpLen,
 }
 
 impl fmt::Display for ProfileError {
@@ -116,6 +126,9 @@ impl fmt::Display for ProfileError {
             Self::SeqOvlPatternWithoutSeqOvl => {
                 "seqovl_pattern requires seqovl greater than zero when not set to real"
             }
+            Self::SeqOffsetConflict => "tcp_seq_offset and seq_offset > 0 are mutually exclusive",
+            Self::InvalidIpFrag => "ipfrag requires a valid TCP or UDP split offset",
+            Self::InvalidUdpLen => "udplen increment or max_mtu is out of valid bounds",
         };
         f.write_str(message)
     }
@@ -148,6 +161,10 @@ pub enum StrategyProfile {
     Composite(CompositeProfile),
     /// Разделение вокруг SNI-хоста с перемежением поддельных сегментов хоста.
     HostFakeSplit(HostFakeSplitProfile),
+    /// Опциональная IPv4-фрагментация TCP-сегмента или UDP-дейтаграммы.
+    IpFrag(IpFragProfile),
+    /// Опциональный паддинг длины UDP-дейтаграммы.
+    UdpLen(UdpLenProfile),
 }
 
 /// Одна стратегия: стабильный идентификатор и проверенный профиль.
@@ -318,6 +335,8 @@ impl Strategy {
             StrategyProfile::HostFakeSplit(profile) => {
                 hostfakesplit::apply_with_context(profile, packet, ctx)
             }
+            StrategyProfile::IpFrag(profile) => profile.apply(packet),
+            StrategyProfile::UdpLen(profile) => profile.apply(packet),
         };
         match self.window_size {
             Some(window) => wssize::clamp_plan(plan, window),
@@ -339,6 +358,8 @@ impl Strategy {
             StrategyProfile::FakeTls(_) => vec!["fake"],
             StrategyProfile::Composite(profile) => profile.chain(),
             StrategyProfile::HostFakeSplit(_) => vec!["hostfakesplit"],
+            StrategyProfile::IpFrag(_) => vec!["ipfrag"],
+            StrategyProfile::UdpLen(_) => vec!["udplen"],
         }
     }
 
