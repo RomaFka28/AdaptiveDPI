@@ -14,6 +14,12 @@ use adpi_packet::{fnv1a64, ClientHelloInfo};
 pub enum SplitBase {
     /// Первый байт имени хоста в расширении server_name.
     Sni,
+    /// Первый байт данных расширения `server_name` (сразу после 4-байтового
+    /// заголовка расширения `[0x00, 0x00, ext_len_hi, ext_len_lo]`).
+    SniExt,
+    /// Первый байт имени хоста в расширении `server_name` (псевдоним для
+    /// явного позиционирования относительно `host`).
+    Host,
     /// Первый байт метки второго уровня (second-level domain label).
     ///
     /// Без PSL-зависимости метка определяется детерминированно: берётся
@@ -35,13 +41,15 @@ pub enum SplitBase {
 
 impl SplitBase {
     /// Имена базовых точек, которые принимает конфигурация.
-    pub const NAMES: [&'static str; 4] = ["sni", "sld", "midsld", "endhost"];
+    pub const NAMES: [&'static str; 6] = ["sni", "sniext", "host", "sld", "midsld", "endhost"];
 
     /// Разбирает имя базовой точки.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "sni" => Some(Self::Sni),
+            "sniext" => Some(Self::SniExt),
+            "host" => Some(Self::Host),
             "sld" => Some(Self::Sld),
             "midsld" => Some(Self::MidSld),
             "endhost" => Some(Self::EndHost),
@@ -54,6 +62,8 @@ impl SplitBase {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Sni => "sni",
+            Self::SniExt => "sniext",
+            Self::Host => "host",
             Self::Sld => "sld",
             Self::MidSld => "midsld",
             Self::EndHost => "endhost",
@@ -63,7 +73,8 @@ impl SplitBase {
     /// Переводит базовую точку в абсолютное смещение TCP payload.
     fn resolve(self, payload: &[u8], info: &ClientHelloInfo) -> Option<usize> {
         match self {
-            Self::Sni => Some(info.host_name_offset),
+            Self::Sni | Self::Host => Some(info.host_name_offset),
+            Self::SniExt => Some(info.sni_ext_offset),
             Self::Sld => {
                 let (start, _) = sld_label(payload, info)?;
                 info.host_name_offset.checked_add(start)
@@ -90,6 +101,16 @@ impl TlsSplitPosition {
     /// Позиция без сдвига: первый байт имени хоста.
     pub const SNI: Self = Self {
         base: SplitBase::Sni,
+        delta: 0,
+    };
+    /// Позиция без сдвига: первый байт данных расширения `server_name`.
+    pub const SNI_EXT: Self = Self {
+        base: SplitBase::SniExt,
+        delta: 0,
+    };
+    /// Позиция без сдвига: первый байт имени хоста (`host`).
+    pub const HOST: Self = Self {
+        base: SplitBase::Host,
         delta: 0,
     };
     /// Позиция без сдвига: первый байт метки второго уровня.
