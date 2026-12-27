@@ -556,6 +556,12 @@ pub struct LimitsConfig {
     /// upgrade. Validation rejects values above 4096.
     #[serde(default)]
     pub max_data_packets: u32,
+    /// Opt-in automatic pause when a third-party full-tunnel VPN owns the default route.
+    ///
+    /// Defaults to false and is omitted when false so older builds can still
+    /// parse persisted snapshots during rollback.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vpn_auto_pause: bool,
 }
 
 impl Default for LimitsConfig {
@@ -571,6 +577,7 @@ impl Default for LimitsConfig {
             min_dwell_seconds: 60,
             handshake_budget_micros: 5_000,
             max_data_packets: 0,
+            vpn_auto_pause: false,
         }
     }
 }

@@ -80,6 +80,7 @@ pub mod update_lock;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod update_support;
+pub mod vpn;
 pub mod watchdog;
 #[cfg(windows)]
 #[allow(unsafe_code)]

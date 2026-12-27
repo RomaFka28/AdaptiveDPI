@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use adpi_model::ConfigVersion;
 
+pub mod clash_verge;
 pub mod migrate;
 pub mod schema;
 pub mod store;
@@ -20,6 +21,12 @@ pub mod validate;
 
 /// Read access to the active configuration version.
 pub use adpi_core::traits::ConfigStore as ConfigVersionProvider;
+
+pub use clash_verge::{
+    collect_direct_rules, inspect_clash_profile, patch_clash_profile, restore_clash_profile,
+    ClashPatchError, ClashPatchOutcome, ClashProfileStatus, ClashRestoreOutcome, CLASH_BLOCK_BEGIN,
+    CLASH_BLOCK_END,
+};
 
 pub use migrate::migrate_service_toml;
 pub use schema::{

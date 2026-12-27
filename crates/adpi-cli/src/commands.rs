@@ -1,6 +1,7 @@
 //! CLI parser, IPC mapping and safe lifecycle plans.
 
 mod calibrate;
+pub mod clash;
 mod diagnose;
 pub mod service;
 pub mod update;
@@ -276,6 +277,8 @@ pub enum CliCommand {
     },
     /// Recover a local update interrupted before file changes.
     UpdateRecover,
+    /// Manage AdaptiveDPI DIRECT rules inside a Clash Verge `.yaml` profile.
+    Clash(clash::ClashAction),
 }
 
 /// Режим применения результатов автокалибровки (`adpi calibrate`).
@@ -478,6 +481,7 @@ where
         "update" if rest.is_empty() => CliCommand::Update { check: false },
         "update" if rest.len() == 1 && rest[0] == "--check" => CliCommand::Update { check: true },
         "update" if rest.len() == 1 && rest[0] == "--recover" => CliCommand::UpdateRecover,
+        "clash" => CliCommand::Clash(clash::parse_args(rest).map_err(CliError::Usage)?),
         _ => {
             return Err(CliError::Usage(format!(
                 "unknown or malformed command: {name}"
@@ -912,6 +916,14 @@ Signed releases (GitHub):
   update --recover           recover a local update interrupted before file changes
   update                     install the signed release from GitHub
 
+Clash Verge integration:
+  clash status [--profile <path>]
+                             inspect AdaptiveDPI managed block without printing secrets
+  clash patch [--profile <path>] [--config-dir <path>]
+                             insert or update DIRECT rules at the top of rules:
+  clash restore [--profile <path>] [--from-backup]
+                             remove the managed block or restore .adpi-backup
+
 Output: results go to stdout and errors or config warnings go to stderr.
 Doctor reports stay on stdout for every verdict. JSON errors keep their code:
 {\"status\":\"error\",\"code\":\"...\",\"message\":\"...\"}.
@@ -961,7 +973,8 @@ impl Cli {
             | CliCommand::Stop
             | CliCommand::Uninstall
             | CliCommand::Update { .. }
-            | CliCommand::UpdateRecover => {
+            | CliCommand::UpdateRecover
+            | CliCommand::Clash(_) => {
                 return Err(CliError::Usage("command has no IPC request".to_owned()))
             }
         };
@@ -1077,6 +1090,10 @@ pub fn run_with_streams_timeout(
                 ),
             );
         }
+    }
+
+    if let CliCommand::Clash(action) = &cli.command {
+        return clash::run(action, cli.json);
     }
 
     if let CliCommand::DnsCheck(domain) = &cli.command {
