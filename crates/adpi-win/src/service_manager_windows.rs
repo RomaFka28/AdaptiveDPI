@@ -16,8 +16,12 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::time::Duration;
 
-use windows_service::service::{Service, ServiceAccess};
+use windows_service::service::{
+    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceFailureActions,
+    ServiceFailureResetPeriod,
+};
 use windows_service::service_manager::ServiceManager;
 use windows_service::Error as ScmError;
 use windows_sys::Win32::Foundation::{
@@ -74,9 +78,54 @@ pub const fn manager_access(scope: ManagerScope) -> ServiceManagerAccess {
 
 /// Права handle-а службы, который возвращает [`Scm::create`].
 const SERVICE_ACCESS: ServiceAccess = ServiceAccess::QUERY_STATUS
+    .union(ServiceAccess::QUERY_CONFIG)
+    .union(ServiceAccess::CHANGE_CONFIG)
     .union(ServiceAccess::START)
     .union(ServiceAccess::STOP)
     .union(ServiceAccess::DELETE);
+
+/// Действия для новой регистрации с пустыми настройками SCM. Сохраняем
+/// внешнюю политику, включая явный запрет перезапуска. Флаг обработки
+/// неаварийных отказов должен оставаться выключенным: при ошибке запуска
+/// служба сообщает Stopped(1), при Stop, Shutdown и обслуживании — Stopped(0).
+#[must_use]
+pub fn new_service_recovery(
+    existing: &ServiceFailureActions,
+    on_non_crash_failures: bool,
+) -> Option<ServiceFailureActions> {
+    if on_non_crash_failures
+        || existing
+            .actions
+            .as_ref()
+            .is_some_and(|actions| !actions.is_empty())
+        || existing.command.is_some()
+        || existing.reboot_msg.is_some()
+        || existing.reset_period != ServiceFailureResetPeriod::After(Duration::ZERO)
+    {
+        return None;
+    }
+
+    // SCM repeats the last action for all subsequent failures.
+    Some(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(10),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(60),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::None,
+                delay: Duration::ZERO,
+            },
+        ]),
+    })
+}
 
 /// Регистрация службы AdaptiveDPI для указанного исполняемого файла.
 ///
@@ -157,6 +206,27 @@ impl WindowsScm {
     }
 }
 
+// Installer records ownership only after create succeeds. Roll back using the
+// original handle so that a replacement registration cannot be deleted.
+fn finish_registration(
+    existing: Result<(ServiceFailureActions, bool), ServiceControlError>,
+    write: impl FnOnce(ServiceFailureActions) -> Result<(), ServiceControlError>,
+    rollback: impl FnOnce() -> Result<(), ServiceControlError>,
+) -> Result<(), ServiceControlError> {
+    let result = existing.and_then(|(actions, non_crash)| {
+        new_service_recovery(&actions, non_crash).map_or(Ok(()), write)
+    });
+    if let Err(error) = result {
+        rollback().map_err(|cleanup| {
+            ServiceControlError::Scm(format!(
+                "service recovery configuration failed ({error}), deleting the new service failed ({cleanup})"
+            ))
+        })?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl Scm for WindowsScm {
     fn is_elevated(&self) -> Result<bool, ServiceControlError> {
         is_elevated()
@@ -171,10 +241,25 @@ impl Scm for WindowsScm {
 
     fn create(&self, executable_path: &Path) -> Result<(), ServiceControlError> {
         let manager = manager(manager_access(ManagerScope::Create))?;
-        manager
+        let service = manager
             .create_service(&service_info(executable_path), SERVICE_ACCESS)
             .map_err(map_scm_error)?;
-        Ok(())
+        finish_registration(
+            service
+                .get_failure_actions()
+                .and_then(|actions| {
+                    service
+                        .get_failure_actions_on_non_crash_failures()
+                        .map(|flag| (actions, flag))
+                })
+                .map_err(map_scm_error),
+            |policy| {
+                service
+                    .update_failure_actions(policy)
+                    .map_err(map_scm_error)
+            },
+            || service.delete().map_err(map_scm_error),
+        )
     }
 
     fn start(&self) -> Result<(), ServiceControlError> {
@@ -653,14 +738,56 @@ fn win32_error(operation: &str) -> ServiceControlError {
 mod tests {
     use std::io;
 
+    use windows_service::service::{ServiceFailureActions, ServiceFailureResetPeriod};
     use windows_service::Error as ScmError;
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
         ERROR_SERVICE_MARKED_FOR_DELETE,
     };
 
-    use super::{executable_path_without_quotes, map_scm_error, quote_command_line};
+    use super::{
+        executable_path_without_quotes, finish_registration, map_scm_error, quote_command_line,
+    };
     use crate::service_manager::ServiceControlError;
+
+    #[test]
+    fn recovery_registration_preserves_external_policy_and_rolls_back_errors() {
+        let empty = || ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(std::time::Duration::ZERO),
+            reboot_msg: None,
+            command: None,
+            actions: None,
+        };
+        finish_registration(
+            Ok((empty(), true)),
+            |_| panic!("external configuration must be preserved"),
+            || panic!("existing policy is a success"),
+        )
+        .unwrap();
+
+        let mut deleted = false;
+        let result = finish_registration(
+            Err(ServiceControlError::Scm("query failed".into())),
+            |_| panic!("must read the configuration before writing"),
+            || {
+                deleted = true;
+                Ok(())
+            },
+        );
+        assert!(deleted);
+        assert!(
+            matches!(result, Err(ServiceControlError::Scm(message)) if message == "query failed")
+        );
+
+        let error = finish_registration(
+            Ok((empty(), false)),
+            |_| Err(ServiceControlError::Scm("write failed".into())),
+            || Err(ServiceControlError::Scm("delete failed".into())),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("write failed") && error.contains("delete failed"));
+    }
 
     #[test]
     fn enable_marks_delay_before_switching_to_auto() {

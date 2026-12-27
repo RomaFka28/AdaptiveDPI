@@ -7,12 +7,83 @@
 
 use std::ffi::OsString;
 use std::path::Path;
+use std::time::Duration;
+
+use windows_service::service::{
+    ServiceAction, ServiceActionType, ServiceFailureActions, ServiceFailureResetPeriod,
+};
 
 use adpi_win::service_manager::{ServiceStartMode, ServiceState};
 use adpi_win::service_manager_windows::{
-    manager_access, map_service_state, service_autostart, service_info, ManagerScope,
-    ScmServiceState, ServiceErrorControl, ServiceManagerAccess, ServiceStartType, ServiceType,
+    manager_access, map_service_state, new_service_recovery, service_autostart, service_info,
+    ManagerScope, ScmServiceState, ServiceErrorControl, ServiceManagerAccess, ServiceStartType,
+    ServiceType,
 };
+
+fn empty_policy() -> ServiceFailureActions {
+    ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::ZERO),
+        reboot_msg: None,
+        command: None,
+        actions: None,
+    }
+}
+
+#[test]
+fn new_service_recovers_only_twice_after_process_crashes() {
+    let policy = new_service_recovery(&empty_policy(), false).expect("fresh registration");
+    assert_eq!(
+        policy.reset_period,
+        ServiceFailureResetPeriod::After(Duration::from_secs(86_400))
+    );
+    assert_eq!(policy.command, None);
+    assert_eq!(policy.reboot_msg, None);
+    assert_eq!(
+        policy.actions.unwrap(),
+        [
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(10)
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(60)
+            },
+            ServiceAction {
+                action_type: ServiceActionType::None,
+                delay: Duration::ZERO
+            },
+        ]
+    );
+}
+
+#[test]
+fn external_recovery_settings_are_preserved_even_if_restarts_are_disabled() {
+    assert!(new_service_recovery(&empty_policy(), true).is_none());
+    for existing in [
+        ServiceFailureActions {
+            actions: Some(vec![ServiceAction {
+                action_type: ServiceActionType::None,
+                delay: Duration::ZERO,
+            }]),
+            ..empty_policy()
+        },
+        ServiceFailureActions {
+            command: Some("custom".into()),
+            ..empty_policy()
+        },
+        ServiceFailureActions {
+            reboot_msg: Some("notice".into()),
+            ..empty_policy()
+        },
+        ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::Never,
+            ..empty_policy()
+        },
+    ] {
+        assert!(new_service_recovery(&existing, false).is_none());
+    }
+}
 
 /// Run after fresh setup, explicit disable, ordinary start and reinstall with
 /// autostart off. Each step must independently report manual start in SCM.
