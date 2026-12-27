@@ -1,10 +1,14 @@
 use std::cmp::Reverse;
+use std::collections::hash_map::RandomState;
 use std::collections::BTreeSet;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use adpi_win::doh::{self, HttpsBodyProbeOutcome};
+use adpi_win::doh::{
+    self, DohError, HttpsBodyProbeOutcome, HttpsResponseOutcome, WsUpgradeResponse,
+};
 
 use super::super::{dns_verdict, system_is_sinkhole};
 use super::{CalibrateIpc, CalibrateService, CliFailure, OverrideGuard};
@@ -13,7 +17,18 @@ pub(super) const CONTROL_DOMAIN: &str = "example.com";
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 const STAGE2_TIMEOUT: Duration = Duration::from_secs(6);
+const DEEP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const STAGE2_MAX_BODY_BYTES: usize = 24 * 1024;
+pub(crate) const YOUTUBE_VOLUME_MAX_BODY_BYTES: usize = 1_536 * 1024;
+pub(crate) const DISCORD_APP_MAX_BODY_BYTES: usize = 512 * 1024;
+pub(crate) const DISCORD_CDN_MAX_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const YOUTUBE_CDN_204_MAX_BODY_BYTES: usize = 4 * 1024;
+pub(crate) const YOUTUBE_CDN_MAX_DISCOVERY_ATTEMPTS: usize = 3;
+pub(crate) const BLOCK_NOTICE_SIZE_THRESHOLD: usize = 16_384;
+pub(crate) const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+#[cfg(test)]
+const WS_MAX_HEADER_BYTES: usize = 16 * 1024;
 const ATTEMPTS_PER_PHASE: usize = 2;
 const TOP_RECHECK_COUNT: usize = 2;
 const TEST_OVERRIDE_TTL_SECS: u64 = 12;
@@ -149,6 +164,410 @@ pub(crate) fn classify_stage2_outcome(outcome: &HttpsBodyProbeOutcome) -> Stage2
     }
 }
 
+/// Полнота подтверждения калибровки для одного сервиса или домена.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CalibrationCompleteness {
+    /// Все обязательные глубокие проверки сервиса пройдены.
+    Full,
+    /// Часть проверок пройдена, но не все обязательные проверки подтверждены.
+    Partial,
+    /// Ни один кандидат не прошёл проверку.
+    Failed,
+    /// Сервис ответил напрямую (`direct 2/2`).
+    Direct,
+}
+
+impl CalibrationCompleteness {
+    /// Машиночитаемое имя статуса полноты.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::Direct => "direct",
+        }
+    }
+
+    /// Короткая русская метка статуса полноты.
+    #[must_use]
+    pub(crate) const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Full => "полная",
+            Self::Partial => "частичная",
+            Self::Failed => "не пройдена",
+            Self::Direct => "напрямую",
+        }
+    }
+}
+
+/// Результат одной глубокой подпробы (например `youtube-video-volume`, `discord-ws`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeepProbeResult {
+    pub(crate) name: &'static str,
+    pub(crate) host: String,
+    pub(crate) ok: bool,
+    pub(crate) required: bool,
+    pub(crate) status: Option<u16>,
+    pub(crate) bytes_read: Option<usize>,
+    pub(crate) detail: String,
+}
+
+/// Кэш обнаруженного YouTube CDN-хоста (`rrX---sn-*.googlevideo.com`) на один прогон.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct YouTubeCdnCache {
+    host: Option<String>,
+    attempts: usize,
+}
+
+impl YouTubeCdnCache {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub(crate) fn discovered(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn attempts(&self) -> usize {
+        self.attempts
+    }
+
+    #[must_use]
+    pub(crate) fn can_attempt_discovery(&self) -> bool {
+        self.host.is_none() && self.attempts < YOUTUBE_CDN_MAX_DISCOVERY_ATTEMPTS
+    }
+
+    pub(crate) fn record_discovery_response(
+        &mut self,
+        location: Option<&str>,
+        body: &[u8],
+    ) -> Option<&str> {
+        if self.host.is_some() {
+            return self.host.as_deref();
+        }
+        if self.attempts >= YOUTUBE_CDN_MAX_DISCOVERY_ATTEMPTS {
+            return None;
+        }
+        self.attempts += 1;
+        if let Some(loc) = location {
+            if let Some(found) = extract_youtube_cdn_host(loc) {
+                self.host = Some(found);
+                return self.host.as_deref();
+            }
+        }
+        let body_text = String::from_utf8_lossy(body);
+        if let Some(found) = extract_youtube_cdn_host(&body_text) {
+            self.host = Some(found);
+        }
+        self.host.as_deref()
+    }
+}
+
+/// Определяет, похож ли HTTP-ответ на страницу-заглушку о блокировке провайдера.
+///
+/// Возвращает `true`, если ключевые слова (`blocked`, `заблокирован`, `доступ ограничен`)
+/// встречаются внутри `<title>...</title>` (независимо от размера страницы), либо в любом
+/// месте тела для компактных ответов (`body.len() < 16_384`).
+#[must_use]
+pub(crate) fn looks_like_block_notice(body: &[u8]) -> bool {
+    const KEYWORDS: [&str; 3] = ["blocked", "заблокирован", "доступ ограничен"];
+    let lower = String::from_utf8_lossy(body).to_lowercase();
+
+    if let Some(title_start) = lower.find("<title") {
+        if let Some(gt_rel) = lower[title_start..].find('>') {
+            let content_start = title_start + gt_rel + 1;
+            if let Some(end_rel) = lower[content_start..].find("</title>") {
+                let title = &lower[content_start..content_start + end_rel];
+                if KEYWORDS.iter().any(|kw| title.contains(kw)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if body.len() < BLOCK_NOTICE_SIZE_THRESHOLD {
+        return KEYWORDS.iter().any(|kw| lower.contains(kw));
+    }
+    false
+}
+
+/// Детерминированно извлекает первый YouTube CDN-хост вида
+/// `rr[0-9]{1,3}---sn-[a-z0-9-]{1,47}[a-z0-9].googlevideo.com`,
+/// ограниченный не-хостнейм символами (без regex).
+#[must_use]
+pub(crate) fn extract_youtube_cdn_host(text: &str) -> Option<String> {
+    const SUFFIX: &str = ".googlevideo.com";
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if bytes[i] == b'r'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'r'
+            && (i == 0 || !is_hostname_char(bytes[i - 1]))
+        {
+            let mut j = i + 2;
+            let digits_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && j - digits_start < 3 {
+                j += 1;
+            }
+            let digits_len = j - digits_start;
+            if (1..=3).contains(&digits_len) && bytes[j..].starts_with(b"---sn-") {
+                let sn_start = j + 6;
+                let mut k = sn_start;
+                while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'-') {
+                    k += 1;
+                }
+                let sn_len = k - sn_start;
+                if (2..=48).contains(&sn_len)
+                    && bytes[k - 1].is_ascii_alphanumeric()
+                    && bytes[k..].starts_with(SUFFIX.as_bytes())
+                {
+                    let end = k + SUFFIX.len();
+                    if end == bytes.len() || !is_hostname_char(bytes[end]) {
+                        return Some(lower[i..end].to_owned());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_hostname_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_'
+}
+
+/// Генерирует 16 случайных байт и кодирует их в Base64 для заголовка `Sec-WebSocket-Key`.
+#[must_use]
+pub(crate) fn generate_ws_key() -> String {
+    let mut key = [0_u8; 16];
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u128(now_nanos);
+    h1.write_u32(std::process::id());
+    let v1 = h1.finish();
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(v1 ^ 0x9e37_79b9_7f4a_7c15);
+    h2.write_u128(now_nanos.rotate_left(17));
+    let v2 = h2.finish();
+
+    key[..8].copy_from_slice(&v1.to_le_bytes());
+    key[8..].copy_from_slice(&v2.to_le_bytes());
+    base64_encode(&key)
+}
+
+/// Вычисляет ожидаемое значение `Sec-WebSocket-Accept` по RFC 6455.
+#[must_use]
+pub(crate) fn compute_ws_accept(key: &str) -> String {
+    let mut combined = String::with_capacity(key.len() + WS_GUID.len());
+    combined.push_str(key);
+    combined.push_str(WS_GUID);
+    base64_encode(&sha1_digest(combined.as_bytes()))
+}
+
+/// Проверяет заголовки HTTP 101 Switching Protocols для WebSocket handshake (RFC 6455).
+pub(crate) fn validate_ws_upgrade_response(
+    key: &str,
+    status: u16,
+    upgrade: Option<&str>,
+    connection: Option<&str>,
+    accept: Option<&str>,
+) -> Result<(), String> {
+    if status != 101 {
+        return Err(format!(
+            "expected HTTP 101 Switching Protocols, got {status}"
+        ));
+    }
+    let upgrade_ok = upgrade
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if !upgrade_ok {
+        return Err("missing or invalid Upgrade header (expected websocket)".to_owned());
+    }
+    let connection_ok = connection.is_some_and(|v| {
+        v.split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    if !connection_ok {
+        return Err("missing or invalid Connection header (expected Upgrade)".to_owned());
+    }
+    let expected = compute_ws_accept(key);
+    match accept.map(str::trim) {
+        Some(actual) if actual == expected => Ok(()),
+        Some(_) => Err("Sec-WebSocket-Accept mismatch".to_owned()),
+        None => Err("missing Sec-WebSocket-Accept header".to_owned()),
+    }
+}
+
+/// Выполняет WebSocket handshake (RFC 6455) поверх произвольного `Read + Write` потока.
+#[cfg(test)]
+pub(crate) fn probe_ws_over_stream<S: Read + Write>(
+    host: &str,
+    path: &str,
+    key: &str,
+    stream: &mut S,
+) -> Result<(), String> {
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|error| format!("websocket request write failed: {error}"))?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0_u8; 1024];
+    loop {
+        let read = stream
+            .read(&mut buf)
+            .map_err(|error| format!("websocket response read failed: {error}"))?;
+        if read == 0 {
+            return Err("connection closed before websocket headers completed".to_owned());
+        }
+        raw.extend_from_slice(&buf[..read]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if raw.len() > WS_MAX_HEADER_BYTES {
+            return Err("websocket response headers exceeded limit".to_owned());
+        }
+    }
+
+    let text = String::from_utf8_lossy(&raw);
+    let head = text.split("\r\n\r\n").next().unwrap_or(&text);
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty websocket HTTP response".to_owned())?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
+
+    let mut upgrade: Option<String> = None;
+    let mut connection: Option<String> = None;
+    let mut accept: Option<String> = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("upgrade") {
+                upgrade = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("connection") {
+                connection = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+                accept = Some(value.to_owned());
+            }
+        }
+    }
+
+    validate_ws_upgrade_response(
+        key,
+        status,
+        upgrade.as_deref(),
+        connection.as_deref(),
+        accept.as_deref(),
+    )
+}
+
+/// Чистая реализация SHA-1 (FIPS 180-4 / RFC 3174) для RFC 6455 без внешних крейтов.
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xefcd_ab89;
+    let mut h2: u32 = 0x98ba_dcfe;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xc3d2_e1f0;
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(input.len() + 72);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0_u32; 80];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999_u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1_u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc_u32),
+                _ => (b ^ c ^ d, 0xca62_c1d6_u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0_u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+/// Стандартное Base64-кодирование (RFC 4648) с `=` padding.
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Результат испытаний одной стратегии на целевом домене.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StrategyTrial {
@@ -161,6 +580,7 @@ pub(crate) struct StrategyTrial {
     pub(crate) latencies_ms: Vec<u64>,
     pub(crate) errors: Vec<String>,
     pub(crate) stage2_verdict: Option<Stage2Verdict>,
+    pub(crate) deep_probes: Vec<DeepProbeResult>,
 }
 
 impl StrategyTrial {
@@ -205,6 +625,8 @@ pub(crate) struct TargetCalibration {
     pub(crate) strategy_trials: Vec<StrategyTrial>,
     pub(crate) stage2_url: Option<String>,
     pub(crate) stage2_schannel_inconclusive: bool,
+    pub(crate) deep_probes: Vec<DeepProbeResult>,
+    pub(crate) completeness: CalibrationCompleteness,
     pub(crate) winner: Option<String>,
     pub(crate) winner_median_ms: Option<u64>,
     pub(crate) note: String,
@@ -234,6 +656,69 @@ pub(crate) trait CalibrateProber {
         timeout: Duration,
         max_bytes: usize,
     ) -> HttpsBodyProbeOutcome;
+    /// Выполняет ограниченную HTTPS GET-пробу с телом ответа и опциональным заголовком `Host`.
+    fn probe_http_response(
+        &mut self,
+        sni_host: &str,
+        _host_header_override: Option<&str>,
+        path: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> HttpsResponseOutcome {
+        match self.probe_stage2(sni_host, path, timeout, max_bytes) {
+            HttpsBodyProbeOutcome::Completed {
+                status,
+                bytes_read,
+                content_length,
+                reached_cap,
+            } => HttpsResponseOutcome::Completed {
+                status,
+                body: vec![0_u8; bytes_read],
+                content_length,
+                reached_cap,
+                location: None,
+            },
+            HttpsBodyProbeOutcome::PreBodyError { reason } => {
+                HttpsResponseOutcome::PreBodyError { reason }
+            }
+            HttpsBodyProbeOutcome::MidBodyError {
+                status,
+                bytes_read,
+                content_length,
+                reason,
+            } => HttpsResponseOutcome::MidBodyError {
+                status,
+                bytes_read,
+                content_length,
+                reason,
+            },
+            HttpsBodyProbeOutcome::MidBodyTimeout {
+                status,
+                bytes_read,
+                content_length,
+                reason,
+            } => HttpsResponseOutcome::MidBodyTimeout {
+                status,
+                bytes_read,
+                content_length,
+                reason,
+            },
+        }
+    }
+    /// Выполняет RFC 6455 WebSocket upgrade handshake поверх TLS.
+    fn probe_ws_upgrade(
+        &mut self,
+        host: &str,
+        path: &str,
+        sec_ws_key: &str,
+        timeout: Duration,
+    ) -> Result<WsUpgradeResponse, DohError> {
+        let _ = (host, path, sec_ws_key, timeout);
+        Err(DohError::WinHttp {
+            operation: "probe_ws_upgrade",
+            code: 0,
+        })
+    }
 }
 
 pub(super) struct SystemProber;
@@ -255,6 +740,27 @@ impl CalibrateProber for SystemProber {
         max_bytes: usize,
     ) -> HttpsBodyProbeOutcome {
         doh::probe_https_body(host, path, timeout, max_bytes)
+    }
+
+    fn probe_http_response(
+        &mut self,
+        sni_host: &str,
+        host_header_override: Option<&str>,
+        path: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> HttpsResponseOutcome {
+        doh::probe_https_response(sni_host, host_header_override, path, timeout, max_bytes)
+    }
+
+    fn probe_ws_upgrade(
+        &mut self,
+        host: &str,
+        path: &str,
+        sec_ws_key: &str,
+        timeout: Duration,
+    ) -> Result<WsUpgradeResponse, DohError> {
+        doh::probe_https_websocket_upgrade(host, path, sec_ws_key, timeout)
     }
 }
 
@@ -326,11 +832,27 @@ pub(super) fn check_control_domain(prober: &mut dyn CalibrateProber) -> ControlC
     }
 }
 
+#[cfg(test)]
 pub(super) fn calibrate_one_domain(
     service: Option<CalibrateService>,
     domain: &str,
     stage2_url: Option<&str>,
     candidates: &[String],
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+) -> Result<TargetCalibration, CliFailure> {
+    let mut cache = YouTubeCdnCache::new();
+    calibrate_one_domain_with_cache(
+        service, domain, stage2_url, candidates, &mut cache, ipc, prober,
+    )
+}
+
+pub(super) fn calibrate_one_domain_with_cache(
+    service: Option<CalibrateService>,
+    domain: &str,
+    stage2_url: Option<&str>,
+    candidates: &[String],
+    cdn_cache: &mut YouTubeCdnCache,
     ipc: &mut dyn CalibrateIpc,
     prober: &mut dyn CalibrateProber,
 ) -> Result<TargetCalibration, CliFailure> {
@@ -349,6 +871,8 @@ pub(super) fn calibrate_one_domain(
             strategy_trials: Vec::new(),
             stage2_url: stage2_url.map(ToOwned::to_owned),
             stage2_schannel_inconclusive: false,
+            deep_probes: Vec::new(),
+            completeness: CalibrationCompleteness::Failed,
             winner: None,
             winner_median_ms: None,
             note,
@@ -376,6 +900,8 @@ pub(super) fn calibrate_one_domain(
             strategy_trials: Vec::new(),
             stage2_url: stage2_url.map(ToOwned::to_owned),
             stage2_schannel_inconclusive: false,
+            deep_probes: Vec::new(),
+            completeness: CalibrationCompleteness::Direct,
             winner: Some("direct".to_owned()),
             winner_median_ms: median,
             note:
@@ -393,6 +919,8 @@ pub(super) fn calibrate_one_domain(
             strategy_trials: Vec::new(),
             stage2_url: stage2_url.map(ToOwned::to_owned),
             stage2_schannel_inconclusive: false,
+            deep_probes: Vec::new(),
+            completeness: CalibrationCompleteness::Failed,
             winner: None,
             winner_median_ms: None,
             note: "нет активных TLS-стратегий для перебора".to_owned(),
@@ -547,6 +1075,27 @@ pub(super) fn calibrate_one_domain(
         (None, None, note.to_owned())
     };
 
+    // 6. Глубокие проверки v2 для победителя Stage 1/2 (YouTube/Discord/Roblox/X).
+    let mut deep_probes = Vec::new();
+    let mut completeness = if winner.is_some() {
+        CalibrationCompleteness::Full
+    } else {
+        CalibrationCompleteness::Failed
+    };
+    if let Some(winner_name) = winner.as_deref() {
+        if let Some(svc) = service {
+            let winner_idx = trials.iter().position(|t| t.strategy == winner_name);
+            let results = run_service_deep_probes(svc, winner_name, cdn_cache, ipc, prober)?;
+            if !results.is_empty() {
+                completeness = compute_completeness(&results);
+                if let Some(idx) = winner_idx {
+                    trials[idx].deep_probes = results.clone();
+                }
+                deep_probes = results;
+            }
+        }
+    }
+
     Ok(TargetCalibration {
         service,
         resolution,
@@ -555,10 +1104,511 @@ pub(super) fn calibrate_one_domain(
         strategy_trials: trials,
         stage2_url: stage2_url.map(ToOwned::to_owned),
         stage2_schannel_inconclusive,
+        deep_probes,
+        completeness,
         winner,
         winner_median_ms,
         note,
     })
+}
+
+/// Вычисляет полноту калибровки по списку глубоких проверок.
+#[must_use]
+pub(crate) fn compute_completeness(deep_probes: &[DeepProbeResult]) -> CalibrationCompleteness {
+    let required: Vec<_> = deep_probes.iter().filter(|p| p.required).collect();
+    if required.is_empty() {
+        return if deep_probes.iter().all(|p| p.ok) {
+            CalibrationCompleteness::Full
+        } else {
+            CalibrationCompleteness::Partial
+        };
+    }
+    let passed = required.iter().filter(|p| p.ok).count();
+    if passed == required.len() {
+        CalibrationCompleteness::Full
+    } else if passed > 0 {
+        CalibrationCompleteness::Partial
+    } else {
+        CalibrationCompleteness::Failed
+    }
+}
+
+/// Выполняет глубокие подпробы v2 для конкретного сервиса под `OverrideGuard`.
+pub(crate) fn run_service_deep_probes(
+    service: CalibrateService,
+    strategy: &str,
+    cdn_cache: &mut YouTubeCdnCache,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+) -> Result<Vec<DeepProbeResult>, CliFailure> {
+    match service {
+        CalibrateService::YouTube => run_youtube_deep_probes(strategy, cdn_cache, ipc, prober),
+        CalibrateService::Discord => run_discord_deep_probes(strategy, ipc, prober),
+        CalibrateService::Roblox | CalibrateService::X | CalibrateService::All => Ok(Vec::new()),
+    }
+}
+
+/// Выполняет глубокие пробы YouTube: `youtube-video-volume` (SNI `redirector.googlevideo.com` +
+/// `Host: www.youtube.com`, cap 1.5 MiB) и опционально `youtube-cdn-204` при найденном CDN-хосте.
+pub(crate) fn run_youtube_deep_probes(
+    strategy: &str,
+    cdn_cache: &mut YouTubeCdnCache,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+) -> Result<Vec<DeepProbeResult>, CliFailure> {
+    let mut results = Vec::new();
+
+    // Screen/discovery на redirector.googlevideo.com (до 3 попыток на sweep).
+    if cdn_cache.can_attempt_discovery() {
+        let _guard = OverrideGuard::activate(
+            ipc,
+            "redirector.googlevideo.com",
+            strategy,
+            TEST_OVERRIDE_TTL_SECS,
+        )?;
+        let resp = prober.probe_http_response(
+            "redirector.googlevideo.com",
+            None,
+            "/",
+            STAGE2_TIMEOUT,
+            STAGE2_MAX_BODY_BYTES,
+        );
+        if let HttpsResponseOutcome::Completed { body, location, .. } = &resp {
+            cdn_cache.record_discovery_response(location.as_deref(), body);
+        } else {
+            cdn_cache.record_discovery_response(None, &[]);
+        }
+    }
+
+    // Обязательная объёмная проба: SNI redirector.googlevideo.com + Host: www.youtube.com.
+    let volume_outcome = {
+        let _guard = OverrideGuard::activate(
+            ipc,
+            "redirector.googlevideo.com",
+            strategy,
+            TEST_OVERRIDE_TTL_SECS,
+        )?;
+        prober.probe_http_response(
+            "redirector.googlevideo.com",
+            Some("www.youtube.com"),
+            "/",
+            DEEP_PROBE_TIMEOUT,
+            YOUTUBE_VOLUME_MAX_BODY_BYTES,
+        )
+    };
+    if let HttpsResponseOutcome::Completed { body, location, .. } = &volume_outcome {
+        if cdn_cache.discovered().is_none() {
+            cdn_cache.record_discovery_response(location.as_deref(), body);
+        }
+    }
+    results.push(evaluate_youtube_volume_response(&volume_outcome));
+
+    // Дополнительная проба CDN /generate_24 -> HTTP 204, если CDN-хост был обнаружен.
+    if let Some(cdn_host) = cdn_cache.discovered().map(ToOwned::to_owned) {
+        let cdn_outcome = {
+            let _guard = OverrideGuard::activate(ipc, &cdn_host, strategy, TEST_OVERRIDE_TTL_SECS)?;
+            prober.probe_http_response(
+                &cdn_host,
+                None,
+                "/generate_24",
+                STAGE2_TIMEOUT,
+                YOUTUBE_CDN_204_MAX_BODY_BYTES,
+            )
+        };
+        results.push(evaluate_youtube_cdn_204_response(&cdn_host, &cdn_outcome));
+    }
+
+    Ok(results)
+}
+
+/// Оценивает результат `youtube-video-volume`.
+#[must_use]
+pub(crate) fn evaluate_youtube_volume_response(outcome: &HttpsResponseOutcome) -> DeepProbeResult {
+    match outcome {
+        HttpsResponseOutcome::Completed {
+            status,
+            body,
+            content_length,
+            reached_cap,
+            ..
+        } => {
+            if !(200..300).contains(status) {
+                return DeepProbeResult {
+                    name: "youtube-video-volume",
+                    host: "redirector.googlevideo.com".to_owned(),
+                    ok: false,
+                    required: true,
+                    status: Some(*status),
+                    bytes_read: Some(body.len()),
+                    detail: format!("неожиданный HTTP статус {status}"),
+                };
+            }
+            if looks_like_block_notice(body) {
+                return DeepProbeResult {
+                    name: "youtube-video-volume",
+                    host: "redirector.googlevideo.com".to_owned(),
+                    ok: false,
+                    required: true,
+                    status: Some(*status),
+                    bytes_read: Some(body.len()),
+                    detail: "ответ похож на заглушку блокировки провайдера".to_owned(),
+                };
+            }
+            if let Some(expected) = content_length {
+                if !*reached_cap && body.len() as u64 != *expected {
+                    return DeepProbeResult {
+                        name: "youtube-video-volume",
+                        host: "redirector.googlevideo.com".to_owned(),
+                        ok: false,
+                        required: true,
+                        status: Some(*status),
+                        bytes_read: Some(body.len()),
+                        detail: format!(
+                            "тело оборвано: прочитано {} из {expected} байт",
+                            body.len()
+                        ),
+                    };
+                }
+            }
+            DeepProbeResult {
+                name: "youtube-video-volume",
+                host: "redirector.googlevideo.com".to_owned(),
+                ok: true,
+                required: true,
+                status: Some(*status),
+                bytes_read: Some(body.len()),
+                detail: format!("ok ({} байт)", body.len()),
+            }
+        }
+        HttpsResponseOutcome::PreBodyError { reason } => DeepProbeResult {
+            name: "youtube-video-volume",
+            host: "redirector.googlevideo.com".to_owned(),
+            ok: false,
+            required: true,
+            status: None,
+            bytes_read: Some(0),
+            detail: format!("ошибка до начала тела: {reason}"),
+        },
+        HttpsResponseOutcome::MidBodyError {
+            status,
+            bytes_read,
+            reason,
+            ..
+        }
+        | HttpsResponseOutcome::MidBodyTimeout {
+            status,
+            bytes_read,
+            reason,
+            ..
+        } => DeepProbeResult {
+            name: "youtube-video-volume",
+            host: "redirector.googlevideo.com".to_owned(),
+            ok: false,
+            required: true,
+            status: Some(*status),
+            bytes_read: Some(*bytes_read),
+            detail: format!("обрыв/таймаут тела на {bytes_read} байт: {reason}"),
+        },
+    }
+}
+
+/// Оценивает результат `youtube-cdn-204`.
+#[must_use]
+pub(crate) fn evaluate_youtube_cdn_204_response(
+    cdn_host: &str,
+    outcome: &HttpsResponseOutcome,
+) -> DeepProbeResult {
+    match outcome {
+        HttpsResponseOutcome::Completed { status: 204, .. } => DeepProbeResult {
+            name: "youtube-cdn-204",
+            host: cdn_host.to_owned(),
+            ok: true,
+            required: true,
+            status: Some(204),
+            bytes_read: Some(0),
+            detail: "ok (HTTP 204)".to_owned(),
+        },
+        HttpsResponseOutcome::Completed { status, body, .. } => DeepProbeResult {
+            name: "youtube-cdn-204",
+            host: cdn_host.to_owned(),
+            ok: false,
+            required: true,
+            status: Some(*status),
+            bytes_read: Some(body.len()),
+            detail: format!("ожидался HTTP 204, получен {status}"),
+        },
+        HttpsResponseOutcome::PreBodyError { reason } => DeepProbeResult {
+            name: "youtube-cdn-204",
+            host: cdn_host.to_owned(),
+            ok: false,
+            required: true,
+            status: None,
+            bytes_read: Some(0),
+            detail: format!("ошибка до ответа: {reason}"),
+        },
+        HttpsResponseOutcome::MidBodyError {
+            status,
+            bytes_read,
+            reason,
+            ..
+        }
+        | HttpsResponseOutcome::MidBodyTimeout {
+            status,
+            bytes_read,
+            reason,
+            ..
+        } => DeepProbeResult {
+            name: "youtube-cdn-204",
+            host: cdn_host.to_owned(),
+            ok: false,
+            required: true,
+            status: Some(*status),
+            bytes_read: Some(*bytes_read),
+            detail: format!("ошибка чтения: {reason}"),
+        },
+    }
+}
+
+/// Выполняет глубокие пробы Discord: `discord-app` (`GLOBAL_ENV`), `discord-cdn` (PNG magic) и
+/// `discord-ws` (RFC 6455 upgrade на `gateway.discord.gg:443`).
+pub(crate) fn run_discord_deep_probes(
+    strategy: &str,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+) -> Result<Vec<DeepProbeResult>, CliFailure> {
+    let mut results = Vec::new();
+
+    // 1. discord-app
+    let app_outcome = {
+        let _guard = OverrideGuard::activate(ipc, "discord.com", strategy, TEST_OVERRIDE_TTL_SECS)?;
+        prober.probe_http_response(
+            "discord.com",
+            None,
+            "/app",
+            DEEP_PROBE_TIMEOUT,
+            DISCORD_APP_MAX_BODY_BYTES,
+        )
+    };
+    results.push(evaluate_discord_app_response(&app_outcome));
+
+    // 2. discord-cdn
+    let cdn_outcome = {
+        let _guard =
+            OverrideGuard::activate(ipc, "cdn.discordapp.com", strategy, TEST_OVERRIDE_TTL_SECS)?;
+        prober.probe_http_response(
+            "cdn.discordapp.com",
+            None,
+            "/embed/avatars/0.png",
+            STAGE2_TIMEOUT,
+            DISCORD_CDN_MAX_BODY_BYTES,
+        )
+    };
+    results.push(evaluate_discord_cdn_response(&cdn_outcome));
+
+    // 3. discord-ws
+    let ws_key = generate_ws_key();
+    let ws_outcome = {
+        let _guard =
+            OverrideGuard::activate(ipc, "gateway.discord.gg", strategy, TEST_OVERRIDE_TTL_SECS)?;
+        prober.probe_ws_upgrade(
+            "gateway.discord.gg",
+            "/?v=10&encoding=json",
+            &ws_key,
+            STAGE2_TIMEOUT,
+        )
+    };
+    let ws_result = match ws_outcome {
+        Ok(resp) => match validate_ws_upgrade_response(
+            &ws_key,
+            resp.status,
+            resp.upgrade.as_deref(),
+            resp.connection.as_deref(),
+            resp.accept.as_deref(),
+        ) {
+            Ok(()) => DeepProbeResult {
+                name: "discord-ws",
+                host: "gateway.discord.gg".to_owned(),
+                ok: true,
+                required: true,
+                status: Some(resp.status),
+                bytes_read: None,
+                detail: "ok (HTTP 101 Switching Protocols)".to_owned(),
+            },
+            Err(reason) => DeepProbeResult {
+                name: "discord-ws",
+                host: "gateway.discord.gg".to_owned(),
+                ok: false,
+                required: true,
+                status: Some(resp.status),
+                bytes_read: None,
+                detail: reason,
+            },
+        },
+        Err(error) => DeepProbeResult {
+            name: "discord-ws",
+            host: "gateway.discord.gg".to_owned(),
+            ok: false,
+            required: true,
+            status: None,
+            bytes_read: None,
+            detail: error.to_string(),
+        },
+    };
+    results.push(ws_result);
+
+    Ok(results)
+}
+
+/// Оценивает результат `discord-app` (HTTP 2xx, `!looks_like_block_notice`, содержит `GLOBAL_ENV`).
+#[must_use]
+pub(crate) fn evaluate_discord_app_response(outcome: &HttpsResponseOutcome) -> DeepProbeResult {
+    match outcome {
+        HttpsResponseOutcome::Completed { status, body, .. } => {
+            if !(200..300).contains(status) {
+                return DeepProbeResult {
+                    name: "discord-app",
+                    host: "discord.com".to_owned(),
+                    ok: false,
+                    required: true,
+                    status: Some(*status),
+                    bytes_read: Some(body.len()),
+                    detail: format!("неожиданный HTTP статус {status}"),
+                };
+            }
+            if looks_like_block_notice(body) {
+                return DeepProbeResult {
+                    name: "discord-app",
+                    host: "discord.com".to_owned(),
+                    ok: false,
+                    required: true,
+                    status: Some(*status),
+                    bytes_read: Some(body.len()),
+                    detail: "ответ похож на заглушку блокировки провайдера".to_owned(),
+                };
+            }
+            if !body
+                .windows(b"GLOBAL_ENV".len())
+                .any(|w| w == b"GLOBAL_ENV")
+            {
+                return DeepProbeResult {
+                    name: "discord-app",
+                    host: "discord.com".to_owned(),
+                    ok: false,
+                    required: true,
+                    status: Some(*status),
+                    bytes_read: Some(body.len()),
+                    detail: "в ответе /app отсутствует маркер GLOBAL_ENV".to_owned(),
+                };
+            }
+            DeepProbeResult {
+                name: "discord-app",
+                host: "discord.com".to_owned(),
+                ok: true,
+                required: true,
+                status: Some(*status),
+                bytes_read: Some(body.len()),
+                detail: format!("ok ({} байт, GLOBAL_ENV найден)", body.len()),
+            }
+        }
+        HttpsResponseOutcome::PreBodyError { reason } => DeepProbeResult {
+            name: "discord-app",
+            host: "discord.com".to_owned(),
+            ok: false,
+            required: true,
+            status: None,
+            bytes_read: Some(0),
+            detail: format!("ошибка до начала тела: {reason}"),
+        },
+        HttpsResponseOutcome::MidBodyError {
+            status,
+            bytes_read,
+            reason,
+            ..
+        }
+        | HttpsResponseOutcome::MidBodyTimeout {
+            status,
+            bytes_read,
+            reason,
+            ..
+        } => DeepProbeResult {
+            name: "discord-app",
+            host: "discord.com".to_owned(),
+            ok: false,
+            required: true,
+            status: Some(*status),
+            bytes_read: Some(*bytes_read),
+            detail: format!("обрыв/таймаут тела: {reason}"),
+        },
+    }
+}
+
+/// Оценивает результат `discord-cdn` (HTTP 200 и валидный PNG magic header).
+#[must_use]
+pub(crate) fn evaluate_discord_cdn_response(outcome: &HttpsResponseOutcome) -> DeepProbeResult {
+    match outcome {
+        HttpsResponseOutcome::Completed { status, body, .. } => {
+            if *status != 200 {
+                return DeepProbeResult {
+                    name: "discord-cdn",
+                    host: "cdn.discordapp.com".to_owned(),
+                    ok: false,
+                    required: true,
+                    status: Some(*status),
+                    bytes_read: Some(body.len()),
+                    detail: format!("ожидался HTTP 200, получен {status}"),
+                };
+            }
+            if !body.starts_with(&PNG_MAGIC) {
+                return DeepProbeResult {
+                    name: "discord-cdn",
+                    host: "cdn.discordapp.com".to_owned(),
+                    ok: false,
+                    required: true,
+                    status: Some(*status),
+                    bytes_read: Some(body.len()),
+                    detail: "ответ не содержит PNG magic header".to_owned(),
+                };
+            }
+            DeepProbeResult {
+                name: "discord-cdn",
+                host: "cdn.discordapp.com".to_owned(),
+                ok: true,
+                required: true,
+                status: Some(*status),
+                bytes_read: Some(body.len()),
+                detail: format!("ok ({} байт, PNG)", body.len()),
+            }
+        }
+        HttpsResponseOutcome::PreBodyError { reason } => DeepProbeResult {
+            name: "discord-cdn",
+            host: "cdn.discordapp.com".to_owned(),
+            ok: false,
+            required: true,
+            status: None,
+            bytes_read: Some(0),
+            detail: format!("ошибка до начала тела: {reason}"),
+        },
+        HttpsResponseOutcome::MidBodyError {
+            status,
+            bytes_read,
+            reason,
+            ..
+        }
+        | HttpsResponseOutcome::MidBodyTimeout {
+            status,
+            bytes_read,
+            reason,
+            ..
+        } => DeepProbeResult {
+            name: "discord-cdn",
+            host: "cdn.discordapp.com".to_owned(),
+            ok: false,
+            required: true,
+            status: Some(*status),
+            bytes_read: Some(*bytes_read),
+            detail: format!("обрыв/таймаут тела: {reason}"),
+        },
+    }
 }
 
 fn run_stage2_phase(
@@ -615,6 +1665,7 @@ fn run_strategy_phase(
         latencies_ms,
         errors,
         stage2_verdict: None,
+        deep_probes: Vec::new(),
     })
 }
 

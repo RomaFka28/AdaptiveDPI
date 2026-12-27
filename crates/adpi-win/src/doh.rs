@@ -17,7 +17,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
@@ -26,8 +26,8 @@ use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DISABLE_AUTHENTICATION,
     WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CUSTOM,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 /// Pinned DoH endpoint host.
@@ -538,6 +538,324 @@ fn classify_mid_body_winhttp_error(
             reason: other.to_string(),
         },
     }
+}
+
+/// Outcome of a bounded direct HTTPS GET response probe (including body bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpsResponseOutcome {
+    /// Response headers were received and body reading ended cleanly (EOF or `max_bytes` cap).
+    Completed {
+        /// Numeric HTTP status code.
+        status: u16,
+        /// Body bytes read (at most `max_bytes`).
+        body: Vec<u8>,
+        /// Parsed `Content-Length` header value when present.
+        content_length: Option<u64>,
+        /// True when reading stopped because `max_bytes` was reached.
+        reached_cap: bool,
+        /// Optional `Location` response header value (redirects are never followed).
+        location: Option<String>,
+    },
+    /// WinHTTP failed before response headers/body began (e.g. TLS/SChannel, DNS, connect error).
+    PreBodyError {
+        /// Human-readable error detail.
+        reason: String,
+    },
+    /// Connection failed or reset mid-body after HTTP headers were received.
+    MidBodyError {
+        /// Numeric HTTP status code received before the body failed.
+        status: u16,
+        /// Number of body bytes read before the error.
+        bytes_read: usize,
+        /// Parsed `Content-Length` header value when present.
+        content_length: Option<u64>,
+        /// Human-readable error detail.
+        reason: String,
+    },
+    /// Body read timed out after HTTP headers were received.
+    MidBodyTimeout {
+        /// Numeric HTTP status code received before the timeout.
+        status: u16,
+        /// Number of body bytes read before the timeout.
+        bytes_read: usize,
+        /// Parsed `Content-Length` header value when present.
+        content_length: Option<u64>,
+        /// Human-readable error detail.
+        reason: String,
+    },
+}
+
+/// Response metadata from a TLS WebSocket upgrade handshake probe (RFC 6455).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WsUpgradeResponse {
+    /// Numeric HTTP status code (`101` for a valid upgrade).
+    pub status: u16,
+    /// Value of the `Upgrade` response header, if present.
+    pub upgrade: Option<String>,
+    /// Value of the `Connection` response header, if present.
+    pub connection: Option<String>,
+    /// Value of the `Sec-WebSocket-Accept` response header, if present.
+    pub accept: Option<String>,
+}
+
+/// Performs a bounded HTTPS GET with `WINHTTP_ACCESS_TYPE_NO_PROXY`, strict TLS certificate
+/// validation (`WINHTTP_FLAG_SECURE`), redirects/auth/cookies disabled, an optional `Host`
+/// header override, and reads at most `max_bytes` of the response body.
+#[must_use]
+pub fn probe_https_response(
+    sni_host: &str,
+    host_header_override: Option<&str>,
+    path: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> HttpsResponseOutcome {
+    let extra_header = match host_header_override {
+        Some(override_host) => {
+            if !is_safe_header_value(override_host) {
+                return HttpsResponseOutcome::PreBodyError {
+                    reason: "invalid Host header override".to_owned(),
+                };
+            }
+            Some(format!("Host: {override_host}\r\n"))
+        }
+        None => None,
+    };
+
+    let budget = RequestBudget::from_timeout(timeout);
+    let (_session, _connect, request) = match open_request(
+        sni_host,
+        path,
+        &budget,
+        WINHTTP_ACCESS_TYPE_NO_PROXY,
+        extra_header.as_deref(),
+    ) {
+        Ok(handles) => handles,
+        Err(error) => {
+            return HttpsResponseOutcome::PreBodyError {
+                reason: error.to_string(),
+            };
+        }
+    };
+
+    let status = match send_request(&request, &budget) {
+        Ok(status) => status,
+        Err(error) => {
+            return HttpsResponseOutcome::PreBodyError {
+                reason: error.to_string(),
+            };
+        }
+    };
+
+    let content_length = query_content_length(&request);
+    let location = query_header_string(&request, "Location");
+    if max_bytes == 0 {
+        return HttpsResponseOutcome::Completed {
+            status,
+            body: Vec::new(),
+            content_length,
+            reached_cap: true,
+            location,
+        };
+    }
+
+    let mut body = Vec::new();
+    let mut chunk = vec![0_u8; 4096.min(max_bytes)];
+
+    loop {
+        if let Err(error) = apply_timeouts(request.0, &budget) {
+            return classify_mid_body_response_error(status, error, body.len(), content_length);
+        }
+
+        let mut available: u32 = 0;
+        // SAFETY: the request handle is live and the output size is written only on success.
+        let queried = unsafe { WinHttpQueryDataAvailable(request.0, &mut available) };
+        if queried == 0 {
+            return classify_mid_body_response_error(
+                status,
+                last_winhttp("WinHttpQueryDataAvailable"),
+                body.len(),
+                content_length,
+            );
+        }
+        if available == 0 {
+            return HttpsResponseOutcome::Completed {
+                status,
+                body,
+                content_length,
+                reached_cap: false,
+                location,
+            };
+        }
+
+        let remaining = max_bytes.saturating_sub(body.len());
+        if remaining == 0 {
+            return HttpsResponseOutcome::Completed {
+                status,
+                body,
+                content_length,
+                reached_cap: true,
+                location,
+            };
+        }
+
+        let wanted = usize::try_from(available)
+            .unwrap_or(usize::MAX)
+            .min(remaining)
+            .min(chunk.len());
+        let mut read: u32 = 0;
+        // SAFETY: the request handle is live, `chunk` holds at least `wanted` bytes,
+        // and the byte count is written only on success.
+        let loaded = unsafe {
+            WinHttpReadData(
+                request.0,
+                chunk.as_mut_ptr().cast(),
+                wanted as u32,
+                &mut read,
+            )
+        };
+        if loaded == 0 {
+            return classify_mid_body_response_error(
+                status,
+                last_winhttp("WinHttpReadData"),
+                body.len(),
+                content_length,
+            );
+        }
+
+        let read = usize::try_from(read).unwrap_or(0).min(wanted);
+        body.extend_from_slice(&chunk[..read]);
+        if read == 0 {
+            return HttpsResponseOutcome::Completed {
+                status,
+                body,
+                content_length,
+                reached_cap: false,
+                location,
+            };
+        }
+        if body.len() >= max_bytes {
+            return HttpsResponseOutcome::Completed {
+                status,
+                body,
+                content_length,
+                reached_cap: true,
+                location,
+            };
+        }
+    }
+}
+
+/// Performs an RFC 6455 WebSocket upgrade handshake probe over TLS (`WINHTTP_FLAG_SECURE`,
+/// `WINHTTP_ACCESS_TYPE_NO_PROXY`) and returns the HTTP status and upgrade headers.
+///
+/// # Errors
+///
+/// Returns `DohError` if the request headers are invalid, the deadline expires,
+/// or a WinHTTP call fails.
+pub fn probe_https_websocket_upgrade(
+    host: &str,
+    path: &str,
+    sec_ws_key: &str,
+    timeout: Duration,
+) -> Result<WsUpgradeResponse, DohError> {
+    if !is_safe_header_value(sec_ws_key) || sec_ws_key.is_empty() {
+        return Err(DohError::InvalidName);
+    }
+    let upgrade_headers = format!(
+        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {sec_ws_key}\r\nSec-WebSocket-Version: 13\r\n"
+    );
+    let budget = RequestBudget::from_timeout(timeout);
+    let (_session, _connect, request) = open_request(
+        host,
+        path,
+        &budget,
+        WINHTTP_ACCESS_TYPE_NO_PROXY,
+        Some(&upgrade_headers),
+    )?;
+    let status = send_request(&request, &budget)?;
+    Ok(WsUpgradeResponse {
+        status,
+        upgrade: query_header_string(&request, "Upgrade"),
+        connection: query_header_string(&request, "Connection"),
+        accept: query_header_string(&request, "Sec-WebSocket-Accept"),
+    })
+}
+
+fn is_safe_header_value(value: &str) -> bool {
+    !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+}
+
+fn classify_mid_body_response_error(
+    status: u16,
+    error: DohError,
+    bytes_read: usize,
+    content_length: Option<u64>,
+) -> HttpsResponseOutcome {
+    match error {
+        DohError::Timeout => HttpsResponseOutcome::MidBodyTimeout {
+            status,
+            bytes_read,
+            content_length,
+            reason: error.to_string(),
+        },
+        DohError::WinHttp { code, .. } if code == ERROR_WINHTTP_TIMEOUT => {
+            HttpsResponseOutcome::MidBodyTimeout {
+                status,
+                bytes_read,
+                content_length,
+                reason: error.to_string(),
+            }
+        }
+        other => HttpsResponseOutcome::MidBodyError {
+            status,
+            bytes_read,
+            content_length,
+            reason: other.to_string(),
+        },
+    }
+}
+
+/// Reads an optional custom string response header as UTF-8.
+fn query_header_string(request: &Request, name: &str) -> Option<String> {
+    let header_name = wide(name);
+    let mut byte_len: u32 = 0;
+    // SAFETY: probing with a null buffer and zero length queries the required buffer size.
+    let first = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CUSTOM,
+            header_name.as_ptr(),
+            null_mut(),
+            &mut byte_len,
+            null_mut(),
+        )
+    };
+    if first != 0 || byte_len == 0 {
+        return None;
+    }
+    // SAFETY: GetLastError has no preconditions.
+    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        return None;
+    }
+    let u16_len = (byte_len as usize).div_ceil(size_of::<u16>());
+    let mut buffer = vec![0_u16; u16_len];
+    let mut written = (buffer.len() * size_of::<u16>()) as u32;
+    // SAFETY: `request.0` is live, `header_name` is NUL-terminated, and `buffer` holds `written` bytes.
+    let queried = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CUSTOM,
+            header_name.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut written,
+            null_mut(),
+        )
+    };
+    if queried == 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..end]))
 }
 
 /// Reads the optional numeric `Content-Length` response header.

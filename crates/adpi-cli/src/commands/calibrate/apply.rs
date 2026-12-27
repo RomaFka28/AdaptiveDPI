@@ -12,7 +12,8 @@ use adpi_config::{
 
 use serde_json::Value;
 
-use super::probe::{Stage2Verdict, TargetCalibration};
+use super::probe::{CalibrationCompleteness, Stage2Verdict, TargetCalibration};
+use super::report::describe_tally;
 use super::{CalibrateIpc, CalibrateService, CalibrateTarget, CliFailure};
 
 pub(super) static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +56,41 @@ fn applicable_winner(item: &TargetCalibration) -> Option<&str> {
             reached_cap: false,
         } if *bytes_read > 0 && *length == *bytes_read as u64 => Some(winner),
         _ => None,
+    }
+}
+
+#[must_use]
+pub(super) fn sweep_completeness(results: &[TargetCalibration]) -> CalibrationCompleteness {
+    if results.is_empty() {
+        return CalibrationCompleteness::Failed;
+    }
+    let all_direct = results
+        .iter()
+        .all(|item| item.completeness == CalibrationCompleteness::Direct);
+    if all_direct {
+        return CalibrationCompleteness::Direct;
+    }
+    let all_full_or_direct = results.iter().all(|item| {
+        matches!(
+            item.completeness,
+            CalibrationCompleteness::Full | CalibrationCompleteness::Direct
+        )
+    });
+    if all_full_or_direct {
+        return CalibrationCompleteness::Full;
+    }
+    let any_ok_or_partial = results.iter().any(|item| {
+        matches!(
+            item.completeness,
+            CalibrationCompleteness::Full
+                | CalibrationCompleteness::Partial
+                | CalibrationCompleteness::Direct
+        )
+    });
+    if any_ok_or_partial {
+        CalibrationCompleteness::Partial
+    } else {
+        CalibrationCompleteness::Failed
     }
 }
 
@@ -1147,7 +1183,24 @@ pub(super) fn apply_calibration_results(
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
     baseline_store_version: Option<u64>,
+    allow_partial: bool,
 ) -> ApplySummary {
+    let completeness = sweep_completeness(results);
+    if completeness == CalibrationCompleteness::Partial && !allow_partial {
+        return ApplySummary {
+            requested: true,
+            applied: false,
+            config_dir: data_root.map(|dir| dir.display().to_string()),
+            updated_patterns: Vec::new(),
+            added_patterns: Vec::new(),
+            notes: vec![format!(
+                "частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы)",
+                describe_tally(results)
+            )],
+            error: None,
+        };
+    }
+
     if !has_applicable_winners(results) {
         let notes = results
             .iter()
