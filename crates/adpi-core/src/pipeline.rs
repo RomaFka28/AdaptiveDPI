@@ -2147,14 +2147,16 @@ where
     /// Снимает незавершённые наблюдения при смене сети или пробуждении.
     /// Старые ответы и истечение срока больше не влияют на оценки стратегий.
     pub fn cancel_pending_observations(&mut self) {
+        // После ServerHello handshake уже завершён, но FIN ещё может дать Healthy.
+        self.verdicts.cancel_pending_observations();
+        self.health.cancel_pending_observations(self.clock_now());
+        self.traffic.flush();
         let flows: Vec<_> = self
             .pending_handshakes
             .iter()
             .filter_map(|(flow, pending)| pending.observes.then_some(*flow))
             .collect();
         for flow in flows {
-            self.verdicts.on_abort(flow);
-            self.traffic.on_flow_reused(flow);
             self.complete_handshake(&flow);
             self.flows.remove(&flow);
         }

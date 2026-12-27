@@ -1530,6 +1530,13 @@ impl VerdictState {
         Some(verdict)
     }
 
+    /// При смене сети сохраняет накопленные оценки стратегий и SNI.
+    pub(crate) fn cancel_pending_observations(&mut self) {
+        self.conns.conns.clear();
+        self.attempts.attempts.clear();
+        self.recent_hellos.clear();
+    }
+
     /// Удаляет свидетельство потока по клиентскому abort или RST.
     pub fn on_abort(&mut self, flow: FlowKey) {
         self.conns.remove(flow);
