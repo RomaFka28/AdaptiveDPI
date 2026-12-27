@@ -1443,6 +1443,9 @@ impl ServiceApp {
             bfe,
             fail_open,
             selection,
+            environment: None,
+            event_log: None,
+            primary_cause: None,
         };
         serde_json::to_value(report)
             .map_err(|_| error("internal", "doctor report serialization failed"))

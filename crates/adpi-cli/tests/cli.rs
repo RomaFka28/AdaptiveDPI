@@ -472,3 +472,58 @@ fn autostart_commands_accept_json_and_have_no_ipc_request() {
     assert!(adpi_cli::parse(["adpi", "autostart"]).is_err());
     assert!(adpi_cli::parse(["adpi", "autostart", "status", "extra"]).is_err());
 }
+
+#[test]
+fn doctor_issue_flag_and_redaction_work() {
+    let remote = parse(["adpi", "doctor", "--issue"]).unwrap();
+    assert_eq!(remote.command, CliCommand::DoctorIssue);
+    assert!(!remote.local);
+    assert!(remote.to_request().is_ok());
+
+    let local = parse(["adpi", "doctor", "--local", "--issue"]).unwrap();
+    assert_eq!(local.command, CliCommand::DoctorIssue);
+    assert!(local.local);
+
+    assert!(parse(["adpi", "doctor", "--issue", "extra"]).is_err());
+
+    let redacted = adpi_cli::doctor::redact_user_paths(
+        r"path C:\Users\Alice\AdaptiveDPI and /home/bob/test",
+    );
+    assert!(!redacted.contains("Alice"), "{redacted}");
+    assert!(!redacted.contains("bob"), "{redacted}");
+    assert!(redacted.contains("%USERPROFILE%"), "{redacted}");
+    assert!(redacted.contains('~'), "{redacted}");
+
+    let report_json = r#"{
+        "service": { "state": "running" },
+        "driver": { "state": "ready", "major": 2, "minor": 2 },
+        "config": { "state": "valid" },
+        "conflicts": {
+            "checked": true,
+            "zapret_service": null,
+            "standalone_winws": null,
+            "windivert_service": null
+        },
+        "fail_open": { "state": "ready", "queue_capacity": 4096 },
+        "selection": {
+            "auto_switch": true,
+            "domains": [
+                {
+                    "domain": "secret.example.test",
+                    "active_strategy": "strat-a",
+                    "last_switch_reason": "timeout",
+                    "switches": 2
+                }
+            ]
+        }
+    }"#;
+    let parsed = adpi_cli::doctor::parse_json(report_json).unwrap();
+    let issue_md = adpi_cli::doctor::render_issue_report(&parsed);
+    assert!(
+        issue_md.contains("## AdaptiveDPI Doctor Report"),
+        "{issue_md}"
+    );
+    assert!(issue_md.contains("verdict: healthy"), "{issue_md}");
+    assert!(!issue_md.contains("secret.example.test"), "{issue_md}");
+    assert!(issue_md.contains("tracked_domains=1"), "{issue_md}");
+}

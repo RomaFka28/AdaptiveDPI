@@ -22,6 +22,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::service_manager::ServiceStartMode;
 
+#[path = "doctor_eventlog.rs"]
+mod doctor_eventlog;
+
+pub use doctor_eventlog::{
+    audit_install_path, check_zone_identifiers, decode_error_code, decode_error_code_str,
+    decode_xml_entities, parse_defender_events, parse_error_code, parse_event_xml,
+    parse_scm_events, parse_zone_identifier, query_event_log, DecodedError, DefenderEventRecord,
+    EnvironmentCheck, EventLogReport, ParsedXmlEvent, PathIssue, ScmEventRecord,
+    DEFENDER_EVENT_IDS, INSTALLED_BINARIES, MAX_EVENT_LOG_RECORDS, MAX_SAFE_INSTALL_PATH_LEN,
+    MOTW_ZONE_ID_THRESHOLD, SCM_EVENT_IDS,
+};
+
 /// Имя файла x64-драйвера WinDivert 2.2.
 pub const DRIVER_FILE: &str = "WinDivert64.sys";
 /// Имя службы AdaptiveDPI.
@@ -777,6 +789,86 @@ pub struct SelectionQuarantinedCheck {
     pub remaining_seconds: u64,
 }
 
+/// Deterministic root-cause classification ordered by precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorCause {
+    /// Windows Defender detected or quarantined a file in the install root.
+    DefenderQuarantine,
+    /// One or more installed binaries carry Mark of the Web (`ZoneId >= 3`).
+    MarkOfTheWeb,
+    /// The installation directory path has a Windows deployment hazard.
+    InvalidInstallPath,
+    /// The service is marked for deletion (Win32 error `1072`).
+    ServiceMarkedForDelete,
+    /// The service is disabled in SCM or failed with `1058`.
+    ServiceDisabled,
+    /// SCM logged a startup failure or crash event for the service.
+    ScmFatalError,
+    /// Base Filtering Engine (`BFE`) is stopped or missing.
+    BfeStopped,
+    /// WinDivert driver is missing, unsigned, invalid, or unsupported.
+    DriverMissingOrUnsigned,
+    /// Another DPI tool or conflicting WinDivert service is present.
+    ConflictingDpiTool,
+    /// Configuration failed validation.
+    InvalidConfig,
+    /// Fail-open path is degraded or unverified.
+    FailOpenDegraded,
+    /// No problems detected.
+    Healthy,
+}
+
+impl DoctorCause {
+    /// Returns the stable machine-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DefenderQuarantine => "defender_quarantine",
+            Self::MarkOfTheWeb => "mark_of_the_web",
+            Self::InvalidInstallPath => "invalid_install_path",
+            Self::ServiceMarkedForDelete => "service_marked_for_delete",
+            Self::ServiceDisabled => "service_disabled",
+            Self::ScmFatalError => "scm_fatal_error",
+            Self::BfeStopped => "bfe_stopped",
+            Self::DriverMissingOrUnsigned => "driver_missing_or_unsigned",
+            Self::ConflictingDpiTool => "conflicting_dpi_tool",
+            Self::InvalidConfig => "invalid_config",
+            Self::FailOpenDegraded => "fail_open_degraded",
+            Self::Healthy => "healthy",
+        }
+    }
+
+    /// Returns a concise operator-facing summary without secrets or user paths.
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::DefenderQuarantine => "Windows Defender quarantine/detection in install root",
+            Self::MarkOfTheWeb => "Mark of the Web (:Zone.Identifier) found on installed binaries",
+            Self::InvalidInstallPath => "installation path has Windows deployment hazards",
+            Self::ServiceMarkedForDelete => {
+                "service is marked for deletion (1072); reboot required"
+            }
+            Self::ServiceDisabled => "service is disabled (1058)",
+            Self::ScmFatalError => "SCM reported a service startup failure or crash",
+            Self::BfeStopped => "Base Filtering Engine (BFE) is stopped or missing",
+            Self::DriverMissingOrUnsigned => {
+                "WinDivert driver is missing, unsigned, or unsupported"
+            }
+            Self::ConflictingDpiTool => "conflicting DPI tool or WinDivert service detected",
+            Self::InvalidConfig => "configuration validation failed",
+            Self::FailOpenDegraded => "fail-open path is degraded or not verified",
+            Self::Healthy => "no issues detected",
+        }
+    }
+}
+
+impl fmt::Display for DoctorCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// Полный отчёт doctor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -802,6 +894,15 @@ pub struct DoctorReport {
     /// Возможность резервной DNS-атрибуции. Старые отчёты могут её не указывать.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_fallback: Option<String>,
+    /// Environment audit (install path hazards and Mark of the Web).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<EnvironmentCheck>,
+    /// Read-only Windows Event Log findings (SCM and Defender).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_log: Option<EventLogReport>,
+    /// Deterministic root-cause classification ordered by precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_cause: Option<DoctorCause>,
 }
 
 impl DoctorReport {
@@ -833,6 +934,91 @@ impl DoctorReport {
         }
     }
 
+    /// Evaluates the environment audit status.
+    #[must_use]
+    pub fn environment_status(&self) -> CheckStatus {
+        self.environment
+            .as_ref()
+            .map_or(CheckStatus::Ok, EnvironmentCheck::status)
+    }
+
+    /// Evaluates the Event Log status.
+    #[must_use]
+    pub fn event_log_status(&self) -> CheckStatus {
+        self.event_log
+            .as_ref()
+            .map_or(CheckStatus::Ok, EventLogReport::status)
+    }
+
+    /// Computes the deterministic root cause ordered by precedence.
+    #[must_use]
+    pub fn classify_cause(&self) -> DoctorCause {
+        if let Some(event_log) = &self.event_log {
+            if !event_log.defender_events.is_empty() {
+                return DoctorCause::DefenderQuarantine;
+            }
+        }
+        if let Some(env) = &self.environment {
+            if !env.motw_files.is_empty() {
+                return DoctorCause::MarkOfTheWeb;
+            }
+            if !env.path_issues.is_empty() {
+                return DoctorCause::InvalidInstallPath;
+            }
+        }
+        if let Some(event_log) = &self.event_log {
+            if event_log
+                .scm_events
+                .iter()
+                .any(|e| e.decoded_error.map(|d| d.code) == Some(1072))
+            {
+                return DoctorCause::ServiceMarkedForDelete;
+            }
+        }
+        if self.service_start_mode == Some(ServiceStartMode::Disabled)
+            || self.event_log.as_ref().is_some_and(|log| {
+                log.scm_events
+                    .iter()
+                    .any(|e| e.decoded_error.map(|d| d.code) == Some(1058))
+            })
+        {
+            return DoctorCause::ServiceDisabled;
+        }
+        if self
+            .event_log
+            .as_ref()
+            .is_some_and(|log| !log.scm_events.is_empty())
+        {
+            return DoctorCause::ScmFatalError;
+        }
+        if matches!(
+            self.bfe,
+            Some(ServiceCheck::Stopped | ServiceCheck::NotInstalled)
+        ) {
+            return DoctorCause::BfeStopped;
+        }
+        if matches!(
+            self.driver,
+            DriverCheck::Missing
+                | DriverCheck::AccessDenied
+                | DriverCheck::InvalidSignature
+                | DriverCheck::Unsigned
+                | DriverCheck::UnsupportedVersion { .. }
+        ) {
+            return DoctorCause::DriverMissingOrUnsigned;
+        }
+        if self.conflicts.detected() {
+            return DoctorCause::ConflictingDpiTool;
+        }
+        if matches!(self.config, ConfigCheck::Invalid { .. }) {
+            return DoctorCause::InvalidConfig;
+        }
+        if self.fail_open.status() != CheckStatus::Ok {
+            return DoctorCause::FailOpenDegraded;
+        }
+        DoctorCause::Healthy
+    }
+
     /// Возвращает итог по худшему статусу проверок.
     #[must_use]
     pub fn verdict(&self) -> DoctorVerdict {
@@ -844,6 +1030,8 @@ impl DoctorReport {
             self.conflicts.status(),
             self.bfe_status(),
             self.fail_open.status(),
+            self.environment_status(),
+            self.event_log_status(),
         ];
         if statuses.contains(&CheckStatus::Error) {
             DoctorVerdict::Failed
@@ -882,6 +1070,14 @@ pub trait DoctorProbes {
     fn bfe(&self) -> Option<ServiceCheck> {
         None
     }
+    /// Audits the install path and `:Zone.Identifier` markers when available.
+    fn environment(&self) -> Option<EnvironmentCheck> {
+        None
+    }
+    /// Queries Windows Event Log (SCM + Defender) read-only when available.
+    fn event_log(&self) -> Option<EventLogReport> {
+        None
+    }
     /// Наблюдает состояние fail-open по уже собранным наблюдениям.
     ///
     /// Служба и ёмкость очереди передаются аргументами: doctor опрашивает их
@@ -897,7 +1093,7 @@ pub trait DoctorProbes {
 pub fn run(probes: &dyn DoctorProbes) -> DoctorReport {
     let service = probes.service();
     let config = probes.config();
-    DoctorReport {
+    let mut report = DoctorReport {
         service,
         service_start_mode: probes.service_start_mode(),
         driver: probes.driver(),
@@ -907,7 +1103,12 @@ pub fn run(probes: &dyn DoctorProbes) -> DoctorReport {
         fail_open: probes.fail_open(service, config.queue_capacity),
         selection: None,
         dns_fallback: Some(DNS_FALLBACK_NO_SOURCE.to_owned()),
-    }
+        environment: probes.environment(),
+        event_log: probes.event_log(),
+        primary_cause: None,
+    };
+    report.primary_cause = Some(report.classify_cause());
+    report
 }
 
 /// Набор заранее заданных наблюдений без опроса машины.
@@ -1128,6 +1329,34 @@ impl DoctorProbes for SystemProbes {
 
     fn bfe(&self) -> Option<ServiceCheck> {
         Some(probe_bfe())
+    }
+
+    fn environment(&self) -> Option<EnvironmentCheck> {
+        let install_root = self
+            .driver_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(self.config_dir.as_path());
+        Some(EnvironmentCheck {
+            path_issues: audit_install_path(install_root),
+            motw_files: check_zone_identifiers(install_root),
+        })
+    }
+
+    fn event_log(&self) -> Option<EventLogReport> {
+        #[cfg(windows)]
+        {
+            let install_root = self
+                .driver_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(self.config_dir.as_path());
+            Some(query_event_log(SERVICE_NAME, install_root))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     fn fail_open(&self, service: ServiceCheck, queue_capacity: Option<u32>) -> FailOpenCheck {

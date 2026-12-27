@@ -202,6 +202,8 @@ pub enum CliCommand {
     Status,
     /// Диагностика.
     Doctor,
+    /// Компактный отредактированный отчёт doctor для GitHub Issue.
+    DoctorIssue,
     /// Локально проверить конфигурацию.
     ConfigValidate(String),
     /// Сравнить системный DNS и DoH для домена.
@@ -342,6 +344,7 @@ where
         "--help" | "-h" | "help" if rest.is_empty() => CliCommand::Help,
         "status" if rest.is_empty() => CliCommand::Status,
         "doctor" if rest.is_empty() => CliCommand::Doctor,
+        "doctor" if rest.len() == 1 && rest[0] == "--issue" => CliCommand::DoctorIssue,
         "config" if rest.first().map(String::as_str) == Some("validate") && rest.len() == 2 => {
             CliCommand::ConfigValidate(rest[1].clone())
         }
@@ -488,7 +491,7 @@ where
             )))
         }
     };
-    if local && !matches!(command, CliCommand::Doctor) {
+    if local && !matches!(command, CliCommand::Doctor | CliCommand::DoctorIssue) {
         return Err(CliError::Usage(
             "--local is only valid for the doctor command".to_owned(),
         ));
@@ -858,6 +861,7 @@ pub fn render_help() -> String {
 
   doctor                     reads a DoctorReport from the service
   doctor --local             local probes; cannot verify fail-open or a loaded driver
+  doctor --issue             redacted Markdown doctor summary safe for GitHub Issues
   config validate <dir>      local schema and semantic validation
   config apply <dir>         validate locally, then apply through the installed service
   config apply <dir> --expected-version <n>
@@ -936,7 +940,7 @@ impl Cli {
     pub fn to_request(&self) -> Result<Request, CliError> {
         let command = match &self.command {
             CliCommand::Status => Command::Status,
-            CliCommand::Doctor => Command::Doctor,
+            CliCommand::Doctor | CliCommand::DoctorIssue => Command::Doctor,
             CliCommand::ConfigValidate(_)
             | CliCommand::ConfigApply(_)
             | CliCommand::ConfigApplyChecked { .. }
@@ -1026,6 +1030,10 @@ pub fn run_with_streams_timeout(
                     ),
                 ),
             },
+            CliCommand::DoctorIssue => {
+                let (code, output) = doctor::run_issue(&SystemProbes::discover());
+                RunResult::ok(code, output)
+            }
             _ => RunResult::failed(
                 ExitCode::Usage,
                 error_output(
@@ -1259,6 +1267,20 @@ pub fn run_with_streams_timeout(
 
     if matches!(&cli.command, CliCommand::Doctor) {
         return render_doctor_response(value, cli.json);
+    }
+    if matches!(&cli.command, CliCommand::DoctorIssue) {
+        return match doctor::run_ipc_issue(value) {
+            Ok((code, output)) => RunResult::ok(code, output),
+            Err(error) => {
+                let message = format!(
+                    "service doctor response does not match the DoctorReport schema ({error}); run 'adpi doctor --local --issue' for read-only probes"
+                );
+                RunResult::failed(
+                    ExitCode::Runtime,
+                    error_output(cli.json, "doctor_schema_mismatch", &message),
+                )
+            }
+        };
     }
     RunResult::ok(ExitCode::Ok, render_success(&cli.command, &value, cli.json))
 }
