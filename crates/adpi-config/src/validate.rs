@@ -11,10 +11,10 @@ use adpi_model::DomainName;
 
 use crate::schema::{
     valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig,
-    StrategyParameters, StrategyStep, UpdateMode, UpdateSource, DNS_PIN_MAX_HOSTS,
-    DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS,
-    QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES, QUIC_FRAGMENT_UNIT_BYTES,
-    SCHEMA_VERSION, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
+    StrategyParameters, StrategyStep, UpdateMode, UpdateSource, ALLOWED_TCP_PORTS,
+    DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS,
+    QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES,
+    QUIC_FRAGMENT_UNIT_BYTES, SCHEMA_VERSION, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
 };
 use crate::{ConfigWarning, RuleAction, StartMode};
 
@@ -198,12 +198,12 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
     }
     let mut seen_ports = BTreeSet::new();
     for port in &filter.ports {
-        if !MVP_TCP_PORTS.contains(port) {
+        if !ALLOWED_TCP_PORTS.contains(port) {
             push(
                 issues,
                 ValidationCode::InvalidFilter,
                 "service.filter.ports",
-                format!("port {port} is not part of the IPv4 TCP 80/443 MVP"),
+                format!("port {port} is not in allowed TCP ports {ALLOWED_TCP_PORTS:?}"),
             );
         }
         if !seen_ports.insert(*port) {

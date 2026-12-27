@@ -3087,3 +3087,66 @@ fn strategy_counters_survive_an_adaptive_switch() {
     assert_eq!(unused.success_ppm, None);
     assert_eq!(unused.ttfb_micros, None);
 }
+
+#[test]
+fn discord_voice_gateway_subdomains_match_wildcards_and_ru_excludes_win() {
+    let mut index = RuleIndex::default();
+    index.insert_suffix(
+        DomainName::parse("discord.media").expect("valid domain"),
+        vec![strategy("tls_fake_sni"), strategy("tls_multidisorder")],
+        Vec::new(),
+    );
+    index.insert_suffix(
+        DomainName::parse("discord.gg").expect("valid domain"),
+        vec![strategy("tls_fake_sni"), strategy("tls_multidisorder")],
+        Vec::new(),
+    );
+    index.insert_suffix(
+        DomainName::parse("gosuslugi.ru").expect("valid domain"),
+        vec![strategy("tls_fake_sni")],
+        Vec::new(),
+    );
+    index.exclude_exact(DomainName::parse("gosuslugi.ru").expect("valid domain"));
+    index.exclude_subdomains(DomainName::parse("gosuslugi.ru").expect("valid domain"));
+    index.exclude_exact(DomainName::parse("sberbank.ru").expect("valid domain"));
+    index.exclude_subdomains(DomainName::parse("sberbank.ru").expect("valid domain"));
+
+    let mut exact = BTreeMap::new();
+    exact.insert(
+        DomainName::parse("gosuslugi.ru").expect("valid domain"),
+        vec![strategy("tls_fake_sni")],
+    );
+    exact.insert(
+        DomainName::parse("sberbank.ru").expect("valid domain"),
+        vec![strategy("tls_fake_sni")],
+    );
+
+    let rules = RuleCandidates::new(exact, index);
+
+    let media_host = DomainName::parse("c-fra1-a1b2c3d4.discord.media").expect("valid domain");
+    assert_eq!(
+        rules.candidates_for(&media_host),
+        Some([strategy("tls_fake_sni"), strategy("tls_multidisorder")].as_slice()),
+        "wildcard *.discord.media must match c-<region>-<hash>.discord.media"
+    );
+
+    let gg_host = DomainName::parse("c-rot1-99887766.discord.gg").expect("valid domain");
+    assert_eq!(
+        rules.candidates_for(&gg_host),
+        Some([strategy("tls_fake_sni"), strategy("tls_multidisorder")].as_slice()),
+        "wildcard *.discord.gg must match c-<region>-<hash>.discord.gg"
+    );
+
+    for excluded in [
+        "gosuslugi.ru",
+        "esia.gosuslugi.ru",
+        "sberbank.ru",
+        "online.sberbank.ru",
+    ] {
+        let host = DomainName::parse(excluded).expect("valid domain");
+        assert!(
+            rules.candidates_for(&host).is_none(),
+            "RU exclude rule must override allow for {excluded}"
+        );
+    }
+}

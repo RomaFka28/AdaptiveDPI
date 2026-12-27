@@ -318,4 +318,17 @@ mod tests {
             "the driver-rejection fallback must stay the pre-M7 filter: {legacy}"
         );
     }
+
+    #[test]
+    fn discord_optional_tcp_ports_produce_deterministic_sorted_filter() {
+        let mut sorted_cfg = ServiceConfig::default();
+        sorted_cfg.filter.ports = vec![80, 443, 2053, 2083, 2087, 2096, 8443];
+
+        let mut unsorted_cfg = ServiceConfig::default();
+        unsorted_cfg.filter.ports = vec![8443, 443, 2096, 80, 2053, 2087, 2083];
+
+        let expected = "ip and tcp and ((outbound and (tcp.PayloadLength > 0 or tcp.Syn or tcp.Fin or tcp.Rst) and (tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 8443))) and !loopback and !impostor";
+        assert_eq!(build_filter(&sorted_cfg), expected);
+        assert_eq!(build_filter(&unsorted_cfg), expected);
+    }
 }
