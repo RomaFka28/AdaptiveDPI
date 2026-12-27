@@ -1190,16 +1190,24 @@ pub(super) fn apply_calibration_results(
 ) -> ApplySummary {
     let completeness = sweep_completeness(results);
     if completeness == CalibrationCompleteness::Partial && !allow_partial {
+        let note = if has_applicable_winners(results) {
+            format!(
+                "частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы)",
+                describe_tally(results)
+            )
+        } else {
+            format!(
+                "частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён",
+                describe_tally(results)
+            )
+        };
         return ApplySummary {
             requested: true,
             applied: false,
             config_dir: data_root.map(|dir| dir.display().to_string()),
             updated_patterns: Vec::new(),
             added_patterns: Vec::new(),
-            notes: vec![format!(
-                "частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы)",
-                describe_tally(results)
-            )],
+            notes: vec![note],
             error: None,
         };
     }

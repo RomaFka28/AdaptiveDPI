@@ -1,10 +1,14 @@
 use std::cmp::Reverse;
+#[cfg(test)]
 use std::collections::hash_map::RandomState;
 use std::collections::BTreeSet;
+#[cfg(test)]
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use adpi_win::doh::{
     self, DohError, HttpsBodyProbeOutcome, HttpsResponseOutcome, WsUpgradeResponse,
@@ -26,6 +30,7 @@ pub(crate) const YOUTUBE_CDN_204_MAX_BODY_BYTES: usize = 4 * 1024;
 pub(crate) const YOUTUBE_CDN_MAX_DISCOVERY_ATTEMPTS: usize = 3;
 pub(crate) const BLOCK_NOTICE_SIZE_THRESHOLD: usize = 16_384;
 pub(crate) const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+#[cfg(test)]
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 #[cfg(test)]
 const WS_MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -367,6 +372,7 @@ fn is_hostname_char(b: u8) -> bool {
 }
 
 /// Генерирует 16 случайных байт и кодирует их в Base64 для заголовка `Sec-WebSocket-Key`.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn generate_ws_key() -> String {
     let mut key = [0_u8; 16];
@@ -389,6 +395,7 @@ pub(crate) fn generate_ws_key() -> String {
 }
 
 /// Вычисляет ожидаемое значение `Sec-WebSocket-Accept` по RFC 6455.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn compute_ws_accept(key: &str) -> String {
     let mut combined = String::with_capacity(key.len() + WS_GUID.len());
@@ -398,6 +405,7 @@ pub(crate) fn compute_ws_accept(key: &str) -> String {
 }
 
 /// Проверяет заголовки HTTP 101 Switching Protocols для WebSocket handshake (RFC 6455).
+#[cfg(test)]
 pub(crate) fn validate_ws_upgrade_response(
     key: &str,
     status: u16,
@@ -504,6 +512,7 @@ pub(crate) fn probe_ws_over_stream<S: Read + Write>(
 }
 
 /// Чистая реализация SHA-1 (FIPS 180-4 / RFC 3174) для RFC 6455 без внешних крейтов.
+#[cfg(test)]
 fn sha1_digest(input: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xefcd_ab89;
@@ -567,6 +576,7 @@ fn sha1_digest(input: &[u8]) -> [u8; 20] {
 }
 
 /// Стандартное Base64-кодирование (RFC 4648) с `=` padding.
+#[cfg(test)]
 fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -732,10 +742,9 @@ pub(crate) trait CalibrateProber {
         &mut self,
         host: &str,
         path: &str,
-        sec_ws_key: &str,
         timeout: Duration,
     ) -> Result<WsUpgradeResponse, DohError> {
-        let _ = (host, path, sec_ws_key, timeout);
+        let _ = (host, path, timeout);
         Err(DohError::WinHttp {
             operation: "probe_ws_upgrade",
             code: 0,
@@ -779,10 +788,9 @@ impl CalibrateProber for SystemProber {
         &mut self,
         host: &str,
         path: &str,
-        sec_ws_key: &str,
         timeout: Duration,
     ) -> Result<WsUpgradeResponse, DohError> {
-        doh::probe_https_websocket_upgrade(host, path, sec_ws_key, timeout)
+        doh::probe_https_websocket_upgrade(host, path, timeout)
     }
 }
 
@@ -1461,43 +1469,33 @@ pub(crate) fn run_discord_deep_probes(
     };
     results.push(evaluate_discord_cdn_response(&cdn_outcome));
 
-    // 3. discord-ws
-    let ws_key = generate_ws_key();
+    // 3. discord-ws (native WinHTTP WebSocket upgrade ownership)
     let ws_outcome = {
         let _guard =
             OverrideGuard::activate(ipc, "gateway.discord.gg", strategy, TEST_OVERRIDE_TTL_SECS)?;
-        prober.probe_ws_upgrade(
-            "gateway.discord.gg",
-            "/?v=10&encoding=json",
-            &ws_key,
-            STAGE2_TIMEOUT,
-        )
+        prober.probe_ws_upgrade("gateway.discord.gg", "/?v=10&encoding=json", STAGE2_TIMEOUT)
     };
     let ws_result = match ws_outcome {
-        Ok(resp) => match validate_ws_upgrade_response(
-            &ws_key,
-            resp.status,
-            resp.upgrade.as_deref(),
-            resp.connection.as_deref(),
-            resp.accept.as_deref(),
-        ) {
-            Ok(()) => DeepProbeResult {
-                name: "discord-ws",
-                host: "gateway.discord.gg".to_owned(),
-                ok: true,
-                required: true,
-                status: Some(resp.status),
-                bytes_read: None,
-                detail: "ok (HTTP 101 Switching Protocols)".to_owned(),
-            },
-            Err(reason) => DeepProbeResult {
-                name: "discord-ws",
-                host: "gateway.discord.gg".to_owned(),
-                ok: false,
-                required: true,
-                status: Some(resp.status),
-                bytes_read: None,
-                detail: reason,
+        Ok(resp) if resp.status == 101 && resp.completed => DeepProbeResult {
+            name: "discord-ws",
+            host: "gateway.discord.gg".to_owned(),
+            ok: true,
+            required: true,
+            status: Some(resp.status),
+            bytes_read: None,
+            detail: "ok (HTTP 101 Switching Protocols)".to_owned(),
+        },
+        Ok(resp) => DeepProbeResult {
+            name: "discord-ws",
+            host: "gateway.discord.gg".to_owned(),
+            ok: false,
+            required: true,
+            status: Some(resp.status),
+            bytes_read: None,
+            detail: if resp.status != 101 {
+                format!("expected HTTP 101 Switching Protocols, got {}", resp.status)
+            } else {
+                "WinHTTP did not complete WebSocket upgrade".to_owned()
             },
         },
         Err(error) => DeepProbeResult {

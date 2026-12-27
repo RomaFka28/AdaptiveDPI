@@ -21,11 +21,11 @@ use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, ERROR_WINHTTP_TIMEOUT,
-    INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
-    WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DISABLE_AUTHENTICATION,
-    WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WinHttpWebSocketCompleteUpgrade,
+    ERROR_WINHTTP_TIMEOUT, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
+    WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CUSTOM,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
@@ -593,6 +593,8 @@ pub enum HttpsResponseOutcome {
 pub struct WsUpgradeResponse {
     /// Numeric HTTP status code (`101` for a valid upgrade).
     pub status: u16,
+    /// True when WinHTTP completed the native upgrade (`WinHttpWebSocketCompleteUpgrade`).
+    pub completed: bool,
     /// Value of the `Upgrade` response header, if present.
     pub upgrade: Option<String>,
     /// Value of the `Connection` response header, if present.
@@ -750,57 +752,54 @@ pub fn probe_https_response(
 }
 
 /// Performs an RFC 6455 WebSocket upgrade handshake probe over TLS (`WINHTTP_FLAG_SECURE`,
-/// `WINHTTP_ACCESS_TYPE_NO_PROXY`) and returns the HTTP status and upgrade headers.
+/// `WINHTTP_ACCESS_TYPE_NO_PROXY`). WinHTTP owns generation and validation of `Upgrade`,
+/// `Connection`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, and `Sec-WebSocket-Accept`
+/// via `WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET` + `WinHttpWebSocketCompleteUpgrade`.
 ///
 /// # Errors
 ///
-/// Returns `DohError` if the request headers are invalid, the deadline expires,
-/// or a WinHTTP call fails.
+/// Returns `DohError` if the deadline expires or a WinHTTP call fails.
 pub fn probe_https_websocket_upgrade(
     host: &str,
     path: &str,
-    sec_ws_key: &str,
     timeout: Duration,
 ) -> Result<WsUpgradeResponse, DohError> {
-    if !is_safe_header_value(sec_ws_key) {
-        return Err(DohError::InvalidName);
-    }
-    let key_header = format!("Sec-WebSocket-Key: {sec_ws_key}\r\n");
-    let extra_headers = [
-        "Upgrade: websocket\r\n",
-        "Connection: Upgrade\r\n",
-        key_header.as_str(),
-        "Sec-WebSocket-Version: 13\r\n",
-    ];
     let budget = RequestBudget::from_timeout(timeout);
-    let (_session, _connect, request) = open_request(
-        host,
-        path,
-        &budget,
-        WINHTTP_ACCESS_TYPE_NO_PROXY,
-        &extra_headers,
-    )?;
+    let (_session, _connect, request) =
+        open_request(host, path, &budget, WINHTTP_ACCESS_TYPE_NO_PROXY, &[])?;
     // SAFETY: request handle is live and WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET takes null/0.
+    // Do NOT add manual Upgrade/Connection/Sec-WebSocket-* headers alongside this option.
     let ws_opt =
         unsafe { WinHttpSetOption(request.0, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, null(), 0) };
     if ws_opt == 0 {
         return Err(last_winhttp("WinHttpSetOption"));
     }
     let status = send_request(&request, &budget)?;
+    let upgrade = query_header_string(&request, "Upgrade");
+    let connection = query_header_string(&request, "Connection");
+    let accept = query_header_string(&request, "Sec-WebSocket-Accept");
+    let completed = if status == 101 {
+        // SAFETY: request handle received HTTP 101 with WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET;
+        // the returned handle is wrapped in `Request` so it is always closed on drop.
+        let ws = Request(unsafe { WinHttpWebSocketCompleteUpgrade(request.0, 0) });
+        !ws.0.is_null()
+    } else {
+        false
+    };
     Ok(WsUpgradeResponse {
         status,
-        upgrade: query_header_string(&request, "Upgrade"),
-        connection: query_header_string(&request, "Connection"),
-        accept: query_header_string(&request, "Sec-WebSocket-Accept"),
+        completed,
+        upgrade,
+        connection,
+        accept,
     })
 }
 
-fn is_safe_header_value(value: &str) -> bool {
-    !value.is_empty() && !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
-}
-
 fn is_safe_host_override(value: &str) -> bool {
-    !value.is_empty() && !value.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
+    !value.is_empty()
+        && !value
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == 0)
 }
 
 fn classify_mid_body_response_error(
@@ -861,7 +860,9 @@ fn query_header_string(request: &Request, name: &str) -> Option<String> {
         }
         let u16_len = (byte_len as usize).div_ceil(size_of::<u16>());
         let mut buffer = vec![0_u16; u16_len];
-        let mut written = (buffer.len() * size_of::<u16>()) as u32;
+        let Ok(mut written) = u32::try_from(buffer.len().saturating_mul(size_of::<u16>())) else {
+            break;
+        };
         let mut read_index = index;
         // SAFETY: `request.0` is live, `header_name` is NUL-terminated, and `buffer` holds `written` bytes.
         let queried = unsafe {
@@ -881,6 +882,9 @@ fn query_header_string(request: &Request, name: &str) -> Option<String> {
         let slice = &buffer[..valid_u16_len];
         let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
         values.push(String::from_utf16_lossy(&slice[..end]));
+        if read_index <= index {
+            break;
+        }
         index = read_index;
     }
     if values.is_empty() {
@@ -1604,8 +1608,7 @@ mod tests {
         assert!(!is_safe_host_override("www.you tube.com"));
         assert!(!is_safe_host_override("www.youtube.com\r\nX-Injected: 1"));
         assert!(!is_safe_host_override("www.youtube.com\0"));
-        assert!(!is_safe_header_value(""));
-        assert!(!is_safe_header_value("abc\r\n"));
-        assert!(is_safe_header_value("dGhlIHNhbXBsZSBub25jZQ=="));
+        assert!(!is_safe_host_override("www.youtube.com\x01"));
+        assert!(!is_safe_host_override("www.youtube.com\x7f"));
     }
 }

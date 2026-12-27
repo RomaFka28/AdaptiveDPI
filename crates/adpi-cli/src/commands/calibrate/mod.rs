@@ -731,10 +731,17 @@ fn run_with_session(
             == CalibrationCompleteness::Partial
             && !allow_partial;
         if is_partial_blocked {
-            let msg = format!(
-                "Частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы).\n",
-                self::report::describe_tally(&preview_report.targets)
-            );
+            let msg = if has_applicable_winners(&preview_report.targets) {
+                format!(
+                    "Частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы).\n",
+                    self::report::describe_tally(&preview_report.targets)
+                )
+            } else {
+                format!(
+                    "Частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён.\n",
+                    self::report::describe_tally(&preview_report.targets)
+                )
+            };
             if let Err(error) = write_and_flush(writer, &msg) {
                 return RunResult::failed(
                     ExitCode::Runtime,

@@ -3265,6 +3265,8 @@ fn deep_probes_target_exact_sni_hosts_and_verify_ws_pass_and_fail() {
     struct DeepMockProber {
         http_responses: VecDeque<HttpsResponseOutcome>,
         ws_responses: VecDeque<Result<WsUpgradeResponse, DohError>>,
+        http_calls: Vec<(String, Option<String>, String)>,
+        ws_calls: Vec<(String, String)>,
     }
 
     impl CalibrateProber for DeepMockProber {
@@ -3294,30 +3296,29 @@ fn deep_probes_target_exact_sni_hosts_and_verify_ws_pass_and_fail() {
         }
         fn probe_http_response(
             &mut self,
-            _: &str,
-            _: Option<&str>,
-            _: &str,
+            sni_host: &str,
+            host_header_override: Option<&str>,
+            path: &str,
             _: Duration,
             _: usize,
         ) -> HttpsResponseOutcome {
+            self.http_calls.push((
+                sni_host.to_owned(),
+                host_header_override.map(ToOwned::to_owned),
+                path.to_owned(),
+            ));
             self.http_responses
                 .pop_front()
                 .expect("queued http response")
         }
         fn probe_ws_upgrade(
             &mut self,
-            _: &str,
-            _: &str,
-            key: &str,
+            host: &str,
+            path: &str,
             _: Duration,
         ) -> Result<WsUpgradeResponse, DohError> {
-            match self.ws_responses.pop_front().expect("queued ws response") {
-                Ok(mut resp) if resp.accept.as_deref() == Some("AUTO") => {
-                    resp.accept = Some(compute_ws_accept(key));
-                    Ok(resp)
-                }
-                other => other,
-            }
+            self.ws_calls.push((host.to_owned(), path.to_owned()));
+            self.ws_responses.pop_front().expect("queued ws response")
         }
     }
 
@@ -3349,6 +3350,8 @@ fn deep_probes_target_exact_sni_hosts_and_verify_ws_pass_and_fail() {
             },
         ]),
         ws_responses: VecDeque::new(),
+        http_calls: Vec::new(),
+        ws_calls: Vec::new(),
     };
     let yt_probes = super::probe::run_youtube_deep_probes(
         "tls_fake_sni",
@@ -3359,6 +3362,26 @@ fn deep_probes_target_exact_sni_hosts_and_verify_ws_pass_and_fail() {
     .expect("yt deep probes");
     assert_eq!(yt_probes.len(), 2);
     assert!(yt_probes.iter().all(|p| p.ok));
+    assert_eq!(
+        yt_prober.http_calls,
+        vec![
+            (
+                "redirector.googlevideo.com".to_owned(),
+                None,
+                "/".to_owned()
+            ),
+            (
+                "redirector.googlevideo.com".to_owned(),
+                Some("www.youtube.com".to_owned()),
+                "/".to_owned(),
+            ),
+            (
+                "rr2---sn-4g5ednsd.googlevideo.com".to_owned(),
+                None,
+                "/generate_24".to_owned(),
+            ),
+        ]
+    );
     assert!(yt_ipc
         .events
         .contains(&"set:redirector.googlevideo.com:tls_fake_sni:12".to_owned()));
@@ -3366,7 +3389,7 @@ fn deep_probes_target_exact_sni_hosts_and_verify_ws_pass_and_fail() {
         .events
         .contains(&"set:rr2---sn-4g5ednsd.googlevideo.com:tls_fake_sni:12".to_owned()));
 
-    // 2. Discord deep probes: all pass (with valid WS accept)
+    // 2. Discord deep probes: all pass (native WinHTTP upgrade completed = true)
     let mut dc_ipc = MockIpc::new(Some(vec!["tls_fake_sni"]));
     let mut png = PNG_MAGIC.to_vec();
     png.extend_from_slice(&[0_u8; 32]);
@@ -3393,16 +3416,37 @@ fn deep_probes_target_exact_sni_hosts_and_verify_ws_pass_and_fail() {
         ]),
         ws_responses: VecDeque::from([Ok(WsUpgradeResponse {
             status: 101,
+            completed: true,
             upgrade: Some("websocket".to_owned()),
             connection: Some("Upgrade".to_owned()),
-            accept: Some("AUTO".to_owned()),
+            accept: Some("native".to_owned()),
         })]),
+        http_calls: Vec::new(),
+        ws_calls: Vec::new(),
     };
     let dc_probes =
         super::probe::run_discord_deep_probes("tls_fake_sni", &mut dc_ipc, &mut dc_prober)
             .expect("dc deep probes");
     assert_eq!(dc_probes.len(), 3);
     assert!(dc_probes.iter().all(|p| p.ok));
+    assert_eq!(
+        dc_prober.http_calls,
+        vec![
+            ("discord.com".to_owned(), None, "/app".to_owned()),
+            (
+                "cdn.discordapp.com".to_owned(),
+                None,
+                "/embed/avatars/0.png".to_owned(),
+            ),
+        ]
+    );
+    assert_eq!(
+        dc_prober.ws_calls,
+        vec![(
+            "gateway.discord.gg".to_owned(),
+            "/?v=10&encoding=json".to_owned(),
+        )]
+    );
     assert_eq!(
         compute_completeness(&dc_probes),
         CalibrationCompleteness::Full
@@ -3441,10 +3485,13 @@ fn deep_probes_target_exact_sni_hosts_and_verify_ws_pass_and_fail() {
         ]),
         ws_responses: VecDeque::from([Ok(WsUpgradeResponse {
             status: 403,
+            completed: false,
             upgrade: None,
             connection: None,
             accept: None,
         })]),
+        http_calls: Vec::new(),
+        ws_calls: Vec::new(),
     };
     let dc_probes_fail =
         super::probe::run_discord_deep_probes("tls_fake_sni", &mut dc_ipc, &mut dc_prober_fail)
