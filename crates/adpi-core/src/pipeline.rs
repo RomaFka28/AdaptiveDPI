@@ -2055,7 +2055,7 @@ where
                 let (boundaries, disorder, seqovl) = held_split_parameters(profile.split(), first);
                 (boundaries, disorder, seqovl, fakes)
             }
-            StrategyProfile::Direct => return None,
+            StrategyProfile::Direct | StrategyProfile::HostFakeSplit(_) => return None,
         };
         let (plan, tail_bytes) = held_release_plan(
             state.origin,

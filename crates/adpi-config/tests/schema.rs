@@ -3105,3 +3105,97 @@ fn shipped_domains_include_compact_additions_ru_excludes_and_no_broad_patterns()
         );
     }
 }
+
+#[test]
+fn sniext_host_seqovl_pattern_and_hostfakesplit_validate() {
+    let valid_strategies = r#"
+version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+[strategies.parameters]
+split_positions = ["sniext+1", "host+3"]
+seqovl = 568
+seqovl_pattern = "google"
+
+[[strategies]]
+id = "tls_hostfakesplit"
+enabled = true
+risk = "medium"
+cost = 20
+[strategies.parameters]
+fake_host = "www.google.com"
+ttl = 3
+midhost = "midsld"
+disorder_after = true
+altorder = 1
+nofake2 = true
+badsum = true
+tcp_md5 = true
+ip_id_zero = true
+ack_offset = -5
+
+[[strategies]]
+id = "composed_hfs"
+enabled = true
+risk = "medium"
+cost = 25
+[[strategies.steps]]
+kind = "hostfakesplit"
+fake_host = "www.iana.org"
+ttl = 4
+"#;
+    let hfs_domains = r#"
+version = 1
+
+[[rules]]
+pattern = "example.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_hostfakesplit", "composed_hfs"]
+"#;
+    let bundle = parse(SERVICE, hfs_domains, valid_strategies);
+    validate_bundle(&bundle).expect("valid T2.1 strategies should pass validation");
+
+    // seqovl_pattern != "real" without seqovl must fail.
+    let bad_pattern = r#"
+version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+[strategies.parameters]
+split_positions = ["sni"]
+seqovl_pattern = "stun"
+"#;
+    let err = validate_bundle(&parse(SERVICE, DOMAINS, bad_pattern)).unwrap_err();
+    assert_issue(
+        &err,
+        ValidationCode::InvalidStrategyParameter,
+        "seqovl_pattern",
+    );
+
+    // Combining split and hostfakesplit steps must fail.
+    let conflict_steps = r#"
+version = 1
+
+[[strategies]]
+id = "bad_combo"
+enabled = true
+risk = "medium"
+cost = 20
+[[strategies.steps]]
+kind = "split"
+split_positions = ["sni"]
+[[strategies.steps]]
+kind = "hostfakesplit"
+fake_host = "www.google.com"
+ttl = 3
+"#;
+    let err = validate_bundle(&parse(SERVICE, DOMAINS, conflict_steps)).unwrap_err();
+    assert_issue(&err, ValidationCode::InvalidStrategySteps, "steps[1].kind");
+}

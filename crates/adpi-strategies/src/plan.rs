@@ -161,6 +161,7 @@ pub(crate) const MAX_SEQOVL: usize = 1_024;
 /// PSH остаётся только на последнем логическом сегменте (том, который
 /// заканчивает payload), независимо от порядка отправки. При `disorder`
 /// выходные пакеты разворачиваются: последний сегмент уходит первым.
+#[allow(dead_code)]
 pub(crate) fn split_plan(
     packet: &PacketView<'_>,
     payload: &[u8],
@@ -169,6 +170,37 @@ pub(crate) fn split_plan(
     boundaries: &[usize],
     disorder: bool,
     seqovl: usize,
+) -> Option<TransformPlan> {
+    split_plan_with_pattern(
+        packet,
+        payload,
+        seq,
+        flags,
+        boundaries,
+        disorder,
+        seqovl,
+        crate::seqovl_pattern::SeqOvlPattern::Real,
+    )
+}
+
+/// Builds a split plan with an optional built-in `seqovl_pattern`.
+///
+/// When `pattern == SeqOvlPattern::Real`, behavior is byte-identical to
+/// [`split_plan`]. When `pattern != SeqOvlPattern::Real && seqovl > 0`,
+/// `pattern.fill(seqovl)` is prepended before segment 0 at
+/// `seq.wrapping_sub(seqovl)`, strictly below `RCV.NXT = seq`, so RFC 9293
+/// receivers trim the decoy prefix while segments `1..N` carry exact
+/// contiguous real slices `[b_{i-1}..b_i]` at `seq.wrapping_add(b_{i-1})`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn split_plan_with_pattern(
+    packet: &PacketView<'_>,
+    payload: &[u8],
+    seq: u32,
+    flags: u8,
+    boundaries: &[usize],
+    disorder: bool,
+    seqovl: usize,
+    pattern: crate::seqovl_pattern::SeqOvlPattern,
 ) -> Option<TransformPlan> {
     if boundaries.is_empty() || seqovl > MAX_SEQOVL {
         return None;
@@ -180,33 +212,49 @@ pub(crate) fn split_plan(
         }
         previous = *boundary;
     }
-    if seqovl > 0 && boundaries[0] < seqovl {
+
+    let use_pattern = pattern != crate::seqovl_pattern::SeqOvlPattern::Real;
+    if use_pattern && seqovl == 0 {
+        return None;
+    }
+    if !use_pattern && seqovl > 0 && boundaries[0] < seqovl {
         return None;
     }
 
     let segment_count = boundaries.len() + 1;
     let mut outputs = Vec::with_capacity(segment_count);
     for index in 0..segment_count {
-        let start = if index == 0 {
-            0
-        } else {
-            boundaries[index - 1].checked_sub(seqovl)?
-        };
-        let end = boundaries.get(index).copied().unwrap_or(payload.len());
-        let segment = payload.get(start..end)?;
-        let seq_offset = u32::try_from(start).ok()?;
         let segment_flags = if index + 1 == segment_count {
             flags
         } else {
             flags & !TCP_FLAG_PSH
         };
-        let bytes = rebuild_tcp(
-            packet,
-            seq.wrapping_add(seq_offset),
-            segment_flags,
-            segment,
-            None,
-        )?;
+        let bytes = if use_pattern && index == 0 {
+            let end = boundaries[0];
+            let real_head = payload.get(0..end)?;
+            let mut seg0 = pattern.fill(seqovl);
+            seg0.extend_from_slice(real_head);
+            let back = u32::try_from(seqovl).ok()?;
+            rebuild_tcp(packet, seq.wrapping_sub(back), segment_flags, &seg0, None)?
+        } else {
+            let start = if index == 0 {
+                0
+            } else if use_pattern {
+                boundaries[index - 1]
+            } else {
+                boundaries[index - 1].checked_sub(seqovl)?
+            };
+            let end = boundaries.get(index).copied().unwrap_or(payload.len());
+            let segment = payload.get(start..end)?;
+            let seq_offset = u32::try_from(start).ok()?;
+            rebuild_tcp(
+                packet,
+                seq.wrapping_add(seq_offset),
+                segment_flags,
+                segment,
+                None,
+            )?
+        };
         outputs.push(rewritten(bytes, *packet.addr()));
     }
     if disorder {

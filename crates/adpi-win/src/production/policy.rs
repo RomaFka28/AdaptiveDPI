@@ -151,6 +151,7 @@ pub(super) fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPa
                     .map_err(|error| profile_error(&params.owner, error))?
             }
             "tls_fake_sni" => build_fake_tls_strategy(&params, config.id.clone())?,
+            "tls_hostfakesplit" => build_hostfakesplit_strategy(&params, config.id.clone())?,
             "direct" => Strategy::direct(),
             other => {
                 return Err(policy_error(format!(
@@ -186,6 +187,7 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
 
     let mut fake: Option<FakeTlsProfile> = None;
     let mut split: Option<TlsRecordSplitProfile> = None;
+    let mut hostfakesplit: Option<adpi_strategies::HostFakeSplitProfile> = None;
     for (index, step) in steps.iter().enumerate() {
         let params = ParameterSet::step(config, step, index);
         reject_unknown_step_parameters(&params, step.kind.as_str())?;
@@ -194,21 +196,52 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
                 if fake.is_some() {
                     return Err(duplicate_step(&params));
                 }
+                if hostfakesplit.is_some() {
+                    return Err(policy_error(format!(
+                        "{} cannot combine fake with hostfakesplit",
+                        params.owner
+                    )));
+                }
                 fake = Some(build_fake_step(&params)?);
             }
             "split" => {
                 if split.is_some() {
                     return Err(duplicate_step(&params));
                 }
+                if hostfakesplit.is_some() {
+                    return Err(policy_error(format!(
+                        "{} cannot combine split with hostfakesplit",
+                        params.owner
+                    )));
+                }
                 split = Some(build_split_step(&params)?);
+            }
+            "hostfakesplit" => {
+                if hostfakesplit.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                if split.is_some() || fake.is_some() {
+                    return Err(policy_error(format!(
+                        "{} cannot combine hostfakesplit with split or fake steps",
+                        params.owner
+                    )));
+                }
+                hostfakesplit = Some(build_hostfakesplit_step(&params)?);
             }
             other => {
                 return Err(policy_error(format!(
-                    "{} has unknown step kind {other:?}; expected fake or split",
+                    "{} has unknown step kind {other:?}; expected fake, split or hostfakesplit",
                     params.owner
                 )));
             }
         }
+    }
+
+    if let Some(hfs) = hostfakesplit {
+        return Ok(Strategy::new(
+            config.id.clone(),
+            StrategyProfile::HostFakeSplit(hfs),
+        ));
     }
 
     let profile = CompositeProfile::new(fake, split)
@@ -317,13 +350,98 @@ pub(super) fn build_split_step(
     }
     .map_err(|error| profile_error(&params.owner, error))?;
     let randomize = optional_boolean_parameter(params, "randomize_split")?;
+    let seqovl_pattern = seqovl_pattern_parameter(params)?;
     profile
         .with_desync(
             optional_boolean_parameter(params, "disorder")?,
             seqovl_parameter(params)?,
         )
+        .and_then(|profile| profile.with_seqovl_pattern(seqovl_pattern))
         .and_then(|profile| profile.with_randomize(randomize))
         .map_err(|error| profile_error(&params.owner, error))
+}
+
+fn seqovl_pattern_parameter(
+    params: &ParameterSet<'_>,
+) -> Result<adpi_strategies::SeqOvlPattern, DataPathError> {
+    let Some(value) = params.parameters.get("seqovl_pattern") else {
+        return Ok(adpi_strategies::SeqOvlPattern::Real);
+    };
+    let Some(name) = value.as_str() else {
+        return Err(policy_error(format!(
+            "{} parameter seqovl_pattern must be a string",
+            params.owner
+        )));
+    };
+    adpi_strategies::SeqOvlPattern::from_name(name).ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter seqovl_pattern has unknown value {name:?}; expected one of {}",
+            params.owner,
+            adpi_strategies::SeqOvlPattern::NAMES.join(", ")
+        ))
+    })
+}
+
+fn optional_split_position_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Option<TlsSplitPosition>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be a split position string",
+            params.owner
+        )));
+    };
+    TlsSplitPosition::from_name(text).map(Some).ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter {name} has unknown split position {text:?}",
+            params.owner
+        ))
+    })
+}
+
+fn build_hostfakesplit_step(
+    params: &ParameterSet<'_>,
+) -> Result<adpi_strategies::HostFakeSplitProfile, DataPathError> {
+    let altorder = optional_integer_parameter(params, "altorder")?.unwrap_or(0);
+    let altorder = u8::try_from(altorder).map_err(|_| {
+        policy_error(format!(
+            "{} parameter altorder must be 0 or 1",
+            params.owner
+        ))
+    })?;
+    let ack_offset = optional_signed_integer_parameter(params, "ack_offset")?.unwrap_or(0);
+    let ack_offset = i32::try_from(ack_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter ack_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    adpi_strategies::HostFakeSplitProfile::new(adpi_strategies::HostFakeSplitOptions {
+        fake_host: domain_parameter(params, "fake_host")?,
+        ttl: u8_parameter(params, "ttl")?,
+        auto_ttl: auto_ttl_parameter(params)?,
+        midhost: optional_split_position_parameter(params, "midhost")?,
+        disorder_after: optional_boolean_parameter(params, "disorder_after")?,
+        altorder,
+        nofake2: optional_boolean_parameter(params, "nofake2")?,
+        badsum: optional_boolean_parameter(params, "badsum")?,
+        tcp_md5: optional_boolean_parameter(params, "tcp_md5")?,
+        ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
+        ack_offset,
+    })
+    .map_err(|error| profile_error(&params.owner, error))
+}
+
+fn build_hostfakesplit_strategy(
+    params: &ParameterSet<'_>,
+    id: StrategyId,
+) -> Result<Strategy, DataPathError> {
+    let profile = build_hostfakesplit_step(params)?;
+    Ok(Strategy::new(id, StrategyProfile::HostFakeSplit(profile)))
 }
 
 pub(super) fn reject_fake_sni_conflicts(params: &ParameterSet<'_>) -> Result<(), DataPathError> {

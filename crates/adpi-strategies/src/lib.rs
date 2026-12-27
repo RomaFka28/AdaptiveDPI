@@ -13,9 +13,11 @@
 pub mod composite;
 pub mod direct;
 pub mod fake_tls;
+pub mod hostfakesplit;
 pub mod mss;
 pub mod plan;
 pub mod quic_fake;
+pub mod seqovl_pattern;
 pub mod split_position;
 pub mod tcp_split;
 pub mod tls_record_split;
@@ -29,8 +31,10 @@ use adpi_packet::PacketView;
 
 pub use composite::CompositeProfile;
 pub use fake_tls::{AutoTtl, FakeTlsOptions, FakeTlsProfile};
+pub use hostfakesplit::{HostFakeSplitOptions, HostFakeSplitProfile};
 pub use plan::{OutPacket, OutPacketKind, TransformPlan};
 pub use quic_fake::QuicFakeProfile;
+pub use seqovl_pattern::SeqOvlPattern;
 pub use split_position::TlsSplitPosition;
 pub use tcp_split::TcpSplitProfile;
 pub use tls_record_split::TlsRecordSplitProfile;
@@ -76,6 +80,10 @@ pub enum ProfileError {
     FakeStepHasSplit,
     /// Параметры адаптивного TTL (`auto_ttl`) выходят за допустимые границы.
     InvalidAutoTtl,
+    /// Параметры `hostfakesplit` выходят за допустимые границы.
+    InvalidHostFakeSplit,
+    /// Выбран шаблон `seqovl_pattern != real` при `seqovl == 0`.
+    SeqOvlPatternWithoutSeqOvl,
 }
 
 impl fmt::Display for ProfileError {
@@ -104,6 +112,10 @@ impl fmt::Display for ProfileError {
                 "the fake step must not carry split parameters; add a split step instead"
             }
             Self::InvalidAutoTtl => "auto_ttl parameters are out of valid bounds",
+            Self::InvalidHostFakeSplit => "hostfakesplit parameters are out of valid bounds",
+            Self::SeqOvlPatternWithoutSeqOvl => {
+                "seqovl_pattern requires seqovl greater than zero when not set to real"
+            }
         };
         f.write_str(message)
     }
@@ -134,6 +146,8 @@ pub enum StrategyProfile {
     FakeTls(FakeTlsProfile),
     /// Типизированная композиция шагов `fake` и/или `split`.
     Composite(CompositeProfile),
+    /// Разделение вокруг SNI-хоста с перемежением поддельных сегментов хоста.
+    HostFakeSplit(HostFakeSplitProfile),
 }
 
 /// Одна стратегия: стабильный идентификатор и проверенный профиль.
@@ -301,6 +315,9 @@ impl Strategy {
             StrategyProfile::Composite(profile) => {
                 composite::apply_with_context(profile, packet, ctx)
             }
+            StrategyProfile::HostFakeSplit(profile) => {
+                hostfakesplit::apply_with_context(profile, packet, ctx)
+            }
         };
         match self.window_size {
             Some(window) => wssize::clamp_plan(plan, window),
@@ -321,6 +338,7 @@ impl Strategy {
             StrategyProfile::TcpSplit(_) => vec!["tcp_split"],
             StrategyProfile::FakeTls(_) => vec!["fake"],
             StrategyProfile::Composite(profile) => profile.chain(),
+            StrategyProfile::HostFakeSplit(_) => vec!["hostfakesplit"],
         }
     }
 
