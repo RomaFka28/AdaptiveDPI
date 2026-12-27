@@ -75,7 +75,7 @@ pub fn render_text(report: &DoctorReport) -> String {
     if let Some(event_log) = &report.event_log {
         text.push_str(&format!(
             "event-log: {} ({})\n",
-            event_log.status(),
+            report.event_log_status(),
             event_log.summary()
         ));
     }
@@ -351,4 +351,49 @@ pub fn run(probes: &dyn DoctorProbes, json: bool) -> Result<(ExitCode, String), 
         render_text(&report)
     };
     Ok((code, output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adpi_win::doctor::{
+        ConfigCheck, ConflictReport, DriverCheck, EventLogReport, FailOpenCheck, ScmEventRecord,
+        ServiceCheck,
+    };
+
+    #[test]
+    fn render_text_reports_event_log_ok_when_running_with_only_scm_events() {
+        let report = DoctorReport {
+            dns_fallback: None,
+            service: ServiceCheck::Running,
+            service_start_mode: None,
+            driver: DriverCheck::Ready { major: 2, minor: 2 },
+            config: ConfigCheck::Valid,
+            conflicts: ConflictReport::checked(),
+            bfe: Some(ServiceCheck::Running),
+            fail_open: FailOpenCheck::Ready {
+                queue_capacity: 1024,
+            },
+            selection: None,
+            environment: None,
+            event_log: Some(EventLogReport {
+                available: true,
+                scm_events: vec![ScmEventRecord {
+                    event_id: 7031,
+                    system_time: None,
+                    service_name: "AdaptiveDPI".to_owned(),
+                    raw_code: Some("1".to_owned()),
+                    decoded_error: None,
+                }],
+                defender_events: Vec::new(),
+                note: None,
+            }),
+            primary_cause: None,
+        };
+
+        assert_eq!(report.verdict(), DoctorVerdict::Healthy);
+        let text = render_text(&report);
+        assert!(text.contains("verdict: healthy"), "{text}");
+        assert!(text.contains("event-log: ok ("), "{text}");
+    }
 }

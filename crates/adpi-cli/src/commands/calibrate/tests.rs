@@ -3554,3 +3554,67 @@ fn report_application_verified_requires_non_empty_full_deep_probes() {
     .expect("valid json");
     assert_eq!(json_full["targets"][0]["application_verified"], true);
 }
+
+#[test]
+fn matches_rule_pattern_covers_all_shipped_service_allow_rules_and_excludes_others() {
+    let domains_toml = include_str!("../../../../../config/domains.toml");
+    let bundle =
+        ConfigBundle::from_toml_strs(SAMPLE_SERVICE_TOML, domains_toml, SAMPLE_STRATEGIES_TOML)
+            .expect("default domains.toml parses");
+    validate_bundle(&bundle).expect("default domains.toml validates");
+
+    let non_service_allow = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "cloudflare-ech.com",
+        "*.cloudflare-ech.com",
+        "encryptedsni.com",
+        "*.encryptedsni.com",
+    ];
+
+    for rule in &bundle.domains {
+        match rule.action {
+            adpi_config::RuleAction::Allow => {
+                if non_service_allow.contains(&rule.pattern.as_str()) {
+                    assert!(
+                        !CalibrateService::All.matches_rule_pattern(&rule.pattern),
+                        "non-service allow pattern {} must not match any CalibrateService",
+                        rule.pattern
+                    );
+                } else {
+                    assert!(
+                        CalibrateService::All.matches_rule_pattern(&rule.pattern),
+                        "shipped allow pattern {} must match its CalibrateService",
+                        rule.pattern
+                    );
+                }
+            }
+            adpi_config::RuleAction::Exclude => {
+                for svc in CalibrateService::All.targets() {
+                    assert!(
+                        !svc.matches_rule_pattern(&rule.pattern),
+                        "exclude pattern {} must not match service {}",
+                        rule.pattern,
+                        svc.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    assert!(CalibrateService::YouTube.matches_rule_pattern("youtu.be"));
+    assert!(CalibrateService::YouTube.matches_rule_pattern("*.gvt1.com"));
+    assert!(CalibrateService::YouTube.matches_rule_pattern("gstatic.com"));
+    assert!(CalibrateService::YouTube.matches_rule_pattern("*.youtube-nocookie.com"));
+
+    assert!(CalibrateService::Discord.matches_rule_pattern("dis.gd"));
+    assert!(CalibrateService::Discord.matches_rule_pattern("*.discordstatus.com"));
+    assert!(CalibrateService::Discord.matches_rule_pattern("discordactivities.com"));
+    assert!(CalibrateService::Discord.matches_rule_pattern("*.betterttv.net"));
+    assert!(CalibrateService::Discord.matches_rule_pattern("frankerfacez.com"));
+
+    assert!(CalibrateService::Roblox.matches_rule_pattern("rblx.com"));
+    assert!(CalibrateService::Roblox.matches_rule_pattern("*.rbxinfra.net"));
+    assert!(CalibrateService::Roblox.matches_rule_pattern("roblox.net"));
+    assert!(CalibrateService::Roblox.matches_rule_pattern("*.roblox.org"));
+}
