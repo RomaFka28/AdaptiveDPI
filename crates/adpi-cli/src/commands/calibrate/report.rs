@@ -295,7 +295,9 @@ fn render_json(report: &CalibrationReport) -> String {
                 "doh_addresses": target.resolution.doh_addresses,
                 "target_ip": target.resolution.target_ip.map(|ip| ip.to_string()),
                 "direct_accessible": target.direct_accessible,
-                "application_verified": target.completeness == CalibrationCompleteness::Full,
+                "application_verified": !target.deep_probes.is_empty()
+                    && target.completeness == CalibrationCompleteness::Full
+                    && !target.stage2_schannel_inconclusive,
                 "completeness": target.completeness.as_str(),
                 "deep_probes": deep_probes,
                 "direct": target.direct_trial.as_ref().map(|trial| json!({

@@ -46,6 +46,9 @@ pub const DOH_BOOTSTRAP_SECONDARY_IP: &str = "1.0.0.1";
 const MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(100);
 /// Maximum JSON body accepted from one response.
 pub const DOH_MAX_BODY_BYTES: usize = 64 * 1024;
+/// WinHTTP option requesting WebSocket upgrade before `WinHttpSendRequest` (winhttp.h: 114).
+const WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET: u32 = 114;
+
 /// Default per-phase WinHTTP timeout.
 pub const DOH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -317,7 +320,7 @@ pub fn probe_tls(host: &str, timeout: Duration) -> bool {
     // No proxy: the probe must reach the address the hosts block names, and a
     // proxy would resolve the name itself and prove nothing about the pin.
     let Ok((_session, _connect, request)) =
-        open_request(host, "/", &budget, WINHTTP_ACCESS_TYPE_NO_PROXY, None)
+        open_request(host, "/", &budget, WINHTTP_ACCESS_TYPE_NO_PROXY, &[])
     else {
         return false;
     };
@@ -386,7 +389,7 @@ pub fn probe_https_body(
 ) -> HttpsBodyProbeOutcome {
     let budget = RequestBudget::from_timeout(timeout);
     let (_session, _connect, request) =
-        match open_request(host, path, &budget, WINHTTP_ACCESS_TYPE_NO_PROXY, None) {
+        match open_request(host, path, &budget, WINHTTP_ACCESS_TYPE_NO_PROXY, &[]) {
             Ok(handles) => handles,
             Err(error) => {
                 return HttpsBodyProbeOutcome::PreBodyError {
@@ -611,7 +614,7 @@ pub fn probe_https_response(
 ) -> HttpsResponseOutcome {
     let extra_header = match host_header_override {
         Some(override_host) => {
-            if !is_safe_header_value(override_host) {
+            if !is_safe_host_override(override_host) {
                 return HttpsResponseOutcome::PreBodyError {
                     reason: "invalid Host header override".to_owned(),
                 };
@@ -621,13 +624,14 @@ pub fn probe_https_response(
         None => None,
     };
 
+    let extra_headers: Vec<&str> = extra_header.as_deref().into_iter().collect();
     let budget = RequestBudget::from_timeout(timeout);
     let (_session, _connect, request) = match open_request(
         sni_host,
         path,
         &budget,
         WINHTTP_ACCESS_TYPE_NO_PROXY,
-        extra_header.as_deref(),
+        &extra_headers,
     ) {
         Ok(handles) => handles,
         Err(error) => {
@@ -758,20 +762,30 @@ pub fn probe_https_websocket_upgrade(
     sec_ws_key: &str,
     timeout: Duration,
 ) -> Result<WsUpgradeResponse, DohError> {
-    if !is_safe_header_value(sec_ws_key) || sec_ws_key.is_empty() {
+    if !is_safe_header_value(sec_ws_key) {
         return Err(DohError::InvalidName);
     }
-    let upgrade_headers = format!(
-        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {sec_ws_key}\r\nSec-WebSocket-Version: 13\r\n"
-    );
+    let key_header = format!("Sec-WebSocket-Key: {sec_ws_key}\r\n");
+    let extra_headers = [
+        "Upgrade: websocket\r\n",
+        "Connection: Upgrade\r\n",
+        key_header.as_str(),
+        "Sec-WebSocket-Version: 13\r\n",
+    ];
     let budget = RequestBudget::from_timeout(timeout);
     let (_session, _connect, request) = open_request(
         host,
         path,
         &budget,
         WINHTTP_ACCESS_TYPE_NO_PROXY,
-        Some(&upgrade_headers),
+        &extra_headers,
     )?;
+    // SAFETY: request handle is live and WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET takes null/0.
+    let ws_opt =
+        unsafe { WinHttpSetOption(request.0, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, null(), 0) };
+    if ws_opt == 0 {
+        return Err(last_winhttp("WinHttpSetOption"));
+    }
     let status = send_request(&request, &budget)?;
     Ok(WsUpgradeResponse {
         status,
@@ -782,7 +796,11 @@ pub fn probe_https_websocket_upgrade(
 }
 
 fn is_safe_header_value(value: &str) -> bool {
-    !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+    !value.is_empty() && !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+}
+
+fn is_safe_host_override(value: &str) -> bool {
+    !value.is_empty() && !value.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
 }
 
 fn classify_mid_body_response_error(
@@ -815,47 +833,61 @@ fn classify_mid_body_response_error(
     }
 }
 
-/// Reads an optional custom string response header as UTF-8.
+/// Reads all occurrences of a custom string response header as UTF-8, joined with `", "`.
 fn query_header_string(request: &Request, name: &str) -> Option<String> {
     let header_name = wide(name);
-    let mut byte_len: u32 = 0;
-    // SAFETY: probing with a null buffer and zero length queries the required buffer size.
-    let first = unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_CUSTOM,
-            header_name.as_ptr(),
-            null_mut(),
-            &mut byte_len,
-            null_mut(),
-        )
-    };
-    if first != 0 || byte_len == 0 {
-        return None;
+    let mut values = Vec::new();
+    let mut index: u32 = 0;
+    loop {
+        let mut probe_index = index;
+        let mut byte_len: u32 = 0;
+        // SAFETY: probing with a null buffer and zero length queries the required buffer size.
+        let first = unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CUSTOM,
+                header_name.as_ptr(),
+                null_mut(),
+                &mut byte_len,
+                &mut probe_index,
+            )
+        };
+        if first != 0 || byte_len == 0 {
+            break;
+        }
+        // SAFETY: GetLastError has no preconditions.
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            break;
+        }
+        let u16_len = (byte_len as usize).div_ceil(size_of::<u16>());
+        let mut buffer = vec![0_u16; u16_len];
+        let mut written = (buffer.len() * size_of::<u16>()) as u32;
+        let mut read_index = index;
+        // SAFETY: `request.0` is live, `header_name` is NUL-terminated, and `buffer` holds `written` bytes.
+        let queried = unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CUSTOM,
+                header_name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                &mut written,
+                &mut read_index,
+            )
+        };
+        if queried == 0 {
+            break;
+        }
+        let valid_u16_len = (written as usize / size_of::<u16>()).min(buffer.len());
+        let slice = &buffer[..valid_u16_len];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        values.push(String::from_utf16_lossy(&slice[..end]));
+        index = read_index;
     }
-    // SAFETY: GetLastError has no preconditions.
-    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
-        return None;
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(", "))
     }
-    let u16_len = (byte_len as usize).div_ceil(size_of::<u16>());
-    let mut buffer = vec![0_u16; u16_len];
-    let mut written = (buffer.len() * size_of::<u16>()) as u32;
-    // SAFETY: `request.0` is live, `header_name` is NUL-terminated, and `buffer` holds `written` bytes.
-    let queried = unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_CUSTOM,
-            header_name.as_ptr(),
-            buffer.as_mut_ptr().cast(),
-            &mut written,
-            null_mut(),
-        )
-    };
-    if queried == 0 {
-        return None;
-    }
-    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
-    Some(String::from_utf16_lossy(&buffer[..end]))
 }
 
 /// Reads the optional numeric `Content-Length` response header.
@@ -885,7 +917,7 @@ fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, DohEr
         path,
         &budget,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        Some(ACCEPT_HEADER),
+        &[ACCEPT_HEADER],
     )?;
     let status = send_request(&request, &budget)?;
     if status != 200 {
@@ -900,7 +932,7 @@ fn open_request(
     path: &str,
     budget: &RequestBudget,
     access_type: u32,
-    accept_header: Option<&str>,
+    extra_headers: &[&str],
 ) -> Result<(Session, Connect, Request), DohError> {
     budget.remaining()?;
     let agent = wide(USER_AGENT);
@@ -969,10 +1001,11 @@ fn open_request(
         return Err(last_winhttp("WinHttpSetOption"));
     }
 
-    if let Some(accept_header) = accept_header {
-        let headers = wide(accept_header);
+    for header in extra_headers {
+        let headers = wide(header);
         // SAFETY: the request handle is live, the header is NUL-terminated and the
-        // explicit length excludes the terminator.
+        // explicit length excludes the terminator. Each call adds/replaces a single header
+        // as required by WinHTTP when WINHTTP_ADDREQ_FLAG_REPLACE is set.
         let added = unsafe {
             WinHttpAddRequestHeaders(
                 request.0,
@@ -1558,5 +1591,21 @@ mod tests {
         assert_eq!(timeouts[1].0, DOH_FALLBACK_HOST);
         assert!(!timeouts[1].1.is_zero());
         assert!(timeouts[1].1 < total);
+    }
+
+    #[test]
+    fn host_override_rejects_empty_whitespace_and_control_chars() {
+        assert!(is_safe_host_override("www.youtube.com"));
+        assert!(is_safe_host_override("cdn.discordapp.com"));
+        assert!(!is_safe_host_override(""));
+        assert!(!is_safe_host_override("   "));
+        assert!(!is_safe_host_override("www.youtube.com "));
+        assert!(!is_safe_host_override("www.youtube.com\t"));
+        assert!(!is_safe_host_override("www.you tube.com"));
+        assert!(!is_safe_host_override("www.youtube.com\r\nX-Injected: 1"));
+        assert!(!is_safe_host_override("www.youtube.com\0"));
+        assert!(!is_safe_header_value(""));
+        assert!(!is_safe_header_value("abc\r\n"));
+        assert!(is_safe_header_value("dGhlIHNhbXBsZSBub25jZQ=="));
     }
 }

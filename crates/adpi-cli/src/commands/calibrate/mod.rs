@@ -727,10 +727,23 @@ fn run_with_session(
                 super::error_output(false, "interactive_io_failed", &error.to_string()),
             );
         }
-        if !has_applicable_winners(&preview_report.targets)
-            || (sweep_completeness(&preview_report.targets) == CalibrationCompleteness::Partial
-                && !allow_partial)
-        {
+        let is_partial_blocked = sweep_completeness(&preview_report.targets)
+            == CalibrationCompleteness::Partial
+            && !allow_partial;
+        if is_partial_blocked {
+            let msg = format!(
+                "Частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы).\n",
+                self::report::describe_tally(&preview_report.targets)
+            );
+            if let Err(error) = write_and_flush(writer, &msg) {
+                return RunResult::failed(
+                    ExitCode::Runtime,
+                    super::error_output(false, "interactive_io_failed", &error.to_string()),
+                );
+            }
+            return RunResult::ok(ExitCode::Ok, String::new());
+        }
+        if !has_applicable_winners(&preview_report.targets) {
             if let Err(error) = write_and_flush(
                 writer,
                 "Нет новых стратегий для применения — domains.toml не изменён.\n",

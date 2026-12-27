@@ -1061,12 +1061,28 @@ fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
             ],
         );
 
-        prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
-            status: 200,
-            bytes_read: 4096,
-            content_length: Some(4096),
-            reached_cap: false,
-        }]);
+        prober.push_stage2_outcomes(vec![
+            HttpsBodyProbeOutcome::Completed {
+                status: 200,
+                bytes_read: 4096,
+                content_length: Some(4096),
+                reached_cap: false,
+            },
+            // redirector.googlevideo.com discovery (no CDN host)
+            HttpsBodyProbeOutcome::Completed {
+                status: 204,
+                bytes_read: 0,
+                content_length: None,
+                reached_cap: false,
+            },
+            // youtube-video-volume (32 KiB complete body)
+            HttpsBodyProbeOutcome::Completed {
+                status: 200,
+                bytes_read: 32_768,
+                content_length: Some(32_768),
+                reached_cap: false,
+            },
+        ]);
 
         let mut reader = Cursor::new(answer.as_bytes());
         let mut writer = Vec::new();
@@ -1164,12 +1180,28 @@ fn ask_apply_declined_with_n_or_empty_leaves_domains_toml_untouched() {
             ],
         );
 
-        prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
-            status: 200,
-            bytes_read: 4096,
-            content_length: Some(4096),
-            reached_cap: false,
-        }]);
+        prober.push_stage2_outcomes(vec![
+            HttpsBodyProbeOutcome::Completed {
+                status: 200,
+                bytes_read: 4096,
+                content_length: Some(4096),
+                reached_cap: false,
+            },
+            // redirector.googlevideo.com discovery (no CDN host)
+            HttpsBodyProbeOutcome::Completed {
+                status: 204,
+                bytes_read: 0,
+                content_length: None,
+                reached_cap: false,
+            },
+            // youtube-video-volume (32 KiB complete body)
+            HttpsBodyProbeOutcome::Completed {
+                status: 200,
+                bytes_read: 32_768,
+                content_length: Some(32_768),
+                reached_cap: false,
+            },
+        ]);
 
         let mut reader = Cursor::new(answer.as_bytes());
         let mut writer = Vec::new();
@@ -1314,12 +1346,28 @@ fn ask_apply_returns_runtime_error_and_rolls_back_when_apply_config_fails() {
         ],
     );
 
-    prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
-        status: 200,
-        bytes_read: 4096,
-        content_length: Some(4096),
-        reached_cap: false,
-    }]);
+    prober.push_stage2_outcomes(vec![
+        HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 4096,
+            content_length: Some(4096),
+            reached_cap: false,
+        },
+        // redirector.googlevideo.com discovery (no CDN host)
+        HttpsBodyProbeOutcome::Completed {
+            status: 204,
+            bytes_read: 0,
+            content_length: None,
+            reached_cap: false,
+        },
+        // youtube-video-volume (32 KiB complete body)
+        HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 32_768,
+            content_length: Some(32_768),
+            reached_cap: false,
+        },
+    ]);
 
     let mut reader = Cursor::new(b"yes\n".as_slice());
     let mut writer = Vec::new();
@@ -2941,6 +2989,10 @@ fn block_notice_detector_checks_title_on_large_and_body_on_small() {
     let large_body_only = format!("<html><head><title>Video Platform</title></head><body>blocked user comment заблокирован {padding}</body></html>");
     assert!(!looks_like_block_notice(large_body_only.as_bytes()));
 
+    let large_fake_tag =
+        format!("<html><head><titlefoo>blocked</titlefoo></head><body>{padding}</body></html>");
+    assert!(!looks_like_block_notice(large_fake_tag.as_bytes()));
+
     let small_body = b"<html><body>This resource is blocked by your ISP</body></html>";
     assert!(looks_like_block_notice(small_body));
 
@@ -3034,6 +3086,24 @@ fn volume_and_discord_deep_probe_evaluators_check_body_and_magic() {
         reason: "reset".to_owned(),
     });
     assert!(!mid_reset.ok);
+
+    let empty_chunked = evaluate_youtube_volume_response(&HttpsResponseOutcome::Completed {
+        status: 200,
+        body: Vec::new(),
+        content_length: None,
+        reached_cap: false,
+        location: None,
+    });
+    assert!(!empty_chunked.ok);
+
+    let tiny_chunked = evaluate_youtube_volume_response(&HttpsResponseOutcome::Completed {
+        status: 200,
+        body: vec![b'a'; 1_024],
+        content_length: None,
+        reached_cap: false,
+        location: None,
+    });
+    assert!(!tiny_chunked.ok);
 
     let app_ok = evaluate_discord_app_response(&HttpsResponseOutcome::Completed {
         status: 200,
@@ -3147,5 +3217,293 @@ fn partial_sweep_refuses_apply_unless_allow_partial_and_describes_tally() {
         original
     );
 
+    // allow_partial = true applies strictly Full (youtube.com), never Partial (discord.com).
+    let applied = apply_calibration_results(
+        &CalibrateTarget::Service(CalibrateService::All),
+        &results,
+        Some(&dir),
+        &mut ipc,
+        Some(1),
+        true,
+    );
+    assert!(applied.applied, "{:?}", applied.error);
+    assert_eq!(applied.updated_patterns, vec!["youtube.com"]);
+
+    // Deep-probe-Failed target after Stage 2 pass must NEVER be applied even without --allow-partial.
+    let mut deep_failed_yt = sample_winning_target("youtube.com", "tls_multidisorder");
+    deep_failed_yt.deep_probes = vec![DeepProbeResult {
+        name: "youtube-video-volume",
+        host: "redirector.googlevideo.com".to_owned(),
+        ok: false,
+        required: true,
+        status: Some(200),
+        bytes_read: Some(0),
+        detail: "empty body".to_owned(),
+    }];
+    deep_failed_yt.completeness = compute_completeness(&deep_failed_yt.deep_probes);
+    assert_eq!(deep_failed_yt.completeness, CalibrationCompleteness::Failed);
+
+    let mut ipc2 = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let refused_deep_failed = apply_calibration_results(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        &[deep_failed_yt],
+        Some(&dir),
+        &mut ipc2,
+        Some(1),
+        false,
+    );
+    assert!(!refused_deep_failed.applied);
+    assert_eq!(ipc2.apply_calls, 0);
+
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deep_probes_target_exact_sni_hosts_and_verify_ws_pass_and_fail() {
+    use adpi_win::doh::{DohError, WsUpgradeResponse};
+
+    struct DeepMockProber {
+        http_responses: VecDeque<HttpsResponseOutcome>,
+        ws_responses: VecDeque<Result<WsUpgradeResponse, DohError>>,
+    }
+
+    impl CalibrateProber for DeepMockProber {
+        fn resolve_target(&mut self, domain: &str) -> TargetResolution {
+            TargetResolution {
+                domain: domain.to_owned(),
+                dns_status: "match",
+                system_addresses: vec![],
+                system_sinkhole: false,
+                system_error: None,
+                doh_addresses: vec![],
+                doh_error: None,
+                target_ip: None,
+            }
+        }
+        fn probe_tls(&mut self, _: &str, _: Ipv4Addr, _: Duration) -> TlsAttemptOutcome {
+            unreachable!("not used")
+        }
+        fn probe_stage2(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Duration,
+            _: usize,
+        ) -> HttpsBodyProbeOutcome {
+            unreachable!("not used")
+        }
+        fn probe_http_response(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: Duration,
+            _: usize,
+        ) -> HttpsResponseOutcome {
+            self.http_responses
+                .pop_front()
+                .expect("queued http response")
+        }
+        fn probe_ws_upgrade(
+            &mut self,
+            _: &str,
+            _: &str,
+            key: &str,
+            _: Duration,
+        ) -> Result<WsUpgradeResponse, DohError> {
+            match self.ws_responses.pop_front().expect("queued ws response") {
+                Ok(mut resp) if resp.accept.as_deref() == Some("AUTO") => {
+                    resp.accept = Some(compute_ws_accept(key));
+                    Ok(resp)
+                }
+                other => other,
+            }
+        }
+    }
+
+    // 1. YouTube deep probes: redirector discovery -> volume -> discovered CDN /generate_24
+    let mut yt_ipc = MockIpc::new(Some(vec!["tls_fake_sni"]));
+    let mut yt_cache = YouTubeCdnCache::new();
+    let mut yt_prober = DeepMockProber {
+        http_responses: VecDeque::from([
+            HttpsResponseOutcome::Completed {
+                status: 302,
+                body: Vec::new(),
+                content_length: None,
+                reached_cap: false,
+                location: Some("https://rr2---sn-4g5ednsd.googlevideo.com/".to_owned()),
+            },
+            HttpsResponseOutcome::Completed {
+                status: 200,
+                body: vec![b'v'; 32_768],
+                content_length: Some(32_768),
+                reached_cap: false,
+                location: None,
+            },
+            HttpsResponseOutcome::Completed {
+                status: 204,
+                body: Vec::new(),
+                content_length: None,
+                reached_cap: false,
+                location: None,
+            },
+        ]),
+        ws_responses: VecDeque::new(),
+    };
+    let yt_probes = super::probe::run_youtube_deep_probes(
+        "tls_fake_sni",
+        &mut yt_cache,
+        &mut yt_ipc,
+        &mut yt_prober,
+    )
+    .expect("yt deep probes");
+    assert_eq!(yt_probes.len(), 2);
+    assert!(yt_probes.iter().all(|p| p.ok));
+    assert!(yt_ipc
+        .events
+        .contains(&"set:redirector.googlevideo.com:tls_fake_sni:12".to_owned()));
+    assert!(yt_ipc
+        .events
+        .contains(&"set:rr2---sn-4g5ednsd.googlevideo.com:tls_fake_sni:12".to_owned()));
+
+    // 2. Discord deep probes: all pass (with valid WS accept)
+    let mut dc_ipc = MockIpc::new(Some(vec!["tls_fake_sni"]));
+    let mut png = PNG_MAGIC.to_vec();
+    png.extend_from_slice(&[0_u8; 32]);
+    let mut dc_prober = DeepMockProber {
+        http_responses: VecDeque::from([
+            HttpsResponseOutcome::Completed {
+                status: 200,
+                body: format!(
+                    "<html><head><title>Discord</title></head><body>GLOBAL_ENV {}</body></html>",
+                    "x".repeat(20_000)
+                )
+                .into_bytes(),
+                content_length: None,
+                reached_cap: false,
+                location: None,
+            },
+            HttpsResponseOutcome::Completed {
+                status: 200,
+                body: png.clone(),
+                content_length: Some(png.len() as u64),
+                reached_cap: false,
+                location: None,
+            },
+        ]),
+        ws_responses: VecDeque::from([Ok(WsUpgradeResponse {
+            status: 101,
+            upgrade: Some("websocket".to_owned()),
+            connection: Some("Upgrade".to_owned()),
+            accept: Some("AUTO".to_owned()),
+        })]),
+    };
+    let dc_probes =
+        super::probe::run_discord_deep_probes("tls_fake_sni", &mut dc_ipc, &mut dc_prober)
+            .expect("dc deep probes");
+    assert_eq!(dc_probes.len(), 3);
+    assert!(dc_probes.iter().all(|p| p.ok));
+    assert_eq!(
+        compute_completeness(&dc_probes),
+        CalibrationCompleteness::Full
+    );
+    assert!(dc_ipc
+        .events
+        .contains(&"set:discord.com:tls_fake_sni:12".to_owned()));
+    assert!(dc_ipc
+        .events
+        .contains(&"set:cdn.discordapp.com:tls_fake_sni:12".to_owned()));
+    assert!(dc_ipc
+        .events
+        .contains(&"set:gateway.discord.gg:tls_fake_sni:12".to_owned()));
+
+    // 3. Discord WS failure produces Partial completeness.
+    let mut dc_prober_fail = DeepMockProber {
+        http_responses: VecDeque::from([
+            HttpsResponseOutcome::Completed {
+                status: 200,
+                body: format!(
+                    "<html><head><title>Discord</title></head><body>GLOBAL_ENV {}</body></html>",
+                    "x".repeat(20_000)
+                )
+                .into_bytes(),
+                content_length: None,
+                reached_cap: false,
+                location: None,
+            },
+            HttpsResponseOutcome::Completed {
+                status: 200,
+                body: png,
+                content_length: None,
+                reached_cap: false,
+                location: None,
+            },
+        ]),
+        ws_responses: VecDeque::from([Ok(WsUpgradeResponse {
+            status: 403,
+            upgrade: None,
+            connection: None,
+            accept: None,
+        })]),
+    };
+    let dc_probes_fail =
+        super::probe::run_discord_deep_probes("tls_fake_sni", &mut dc_ipc, &mut dc_prober_fail)
+            .expect("dc deep probes fail");
+    assert_eq!(
+        compute_completeness(&dc_probes_fail),
+        CalibrationCompleteness::Partial
+    );
+    assert!(!dc_probes_fail[2].ok);
+}
+
+#[test]
+fn report_application_verified_requires_non_empty_full_deep_probes() {
+    let mut target = sample_winning_target("youtube.com", "tls_multidisorder");
+    target.deep_probes.clear();
+    target.completeness = CalibrationCompleteness::Full;
+
+    let report_empty = super::report::CalibrationReport {
+        control: ControlCheck {
+            domain: "example.com".to_owned(),
+            ok: true,
+            target_ip: Some(Ipv4Addr::new(93, 184, 216, 34)),
+            latency_ms: Some(12),
+            detail: "ok".to_owned(),
+        },
+        enabled_strategies: vec!["tls_multidisorder".to_owned()],
+        targets: vec![target.clone()],
+        apply: super::apply::ApplySummary {
+            requested: false,
+            applied: false,
+            config_dir: None,
+            updated_patterns: Vec::new(),
+            added_patterns: Vec::new(),
+            notes: Vec::new(),
+            error: None,
+        },
+    };
+    let json_empty: Value = serde_json::from_str(&super::report::render_report(
+        &report_empty,
+        OutputFormat::Json,
+    ))
+    .expect("valid json");
+    assert_eq!(json_empty["targets"][0]["application_verified"], false);
+
+    target.deep_probes.push(DeepProbeResult {
+        name: "youtube-video-volume",
+        host: "redirector.googlevideo.com".to_owned(),
+        ok: true,
+        required: true,
+        status: Some(200),
+        bytes_read: Some(32_768),
+        detail: "ok".to_owned(),
+    });
+    let mut report_full = report_empty;
+    report_full.targets = vec![target];
+    let json_full: Value = serde_json::from_str(&super::report::render_report(
+        &report_full,
+        OutputFormat::Json,
+    ))
+    .expect("valid json");
+    assert_eq!(json_full["targets"][0]["application_verified"], true);
 }

@@ -387,6 +387,18 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
     assert_eq!(host, "example.com");
     assert_eq!(domain_mode, dry_mode);
 
+    let partial_cmd =
+        parse(["adpi", "calibrate", "--apply", "--allow-partial"]).expect("allow-partial parses");
+    assert!(matches!(
+        partial_cmd.command,
+        CliCommand::Calibrate {
+            service: None,
+            domain: None,
+            apply_mode,
+            allow_partial: true,
+        } if apply_mode == apply_only
+    ));
+
     for bad in [
         vec![
             "adpi",
@@ -418,6 +430,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
             "b.com",
         ],
         vec!["adpi", "calibrate", "--apply", "--apply"],
+        vec!["adpi", "calibrate", "--allow-partial", "--allow-partial"],
         vec!["adpi", "calibrate", "--ask-apply", "--ask-apply"],
         vec!["adpi", "calibrate", "--apply", "--ask-apply"],
         vec!["adpi", "calibrate", "--ask-apply", "--apply"],

@@ -276,24 +276,46 @@ impl YouTubeCdnCache {
 #[must_use]
 pub(crate) fn looks_like_block_notice(body: &[u8]) -> bool {
     const KEYWORDS: [&str; 3] = ["blocked", "заблокирован", "доступ ограничен"];
-    let lower = String::from_utf8_lossy(body).to_lowercase();
 
-    if let Some(title_start) = lower.find("<title") {
-        if let Some(gt_rel) = lower[title_start..].find('>') {
-            let content_start = title_start + gt_rel + 1;
-            if let Some(end_rel) = lower[content_start..].find("</title>") {
-                let title = &lower[content_start..content_start + end_rel];
-                if KEYWORDS.iter().any(|kw| title.contains(kw)) {
-                    return true;
-                }
-            }
+    if let Some(title) = extract_html_title_bytes(body) {
+        let title_lower = String::from_utf8_lossy(title).to_lowercase();
+        if KEYWORDS.iter().any(|kw| title_lower.contains(kw)) {
+            return true;
         }
     }
 
     if body.len() < BLOCK_NOTICE_SIZE_THRESHOLD {
+        let lower = String::from_utf8_lossy(body).to_lowercase();
         return KEYWORDS.iter().any(|kw| lower.contains(kw));
     }
     false
+}
+
+/// Извлекает байты содержимого первого тега `<title ...>...</title>` без аллокации копии тела.
+fn extract_html_title_bytes(body: &[u8]) -> Option<&[u8]> {
+    const OPEN: &[u8] = b"<title";
+    const CLOSE: &[u8] = b"</title>";
+    let mut i = 0_usize;
+    while i + OPEN.len() < body.len() {
+        if body[i] == b'<'
+            && body[i..i + OPEN.len()].eq_ignore_ascii_case(OPEN)
+            && (body[i + OPEN.len()] == b'>' || body[i + OPEN.len()].is_ascii_whitespace())
+        {
+            let tag_end = body[i + OPEN.len()..].iter().position(|&b| b == b'>')?;
+            let content_start = i + OPEN.len() + tag_end + 1;
+            let rest = &body[content_start..];
+            let mut j = 0_usize;
+            while j + CLOSE.len() <= rest.len() {
+                if rest[j] == b'<' && rest[j..j + CLOSE.len()].eq_ignore_ascii_case(CLOSE) {
+                    return Some(&rest[..j]);
+                }
+                j += 1;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Детерминированно извлекает первый YouTube CDN-хост вида
@@ -1077,7 +1099,9 @@ pub(super) fn calibrate_one_domain_with_cache(
 
     // 6. Глубокие проверки v2 для победителя Stage 1/2 (YouTube/Discord/Roblox/X).
     let mut deep_probes = Vec::new();
-    let mut completeness = if winner.is_some() {
+    let mut completeness = if stage2_schannel_inconclusive {
+        CalibrationCompleteness::Partial
+    } else if winner.is_some() {
         CalibrationCompleteness::Full
     } else {
         CalibrationCompleteness::Failed
@@ -1088,6 +1112,9 @@ pub(super) fn calibrate_one_domain_with_cache(
             let results = run_service_deep_probes(svc, winner_name, cdn_cache, ipc, prober)?;
             if !results.is_empty() {
                 completeness = compute_completeness(&results);
+                if stage2_schannel_inconclusive && completeness == CalibrationCompleteness::Full {
+                    completeness = CalibrationCompleteness::Partial;
+                }
                 if let Some(idx) = winner_idx {
                     trials[idx].deep_probes = results.clone();
                 }
@@ -1243,6 +1270,17 @@ pub(crate) fn evaluate_youtube_volume_response(outcome: &HttpsResponseOutcome) -
                     detail: format!("неожиданный HTTP статус {status}"),
                 };
             }
+            if body.is_empty() {
+                return DeepProbeResult {
+                    name: "youtube-video-volume",
+                    host: "redirector.googlevideo.com".to_owned(),
+                    ok: false,
+                    required: true,
+                    status: Some(*status),
+                    bytes_read: Some(0),
+                    detail: "пустое тело ответа (0 байт)".to_owned(),
+                };
+            }
             if looks_like_block_notice(body) {
                 return DeepProbeResult {
                     name: "youtube-video-volume",
@@ -1254,20 +1292,38 @@ pub(crate) fn evaluate_youtube_volume_response(outcome: &HttpsResponseOutcome) -
                     detail: "ответ похож на заглушку блокировки провайдера".to_owned(),
                 };
             }
-            if let Some(expected) = content_length {
-                if !*reached_cap && body.len() as u64 != *expected {
-                    return DeepProbeResult {
-                        name: "youtube-video-volume",
-                        host: "redirector.googlevideo.com".to_owned(),
-                        ok: false,
-                        required: true,
-                        status: Some(*status),
-                        bytes_read: Some(body.len()),
-                        detail: format!(
-                            "тело оборвано: прочитано {} из {expected} байт",
-                            body.len()
-                        ),
-                    };
+            match content_length {
+                Some(expected) => {
+                    if !*reached_cap && body.len() as u64 != *expected {
+                        return DeepProbeResult {
+                            name: "youtube-video-volume",
+                            host: "redirector.googlevideo.com".to_owned(),
+                            ok: false,
+                            required: true,
+                            status: Some(*status),
+                            bytes_read: Some(body.len()),
+                            detail: format!(
+                                "тело оборвано: прочитано {} из {expected} байт",
+                                body.len()
+                            ),
+                        };
+                    }
+                }
+                None => {
+                    if body.len() < BLOCK_NOTICE_SIZE_THRESHOLD {
+                        return DeepProbeResult {
+                            name: "youtube-video-volume",
+                            host: "redirector.googlevideo.com".to_owned(),
+                            ok: false,
+                            required: true,
+                            status: Some(*status),
+                            bytes_read: Some(body.len()),
+                            detail: format!(
+                                "без Content-Length получено слишком мало данных ({} байт < {BLOCK_NOTICE_SIZE_THRESHOLD})",
+                                body.len()
+                            ),
+                        };
+                    }
                 }
             }
             DeepProbeResult {

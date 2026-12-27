@@ -30,9 +30,12 @@ pub(crate) struct ApplySummary {
     pub(crate) error: Option<String>,
 }
 
-/// Подтверждает только доступность настроенного HTTPS-ресурса выбранного кандидата.
+/// Подтверждает только полную доступность настроенного HTTPS-ресурса выбранного кандидата.
 fn applicable_winner(item: &TargetCalibration) -> Option<&str> {
-    if item.direct_accessible {
+    if item.direct_accessible
+        || item.stage2_schannel_inconclusive
+        || item.completeness != CalibrationCompleteness::Full
+    {
         return None;
     }
     let service = item.service?;
