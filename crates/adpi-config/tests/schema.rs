@@ -650,10 +650,48 @@ fn quic_opt_in_still_rejects_ipv6() {
 
 #[test]
 fn invalid_ports_are_rejected() {
-    for ports in ["ports = []", "ports = [80, 8080]", "ports = [80, 80]"] {
+    for ports in [
+        "ports = []",
+        "ports = [80, 22]",
+        "ports = [80, 8080]",
+        "ports = [80, 9443]",
+        "ports = [80, 80]",
+        "ports = [80, 443, 2053, 2053]",
+    ] {
         let service = SERVICE.replace("ports = [80, 443]", ports);
         let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
         assert_issue(&error, ValidationCode::InvalidFilter, "filter.ports");
+    }
+}
+
+#[test]
+fn optional_discord_tcp_ports_are_accepted() {
+    assert_eq!(adpi_config::MVP_TCP_PORTS, [80, 443]);
+    assert_eq!(
+        adpi_config::DISCORD_OPTIONAL_TCP_PORTS,
+        [2053, 2083, 2087, 2096, 8443]
+    );
+    assert_eq!(
+        adpi_config::ALLOWED_TCP_PORTS,
+        [80, 443, 2053, 2083, 2087, 2096, 8443]
+    );
+    assert_eq!(adpi_config::FilterConfig::default().ports, vec![80, 443]);
+
+    let service = SERVICE.replace(
+        "ports = [80, 443]",
+        "ports = [80, 443, 2053, 2083, 2087, 2096, 8443]",
+    );
+    let warnings = validate_bundle(&bundle_with_service(&service))
+        .expect("all optional Discord TCP ports must validate");
+    assert!(
+        warnings.is_empty(),
+        "unexpected warnings for Discord TCP ports: {warnings:?}"
+    );
+
+    for port in adpi_config::DISCORD_OPTIONAL_TCP_PORTS {
+        let service = SERVICE.replace("ports = [80, 443]", &format!("ports = [80, 443, {port}]"));
+        validate_bundle(&bundle_with_service(&service))
+            .unwrap_or_else(|err| panic!("Discord port {port} must be accepted: {err}"));
     }
 }
 
@@ -2929,4 +2967,141 @@ fn shipped_strategies_validate_and_include_orthogonal_and_autottl_profiles() {
             .and_then(toml::Value::as_bool),
         Some(true)
     );
+}
+
+#[test]
+fn shipped_domains_include_compact_additions_ru_excludes_and_no_broad_patterns() {
+    let bundle =
+        ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
+    let warnings = validate_bundle(&bundle).expect("shipped config validates");
+    assert!(
+        warnings.is_empty(),
+        "shipped config should validate with zero warnings: {warnings:?}"
+    );
+
+    let find_rule = |pattern: &str| {
+        bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("missing shipped rule for pattern `{pattern}`"))
+    };
+
+    let youtube_expected = [
+        "youtu.be",
+        "gvt1.com",
+        "*.gvt1.com",
+        "gstatic.com",
+        "*.gstatic.com",
+        "youtube-nocookie.com",
+        "*.youtube-nocookie.com",
+    ];
+    for pattern in youtube_expected {
+        let rule = find_rule(pattern);
+        assert_eq!(rule.action, RuleAction::Allow);
+        let ids: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(adpi_model::StrategyId::as_str)
+            .collect();
+        assert_eq!(ids, vec!["tls_multidisorder", "tls_fake_sni"], "{pattern}");
+    }
+
+    let discord_cf_roblox_expected = [
+        "dis.gd",
+        "discordstatus.com",
+        "*.discordstatus.com",
+        "discordactivities.com",
+        "*.discordactivities.com",
+        "betterttv.net",
+        "*.betterttv.net",
+        "frankerfacez.com",
+        "*.frankerfacez.com",
+        "cloudflare-ech.com",
+        "*.cloudflare-ech.com",
+        "encryptedsni.com",
+        "*.encryptedsni.com",
+        "rblx.com",
+        "*.rblx.com",
+        "*.rbxinfra.net",
+        "roblox.net",
+        "*.roblox.net",
+        "roblox.org",
+        "*.roblox.org",
+    ];
+    for pattern in discord_cf_roblox_expected {
+        let rule = find_rule(pattern);
+        assert_eq!(rule.action, RuleAction::Allow);
+        let ids: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(adpi_model::StrategyId::as_str)
+            .collect();
+        assert_eq!(ids, vec!["tls_fake_sni", "tls_multidisorder"], "{pattern}");
+    }
+
+    let ru_excludes_expected = [
+        "gosuslugi.ru",
+        "*.gosuslugi.ru",
+        "nalog.gov.ru",
+        "*.nalog.gov.ru",
+        "mos.ru",
+        "*.mos.ru",
+        "sberbank.ru",
+        "*.sberbank.ru",
+        "tbank.ru",
+        "*.tbank.ru",
+        "tinkoff.ru",
+        "*.tinkoff.ru",
+        "vtb.ru",
+        "*.vtb.ru",
+        "alfabank.ru",
+        "*.alfabank.ru",
+        "gazprombank.ru",
+        "*.gazprombank.ru",
+        "raiffeisen.ru",
+        "*.raiffeisen.ru",
+        "yandex.ru",
+        "*.yandex.ru",
+        "ya.ru",
+        "*.ya.ru",
+        "vk.com",
+        "*.vk.com",
+        "vk.ru",
+        "*.vk.ru",
+        "ozon.ru",
+        "*.ozon.ru",
+        "wildberries.ru",
+        "*.wildberries.ru",
+        "wb.ru",
+        "*.wb.ru",
+        "steampowered.com",
+        "*.steampowered.com",
+        "steamcommunity.com",
+        "*.steamcommunity.com",
+        "steamstatic.com",
+        "*.steamstatic.com",
+    ];
+    for pattern in ru_excludes_expected {
+        let rule = find_rule(pattern);
+        assert_eq!(rule.action, RuleAction::Exclude, "{pattern}");
+    }
+
+    for rule in &bundle.domains {
+        assert!(
+            !rule.pattern.contains("amazonaws.com"),
+            "broad amazonaws.com rule is forbidden: {}",
+            rule.pattern
+        );
+        assert!(
+            !rule.pattern.contains("akamai.net"),
+            "broad akamai.net rule is forbidden: {}",
+            rule.pattern
+        );
+        assert!(
+            !rule.pattern.ends_with("/16"),
+            "broad /16 CIDR rule is forbidden: {}",
+            rule.pattern
+        );
+    }
 }

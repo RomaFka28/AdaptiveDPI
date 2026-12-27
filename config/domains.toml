@@ -206,3 +206,304 @@ strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
 pattern = "roblox-api.arkoselabs.com"
 action = "allow"
 strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+# Компактные дополнения YouTube (те же приоритеты стратегий).
+[[rules]]
+pattern = "youtu.be"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "gvt1.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.gvt1.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "gstatic.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.gstatic.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "youtube-nocookie.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.youtube-nocookie.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+# Компактные дополнения Discord.
+[[rules]]
+pattern = "dis.gd"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "discordstatus.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.discordstatus.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "discordactivities.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.discordactivities.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "betterttv.net"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.betterttv.net"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "frankerfacez.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.frankerfacez.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+# Cloudflare / ECH.
+[[rules]]
+pattern = "cloudflare-ech.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.cloudflare-ech.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "encryptedsni.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.encryptedsni.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+# Компактные дополнения Roblox (без широких CDN и /16 CIDR).
+[[rules]]
+pattern = "rblx.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.rblx.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.rbxinfra.net"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "roblox.net"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.roblox.net"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "roblox.org"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+[[rules]]
+pattern = "*.roblox.org"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+
+# Базовые RU-исключения: госсервисы, банки, локальные платформы и Steam.
+# action = "exclude" всегда сильнее allow.
+[[rules]]
+pattern = "gosuslugi.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.gosuslugi.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "nalog.gov.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.nalog.gov.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "mos.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.mos.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "sberbank.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.sberbank.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "tbank.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.tbank.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "tinkoff.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.tinkoff.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "vtb.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.vtb.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "alfabank.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.alfabank.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "gazprombank.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.gazprombank.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "raiffeisen.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.raiffeisen.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "yandex.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.yandex.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "ya.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.ya.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "vk.com"
+action = "exclude"
+
+[[rules]]
+pattern = "*.vk.com"
+action = "exclude"
+
+[[rules]]
+pattern = "vk.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.vk.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "ozon.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.ozon.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "wildberries.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.wildberries.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "wb.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "*.wb.ru"
+action = "exclude"
+
+[[rules]]
+pattern = "steampowered.com"
+action = "exclude"
+
+[[rules]]
+pattern = "*.steampowered.com"
+action = "exclude"
+
+[[rules]]
+pattern = "steamcommunity.com"
+action = "exclude"
+
+[[rules]]
+pattern = "*.steamcommunity.com"
+action = "exclude"
+
+[[rules]]
+pattern = "steamstatic.com"
+action = "exclude"
+
+[[rules]]
+pattern = "*.steamstatic.com"
+action = "exclude"

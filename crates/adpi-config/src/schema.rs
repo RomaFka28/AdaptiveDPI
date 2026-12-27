@@ -34,6 +34,12 @@ pub const STRATEGIES_FILE: &str = "strategies.toml";
 /// TCP ports captured in the MVP.
 pub const MVP_TCP_PORTS: [u16; 2] = [80, 443];
 
+/// Optional TCP ports used by Discord.
+pub const DISCORD_OPTIONAL_TCP_PORTS: [u16; 5] = [2053, 2083, 2087, 2096, 8443];
+
+/// All TCP ports permitted in `filter.ports` (MVP defaults plus optional Discord ports).
+pub const ALLOWED_TCP_PORTS: [u16; 7] = [80, 443, 2053, 2083, 2087, 2096, 8443];
+
 /// Service-wide configuration loaded from service.toml.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
