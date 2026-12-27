@@ -943,11 +943,21 @@ impl DoctorReport {
     }
 
     /// Evaluates the Event Log status.
+    ///
+    /// SCM failure events do not degrade a currently `Running` service so
+    /// historical restarts/timeouts never turn a healthy machine `Degraded`.
     #[must_use]
     pub fn event_log_status(&self) -> CheckStatus {
-        self.event_log
-            .as_ref()
-            .map_or(CheckStatus::Ok, EventLogReport::status)
+        let Some(event_log) = &self.event_log else {
+            return CheckStatus::Ok;
+        };
+        if !event_log.defender_events.is_empty() {
+            CheckStatus::Error
+        } else if !event_log.scm_events.is_empty() && self.service != ServiceCheck::Running {
+            CheckStatus::Warning
+        } else {
+            CheckStatus::Ok
+        }
     }
 
     /// Computes the deterministic root cause ordered by precedence.
@@ -966,28 +976,33 @@ impl DoctorReport {
                 return DoctorCause::InvalidInstallPath;
             }
         }
-        if let Some(event_log) = &self.event_log {
-            if event_log
-                .scm_events
-                .iter()
-                .any(|e| e.decoded_error.map(|d| d.code) == Some(1072))
-            {
-                return DoctorCause::ServiceMarkedForDelete;
+        let service_not_running = self.service != ServiceCheck::Running;
+        if service_not_running {
+            if let Some(event_log) = &self.event_log {
+                if event_log
+                    .scm_events
+                    .iter()
+                    .any(|e| e.decoded_error.map(|d| d.code) == Some(1072))
+                {
+                    return DoctorCause::ServiceMarkedForDelete;
+                }
             }
         }
         if self.service_start_mode == Some(ServiceStartMode::Disabled)
-            || self.event_log.as_ref().is_some_and(|log| {
-                log.scm_events
-                    .iter()
-                    .any(|e| e.decoded_error.map(|d| d.code) == Some(1058))
-            })
+            || (service_not_running
+                && self.event_log.as_ref().is_some_and(|log| {
+                    log.scm_events
+                        .iter()
+                        .any(|e| e.decoded_error.map(|d| d.code) == Some(1058))
+                }))
         {
             return DoctorCause::ServiceDisabled;
         }
-        if self
-            .event_log
-            .as_ref()
-            .is_some_and(|log| !log.scm_events.is_empty())
+        if service_not_running
+            && self
+                .event_log
+                .as_ref()
+                .is_some_and(|log| !log.scm_events.is_empty())
         {
             return DoctorCause::ScmFatalError;
         }
@@ -1232,6 +1247,7 @@ impl DoctorProbes for StaticProbes {
 pub struct SystemProbes {
     config_dir: PathBuf,
     driver_path: PathBuf,
+    install_root: Option<PathBuf>,
 }
 
 impl SystemProbes {
@@ -1241,7 +1257,16 @@ impl SystemProbes {
         Self {
             config_dir: config_dir.into(),
             driver_path: driver_path.into(),
+            install_root: None,
         }
+    }
+
+    /// Sets the explicit AdaptiveDPI installation root for environment and
+    /// Defender Event Log audits.
+    #[must_use]
+    pub fn with_install_root(mut self, install_root: impl Into<PathBuf>) -> Self {
+        self.install_root = Some(install_root.into());
+        self
     }
 
     /// Подбирает пути рядом с бинарником и в системном каталоге драйверов.
@@ -1266,9 +1291,11 @@ impl SystemProbes {
             program_files_driver_path(),
             system_driver_path(),
         );
+        let install_root = discover_install_root(exe_dir, program_files_driver_path());
         Self {
             config_dir,
             driver_path,
+            install_root,
         }
     }
 
@@ -1332,11 +1359,7 @@ impl DoctorProbes for SystemProbes {
     }
 
     fn environment(&self) -> Option<EnvironmentCheck> {
-        let install_root = self
-            .driver_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(self.config_dir.as_path());
+        let install_root = self.install_root.as_deref()?;
         Some(EnvironmentCheck {
             path_issues: audit_install_path(install_root),
             motw_files: check_zone_identifiers(install_root),
@@ -1346,11 +1369,7 @@ impl DoctorProbes for SystemProbes {
     fn event_log(&self) -> Option<EventLogReport> {
         #[cfg(windows)]
         {
-            let install_root = self
-                .driver_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(self.config_dir.as_path());
+            let install_root = self.install_root.as_deref().unwrap_or(Path::new(""));
             Some(query_event_log(SERVICE_NAME, install_root))
         }
         #[cfg(not(windows))]
@@ -1362,6 +1381,25 @@ impl DoctorProbes for SystemProbes {
     fn fail_open(&self, service: ServiceCheck, queue_capacity: Option<u32>) -> FailOpenCheck {
         local_fail_open(service, queue_capacity)
     }
+}
+
+/// Picks the AdaptiveDPI install root without falling back to `System32\drivers` or `.`.
+fn discover_install_root(
+    exe_dir: Option<PathBuf>,
+    program_files_driver: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir.filter(|d| is_candidate_install_root(d)) {
+        return Some(dir);
+    }
+    program_files_driver
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|d| is_candidate_install_root(d))
+}
+
+fn is_candidate_install_root(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let norm = raw.trim().replace('/', "\\").to_ascii_lowercase();
+    !norm.is_empty() && norm != "." && !norm.ends_with(r"\system32\drivers")
 }
 
 /// Production-путь локального doctor: adapter_observed всегда false.

@@ -496,6 +496,11 @@ where
             "--local is only valid for the doctor command".to_owned(),
         ));
     }
+    if json && matches!(command, CliCommand::DoctorIssue) {
+        return Err(CliError::Usage(
+            "--issue cannot be combined with --json".to_owned(),
+        ));
+    }
     if json
         && matches!(
             command,

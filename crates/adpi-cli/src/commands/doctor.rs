@@ -98,15 +98,36 @@ pub fn render_text(report: &DoctorReport) -> String {
 /// Redacts Windows/Unix user profile directory names from diagnostic text.
 #[must_use]
 pub fn redact_user_paths(input: &str) -> String {
-    let mut out = input.to_owned();
-    for (prefix, replacement) in [
-        (r"C:\Users\", "%USERPROFILE%"),
-        ("c:\\users\\", "%USERPROFILE%"),
-        ("C:/Users/", "%USERPROFILE%"),
-        ("c:/users/", "%USERPROFILE%"),
-        ("/home/", "~"),
-    ] {
-        out = redact_prefix_segment(&out, prefix, replacement);
+    let out = redact_windows_drive_users(input);
+    redact_prefix_segment(&out, "/home/", "~")
+}
+
+fn redact_windows_drive_users(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let remaining = &input[i..];
+        let is_drive_users = bytes.len() - i >= 9
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
+            && matches!(bytes[i + 8], b'\\' | b'/');
+        if is_drive_users {
+            let after_prefix = &input[i + 9..];
+            let seg_end = after_prefix
+                .find(['\\', '/', ' ', '\t', '\r', '\n', '"', '\'', ';', ')'])
+                .unwrap_or(after_prefix.len());
+            if seg_end > 0 {
+                out.push_str("%USERPROFILE%");
+                i += 9 + seg_end;
+                continue;
+            }
+        }
+        let ch = remaining.chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }

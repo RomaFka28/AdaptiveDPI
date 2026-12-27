@@ -213,8 +213,9 @@ fn doctor_cause_precedence_is_deterministic() {
         Some(DoctorCause::InvalidInstallPath)
     );
 
-    // 1072 outranks disabled / BFE stopped.
+    // 1072 outranks disabled / BFE stopped when service is NOT running.
     let delete_marked = run(&CustomProbes {
+        service: ServiceCheck::Stopped,
         start_mode: Some(ServiceStartMode::Disabled),
         bfe: Some(ServiceCheck::Stopped),
         event_log: Some(EventLogReport {
@@ -234,6 +235,49 @@ fn doctor_cause_precedence_is_deterministic() {
     assert_eq!(
         delete_marked.primary_cause,
         Some(DoctorCause::ServiceMarkedForDelete)
+    );
+
+    // Stale SCM events must NOT degrade a healthy Running service or mask BFE stopped.
+    let stale_scm_running = run(&CustomProbes {
+        service: ServiceCheck::Running,
+        event_log: Some(EventLogReport {
+            available: true,
+            scm_events: vec![ScmEventRecord {
+                event_id: 7000,
+                system_time: None,
+                service_name: "AdaptiveDPI".to_owned(),
+                raw_code: Some("1072".to_owned()),
+                decoded_error: decode_error_code(1072),
+            }],
+            defender_events: Vec::new(),
+            note: None,
+        }),
+        ..CustomProbes::default()
+    });
+    assert_eq!(stale_scm_running.event_log_status(), CheckStatus::Ok);
+    assert_eq!(stale_scm_running.verdict(), DoctorVerdict::Healthy);
+    assert_eq!(stale_scm_running.primary_cause, Some(DoctorCause::Healthy));
+
+    let stale_scm_masks_nothing = run(&CustomProbes {
+        service: ServiceCheck::Running,
+        bfe: Some(ServiceCheck::Stopped),
+        event_log: Some(EventLogReport {
+            available: true,
+            scm_events: vec![ScmEventRecord {
+                event_id: 7000,
+                system_time: None,
+                service_name: "AdaptiveDPI".to_owned(),
+                raw_code: Some("1072".to_owned()),
+                decoded_error: decode_error_code(1072),
+            }],
+            defender_events: Vec::new(),
+            note: None,
+        }),
+        ..CustomProbes::default()
+    });
+    assert_eq!(
+        stale_scm_masks_nothing.primary_cause,
+        Some(DoctorCause::BfeStopped)
     );
 
     // Disabled outranks BFE stopped.

@@ -316,15 +316,15 @@ fn parse_hosts_entries(text: &str) -> Result<(HostsEntryCounts, HostsEntryCounts
         }
         let content = content.split('#').next().unwrap_or("").trim();
         let mut fields = content.split_whitespace();
-        let (Some(ip), Some(host)) = (fields.next(), fields.next()) else {
+        let Some(ip) = fields.next() else {
             continue;
         };
-        let key = (
-            ip.to_ascii_lowercase(),
-            host.trim_end_matches('.').to_ascii_lowercase(),
-        );
+        let ip = ip.to_ascii_lowercase();
         let map = if in_block { &mut inside } else { &mut outside };
-        *map.entry(key).or_insert(0) += 1;
+        for host in fields {
+            let key = (ip.clone(), host.trim_end_matches('.').to_ascii_lowercase());
+            *map.entry(key).or_insert(0) += 1;
+        }
     }
     if in_block {
         return Err(HostsPinError::MalformedBlock);
@@ -986,6 +986,29 @@ mod tests {
         // Adding an unmanaged host inside the managed block must be rejected.
         let added_inside = format!("{original}{BLOCK_BEGIN}\n1.2.3.4 evil.test\n{BLOCK_END}\n");
         assert!(!is_safe_hosts_rewrite(original, &added_inside, &managed));
+
+        // Alias handling: deleting an alias on a 127.0.0.1 line must be rejected.
+        let orig_alias = "127.0.0.1 localhost myalias.local\n";
+        let dropped_alias = "127.0.0.1 localhost\n";
+        assert!(!is_safe_hosts_rewrite(orig_alias, dropped_alias, &managed));
+
+        // Adding an extra alias outside the managed block must be rejected.
+        let added_alias_outside = "127.0.0.1 localhost myalias.local evil.test\n";
+        assert!(!is_safe_hosts_rewrite(
+            orig_alias,
+            added_alias_outside,
+            &managed
+        ));
+
+        // Adding an unmanaged alias on a managed line inside the block must be rejected.
+        let added_alias_inside = format!(
+            "{original}{BLOCK_BEGIN}\n74.125.131.198 yt3.ggpht.com evil.test\n{BLOCK_END}\n"
+        );
+        assert!(!is_safe_hosts_rewrite(
+            original,
+            &added_alias_inside,
+            &managed
+        ));
     }
 
     #[test]

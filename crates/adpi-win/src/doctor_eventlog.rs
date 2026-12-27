@@ -241,14 +241,28 @@ pub fn parse_zone_identifier(contents: &str) -> Option<u32> {
     None
 }
 
+/// Maximum number of bytes read from an NTFS `:Zone.Identifier` stream.
+const MAX_ZONE_IDENTIFIER_BYTES: u64 = 64 * 1024;
+
 /// Checks installed binaries for Mark of the Web (`ZoneId >= 3`) read-only.
 #[must_use]
 pub fn check_zone_identifiers(install_root: &Path) -> Vec<String> {
+    use std::io::Read;
+
     let mut flagged = Vec::new();
     for name in INSTALLED_BINARIES {
         let mut ads_path = install_root.join(name).into_os_string();
         ads_path.push(":Zone.Identifier");
-        if let Ok(contents) = std::fs::read_to_string(Path::new(&ads_path)) {
+        let Ok(file) = std::fs::File::open(Path::new(&ads_path)) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_ZONE_IDENTIFIER_BYTES)
+            .read_to_end(&mut bytes)
+            .is_ok()
+        {
+            let contents = String::from_utf8_lossy(&bytes);
             if let Some(zone_id) = parse_zone_identifier(&contents) {
                 if zone_id >= MOTW_ZONE_ID_THRESHOLD {
                     flagged.push((*name).to_owned());
@@ -423,17 +437,32 @@ fn extract_attr_value<'a>(attrs: &'a str, attr: &str) -> Option<&'a str> {
     while let Some(pos) = rest.find(attr) {
         let before_ok = pos == 0 || rest.as_bytes()[pos - 1].is_ascii_whitespace();
         let after = &rest[pos + attr.len()..];
-        if !before_ok {
+        let after_ok = after
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'=');
+        if !before_ok || !after_ok {
             rest = after;
             continue;
         }
-        let after_eq = after.trim_start().strip_prefix('=')?.trim_start();
-        let quote = after_eq.chars().next()?;
+        let Some(after_eq) = after.trim_start().strip_prefix('=') else {
+            rest = after;
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let Some(quote) = after_eq.chars().next() else {
+            rest = after;
+            continue;
+        };
         if quote != '\'' && quote != '"' {
-            return None;
+            rest = after;
+            continue;
         }
         let value_start = &after_eq[quote.len_utf8()..];
-        let end = value_start.find(quote)?;
+        let Some(end) = value_start.find(quote) else {
+            rest = after;
+            continue;
+        };
         return Some(&value_start[..end]);
     }
     None
@@ -510,8 +539,13 @@ pub struct ScmEventRecord {
     pub decoded_error: Option<DecodedError>,
 }
 
-/// Filters SCM XML records for `service_name` (exact case-insensitive `param1`)
+/// Filters SCM XML records for `service_name` (exact case-insensitive match)
 /// and EventID in `{7000, 7009, 7024, 7031, 7034}`.
+///
+/// Windows SCM places the service name in `param2` for EventID `7009`
+/// (with the timeout in `param1`), and in `param1` for `{7000, 7024, 7031,
+/// 7034}`. Only `7000` and `7024` carry a Win32/NTSTATUS error code in
+/// `param2`; `7009` carries a timeout and `7031`/`7034` carry a crash count.
 #[must_use]
 pub fn parse_scm_events(xml_records: &[String], service_name: &str) -> Vec<ScmEventRecord> {
     let mut records = Vec::new();
@@ -522,18 +556,27 @@ pub fn parse_scm_events(xml_records: &[String], service_name: &str) -> Vec<ScmEv
         if !SCM_EVENT_IDS.contains(&event.event_id) {
             continue;
         }
-        let Some(param1) = event.data.get("param1") else {
+        let (name_key, code_key, decode_code) = match event.event_id {
+            7009 => ("param2", "param1", false),
+            7000 | 7024 => ("param1", "param2", true),
+            _ => ("param1", "param2", false),
+        };
+        let Some(svc_param) = event.data.get(name_key) else {
             continue;
         };
-        if !param1.trim().eq_ignore_ascii_case(service_name) {
+        if !svc_param.trim().eq_ignore_ascii_case(service_name) {
             continue;
         }
-        let raw_code = event.data.get("param2").map(|v| v.trim().to_owned());
-        let decoded_error = raw_code.as_deref().and_then(decode_error_code_str);
+        let raw_code = event.data.get(code_key).map(|v| v.trim().to_owned());
+        let decoded_error = if decode_code {
+            raw_code.as_deref().and_then(decode_error_code_str)
+        } else {
+            None
+        };
         records.push(ScmEventRecord {
             event_id: event.event_id,
             system_time: event.system_time,
-            service_name: param1.trim().to_owned(),
+            service_name: svc_param.trim().to_owned(),
             raw_code,
             decoded_error,
         });
@@ -602,20 +645,37 @@ fn normalize_win_path(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_trivial_root(root_norm: &str) -> bool {
+    root_norm.is_empty()
+        || root_norm == "."
+        || root_norm == ".."
+        || (root_norm.len() == 2 && root_norm.ends_with(':'))
+}
+
 fn path_value_matches_root(value: &str, root_norm: &str) -> bool {
+    if is_trivial_root(root_norm) {
+        return false;
+    }
     let normalized = value.replace('/', "\\").to_ascii_lowercase();
     let mut start = 0;
     while let Some(offset) = normalized[start..].find(root_norm) {
         let idx = start + offset;
         let end = idx + root_norm.len();
+        let prev = normalized[..idx].chars().next_back();
+        let prev_ok = matches!(
+            prev,
+            None | Some('\\' | ':' | '_' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | '(' | ';')
+        );
         let next = normalized[end..].chars().next();
-        if matches!(
+        let next_ok = matches!(
             next,
             None | Some('\\' | ';' | ')' | '"' | '\'' | ' ' | '\t' | '\r' | '\n')
-        ) {
+        );
+        if prev_ok && next_ok {
             return true;
         }
-        start = idx + 1;
+        let step = normalized[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + step;
     }
     false
 }
@@ -720,10 +780,13 @@ mod windows_eventlog {
     const EVT_QUERY_CHANNEL_PATH: u32 = 0x1;
     const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
     const EVT_RENDER_EVENT_XML: u32 = 1;
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
     const MAX_RENDER_BYTES: usize = 256 * 1024;
 
+    /// Lookback window for SCM failure events (5 minutes) so stale history
+    /// never masks live service state.
     const SCM_XPATH: &str =
-        "*[System[Provider[@Name='Service Control Manager'] and (EventID=7000 or EventID=7009 or EventID=7024 or EventID=7031 or EventID=7034)]]";
+        "*[System[Provider[@Name='Service Control Manager'] and (EventID=7000 or EventID=7009 or EventID=7024 or EventID=7031 or EventID=7034) and TimeCreated[timediff(@SystemTime) <= 300000]]]";
     const DEFENDER_XPATH: &str =
         "*[System[(EventID=1116 or EventID=1117) and TimeCreated[timediff(@SystemTime) <= 60000]]]";
 
@@ -891,7 +954,12 @@ mod windows_eventlog {
             )
         };
         if ok == 0 && returned == 0 {
-            return Ok(Vec::new());
+            // SAFETY: `GetLastError` is valid immediately after `EvtNext`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_NO_MORE_ITEMS {
+                return Ok(Vec::new());
+            }
+            return Err(err);
         }
         let count = (returned as usize).min(MAX_EVENT_LOG_RECORDS);
         let mut xml_records = Vec::with_capacity(count);
@@ -994,17 +1062,19 @@ mod tests {
 
     #[test]
     fn parse_scm_events_filters_service_name_and_event_ids() {
-        let make = |id: u32, svc: &str, code: &str| {
+        let make = |id: u32, p1: &str, p2: &str| {
             format!(
-                r#"<Event><System><Provider Name='Service Control Manager'/><EventID>{id}</EventID><TimeCreated SystemTime='2026-12-27T00:00:00Z'/></System><EventData><Data Name='param1'>{svc}</Data><Data Name='param2'>{code}</Data></EventData></Event>"#
+                r#"<Event><System><Provider Name='Service Control Manager'/><EventID>{id}</EventID><TimeCreated SystemTime='2026-12-27T00:00:00Z'/></System><EventData><Data Name='param1'>{p1}</Data><Data Name='param2'>{p2}</Data></EventData></Event>"#
             )
         };
         let records = vec![
             make(7000, "AdaptiveDPI", "1058"),
-            make(7009, "adaptivedpi", "30000"),
+            // Real Windows SCM EventID 7009 puts timeout ms in param1 and service name in param2.
+            make(7009, "30000", "adaptivedpi"),
             make(7024, "AdaptiveDPI", "1072"),
-            make(7031, "AdaptiveDPI", "0xC0000135"),
-            make(7034, "AdaptiveDPI", "0xC0000005"),
+            // 7031/7034 carry crash counts in param2, not Win32/NTSTATUS error codes.
+            make(7031, "AdaptiveDPI", "1"),
+            make(7034, "AdaptiveDPI", "1058"),
             make(7000, "OtherService", "1058"),
             make(7036, "AdaptiveDPI", "running"),
         ];
@@ -1016,6 +1086,8 @@ mod tests {
             Some("ERROR_SERVICE_DISABLED")
         );
         assert_eq!(parsed[1].event_id, 7009);
+        assert_eq!(parsed[1].service_name, "adaptivedpi");
+        assert_eq!(parsed[1].raw_code.as_deref(), Some("30000"));
         assert_eq!(parsed[1].decoded_error, None);
         assert_eq!(parsed[2].event_id, 7024);
         assert_eq!(
@@ -1023,15 +1095,9 @@ mod tests {
             Some("ERROR_SERVICE_MARKED_FOR_DELETE")
         );
         assert_eq!(parsed[3].event_id, 7031);
-        assert_eq!(
-            parsed[3].decoded_error.map(|e| e.name),
-            Some("STATUS_DLL_NOT_FOUND")
-        );
+        assert_eq!(parsed[3].decoded_error, None);
         assert_eq!(parsed[4].event_id, 7034);
-        assert_eq!(
-            parsed[4].decoded_error.map(|e| e.name),
-            Some("STATUS_ACCESS_VIOLATION")
-        );
+        assert_eq!(parsed[4].decoded_error, None);
     }
 
     #[test]
@@ -1050,6 +1116,24 @@ mod tests {
         assert_eq!(parsed[0].event_id, 1116);
         assert_eq!(parsed[0].threat_name.as_deref(), Some("Trojan:Win32/Test"));
         assert_eq!(parsed[1].event_id, 1117);
+
+        // Leading-boundary and non-ASCII safety tests.
+        let short_root = PathBuf::from(r"AdaptiveDPI");
+        assert!(parse_defender_events(
+            &[r#"<Event><System><EventID>1116</EventID></System><EventData><Data Name='Path'>C:\MyAdaptiveDPI\other.exe</Data></EventData></Event>"#.to_owned()],
+            &short_root,
+        )
+        .is_empty());
+        assert!(parse_defender_events(
+            &[r#"<Event><System><EventID>1116</EventID></System><EventData><Data Name='Path'>бAdaptiveDPI\other.exe</Data></EventData></Event>"#.to_owned()],
+            &short_root,
+        )
+        .is_empty());
+        assert!(parse_defender_events(
+            &[r#"<Event><System><EventID>1116</EventID></System><EventData><Data Name='Path'>C:\AdaptiveDPI\a.exe</Data></EventData></Event>"#.to_owned()],
+            Path::new("."),
+        )
+        .is_empty());
     }
 
     #[test]
