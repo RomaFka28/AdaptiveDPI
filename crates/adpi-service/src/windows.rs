@@ -665,13 +665,15 @@ impl Lifecycle for WindowsLifecycle {
 
     fn stop(&mut self) -> Result<(), String> {
         let app = self.app()?;
+        // Stop the VPN watcher first so it cannot issue a pause/resume while
+        // the data path, IPC server or host are shutting down.
+        self.stop_vpn_watch(&app);
         // Close/join the packet thread before stopping IPC: a pause/resume
         // handler can be waiting on this loop while the loop would otherwise
         // wait for the IPC join.
         let data_path_error = app.close_data_path();
         self.stop_server();
         let stop_result = app.service_stop();
-        self.stop_vpn_watch(&app);
         self.stop_dns_pin(&app);
         self.stop_learned(&app);
         if let Some(message) = data_path_error {
@@ -688,10 +690,10 @@ impl Lifecycle for WindowsLifecycle {
 
     fn shutdown(&mut self) -> Result<(), String> {
         let app = self.app()?;
+        self.stop_vpn_watch(&app);
         let data_path_error = app.close_data_path();
         self.stop_server();
         let shutdown_result = app.service_shutdown();
-        self.stop_vpn_watch(&app);
         self.stop_dns_pin(&app);
         self.stop_learned(&app);
         if let Some(message) = data_path_error {

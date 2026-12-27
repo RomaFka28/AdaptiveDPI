@@ -5,14 +5,20 @@
 //! or printed.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use adpi_config::clash_verge::{
     collect_direct_rules, inspect_clash_profile, patch_clash_profile, restore_clash_profile,
     ClashProfileStatus,
 };
-use adpi_config::{parse_user_domains, read_user_domains, DOMAINS_FILE};
+use adpi_config::schema::MAX_CONFIG_FILE_BYTES;
+use adpi_config::{
+    parse_user_domains, read_user_domains, validate_local_config_path, DOMAINS_FILE,
+};
+use adpi_win::vpn::replace_file_atomic;
 use serde_json::json;
 
 use super::{error_output, ExitCode, RunResult};
@@ -20,9 +26,7 @@ use super::{error_output, ExitCode, RunResult};
 /// Maximum accepted Clash Verge profile size (8 MiB).
 pub const MAX_CLASH_PROFILE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Windows file attribute marking a reparse point / symlink / junction.
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Parsed `adpi-cli clash ...` subcommand.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,6 +241,7 @@ fn backup_path(profile: &Path) -> PathBuf {
 
 fn ensure_backup(profile: &Path, original_bytes: &[u8]) -> Result<bool, (&'static str, String)> {
     let backup = backup_path(profile);
+    validate_safe_path(&backup)?;
     if backup.exists() {
         return Ok(false);
     }
@@ -291,8 +296,8 @@ pub fn discover_active_profile(appdata: &Path) -> Option<PathBuf> {
 
 fn parse_current_profile_uid(profiles_yaml: &str) -> Option<String> {
     for line in profiles_yaml.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("current:") else {
+        // Require top-level `current:` (no leading whitespace).
+        let Some(rest) = line.strip_prefix("current:") else {
             continue;
         };
         let value = rest.split('#').next().unwrap_or("").trim();
@@ -308,6 +313,9 @@ fn parse_current_profile_uid(profiles_yaml: &str) -> Option<String> {
             || unquoted.contains('/')
             || unquoted.contains('\\')
             || unquoted.contains('\0')
+            || unquoted
+                .chars()
+                .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
         {
             return None;
         }
@@ -342,11 +350,11 @@ fn resolve_config_dir(explicit: Option<&str>) -> Result<PathBuf, (&'static str, 
 
 fn load_direct_rules_from_dir(dir: &Path) -> Result<Vec<String>, (&'static str, String)> {
     let domains_path = dir.join(DOMAINS_FILE);
-    validate_safe_path(&domains_path)?;
-    let raw = fs::read_to_string(&domains_path).map_err(|e| {
+    let raw_bytes = read_safe_bytes_limited(&domains_path, MAX_CONFIG_FILE_BYTES)?;
+    let raw = String::from_utf8(raw_bytes).map_err(|_| {
         (
-            "config_io",
-            format!("failed to read {}: {e}", domains_path.display()),
+            "config_invalid",
+            "domains.toml is not valid UTF-8".to_owned(),
         )
     })?;
     let mut rules = parse_user_domains(&raw)
@@ -360,62 +368,50 @@ fn load_direct_rules_from_dir(dir: &Path) -> Result<Vec<String>, (&'static str, 
     Ok(collect_direct_rules(&rules))
 }
 
-fn is_unc_path(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    text.starts_with(r"\\") || text.starts_with("//")
-}
-
 fn validate_safe_path(path: &Path) -> Result<(), (&'static str, String)> {
-    if is_unc_path(path) {
-        return Err((
-            "unsafe_path",
-            "UNC network paths are rejected for Clash profile operations".to_owned(),
-        ));
-    }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err((
-                "unsafe_path",
-                "symlinks are rejected for Clash profile operations".to_owned(),
-            ));
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err((
-                    "unsafe_path",
-                    "reparse points are rejected for Clash profile operations".to_owned(),
-                ));
-            }
-        }
-    }
-    Ok(())
+    validate_local_config_path(path).map_err(|e| ("unsafe_path", e.to_string()))
 }
 
 fn read_safe_bytes(path: &Path) -> Result<Vec<u8>, (&'static str, String)> {
+    read_safe_bytes_limited(path, MAX_CLASH_PROFILE_BYTES)
+}
+
+fn read_safe_bytes_limited(path: &Path, limit: u64) -> Result<Vec<u8>, (&'static str, String)> {
     validate_safe_path(path)?;
-    let meta = fs::metadata(path).map_err(|e| {
+    let file = File::open(path).map_err(|e| {
+        (
+            "clash_io",
+            format!("failed to open {}: {e}", path.display()),
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
         (
             "clash_io",
             format!("failed to stat {}: {e}", path.display()),
         )
     })?;
-    if meta.len() > MAX_CLASH_PROFILE_BYTES {
+    if meta.len() > limit {
         return Err((
             "clash_profile_too_large",
-            format!(
-                "profile exceeds maximum allowed size of {} bytes",
-                MAX_CLASH_PROFILE_BYTES
-            ),
+            format!("file exceeds maximum allowed size of {limit} bytes"),
         ));
     }
-    fs::read(path).map_err(|e| {
-        (
-            "clash_io",
-            format!("failed to read {}: {e}", path.display()),
-        )
-    })
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            (
+                "clash_io",
+                format!("failed to read {}: {e}", path.display()),
+            )
+        })?;
+    if bytes.len() as u64 > limit {
+        return Err((
+            "clash_profile_too_large",
+            format!("file exceeds maximum allowed size of {limit} bytes"),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn read_safe_profile(path: &Path) -> Result<String, (&'static str, String)> {
@@ -435,16 +431,23 @@ fn read_safe_profile(path: &Path) -> Result<String, (&'static str, String)> {
 }
 
 fn atomic_write_file(target: &Path, data: &[u8]) -> Result<(), (&'static str, String)> {
+    validate_safe_path(target)?;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "profile.yaml".to_owned());
-    let temp = parent.join(format!(".{file_name}.adpi-tmp-{}", std::process::id()));
+    let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp = parent.join(format!(
+        ".{file_name}.adpi-tmp-{}-{nonce}-{nanos}",
+        std::process::id()
+    ));
     let mut file: File = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&temp)
         .map_err(|e| ("clash_io", format!("failed to create temp file: {e}")))?;
     if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
@@ -452,13 +455,7 @@ fn atomic_write_file(target: &Path, data: &[u8]) -> Result<(), (&'static str, St
         return Err(("clash_io", format!("failed to write temp file: {e}")));
     }
     drop(file);
-    #[cfg(windows)]
-    {
-        if target.exists() {
-            let _ = fs::remove_file(target);
-        }
-    }
-    if let Err(e) = fs::rename(&temp, target) {
+    if let Err(e) = replace_file_atomic(&temp, target) {
         let _ = fs::remove_file(&temp);
         return Err(("clash_io", format!("failed to replace profile: {e}")));
     }
@@ -590,6 +587,87 @@ mod tests {
         fs::write(&active, "rules: []\n").unwrap();
 
         assert_eq!(discover_active_profile(&dir), Some(active));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_indented_and_ads_current_uids() {
+        assert!(parse_current_profile_uid("  current: uid123\n").is_none());
+        assert!(parse_current_profile_uid("current: uid123:stream\n").is_none());
+        assert!(parse_current_profile_uid("current: bad*name\n").is_none());
+        assert!(parse_current_profile_uid("current: bad?name\n").is_none());
+    }
+
+    #[test]
+    fn idempotent_repatch_preserves_backup_and_from_backup_restores_original() {
+        let dir = temp_dir("backup");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(
+            cfg.join("domains.toml"),
+            "version = 1\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = []\n",
+        )
+        .unwrap();
+        let profile = dir.join("active.yaml");
+        let original = "rules:\n  - MATCH,PROXY\n";
+        fs::write(&profile, original).unwrap();
+
+        let first = run(
+            &ClashAction::Patch {
+                profile: Some(profile.display().to_string()),
+                config_dir: Some(cfg.display().to_string()),
+            },
+            true,
+        );
+        assert_eq!(first.code, ExitCode::Ok);
+        let first_json: serde_json::Value = serde_json::from_str(&first.stdout).unwrap();
+        assert_eq!(first_json["changed"], json!(true));
+        assert_eq!(first_json["backup_created"], json!(true));
+
+        let second = run(
+            &ClashAction::Patch {
+                profile: Some(profile.display().to_string()),
+                config_dir: Some(cfg.display().to_string()),
+            },
+            true,
+        );
+        assert_eq!(second.code, ExitCode::Ok);
+        let second_json: serde_json::Value = serde_json::from_str(&second.stdout).unwrap();
+        assert_eq!(second_json["changed"], json!(false));
+        assert_eq!(second_json["backup_created"], json!(false));
+        assert_eq!(fs::read_to_string(backup_path(&profile)).unwrap(), original);
+
+        let restored = run(
+            &ClashAction::Restore {
+                profile: Some(profile.display().to_string()),
+                from_backup: true,
+            },
+            true,
+        );
+        assert_eq!(restored.code, ExitCode::Ok);
+        assert_eq!(fs::read_to_string(&profile).unwrap(), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junction_reparse_point_profile_ancestor() {
+        let dir = temp_dir("junction");
+        let target = dir.join("target");
+        let link = dir.join("link");
+        fs::create_dir_all(&target).unwrap();
+        let profile = target.join("active.yaml");
+        fs::write(&profile, "rules: []\n").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("mklink /J");
+        assert!(status.success());
+        let through_link = link.join("active.yaml");
+        assert!(validate_safe_path(&through_link).is_err());
+        let _ = fs::remove_dir(&link);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -99,6 +99,10 @@ pub fn collect_direct_rules(rules: &[DomainRule]) -> Vec<String> {
         .filter(|rule| rule.action == RuleAction::Exclude)
         .map(|rule| normalize_pattern(&rule.pattern))
         .collect();
+    let global_exclude_cidrs: Vec<Ipv4Cidr> = global_excludes
+        .iter()
+        .filter_map(|pattern| parse_ipv4_cidr_or_host(pattern))
+        .collect();
 
     let mut out = BTreeSet::new();
     for rule in rules {
@@ -122,8 +126,13 @@ pub fn collect_direct_rules(rules: &[DomainRule]) -> Vec<String> {
                 out.insert(format!("DOMAIN-SUFFIX,{suffix},DIRECT"));
             }
         } else if pattern.contains('/') {
-            if pattern.parse::<Ipv4Cidr>().is_ok() {
-                out.insert(format!("IP-CIDR,{pattern},DIRECT,no-resolve"));
+            if let Ok(cidr) = pattern.parse::<Ipv4Cidr>() {
+                if !global_exclude_cidrs
+                    .iter()
+                    .any(|excluded| cidrs_overlap(cidr, *excluded))
+                {
+                    out.insert(format!("IP-CIDR,{pattern},DIRECT,no-resolve"));
+                }
             }
         } else {
             let blocked_by_global = global_excludes
@@ -140,6 +149,35 @@ pub fn collect_direct_rules(rules: &[DomainRule]) -> Vec<String> {
         }
     }
     out.into_iter().collect()
+}
+
+fn parse_ipv4_cidr_or_host(pattern: &str) -> Option<Ipv4Cidr> {
+    if let Ok(cidr) = pattern.parse::<Ipv4Cidr>() {
+        return Some(cidr);
+    }
+    if let Ok(ip) = pattern.parse::<std::net::Ipv4Addr>() {
+        return format!("{ip}/32").parse::<Ipv4Cidr>().ok();
+    }
+    None
+}
+
+fn cidr_range(cidr: Ipv4Cidr) -> (u32, u32) {
+    let base = cidr.network();
+    let prefix = cidr.prefix();
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let start = base & mask;
+    let end = start | !mask;
+    (start, end)
+}
+
+fn cidrs_overlap(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
+    let (a_start, a_end) = cidr_range(a);
+    let (b_start, b_end) = cidr_range(b);
+    a_start <= b_end && b_start <= a_end
 }
 
 fn normalize_pattern(raw: &str) -> String {
@@ -320,10 +358,46 @@ fn detect_newline(yaml: &str) -> &'static str {
 }
 
 fn strip_inline_comment(value: &str) -> &str {
-    match value.find(" #") {
-        Some(idx) => &value[..idx],
-        None => value,
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' if i == 0
+                    || bytes[i - 1] == b' '
+                    || bytes[i - 1] == b'\t'
+                    || bytes[i - 1] == b']' =>
+                {
+                    return &value[..i];
+                }
+                _ => {}
+            }
+        }
+        i += 1;
     }
+    value
 }
 
 fn validate_rules_body(
@@ -337,19 +411,23 @@ fn validate_rules_body(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        // Check for tab-indented sequence items inside rules:.
         let leading_ws_len = content.len() - content.trim_start().len();
         let leading_ws = &content[..leading_ws_len];
-        if leading_ws.contains('\t') && trimmed.starts_with('-') {
+        if leading_ws.contains('\t') {
             return Err(ClashPatchError::InvalidRulesSection(
-                "tab-indented rule item is not valid YAML".to_owned(),
+                "tab-indented line in rules: is not valid YAML".to_owned(),
             ));
         }
         // Top-level key terminates the rules section.
         if leading_ws_len == 0 && !trimmed.starts_with('-') {
             break;
         }
-        if detected_indent.is_none() && trimmed.starts_with('-') {
+        if !trimmed.starts_with('-') {
+            return Err(ClashPatchError::InvalidRulesSection(
+                "unexpected non-sequence entry inside rules:".to_owned(),
+            ));
+        }
+        if detected_indent.is_none() {
             detected_indent = Some(leading_ws.to_owned());
         }
     }
@@ -432,17 +510,13 @@ pub fn patch_clash_profile(
             ));
         }
         let inner = after_key_no_comment[1..after_key_no_comment.len() - 1].trim();
-        let mut block = format_block("  ", direct_rules, newline);
         if !inner.is_empty() {
-            for item in inner.split(',') {
-                let item = item.trim();
-                if !item.is_empty() {
-                    block.push_str("  - ");
-                    block.push_str(item);
-                    block.push_str(newline);
-                }
-            }
+            return Err(ClashPatchError::InvalidRulesSection(
+                "non-empty inline flow-style rules array is not supported; use block sequence"
+                    .to_owned(),
+            ));
         }
+        let block = format_block("  ", direct_rules, newline);
         let mut out = String::with_capacity(yaml.len() + block.len());
         out.push_str(&yaml[..rules_line.start]);
         out.push_str("rules:");
@@ -454,6 +528,11 @@ pub fn patch_clash_profile(
             changed: true,
             rule_count: direct_rules.len(),
         });
+    }
+    if !after_key_no_comment.is_empty() {
+        return Err(ClashPatchError::InvalidRulesSection(
+            "unexpected scalar value on rules: header".to_owned(),
+        ));
     }
 
     let indent = validate_rules_body(&lines, rules_idx)?;

@@ -73,7 +73,7 @@ impl VpnProbeReport {
 const IGNORED_ADAPTER_MARKERS: &[&str] = &["teredo", "isatap", "6to4", "iphttpsinterface"];
 
 /// Clash Verge / Mihomo markers (checked before generic `wintun`).
-const CLASH_VERGE_MARKERS: &[&str] = &["mihomo", "clash", "verge", "meta"];
+const CLASH_VERGE_MARKERS: &[&str] = &["mihomo", "clash", "verge", "meta tunnel"];
 
 /// Third-party VPN markers.
 const FULL_TUNNEL_VPN_MARKERS: &[&str] = &[
@@ -235,11 +235,15 @@ fn probe_system() -> VpnProbeReport {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win_probe {
+    use std::collections::BTreeSet;
     use std::ffi::c_void;
+    use std::io;
+    use std::path::Path;
     use std::ptr;
     use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::Foundation::{FreeLibrary, ERROR_FILE_NOT_FOUND};
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
@@ -362,28 +366,49 @@ mod win_probe {
         })
     }
 
-    unsafe fn c_str_to_string(ptr: *const u8, max_len: usize) -> String {
+    unsafe fn c_str_to_string(
+        ptr: *const u8,
+        buf_start: usize,
+        buf_end: usize,
+        max_len: usize,
+    ) -> String {
         if ptr.is_null() {
             return String::new();
         }
+        let addr = ptr as usize;
+        if addr < buf_start || addr >= buf_end {
+            return String::new();
+        }
+        let limit = (buf_end - addr).min(max_len);
         let mut len = 0_usize;
-        // SAFETY: Caller guarantees `ptr` points to a NUL-terminated buffer or
-        // terminates within `max_len` bytes from `GetAdaptersAddresses`.
-        while len < max_len && unsafe { *ptr.add(len) } != 0 {
+        // SAFETY: `addr` is verified within `[buf_start, buf_end)` and `len < limit`
+        // keeps every read strictly below `buf_end`.
+        while len < limit && unsafe { *ptr.add(len) } != 0 {
             len += 1;
         }
         let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
         String::from_utf8_lossy(slice).into_owned()
     }
 
-    unsafe fn wide_str_to_string(ptr: *const u16, max_units: usize) -> String {
+    unsafe fn wide_str_to_string(
+        ptr: *const u16,
+        buf_start: usize,
+        buf_end: usize,
+        max_units: usize,
+    ) -> String {
         if ptr.is_null() {
             return String::new();
         }
+        let addr = ptr as usize;
+        if addr < buf_start || addr >= buf_end || !addr.is_multiple_of(std::mem::align_of::<u16>())
+        {
+            return String::new();
+        }
+        let limit = ((buf_end - addr) / std::mem::size_of::<u16>()).min(max_units);
         let mut len = 0_usize;
-        // SAFETY: Caller guarantees `ptr` points to a NUL-terminated UTF-16
-        // string returned by `GetAdaptersAddresses`.
-        while len < max_units && unsafe { *ptr.add(len) } != 0 {
+        // SAFETY: `addr` is 2-byte aligned, verified within `[buf_start, buf_end)`,
+        // and `len < limit` keeps every `u16` read strictly below `buf_end`.
+        while len < limit && unsafe { *ptr.add(len) } != 0 {
             len += 1;
         }
         let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
@@ -402,7 +427,8 @@ mod win_probe {
             }
             let word_count = buf_size.div_ceil(std::mem::size_of::<u64>());
             let mut buffer = vec![0_u64; word_count];
-            let mut out_len = u32::try_from(buffer.len() * std::mem::size_of::<u64>()).ok()?;
+            let byte_cap = buffer.len() * std::mem::size_of::<u64>();
+            let mut out_len = u32::try_from(byte_cap).ok()?;
             // SAFETY: `buffer` is properly aligned for `IpAdapterAddressesLh`
             // (u64 alignment >= pointer alignment on x86_64) and writable for
             // `out_len` bytes.
@@ -422,23 +448,38 @@ mod win_probe {
             if status != ERROR_SUCCESS {
                 return None;
             }
+            let valid_bytes = out_len as usize;
+            if valid_bytes > byte_cap {
+                return None;
+            }
             let buf_start = buffer.as_ptr().cast::<u8>() as usize;
-            let buf_end = buf_start.checked_add(out_len as usize)?;
+            let buf_end = buf_start.checked_add(valid_bytes)?;
             let mut adapters = Vec::new();
+            let mut visited = BTreeSet::new();
             let mut current = buffer.as_ptr().cast::<IpAdapterAddressesLh>();
             let mut count = 0_usize;
+            let struct_size = std::mem::size_of::<IpAdapterAddressesLh>();
+            let struct_align = std::mem::align_of::<IpAdapterAddressesLh>();
             while !current.is_null() && count < MAX_ADAPTERS {
                 let addr = current as usize;
-                let end = addr.checked_add(std::mem::size_of::<IpAdapterAddressesLh>())?;
-                if addr < buf_start || end > buf_end {
+                let end = addr.checked_add(struct_size)?;
+                if addr < buf_start || end > buf_end || !addr.is_multiple_of(struct_align) {
                     return None;
                 }
-                // SAFETY: Bounds within the OS-populated buffer were checked above
-                // and `buffer` stays alive and unmodified for the entire loop.
+                if !visited.insert(addr) {
+                    return None;
+                }
+                // SAFETY: Alignment, cycle freedom and bounds within `[buf_start, buf_end)`
+                // were verified above and `buffer` stays alive and unmodified for the loop.
                 let entry = unsafe { &*current };
-                let name = unsafe { c_str_to_string(entry.adapter_name, 256) };
-                let friendly_name = unsafe { wide_str_to_string(entry.friendly_name, 256) };
-                let description = unsafe { wide_str_to_string(entry.description, 256) };
+                if (entry.length as usize) < struct_size {
+                    return None;
+                }
+                let name = unsafe { c_str_to_string(entry.adapter_name, buf_start, buf_end, 256) };
+                let friendly_name =
+                    unsafe { wide_str_to_string(entry.friendly_name, buf_start, buf_end, 256) };
+                let description =
+                    unsafe { wide_str_to_string(entry.description, buf_start, buf_end, 256) };
                 adapters.push(AdapterInfo {
                     if_index: entry.if_index,
                     if_type: entry.if_type,
@@ -453,6 +494,42 @@ mod win_probe {
             return Some(adapters);
         }
         None
+    }
+
+    pub(super) fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+
+        let temp_wide: Vec<u16> = temp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target_wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both paths are NUL-terminated UTF-16 strings that stay alive
+        // for the entire call. No backup name, exclude list or reserved pointer
+        // is passed.
+        let replaced = unsafe {
+            ReplaceFileW(
+                target_wide.as_ptr(),
+                temp_wide.as_ptr(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        if replaced == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+                return std::fs::rename(temp, target);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn query_best_routes(api: IpHelperApi) -> Vec<u32> {
@@ -479,6 +556,21 @@ mod win_probe {
         };
         let routes = query_best_routes(api);
         evaluate_vpn_state(&adapters, &routes)
+    }
+}
+
+/// Replaces `target` with `temp` atomically without deleting `target` first.
+pub fn replace_file_atomic(
+    temp: &std::path::Path,
+    target: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        win_probe::replace_file(temp, target)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(temp, target)
     }
 }
 
@@ -530,6 +622,12 @@ mod tests {
             "Microsoft Teredo Tunneling Adapter",
         );
         assert_eq!(classify_adapter(&teredo), None);
+
+        let unrelated_meta = adapter(14, true, 53, "MetaVPN", "Wintun Userspace Tunnel");
+        assert_eq!(
+            classify_adapter(&unrelated_meta),
+            Some(VpnKind::FullTunnelVpn)
+        );
     }
 
     #[test]

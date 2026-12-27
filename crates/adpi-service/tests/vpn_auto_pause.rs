@@ -178,3 +178,74 @@ fn manual_pause_is_never_overwritten_by_vpn_probe() {
     assert_eq!(*maintenance.calls.lock().unwrap(), vec!["pause"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+struct ForwardingMaintenance {
+    app: Mutex<Option<Arc<ServiceApp>>>,
+}
+
+impl MaintenanceControl for ForwardingMaintenance {
+    fn pause(&self) -> Result<(), String> {
+        let app = self
+            .app
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+            .expect("app attached");
+        app.service_pause().map_err(|e| e.to_string())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        let app = self
+            .app
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+            .expect("app attached");
+        app.service_resume().map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn scm_forwarding_maintenance_auto_pauses_and_auto_resumes_without_becoming_manual() {
+    let dir = config_dir(true);
+    let store = Arc::new(FileConfigStore::open(&dir, Arc::new(SystemClock::new())).unwrap());
+    let maintenance = Arc::new(ForwardingMaintenance {
+        app: Mutex::new(None),
+    });
+    let app = Arc::new(ServiceApp::new(None).with_config_store(store));
+    *maintenance.app.lock().unwrap() = Some(Arc::clone(&app));
+    app.attach_maintenance(maintenance);
+    app.service_start().unwrap();
+
+    // Auto-pause through SCM-forwarding callback must stay VpnAuto, not Manual.
+    app.apply_vpn_probe(&vpn_report());
+    let s = status(&app);
+    assert_eq!(s["paused"], serde_json::json!(true));
+    assert_eq!(s["vpn_auto_pause"]["auto_paused"], serde_json::json!(true));
+
+    // When VPN disconnects, SCM-forwarded auto-pause must auto-resume.
+    app.apply_vpn_probe(&clear_report());
+    let s = status(&app);
+    assert_eq!(s["paused"], serde_json::json!(false));
+    assert_eq!(s["vpn_auto_pause"]["auto_paused"], serde_json::json!(false));
+
+    // Explicit manual pause via IPC must survive VPN connect + disconnect.
+    dispatch(
+        app.as_ref(),
+        &Request {
+            version: PROTOCOL_VERSION,
+            request_id: 3,
+            command: Command::Pause,
+        },
+    )
+    .result
+    .unwrap();
+    app.apply_vpn_probe(&vpn_report());
+    app.apply_vpn_probe(&clear_report());
+    let s = status(&app);
+    assert_eq!(s["paused"], serde_json::json!(true));
+    assert_eq!(s["vpn_auto_pause"]["auto_paused"], serde_json::json!(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}

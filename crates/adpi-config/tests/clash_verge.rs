@@ -197,3 +197,68 @@ fn patch_and_restore_reject_binary_malformed_markers_and_bad_rules() {
         Err(ClashPatchError::InvalidRulesSection(_))
     ));
 }
+
+#[test]
+fn collect_direct_rules_omits_overlapping_excluded_cidrs() {
+    let rules = vec![
+        allow_rule("192.0.2.0/24", &[]),
+        exclude_rule("192.0.2.128/25"),
+        allow_rule("198.51.100.0/24", &[]),
+        exclude_rule("198.51.100.5"),
+        allow_rule("203.0.113.0/24", &[]),
+    ];
+    let direct = collect_direct_rules(&rules);
+    assert_eq!(direct, vec!["IP-CIDR,203.0.113.0/24,DIRECT,no-resolve"]);
+}
+
+#[test]
+fn patch_handles_empty_flow_with_attached_comment_and_rejects_bad_rules_syntax() {
+    let empty_comment = "rules: []#note\n";
+    let ok = patch_clash_profile(empty_comment, &["DOMAIN,a.test,DIRECT".to_owned()])
+        .expect("empty flow array with attached comment");
+    assert!(ok.changed);
+    assert!(ok.yaml.contains("  - DOMAIN,a.test,DIRECT\n"));
+
+    let quoted_flow = "rules: [\"DOMAIN,a,DIRECT\", 'MATCH,PROXY']\n";
+    assert!(matches!(
+        patch_clash_profile(quoted_flow, &[]),
+        Err(ClashPatchError::InvalidRulesSection(_))
+    ));
+
+    let scalar = "rules: foo\n";
+    assert!(matches!(
+        patch_clash_profile(scalar, &[]),
+        Err(ClashPatchError::InvalidRulesSection(_))
+    ));
+
+    let mapping = "rules:\n  key: value\n";
+    assert!(matches!(
+        patch_clash_profile(mapping, &[]),
+        Err(ClashPatchError::InvalidRulesSection(_))
+    ));
+}
+
+#[test]
+fn rejects_nested_multiple_and_orphaned_end_markers() {
+    let nested = format!("rules:\n  {CLASH_BLOCK_BEGIN}\n  {CLASH_BLOCK_BEGIN}\n  {CLASH_BLOCK_END}\n  {CLASH_BLOCK_END}\n");
+    assert!(matches!(
+        patch_clash_profile(&nested, &[]),
+        Err(ClashPatchError::MalformedMarkers(_))
+    ));
+
+    let multiple = format!("rules:\n  {CLASH_BLOCK_BEGIN}\n  {CLASH_BLOCK_END}\n  {CLASH_BLOCK_BEGIN}\n  {CLASH_BLOCK_END}\n");
+    assert!(matches!(
+        patch_clash_profile(&multiple, &[]),
+        Err(ClashPatchError::MalformedMarkers(_))
+    ));
+
+    let orphan_end = format!("rules:\n  {CLASH_BLOCK_END}\n");
+    assert!(matches!(
+        patch_clash_profile(&orphan_end, &[]),
+        Err(ClashPatchError::MalformedMarkers(_))
+    ));
+    assert!(matches!(
+        restore_clash_profile(&orphan_end),
+        Err(ClashPatchError::MalformedMarkers(_))
+    ));
+}
