@@ -753,3 +753,19 @@ impl std::error::Error for ProtocolError {
         }
     }
 }
+
+/// Статус opt-in автопаузы при активном стороннем full-tunnel VPN.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnPauseStatus {
+    /// Включена ли автопауза в `service.toml` (`[limits].vpn_auto_pause`).
+    pub enabled: bool,
+    /// Находится ли служба на паузе именно из-за обнаруженного full-tunnel VPN.
+    pub auto_paused: bool,
+    /// Обнаружен ли активный сторонний full-tunnel VPN.
+    pub vpn_detected: bool,
+    /// Обнаружен ли активный TUN-адаптер Clash Verge / Mihomo.
+    pub clash_verge_detected: bool,
+    /// Ограниченный список имён обнаруженных VPN-адаптеров.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_vpns: Vec<String>,
+}

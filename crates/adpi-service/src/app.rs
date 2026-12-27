@@ -1091,6 +1091,9 @@ pub struct ServiceApp {
     opened_capture: Mutex<Option<CaptureFilterSignature>>,
     started_dns_pin: Mutex<Option<DnsPinSignature>>,
     dns_pin_status: Mutex<Option<DnsPinStatus>>,
+    manual_paused: AtomicBool,
+    vpn_auto_paused: AtomicBool,
+    vpn_status: Mutex<adpi_ipc::proto::VpnPauseStatus>,
     log: Mutex<VecDeque<String>>,
     log_dir: Option<PathBuf>,
     shutdown: ShutdownSignal,
@@ -1332,6 +1335,9 @@ impl ServiceApp {
             opened_capture: Mutex::new(None),
             started_dns_pin: Mutex::new(None),
             dns_pin_status: Mutex::new(None),
+            manual_paused: AtomicBool::new(false),
+            vpn_auto_paused: AtomicBool::new(false),
+            vpn_status: Mutex::new(adpi_ipc::proto::VpnPauseStatus::default()),
             log: Mutex::new(VecDeque::new()),
             log_dir: None,
             shutdown: ShutdownSignal::new(),
@@ -1776,6 +1782,13 @@ impl ServiceApp {
 
     /// Включает maintenance direct mode по запросу SCM.
     pub fn service_pause(&self) -> Result<(), ServiceError> {
+        self.service_pause_inner()?;
+        self.manual_paused.store(true, Ordering::SeqCst);
+        self.vpn_auto_paused.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn service_pause_inner(&self) -> Result<(), ServiceError> {
         let mut session = lock(&self.calibration_session);
         self.invalidate_calibration(&mut session);
         let paused = self.pause_data_path()?;
@@ -1791,6 +1804,13 @@ impl ServiceApp {
 
     /// Выключает maintenance direct mode по запросу SCM.
     pub fn service_resume(&self) -> Result<(), ServiceError> {
+        self.service_resume_inner()?;
+        self.manual_paused.store(false, Ordering::SeqCst);
+        self.vpn_auto_paused.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn service_resume_inner(&self) -> Result<(), ServiceError> {
         let resumed = self.resume_data_path()?;
         if let Err(error) = lock(&self.host).resume() {
             if resumed {
@@ -1800,6 +1820,94 @@ impl ServiceApp {
         }
         self.record("maintenance mode disabled");
         Ok(())
+    }
+
+    /// Returns whether `[limits].vpn_auto_pause` is enabled in the active config.
+    #[must_use]
+    pub fn vpn_auto_pause_enabled(&self) -> bool {
+        self.config_store
+            .as_ref()
+            .is_some_and(|store| store.current().service.limits.vpn_auto_pause)
+    }
+
+    /// Applies one VPN/default-route probe without ever overriding manual pause.
+    pub fn apply_vpn_probe(&self, report: &adpi_win::vpn::VpnProbeReport) {
+        let enabled = self.vpn_auto_pause_enabled();
+        {
+            let mut status = lock(&self.vpn_status);
+            status.enabled = enabled;
+            if report.checked {
+                status.vpn_detected = !report.vpn_adapters.is_empty() || report.best_route_via_vpn;
+                status.clash_verge_detected =
+                    !report.clash_verge_adapters.is_empty() || report.best_route_via_clash;
+                status.active_vpns = report.vpn_adapters.iter().take(8).cloned().collect();
+            }
+        }
+        if !enabled {
+            self.resume_if_vpn_auto_paused();
+            return;
+        }
+        if !report.checked {
+            return;
+        }
+        if report.should_auto_pause() {
+            if self.manual_paused.load(Ordering::SeqCst)
+                || self.vpn_auto_paused.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            if lock(&self.host).state() != ServiceState::Running {
+                return;
+            }
+            let control = lock(&self.maintenance).clone();
+            let result = match control {
+                Some(control) => control.pause(),
+                None => self.service_pause_inner().map_err(|e| e.to_string()),
+            };
+            match result {
+                Ok(()) => {
+                    if !self.manual_paused.load(Ordering::SeqCst) {
+                        self.vpn_auto_paused.store(true, Ordering::SeqCst);
+                        lock(&self.vpn_status).auto_paused = true;
+                        self.record("vpn auto-pause enabled: full-tunnel VPN owns default route");
+                    }
+                }
+                Err(error) => {
+                    self.record(format!("vpn auto-pause failed: {error}"));
+                }
+            }
+        } else {
+            self.resume_if_vpn_auto_paused();
+        }
+    }
+
+    fn resume_if_vpn_auto_paused(&self) {
+        if !self.vpn_auto_paused.load(Ordering::SeqCst) || self.manual_paused.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let control = lock(&self.maintenance).clone();
+        let result = match control {
+            Some(control) => control.resume(),
+            None => self.service_resume_inner().map_err(|e| e.to_string()),
+        };
+        match result {
+            Ok(()) => {
+                self.vpn_auto_paused.store(false, Ordering::SeqCst);
+                lock(&self.vpn_status).auto_paused = false;
+                self.record("vpn auto-pause cleared: service resumed");
+            }
+            Err(error) => {
+                self.record(format!("vpn auto-pause resume failed: {error}"));
+            }
+        }
+    }
+
+    fn vpn_pause_status_json(&self) -> Value {
+        let mut status = lock(&self.vpn_status).clone();
+        status.enabled = self.vpn_auto_pause_enabled();
+        status.auto_paused = self.vpn_auto_paused.load(Ordering::SeqCst);
+        serde_json::to_value(status).unwrap_or_else(|_| json!({}))
     }
 
     /// Возвращает снимок состояния data path для status.
@@ -2212,6 +2320,7 @@ impl ServiceApp {
         if let Some(pin) = pin {
             status["dns_pin"] = pin.to_json();
         }
+        status["vpn_auto_pause"] = self.vpn_pause_status_json();
         status
     }
 
@@ -2846,6 +2955,9 @@ impl App for ServiceApp {
                 // control-plane domain view in both cases so it never shows
                 // the previous candidate after a policy_apply_failed response.
                 self.replace_domains_from_bundle(&store.current());
+                if !self.vpn_auto_pause_enabled() {
+                    self.resume_if_vpn_auto_paused();
+                }
                 if let Some(failure) = swap_failure {
                     *lock(&self.config_publication_failure) =
                         Some((new_version, failure.message.clone()));
@@ -2949,6 +3061,9 @@ impl App for ServiceApp {
                 control
                     .pause()
                     .map_err(|message| error("service_state", message))?;
+                self.manual_paused.store(true, Ordering::SeqCst);
+                self.vpn_auto_paused.store(false, Ordering::SeqCst);
+                lock(&self.vpn_status).auto_paused = false;
                 let mut session = lock(&self.calibration_session);
                 self.invalidate_calibration(&mut session);
                 if let Some(status) = self.attached_status() {
@@ -2968,9 +3083,14 @@ impl App for ServiceApp {
             "local_state_only"
         };
         match control {
-            Some(control) => control
-                .resume()
-                .map_err(|message| error("service_state", message))?,
+            Some(control) => {
+                control
+                    .resume()
+                    .map_err(|message| error("service_state", message))?;
+                self.manual_paused.store(false, Ordering::SeqCst);
+                self.vpn_auto_paused.store(false, Ordering::SeqCst);
+                lock(&self.vpn_status).auto_paused = false;
+            }
             None => self.service_resume().map_err(Self::lifecycle_error)?,
         }
         Ok(self.status_with_maintenance(scope))

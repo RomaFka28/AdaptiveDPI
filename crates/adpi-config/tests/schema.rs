@@ -394,6 +394,26 @@ fn missing_max_data_packets_keeps_the_cutoff_disabled() {
 }
 
 #[test]
+fn vpn_auto_pause_defaults_false_and_is_omitted_when_default() {
+    let bundle = bundle_with_service(SERVICE);
+    assert!(!bundle.service.limits.vpn_auto_pause);
+    let serialized = toml::to_string(&bundle.service).expect("serialize service");
+    assert!(
+        !serialized.contains("vpn_auto_pause"),
+        "default vpn_auto_pause=false must be omitted for rollback compatibility"
+    );
+
+    let enabled_toml = SERVICE.replace(
+        "auto_switch = false\n",
+        "auto_switch = false\nvpn_auto_pause = true\n",
+    );
+    let enabled = bundle_with_service(&enabled_toml);
+    assert!(enabled.service.limits.vpn_auto_pause);
+    let serialized_enabled = toml::to_string(&enabled.service).expect("serialize enabled");
+    assert!(serialized_enabled.contains("vpn_auto_pause = true"));
+}
+
+#[test]
 fn empty_allowlist_is_rejected() {
     let empty = "version = 1\n";
     let bundle = parse(SERVICE, empty, STRATEGIES);

@@ -111,6 +111,9 @@ handshake_budget_micros = 5000
 # Максимум клиентских TCP-сегментов с данными на поток, после которого
 # решённый поток идёт direct без классификации. 0 — без ограничения.
 max_data_packets = 0
+# Opt-in: автоматически ставить службу на паузу при активном стороннем
+# full-tunnel VPN на маршруте по умолчанию (Clash Verge / Mihomo не считается VPN).
+# vpn_auto_pause = false
 
 # Обновления только из GitHub Releases с проверкой целостности и откатом.
 [limits.updates]
