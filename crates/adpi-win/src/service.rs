@@ -341,6 +341,7 @@ pub struct LifecycleDriver<R: StatusReporter, L: Lifecycle> {
     lifecycle: L,
     state: RuntimeState,
     terminal_request: Option<Arc<Mutex<Option<ControlEvent>>>>,
+    stopping: Option<Arc<AtomicBool>>,
 }
 
 impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
@@ -352,6 +353,7 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             lifecycle,
             state: RuntimeState::Stopped,
             terminal_request: None,
+            stopping: None,
         }
     }
 
@@ -394,6 +396,7 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             .lifecycle
             .start_with_progress(&mut || progress.advance(Instant::now()))
         {
+            self.signal_stopping();
             self.state = RuntimeState::Stopped;
             let _ = self.report(RuntimeStatus::stopped(1));
             return Err(ServiceRunError::Lifecycle(message));
@@ -417,6 +420,7 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             // best-effort and must not replace the cause.
             drop(terminal);
             self.state = RuntimeState::Stopped;
+            self.signal_stopping();
             let _ = self.lifecycle.stop();
             let _ = self.report(RuntimeStatus::stopped(1));
             return Err(error);
@@ -452,9 +456,21 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             .map_err(ServiceRunError::Status)
     }
 
+    fn report_running(&mut self) -> Result<(), ServiceRunError> {
+        let request = self.terminal_request.clone();
+        let terminal = request
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
+        if terminal.as_deref().copied().flatten().is_some() {
+            return Ok(());
+        }
+        self.state = RuntimeState::Running;
+        self.report(RuntimeStatus::running())
+    }
+
     fn report_current(&mut self) -> Result<(), ServiceRunError> {
         let status = match self.state {
-            RuntimeState::Running => RuntimeStatus::running(),
+            RuntimeState::Running => return self.report_running(),
             RuntimeState::Paused => RuntimeStatus::paused(),
             RuntimeState::Stopped => RuntimeStatus::stopped(0),
             pending => RuntimeStatus::pending(pending),
@@ -462,10 +478,17 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
         self.report(status)
     }
 
+    fn signal_stopping(&self) {
+        if let Some(stopping) = &self.stopping {
+            stopping.store(true, Ordering::Release);
+        }
+    }
+
     fn stop_lifecycle(&mut self, shutdown: bool) -> Result<(), ServiceRunError> {
         if self.state == RuntimeState::Stopped {
             return Ok(());
         }
+        self.signal_stopping();
         let previous = self.state;
         let report_error = self
             .report(RuntimeStatus::pending(RuntimeState::StopPending))
@@ -525,15 +548,7 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             let _ = self.report_current();
             return Err(ServiceRunError::Lifecycle(message));
         }
-        let request = self.terminal_request.clone();
-        let terminal = request
-            .as_ref()
-            .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
-        if terminal.as_deref().copied().flatten().is_some() {
-            return Ok(());
-        }
-        self.state = RuntimeState::Running;
-        self.report(RuntimeStatus::running())
+        self.report_running()
     }
 }
 
@@ -835,6 +850,7 @@ where
         .map_err(|error| ServiceRunError::Control(error.to_string()))?;
     let mut driver = LifecycleDriver::new(ScmReporter::new(status_handle), lifecycle);
     driver.terminal_request = Some(Arc::clone(&terminal_request));
+    driver.stopping = Some(Arc::clone(&stopping));
     on_control(ControlHandle {
         sender,
         terminal_request,
@@ -941,6 +957,8 @@ mod tests {
         calls: Vec<&'static str>,
         fail_stop: bool,
         stop_at_start: Option<Arc<Mutex<Option<ControlEvent>>>>,
+        pause_barrier: Option<Arc<std::sync::Barrier>>,
+        waiting: Option<std::thread::JoinHandle<Result<(), ServiceRunError>>>,
     }
 
     impl Lifecycle for RecordingLifecycle {
@@ -960,6 +978,12 @@ mod tests {
 
         fn stop(&mut self) -> Result<(), String> {
             self.calls.push("stop");
+            if let Some(waiting) = self.waiting.take() {
+                let result = waiting.join().unwrap();
+                assert!(
+                    matches!(result, Err(ServiceRunError::Control(message)) if message == "service is stopping")
+                );
+            }
             if self.fail_stop {
                 Err("stop failed".to_owned())
             } else {
@@ -974,6 +998,11 @@ mod tests {
 
         fn pause(&mut self) -> Result<(), String> {
             self.calls.push("pause");
+            if let Some(barrier) = &self.pause_barrier {
+                barrier.wait();
+                barrier.wait();
+                return Err("pause failed".to_owned());
+            }
             Ok(())
         }
 
@@ -987,6 +1016,59 @@ mod tests {
         lifecycle: RecordingLifecycle,
     ) -> LifecycleDriver<RecordingReporter, RecordingLifecycle> {
         LifecycleDriver::new(RecordingReporter::default(), lifecycle)
+    }
+
+    #[test]
+    fn pause_failure_and_interrogate_cannot_republish_running_after_stop() {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut driver = driver(RecordingLifecycle {
+            pause_barrier: Some(barrier.clone()),
+            ..Default::default()
+        });
+        let gate = Arc::new(Mutex::new(None));
+        driver.terminal_request = Some(gate.clone());
+        driver.begin().unwrap();
+        let worker = std::thread::spawn(move || {
+            barrier.wait();
+            *gate.lock().unwrap() = Some(ControlEvent::Stop);
+            barrier.wait();
+        });
+        assert!(driver.handle(ControlEvent::Pause).is_err());
+        worker.join().unwrap();
+        driver.handle(ControlEvent::Interrogate).unwrap();
+        driver.handle(ControlEvent::Stop).unwrap();
+        assert_eq!(
+            driver
+                .reporter()
+                .statuses
+                .iter()
+                .filter(|s| s.state == RuntimeState::Running)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn startup_stop_releases_ipc_before_joining_the_server() {
+        let (sender, receiver) = mpsc::channel();
+        let gate = Arc::new(Mutex::new(None));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let handle = ControlHandle {
+            sender,
+            terminal_request: gate.clone(),
+            stopping: stopping.clone(),
+        };
+        let waiting = std::thread::spawn(move || handle.pause());
+        let _request = receiver.recv().unwrap();
+        let mut driver = driver(RecordingLifecycle {
+            stop_at_start: Some(gate.clone()),
+            waiting: Some(waiting),
+            ..Default::default()
+        });
+        driver.terminal_request = Some(gate);
+        driver.stopping = Some(stopping);
+        driver.begin().unwrap();
+        assert_eq!(driver.state(), RuntimeState::Stopped);
     }
 
     #[test]
