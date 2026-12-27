@@ -627,6 +627,12 @@ impl AttemptTable {
         attempts >= TCP_FAILING_MIN_ATTEMPTS && failures * 2 >= attempts
     }
 
+    fn clear(&mut self) {
+        self.attempts.clear();
+        self.by_ip.clear();
+        self.last_prune = None;
+    }
+
     /// Удаляет истёкшие попытки.
     pub fn prune(&mut self, now: Duration) {
         // Прореживание на каждом SYN перебирало бы всю таблицу; раз в секунду
@@ -1533,7 +1539,7 @@ impl VerdictState {
     /// При смене сети сохраняет накопленные оценки стратегий и SNI.
     pub(crate) fn cancel_pending_observations(&mut self) {
         self.conns.conns.clear();
-        self.attempts.attempts.clear();
+        self.attempts.clear();
         self.recent_hellos.clear();
     }
 
@@ -1882,6 +1888,24 @@ mod tests {
             attempt.synack_at = Some(Duration::from_millis(2));
         }
         assert!(!table.tcp_failing(ip, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn network_change_releases_the_per_ip_attempt_limit() {
+        let mut state = VerdictState::new();
+        state.attempts = AttemptTable::with_limits(64, 2, DEFAULT_ATTEMPT_TTL);
+        let ip = Ipv4Addr::new(198, 51, 100, 20);
+        let now = Duration::ZERO;
+        state.on_syn(flow(40_100), ip, 1, now);
+        state.on_syn(flow(40_101), ip, 2, now);
+
+        state.cancel_pending_observations();
+        state.on_syn(flow(40_102), ip, 3, now);
+        state.on_syn(flow(40_103), ip, 4, now);
+
+        assert!(state.attempts.get(&flow(40_102)).is_some());
+        assert!(state.attempts.get(&flow(40_103)).is_some());
+        assert_eq!(state.attempts.len(), 2);
     }
 
     #[test]
