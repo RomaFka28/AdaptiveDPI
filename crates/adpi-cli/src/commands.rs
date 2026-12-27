@@ -217,6 +217,8 @@ pub enum CliCommand {
         domain: Option<String>,
         /// Режим применения найденной стратегии к `domains.toml`.
         apply_mode: CalibrateApplyMode,
+        /// Разрешить `--apply` для подтверждённых сервисов при частичном проходе (`partial`).
+        allow_partial: bool,
     },
     /// Применить конфигурацию через сервис.
     ConfigApply(String),
@@ -511,6 +513,7 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
     let mut service: Option<String> = None;
     let mut domain: Option<String> = None;
     let mut apply_mode: Option<CalibrateApplyMode> = None;
+    let mut allow_partial = false;
     let mut index = 0_usize;
 
     while index < rest.len() {
@@ -577,6 +580,13 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
                     index += 1;
                 }
             },
+            "--allow-partial" => {
+                if allow_partial {
+                    return Err(CliError::Usage("duplicate --allow-partial flag".to_owned()));
+                }
+                allow_partial = true;
+                index += 1;
+            }
             other => {
                 return Err(CliError::Usage(format!(
                     "unexpected calibrate argument: {other}"
@@ -595,6 +605,7 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
         service,
         domain,
         apply_mode: apply_mode.unwrap_or(CalibrateApplyMode::DryRun),
+        allow_partial,
     })
 }
 
@@ -853,7 +864,7 @@ pub fn render_help() -> String {
                              not necessarily a block
   diagnose <domain>          read-only DPI detector (DNS vs DoH, TCP/443, TLS/SNI)
   diagnose --suite           read-only DPI suite across control and key services
-  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply]
+  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply] [--allow-partial]
                              active strategy calibration via SetTestOverride; --apply updates domains.toml,
                              --ask-apply prompts before applying discovered strategies
 
@@ -1086,6 +1097,7 @@ pub fn run_with_streams_timeout(
         service,
         domain,
         apply_mode,
+        allow_partial,
     } = &cli.command
     {
         if cli.json && *apply_mode == CalibrateApplyMode::Ask {
@@ -1127,7 +1139,14 @@ pub fn run_with_streams_timeout(
             CalibrateApplyMode::Apply => calibrate::ApplyMode::Apply,
             CalibrateApplyMode::Ask => calibrate::ApplyMode::Ask,
         };
-        return calibrate::run(&target, apply_mode, format, transport, budget);
+        return calibrate::run(
+            &target,
+            apply_mode,
+            *allow_partial,
+            format,
+            transport,
+            budget,
+        );
     }
 
     if let CliCommand::ConfigValidate(path)

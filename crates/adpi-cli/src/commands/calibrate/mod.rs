@@ -21,10 +21,12 @@ use adpi_ipc::proto::MAX_TEST_OVERRIDE_TTL_SECS;
 use adpi_ipc::{Command, ConfigCommand, IpcTransport, Request, PROTOCOL_VERSION};
 use serde_json::Value;
 
-use self::apply::{apply_calibration_results, has_applicable_winners, ApplySummary};
+use self::apply::{
+    apply_calibration_results, has_applicable_winners, sweep_completeness, ApplySummary,
+};
 use self::probe::{
-    calibrate_one_domain, check_control_domain, order_candidate_strategies, CalibrateProber,
-    SystemProber, CONTROL_DOMAIN,
+    calibrate_one_domain_with_cache, check_control_domain, order_candidate_strategies,
+    CalibrateProber, CalibrationCompleteness, SystemProber, YouTubeCdnCache, CONTROL_DOMAIN,
 };
 use self::report::{append_apply_summary, render_report, CalibrationReport};
 use super::diagnose::OutputFormat;
@@ -439,6 +441,7 @@ fn translate_ipc_failure(failure: CliFailure) -> CliFailure {
 pub(crate) fn run(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
+    allow_partial: bool,
     format: OutputFormat,
     transport: &mut dyn IpcTransport,
     budget: Duration,
@@ -450,9 +453,10 @@ pub(crate) fn run(
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
         let mut writer = std::io::stdout();
-        return run_with_interactive_deps(
+        return run_with_interactive_deps_opts(
             target,
             apply_mode,
+            allow_partial,
             format,
             data_root.as_deref(),
             &mut ipc,
@@ -461,9 +465,10 @@ pub(crate) fn run(
             &mut writer,
         );
     }
-    run_with_deps(
+    run_with_deps_opts(
         target,
         apply_mode,
+        allow_partial,
         format,
         data_root.as_deref(),
         &mut ipc,
@@ -480,9 +485,23 @@ pub(crate) fn default_data_root() -> Option<PathBuf> {
 }
 
 /// Выполняет полный цикл калибровки через внедрённые порты (для unit-тестов и production).
+#[cfg(test)]
 pub(crate) fn run_with_deps(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
+    format: OutputFormat,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+) -> RunResult {
+    run_with_deps_opts(target, apply_mode, false, format, data_root, ipc, prober)
+}
+
+/// Выполняет полный цикл калибровки с явным флагом `allow_partial`.
+pub(crate) fn run_with_deps_opts(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    allow_partial: bool,
     format: OutputFormat,
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
@@ -492,9 +511,10 @@ pub(crate) fn run_with_deps(
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
         let mut writer = std::io::stdout();
-        return run_with_interactive_deps(
+        return run_with_interactive_deps_opts(
             target,
             apply_mode,
+            allow_partial,
             format,
             data_root,
             ipc,
@@ -505,16 +525,43 @@ pub(crate) fn run_with_deps(
     }
     let mut empty = std::io::empty();
     let mut sink = std::io::sink();
-    run_with_interactive_deps(
-        target, apply_mode, format, data_root, ipc, prober, &mut empty, &mut sink,
+    run_with_interactive_deps_opts(
+        target,
+        apply_mode,
+        allow_partial,
+        format,
+        data_root,
+        ipc,
+        prober,
+        &mut empty,
+        &mut sink,
     )
 }
 
 /// Выполняет полный цикл калибровки с инъектируемыми интерактивными потоками ввода-вывода.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_interactive_deps(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
+    format: OutputFormat,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> RunResult {
+    run_with_interactive_deps_opts(
+        target, apply_mode, false, format, data_root, ipc, prober, reader, writer,
+    )
+}
+
+/// Выполняет полный цикл калибровки с инъектируемыми потоками и флагом `allow_partial`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_interactive_deps_opts(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    allow_partial: bool,
     format: OutputFormat,
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
@@ -535,7 +582,15 @@ pub(crate) fn run_with_interactive_deps(
     }
     let mut guard = SessionGuard(ipc, false);
     let result = run_with_session(
-        target, apply_mode, format, data_root, guard.0, prober, reader, writer,
+        target,
+        apply_mode,
+        allow_partial,
+        format,
+        data_root,
+        guard.0,
+        prober,
+        reader,
+        writer,
     );
     if let Err(failure) = guard.0.check_calibration() {
         return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json));
@@ -551,6 +606,7 @@ pub(crate) fn run_with_interactive_deps(
 fn run_with_session(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
+    allow_partial: bool,
     format: OutputFormat,
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
@@ -604,15 +660,17 @@ fn run_with_session(
         );
     }
 
+    let mut cdn_cache = YouTubeCdnCache::new();
     let mut target_results = Vec::new();
     match target {
         CalibrateTarget::Service(service) => {
             for svc in service.targets() {
-                match calibrate_one_domain(
+                match calibrate_one_domain_with_cache(
                     Some(*svc),
                     svc.probe_domain(),
                     svc.stage2_url(),
                     &candidate_strategies,
+                    &mut cdn_cache,
                     ipc,
                     prober,
                 ) {
@@ -627,7 +685,15 @@ fn run_with_session(
             }
         }
         CalibrateTarget::Domain(domain) => {
-            match calibrate_one_domain(None, domain, None, &candidate_strategies, ipc, prober) {
+            match calibrate_one_domain_with_cache(
+                None,
+                domain,
+                None,
+                &candidate_strategies,
+                &mut cdn_cache,
+                ipc,
+                prober,
+            ) {
                 Ok(item) => target_results.push(item),
                 Err(failure) => {
                     return RunResult::failed(
@@ -660,6 +726,29 @@ fn run_with_session(
                 ExitCode::Runtime,
                 super::error_output(false, "interactive_io_failed", &error.to_string()),
             );
+        }
+        let is_partial_blocked = sweep_completeness(&preview_report.targets)
+            == CalibrationCompleteness::Partial
+            && !allow_partial;
+        if is_partial_blocked {
+            let msg = if has_applicable_winners(&preview_report.targets) {
+                format!(
+                    "Частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы).\n",
+                    self::report::describe_tally(&preview_report.targets)
+                )
+            } else {
+                format!(
+                    "Частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён.\n",
+                    self::report::describe_tally(&preview_report.targets)
+                )
+            };
+            if let Err(error) = write_and_flush(writer, &msg) {
+                return RunResult::failed(
+                    ExitCode::Runtime,
+                    super::error_output(false, "interactive_io_failed", &error.to_string()),
+                );
+            }
+            return RunResult::ok(ExitCode::Ok, String::new());
         }
         if !has_applicable_winners(&preview_report.targets) {
             if let Err(error) = write_and_flush(
@@ -704,6 +793,7 @@ fn run_with_session(
             data_root,
             ipc,
             baseline_store_version,
+            allow_partial,
         );
         let mut summary_text = String::new();
         append_apply_summary(&mut summary_text, &apply);
@@ -739,6 +829,7 @@ fn run_with_session(
             data_root,
             ipc,
             baseline_store_version,
+            allow_partial,
         ),
         ApplyMode::Ask => unreachable!("ApplyMode::Ask handled above"),
     };

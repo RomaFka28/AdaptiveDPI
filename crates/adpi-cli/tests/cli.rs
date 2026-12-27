@@ -316,6 +316,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         service: None,
         domain: None,
         apply_mode: dry_mode,
+        allow_partial: false,
     } = default_cmd.command
     else {
         panic!(
@@ -341,6 +342,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         service: Some(ref svc),
         domain: None,
         apply_mode: apply_only,
+        allow_partial: false,
     } = service_apply_json.command
     else {
         panic!(
@@ -358,6 +360,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         service: None,
         domain: None,
         apply_mode: ask_mode,
+        allow_partial: false,
     } = ask_cmd.command
     else {
         panic!("unexpected ask calibrate command: {:?}", ask_cmd.command);
@@ -373,6 +376,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         service: None,
         domain: Some(ref host),
         apply_mode: domain_mode,
+        allow_partial: false,
     } = domain_cmd.command
     else {
         panic!(
@@ -382,6 +386,18 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
     };
     assert_eq!(host, "example.com");
     assert_eq!(domain_mode, dry_mode);
+
+    let partial_cmd =
+        parse(["adpi", "calibrate", "--apply", "--allow-partial"]).expect("allow-partial parses");
+    assert!(matches!(
+        partial_cmd.command,
+        CliCommand::Calibrate {
+            service: None,
+            domain: None,
+            apply_mode,
+            allow_partial: true,
+        } if apply_mode == apply_only
+    ));
 
     for bad in [
         vec![
@@ -414,6 +430,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
             "b.com",
         ],
         vec!["adpi", "calibrate", "--apply", "--apply"],
+        vec!["adpi", "calibrate", "--allow-partial", "--allow-partial"],
         vec!["adpi", "calibrate", "--ask-apply", "--ask-apply"],
         vec!["adpi", "calibrate", "--apply", "--ask-apply"],
         vec!["adpi", "calibrate", "--ask-apply", "--apply"],
