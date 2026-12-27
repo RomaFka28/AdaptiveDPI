@@ -364,7 +364,9 @@ impl WindowsLifecycle {
         self.start_bound_with_data_path(
             app,
             server,
-            Some(Arc::new(ControlMaintenance { handle: control })),
+            Some(Arc::new(ControlMaintenance {
+                handle: control.clone(),
+            })),
             move || {
                 let config = DataPathConfig {
                     config: bundle,
@@ -374,6 +376,7 @@ impl WindowsLifecycle {
                 };
                 let path = production::start(config, metrics)
                     .map_err(|error| format!("data path: {error}"))?;
+                control.watch_network(&path.control());
                 check_startup(&cancelled)?;
                 if let Some(writer) = learned_writer {
                     let runtime = path.control().selection_runtime();
@@ -871,6 +874,15 @@ impl Lifecycle for WindowsLifecycle {
             "maintenance mode disabled",
         );
         Ok(())
+    }
+
+    fn check_network(&mut self, _reason: service::NetworkEvent) {
+        // Check the local adapter only, even when it has received no packets.
+        if let Some(app) = &self.app {
+            if app.data_path_failed() {
+                app.shutdown_signal().request();
+            }
+        }
     }
 
     fn shutdown_requested(&self) -> bool {
@@ -1805,6 +1817,7 @@ mod tests {
     /// A normal close is in progress: open is false, but no outcome yet.
     #[derive(Debug)]
     struct ClosingStatus {
+        open_checks: std::sync::atomic::AtomicUsize,
         open: AtomicBool,
         closing: AtomicBool,
         outcome: Mutex<Option<CloseOutcome>>,
@@ -1816,6 +1829,7 @@ mod tests {
         }
 
         fn is_open(&self) -> bool {
+            self.open_checks.fetch_add(1, Ordering::SeqCst);
             self.open.load(Ordering::SeqCst)
         }
 
@@ -1868,6 +1882,7 @@ mod tests {
 
     fn lifecycle_with_closing_status() -> (WindowsLifecycle, Arc<ServiceApp>, Arc<ClosingStatus>) {
         let status = Arc::new(ClosingStatus {
+            open_checks: std::sync::atomic::AtomicUsize::new(0),
             open: AtomicBool::new(true),
             closing: AtomicBool::new(false),
             outcome: Mutex::new(None),
@@ -1969,6 +1984,10 @@ mod tests {
     }
 
     impl Lifecycle for FatalLoopLifecycle {
+        fn check_network(&mut self, reason: service::NetworkEvent) {
+            self.inner.check_network(reason);
+        }
+
         fn start(&mut self) -> Result<(), String> {
             Ok(())
         }
@@ -1996,6 +2015,32 @@ mod tests {
         fn terminal_stop_code(&self) -> Option<u32> {
             self.inner.terminal_stop_code()
         }
+    }
+
+    #[test]
+    fn burst_of_network_events_runs_one_check() {
+        let (inner, app, status) = lifecycle_with_closing_status();
+        let mut driver =
+            LifecycleDriver::new(RecordingReporter::default(), FatalLoopLifecycle { inner });
+        driver.begin().unwrap();
+        status.open_checks.store(0, Ordering::SeqCst);
+        let events = service::NetworkEvents::default();
+        let start = std::time::Instant::now();
+        for i in 0..20 {
+            let now = start + Duration::from_millis(50 * i);
+            events.signal(service::NetworkEvent::NetworkChanged, now);
+            driver.poll_network(&events, now);
+        }
+        driver.poll_network(&events, start + Duration::from_millis(2949));
+        assert_eq!(status.open_checks.load(Ordering::SeqCst), 0);
+        driver.poll_network(&events, start + Duration::from_millis(2950));
+        assert_eq!(status.open_checks.load(Ordering::SeqCst), 1);
+        driver.poll_network(&events, start + Duration::from_secs(12));
+        assert_eq!(status.open_checks.load(Ordering::SeqCst), 1);
+        assert!(status.is_open());
+        assert_eq!(status.close_outcome(), None);
+        assert!(!app.shutdown_requested());
+        assert_eq!(driver.state(), RuntimeState::Running);
     }
 
     /// One serve_with_control iteration: a shutdown request is handled as

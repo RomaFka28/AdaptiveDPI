@@ -734,6 +734,37 @@ fn without_the_opt_in_a_silent_handshake_stays_pending() {
 }
 
 #[test]
+fn network_change_releases_observations_without_a_late_success_or_timeout() {
+    let clock = FakeClock::new();
+    let ttl = Duration::from_secs(10);
+    let (mut pipeline, metrics, log) = build(
+        &clock,
+        [
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+            inbound_server_hello(),
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+        ],
+        vec![tls_split()],
+        ttl,
+    );
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    pipeline.cancel_pending_observations();
+    assert_eq!(log.borrow().completes, 1);
+    pipeline.run_next().expect("late ServerHello");
+    assert!(outcomes(&log).is_empty());
+
+    pipeline.run_next().expect("new SYN");
+    pipeline.run_next().expect("new ClientHello");
+    clock.advance(ttl);
+    pipeline.prune_pending_handshakes();
+    assert_eq!(outcomes(&log), vec![HandshakeOutcome::Timeout]);
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+}
+
+#[test]
 fn timeout_needs_the_full_pin_ttl_and_is_counted_once() {
     let clock = FakeClock::new();
     let ttl = Duration::from_millis(10);

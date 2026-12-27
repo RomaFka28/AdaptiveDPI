@@ -2144,6 +2144,22 @@ where
         }
     }
 
+    /// Снимает незавершённые наблюдения при смене сети или пробуждении.
+    /// Старые ответы и истечение срока больше не влияют на оценки стратегий.
+    pub fn cancel_pending_observations(&mut self) {
+        let flows: Vec<_> = self
+            .pending_handshakes
+            .iter()
+            .filter_map(|(flow, pending)| pending.observes.then_some(*flow))
+            .collect();
+        for flow in flows {
+            self.verdicts.on_abort(flow);
+            self.traffic.on_flow_reused(flow);
+            self.complete_handshake(&flow);
+            self.flows.remove(&flow);
+        }
+    }
+
     /// Завершает handshake потока и снимает pin.
     pub fn complete_handshake(&mut self, flow: &FlowKey) {
         self.complete_flow(flow);

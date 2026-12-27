@@ -578,6 +578,7 @@ pub trait DataPathFactory {
 /// Shared state between [DataPath] and the packet thread.
 #[derive(Debug)]
 struct DataPathState {
+    observation_interrupt: Arc<AtomicBool>,
     handle: Arc<dyn AdapterHandle>,
     metrics: LocalMetrics,
     paused: AtomicBool,
@@ -599,6 +600,7 @@ struct DataPathState {
 impl DataPathState {
     fn new(handle: Arc<dyn AdapterHandle>, metrics: LocalMetrics) -> Self {
         Self {
+            observation_interrupt: Arc::new(AtomicBool::new(false)),
             handle,
             metrics,
             paused: AtomicBool::new(false),
@@ -614,6 +616,13 @@ impl DataPathState {
 
     fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
+    }
+
+    fn take_observation_interrupt(&self) -> bool {
+        // The packet thread is the sole consumer. Avoid a read-modify-write
+        // for every packet when there is no network transition.
+        self.observation_interrupt.load(Ordering::Acquire)
+            && self.observation_interrupt.swap(false, Ordering::AcqRel)
     }
 
     fn is_stopping(&self) -> bool {
@@ -880,6 +889,10 @@ pub struct DataPathControl {
 }
 
 impl DataPathControl {
+    pub(crate) fn observation_interrupt(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.state.observation_interrupt)
+    }
+
     /// Puts the packet pipeline into maintenance direct mode.
     ///
     /// # Errors
@@ -1722,6 +1735,9 @@ fn run_packet_loop<Source, Sink, E>(
             // Periodic maintenance on a bounded cadence: expired handshakes
             // and abandoned reassemblies are accounted independently of the
             // per-packet work, and a panic here is a fatal loop panic.
+            if state.take_observation_interrupt() {
+                pipeline.cancel_pending_observations();
+            }
             pipeline.prune_pending_handshakes_if_due(HANDSHAKE_PRUNE_INTERVAL);
             if state.is_paused() {
                 pipeline.pause();
@@ -1730,7 +1746,14 @@ fn run_packet_loop<Source, Sink, E>(
             }
             // The swap is installed after recv and before classification, so
             // even a packet that wakes a blocked recv uses the new snapshot.
-            pipeline.run_next_with(|pipeline| apply_pending_policy(pipeline, live))
+            pipeline.run_next_with(|pipeline| {
+                // A sleep or network change may have happened during recv.
+                // Discard the old context before classifying its first reply.
+                if state.take_observation_interrupt() {
+                    pipeline.cancel_pending_observations();
+                }
+                apply_pending_policy(pipeline, live)
+            })
         }));
         match step {
             Ok(Ok(PipelineStep::Shutdown)) => break,
@@ -1973,6 +1996,17 @@ mod test_override_tests {
             resolver: SharedDnsCache::default(),
         };
         (control, live)
+    }
+
+    #[test]
+    fn a_network_signal_is_consumed_once_by_the_packet_loop() {
+        let (control, _) = control_with_policy(policy_with_strategy("tls_split"));
+        let signal = control.observation_interrupt();
+        assert!(!control.state.take_observation_interrupt());
+        signal.store(true, Ordering::Release);
+        assert!(control.state.take_observation_interrupt());
+        assert!(!control.state.take_observation_interrupt());
+        assert!(control.is_open());
     }
 
     #[test]
