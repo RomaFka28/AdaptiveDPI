@@ -201,8 +201,15 @@ impl LearnedWriter {
             // означает, что файл мог забрать другой инстанс: писать поверх
             // него нельзя даже на финальном flush. Временный сбой терпится
             // ограниченно: постоянный отказ ФС — тоже потеря владения.
-            if !tracker.observe(self.heartbeat()) {
+            let heartbeat = self.heartbeat();
+            if !tracker.observe(heartbeat) {
                 return WriterExit::OwnershipLost;
+            }
+            if heartbeat == Heartbeat::Retry {
+                if stopping {
+                    return WriterExit::OwnershipLost;
+                }
+                continue;
             }
             let snapshot = runtime.rank_snapshot();
             if stopping {
@@ -868,26 +875,42 @@ mod tests {
         let runtime = SelectionRuntime::new();
         let tick = std::cell::Cell::new(0);
         let mut events = Vec::new();
-        let exit = writer.run_with(
-            &runtime,
-            || {
-                tick.set(tick.get() + 1);
-                if tick.get() == 21 {
-                    fs::remove_dir(&path).expect("unblock rename");
+        let exit = std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::sync_channel(0);
+            let (ack, done) = std::sync::mpsc::sync_channel(0);
+            let worker_runtime = &runtime;
+            scope.spawn(move || {
+                for attempts in receive {
+                    worker_runtime
+                        .publish_rank(snapshot(vec![observation("b", attempts, 0, 500)], 1_000));
+                    ack.send(()).expect("acknowledge snapshot");
                 }
-                if tick.get() == 22 {
-                    let state = LearnedState::from_json(
-                        &fs::read_to_string(&path).expect("the previous tick must have retried"),
-                    )
-                    .expect("valid state");
-                    assert_eq!(state.entries[0].attempts, 21);
-                    return true;
-                }
-                runtime.publish_rank(snapshot(vec![observation("b", tick.get(), 0, 500)], 1_000));
-                false
-            },
-            |event| events.push((tick.get(), event)),
-        );
+            });
+            writer.run_with(
+                &runtime,
+                || {
+                    tick.set(tick.get() + 1);
+                    if tick.get() == 21 {
+                        fs::remove_dir(&path).expect("unblock rename");
+                    }
+                    if tick.get() == 22 {
+                        let state = LearnedState::from_json(
+                            &fs::read_to_string(&path)
+                                .expect("the previous tick must have retried"),
+                        )
+                        .expect("valid state");
+                        assert_eq!(state.entries[0].attempts, 21);
+                        return true;
+                    }
+                    send.send(tick.get()).expect("submit observation");
+                    done.recv_timeout(Duration::from_secs(5))
+                        .expect("worker still processes observations");
+                    assert_eq!(runtime.rank_snapshot().entries[0].attempts, tick.get());
+                    false
+                },
+                |event| events.push((tick.get(), event)),
+            )
+        });
         assert_eq!(exit, WriterExit::Flushed);
         assert_eq!(
             events,
@@ -911,6 +934,70 @@ mod tests {
             WriterExit::FlushFailed
         );
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    fn check_inaccessible_lock(stopping: bool) {
+        let dir = temp_dir("inaccessible-lock");
+        let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open");
+        let path = writer.path();
+        let lock = dir.join(LEARNED_LOCK_FILE);
+        fs::remove_file(&lock).expect("remove original lock");
+        let other = LearnedWriter::open(&dir, FINGERPRINT).expect("new owner");
+        #[cfg(windows)]
+        let exclusive = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&lock)
+                .expect("hold foreign lock exclusively")
+        };
+        #[cfg(not(windows))]
+        {
+            fs::rename(&lock, dir.join("other-lock")).expect("move foreign lock");
+            fs::create_dir(&lock).expect("deny writable open");
+        }
+        fs::write(&path, "other state").expect("foreign state");
+        assert_eq!(writer.heartbeat(), Heartbeat::Retry);
+        let mut steps = 0;
+        let exit = writer.run_with(
+            &SelectionRuntime::new(),
+            || {
+                steps += 1;
+                stopping
+            },
+            |_| panic!("unexpected write event"),
+        );
+        assert_eq!(fs::read_to_string(path).expect("state"), "other state");
+        assert_eq!(exit, WriterExit::OwnershipLost);
+        assert_eq!(
+            steps,
+            if stopping {
+                1
+            } else {
+                super::HEARTBEAT_RETRY_LIMIT
+            }
+        );
+        #[cfg(windows)]
+        drop(exclusive);
+        #[cfg(not(windows))]
+        {
+            fs::remove_dir(&lock).expect("remove blocker");
+            fs::rename(dir.join("other-lock"), &lock).expect("restore foreign lock");
+        }
+        assert_eq!(other.heartbeat(), Heartbeat::Owned);
+        drop(other);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn inaccessible_foreign_lock_prevents_ticks() {
+        check_inaccessible_lock(false);
+    }
+
+    #[test]
+    fn inaccessible_foreign_lock_prevents_flush() {
+        check_inaccessible_lock(true);
     }
 
     #[test]
