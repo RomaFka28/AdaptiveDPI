@@ -4,6 +4,7 @@
 use adpi_packet::{client_hello_info, PacketView};
 
 use crate::plan::{self, TransformPlan};
+use crate::seqovl_pattern::SeqOvlPattern;
 use crate::split_position::{resolve_positions, TlsSplitPosition};
 use crate::ProfileError;
 
@@ -40,6 +41,7 @@ pub struct TlsRecordSplitProfile {
     positions: Vec<TlsSplitPosition>,
     disorder: bool,
     seqovl: usize,
+    seqovl_pattern: SeqOvlPattern,
     randomize: bool,
 }
 
@@ -71,6 +73,7 @@ impl TlsRecordSplitProfile {
             positions: Vec::new(),
             disorder: false,
             seqovl: 0,
+            seqovl_pattern: SeqOvlPattern::Real,
             randomize: false,
         })
     }
@@ -98,6 +101,7 @@ impl TlsRecordSplitProfile {
             positions,
             disorder: false,
             seqovl: 0,
+            seqovl_pattern: SeqOvlPattern::Real,
             randomize: false,
         })
     }
@@ -177,6 +181,26 @@ impl TlsRecordSplitProfile {
     #[must_use]
     pub const fn seqovl(&self) -> usize {
         self.seqovl
+    }
+
+    /// Возвращает шаблон заполнения для `seqovl`.
+    #[must_use]
+    pub const fn seqovl_pattern(&self) -> SeqOvlPattern {
+        self.seqovl_pattern
+    }
+
+    /// Задаёт встроенный шаблон заполнения для `seqovl`.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `ProfileError::SeqOvlPatternWithoutSeqOvl`, если задан
+    /// шаблон, отличный от [`SeqOvlPattern::Real`], при `seqovl == 0`.
+    pub fn with_seqovl_pattern(mut self, pattern: SeqOvlPattern) -> Result<Self, ProfileError> {
+        if pattern != SeqOvlPattern::Real && self.seqovl == 0 {
+            return Err(ProfileError::SeqOvlPatternWithoutSeqOvl);
+        }
+        self.seqovl_pattern = pattern;
+        Ok(self)
     }
 
     /// Включает обратный порядок отправки и/или перекрытие sequence.
@@ -304,7 +328,7 @@ fn apply_numeric(
     }
 
     let split_offset = TLS_RECORD_HEADER_LEN + profile.split_at;
-    plan::split_plan(
+    plan::split_plan_with_pattern(
         packet,
         payload,
         seq,
@@ -312,6 +336,7 @@ fn apply_numeric(
         &[split_offset],
         profile.disorder(),
         profile.seqovl(),
+        profile.seqovl_pattern(),
     )
     .unwrap_or_else(|| TransformPlan::direct_view(packet))
 }
@@ -331,7 +356,7 @@ fn apply_positions(
         return TransformPlan::direct_view(packet);
     };
 
-    plan::split_plan(
+    plan::split_plan_with_pattern(
         packet,
         payload,
         seq,
@@ -339,6 +364,7 @@ fn apply_positions(
         &splits,
         profile.disorder(),
         profile.seqovl(),
+        profile.seqovl_pattern(),
     )
     .unwrap_or_else(|| TransformPlan::direct_view(packet))
 }

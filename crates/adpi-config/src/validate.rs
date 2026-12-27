@@ -766,6 +766,7 @@ fn validate_strategy_steps(
     let mut seen = BTreeSet::new();
     let mut fake_parameters: Option<&BTreeMap<String, toml::Value>> = None;
     let mut has_split = false;
+    let mut has_hostfakesplit = false;
     for (step_index, step) in steps.iter().enumerate() {
         let kind_field = format!("strategies[{index}].steps[{step_index}].kind");
         let Some(specs) = step_parameter_specs(step.kind.as_str()) else {
@@ -774,7 +775,7 @@ fn validate_strategy_steps(
                 ValidationCode::InvalidStrategySteps,
                 kind_field,
                 format!(
-                    "unknown step kind {:?}; expected a fake or a split step",
+                    "unknown step kind {:?}; expected a fake, split or hostfakesplit step",
                     step.kind
                 ),
             );
@@ -792,17 +793,27 @@ fn validate_strategy_steps(
             );
             continue;
         }
-        if step.kind == "fake" {
-            fake_parameters = Some(&step.parameters);
-        } else {
-            has_split = true;
+        match step.kind.as_str() {
+            "fake" => fake_parameters = Some(&step.parameters),
+            "split" => has_split = true,
+            "hostfakesplit" => has_hostfakesplit = true,
+            _ => {}
+        }
+        if (has_split || fake_parameters.is_some()) && has_hostfakesplit {
+            push(
+                issues,
+                ValidationCode::InvalidStrategySteps,
+                kind_field,
+                "hostfakesplit cannot be combined with fake or split steps; keep only hostfakesplit",
+            );
+            continue;
         }
         validate_step_parameters(index, step_index, strategy, step, specs, issues, warnings);
     }
 
     // The decoy alone only helps the first packets; without a split step the
     // real ClientHello stays whole and a reassembling DPI keeps its SNI.
-    if !has_split {
+    if !has_split && !has_hostfakesplit {
         if let Some(parameters) = fake_parameters {
             let repeats = parameters
                 .get("repeats")
@@ -957,7 +968,7 @@ fn validate_step_cross_fields(
         _ => {}
     }
 
-    if step.kind == "fake" {
+    if step.kind == "fake" || step.kind == "hostfakesplit" {
         validate_auto_ttl_parameters(&step.parameters, &prefix, issues);
     }
 
@@ -983,6 +994,12 @@ fn validate_step_cross_fields(
                 "seqovl requires a real split (split_offset or split_positions); without one the ClientHello stays whole",
             );
         }
+        validate_seqovl_pattern(
+            &step.parameters,
+            seqovl,
+            format!("{prefix}.seqovl_pattern"),
+            issues,
+        );
     }
 }
 
@@ -1007,7 +1024,9 @@ const MAX_SPLIT_POSITIONS: usize = 8;
 /// Mirrors TlsRecordSplitProfile::MAX_SEQOVL.
 const MAX_SEQOVL: u64 = 1_024;
 /// Mirrors SplitBase::NAMES.
-const SPLIT_POSITION_NAMES: [&str; 4] = ["sni", "sld", "midsld", "endhost"];
+const SPLIT_POSITION_NAMES: [&str; 6] = ["sni", "sniext", "host", "sld", "midsld", "endhost"];
+/// Mirrors SeqOvlPattern::NAMES.
+const SEQOVL_PATTERN_NAMES: [&str; 5] = ["real", "google", "iana", "stun", "zero"];
 
 /// Maximum absolute offset a split position suffix may carry.
 ///
@@ -1071,7 +1090,9 @@ enum ParameterKind {
     Boolean,
     Domain,
     DomainList { max: usize },
+    SplitPosition,
     SplitPositionList,
+    Enum { allowed: &'static [&'static str] },
 }
 
 struct ParameterSpec {
@@ -1106,6 +1127,13 @@ const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[
         kind: ParameterKind::Integer {
             min: 0,
             max: MAX_SEQOVL,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "seqovl_pattern",
+        kind: ParameterKind::Enum {
+            allowed: &SEQOVL_PATTERN_NAMES,
         },
         required: false,
     },
@@ -1368,6 +1396,89 @@ const FAKE_STEP_PARAMETERS: &[ParameterSpec] = &[
     },
 ];
 
+const HOSTFAKESPLIT_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "fake_host",
+        kind: ParameterKind::Domain,
+        required: true,
+    },
+    ParameterSpec {
+        name: "ttl",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_TTL,
+        },
+        required: true,
+    },
+    ParameterSpec {
+        name: "auto_ttl_delta",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_AUTO_TTL_DELTA,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "auto_ttl_min",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_AUTO_TTL_MIN,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "auto_ttl_max",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_AUTO_TTL_MAX,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "midhost",
+        kind: ParameterKind::SplitPosition,
+        required: false,
+    },
+    ParameterSpec {
+        name: "disorder_after",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "altorder",
+        kind: ParameterKind::Integer { min: 0, max: 1 },
+        required: false,
+    },
+    ParameterSpec {
+        name: "nofake2",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "badsum",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_md5",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "ip_id_zero",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "ack_offset",
+        kind: ParameterKind::SignedInteger {
+            min: -FAKE_TLS_MAX_ACK_OFFSET,
+            max: FAKE_TLS_MAX_ACK_OFFSET,
+        },
+        required: false,
+    },
+];
+
 /// Returns the parameter schema of one typed step kind.
 fn step_parameter_specs(kind: &str) -> Option<&'static [ParameterSpec]> {
     match kind {
@@ -1375,6 +1486,7 @@ fn step_parameter_specs(kind: &str) -> Option<&'static [ParameterSpec]> {
         // A split step carries exactly the TLS record split parameters,
         // including the M5 disorder/seqovl pair.
         "split" => Some(TLS_SPLIT_PARAMETERS),
+        "hostfakesplit" => Some(HOSTFAKESPLIT_PARAMETERS),
         _ => None,
     }
 }
@@ -1400,6 +1512,7 @@ fn parameter_specs(id: &str) -> Option<&'static [ParameterSpec]> {
         // disorder parameter differs, and it lives in the shared parameter set.
         "tls_split" | "tls_multidisorder" => Some(TLS_SPLIT_PARAMETERS),
         "tls_fake_sni" => Some(TLS_FAKE_SNI_PARAMETERS),
+        "tls_hostfakesplit" => Some(HOSTFAKESPLIT_PARAMETERS),
         "http_host_split" => Some(HTTP_HOST_SPLIT_PARAMETERS),
         _ => None,
     }
@@ -1585,6 +1698,27 @@ fn validate_randomize_split(
     }
 }
 
+fn validate_seqovl_pattern(
+    parameters: &StrategyParameters,
+    seqovl: i64,
+    field: String,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if let Some(pattern) = parameters
+        .get("seqovl_pattern")
+        .and_then(toml::Value::as_str)
+    {
+        if pattern != "real" && seqovl <= 0 {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                "seqovl_pattern requires seqovl greater than zero when not set to \"real\"",
+            );
+        }
+    }
+}
+
 /// Validates `auto_ttl_*` parameter combinations for both flat `tls_fake_sni`
 /// profiles and typed `fake` steps.
 fn validate_auto_ttl_parameters(
@@ -1728,6 +1862,13 @@ fn validate_cross_field_parameters(
                 issues,
             );
         }
+        "tls_hostfakesplit" => {
+            validate_auto_ttl_parameters(
+                &strategy.parameters,
+                &format!("strategies[{index}].parameters"),
+                issues,
+            );
+        }
         _ => {}
     }
 
@@ -1749,6 +1890,14 @@ fn validate_cross_field_parameters(
                 ValidationCode::InvalidStrategyParameter,
                 parameter_field(index, "seqovl"),
                 "seqovl requires a real split (split_offset or split_positions); without one the ClientHello stays whole",
+            );
+        }
+        if matches!(strategy.id.as_str(), "tls_split" | "tls_multidisorder") {
+            validate_seqovl_pattern(
+                &strategy.parameters,
+                seqovl,
+                parameter_field(index, "seqovl_pattern"),
+                issues,
             );
         }
     }
@@ -1914,6 +2063,58 @@ fn validate_parameter_value(
                 format!(
                     "parameter {} must be an array of domains, found {}",
                     spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::SplitPosition => match value {
+            toml::Value::String(name) => {
+                if !is_known_split_position(name) {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field,
+                        format!(
+                            "split position {name:?} is unknown; expected one of {} with an optional +N/-N suffix up to {MAX_SPLIT_POSITION_DELTA}",
+                            SPLIT_POSITION_NAMES.join(", ")
+                        ),
+                    );
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be a split position string, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::Enum { allowed } => match value {
+            toml::Value::String(text) => {
+                if !allowed.contains(&text.as_str()) {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field,
+                        format!(
+                            "parameter {} value {text:?} is unknown; expected one of {}",
+                            spec.name,
+                            allowed.join(", ")
+                        ),
+                    );
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be a string ({}), found {}",
+                    spec.name,
+                    allowed.join(", "),
                     toml_type(other)
                 ),
             ),
