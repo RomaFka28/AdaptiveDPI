@@ -41,7 +41,7 @@ use adpi_win::production::{self, DataPathConfig};
 use adpi_win::service::{self, ControlHandle, Lifecycle, SERVICE_NAME};
 
 use crate::app::{dispatch_payload_for, Authority, DataPathOwner, MaintenanceControl, ServiceApp};
-use crate::learned::{fingerprint_for_directory, LearnedWriter};
+use crate::learned::{fingerprint_for_directory, LearnedWriter, WriterEvent, WriterExit};
 use crate::owner::{resolve_validated_owner_sid, OWNER_SID_ENV};
 
 /// Result of the data-path startup hook: owner plus the policy snapshot version.
@@ -152,7 +152,7 @@ struct WindowsLifecycle {
     pin_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// Handle of the learned-state writer thread, joined after the data path
     /// stops so its final flush sees the last rank snapshot.
-    learned_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    learned_thread: Arc<Mutex<Option<JoinHandle<WriterExit>>>>,
     event_log: Option<Box<dyn EventLogSink>>,
     /// Set after a successful start, so a later failure is a runtime failure.
     started: Arc<AtomicFlag>,
@@ -225,14 +225,43 @@ fn stop_dns_pin(pin_thread: &Mutex<Option<JoinHandle<()>>>, app: &Arc<ServiceApp
 ///
 /// Called after the data path is closed and joined: the last rank snapshot
 /// is then final, and the writer persists it before releasing the lock.
-fn stop_learned(learned_thread: &Mutex<Option<JoinHandle<()>>>, app: &Arc<ServiceApp>) {
+fn stop_learned(learned_thread: &Mutex<Option<JoinHandle<WriterExit>>>, app: &Arc<ServiceApp>) {
     app.shutdown_signal().request();
     let handle = learned_thread
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take();
     if let Some(handle) = handle {
-        let _ = handle.join();
+        join_learned(handle);
+    }
+}
+
+fn join_learned(handle: JoinHandle<WriterExit>) {
+    let message = match handle.join() {
+        Ok(WriterExit::Flushed) => return,
+        Ok(WriterExit::OwnershipLost) => "learned state: ownership lost, writer stopped",
+        Ok(WriterExit::FlushFailed) => "learned state: final write failed",
+        Err(_) => "learned state: writer panicked",
+    };
+    learned_event(EventLevel::Warning, message);
+}
+
+fn report_writer_event(event: WriterEvent) {
+    match event {
+        WriterEvent::WriteFailed => {
+            learned_event(EventLevel::Warning, "learned state: write failed, retrying")
+        }
+        WriterEvent::Recovered => {
+            learned_event(EventLevel::Information, "learned state: writes resumed")
+        }
+    }
+}
+
+fn learned_event(level: EventLevel, message: &'static str) {
+    // The lifecycle's event log handle belongs to the SCM thread. Open the
+    // same source on the writer or cleanup thread only on state changes.
+    if let Ok(mut log) = WindowsEventLog::open() {
+        let _ = log.write(level, SERVICE_ERROR_EVENT_ID, message);
     }
 }
 
@@ -348,7 +377,12 @@ impl WindowsLifecycle {
                 check_startup(&cancelled)?;
                 if let Some(writer) = learned_writer {
                     let runtime = path.control().selection_runtime();
-                    match LearnedWriter::spawn(writer, runtime, pin_app.shutdown_signal()) {
+                    match LearnedWriter::spawn_reporting(
+                        writer,
+                        runtime,
+                        pin_app.shutdown_signal(),
+                        report_writer_event,
+                    ) {
                         Ok(handle) => {
                             *learned_thread
                                 .lock()
@@ -620,7 +654,7 @@ struct StartedService {
     stop: Option<PipeStopHandle>,
     thread: Option<JoinHandle<()>>,
     pin_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
-    learned_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    learned_thread: Arc<Mutex<Option<JoinHandle<WriterExit>>>>,
 }
 
 impl Drop for StartedService {
@@ -787,7 +821,7 @@ impl Lifecycle for WindowsLifecycle {
                 done();
             }
             if let Some(thread) = learned {
-                let _ = thread.join();
+                join_learned(thread);
                 done();
             }
             if let Some(message) = data_path_error {
