@@ -296,6 +296,10 @@ fn build_plan(
         ack: fake_ack,
         options: fake_options.as_deref(),
     };
+    let fake_addr = packet
+        .addr()
+        .with_impostor(true)
+        .with_preserve_tcp_checksum(profile.badsum());
     let fake1_bytes = plan::rebuild_tcp_with(
         packet,
         fake_seq,
@@ -303,7 +307,7 @@ fn build_plan(
         &fake_payload,
         fake_overrides,
     )?;
-    let fake1 = plan::fake(fake1_bytes, *packet.addr());
+    let fake1 = plan::fake(fake1_bytes, fake_addr);
 
     let fake2 = if profile.nofake2 {
         None
@@ -315,7 +319,7 @@ fn build_plan(
             &fake_payload,
             fake_overrides,
         )?;
-        Some(plan::fake(fake2_bytes, *packet.addr()))
+        Some(plan::fake(fake2_bytes, fake_addr))
     };
 
     let capacity = 1 + real_host_parts.len() + 1 + usize::from(fake2.is_some()) + 1;

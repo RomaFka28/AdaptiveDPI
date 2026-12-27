@@ -3198,4 +3198,48 @@ ttl = 3
 "#;
     let err = validate_bundle(&parse(SERVICE, DOMAINS, conflict_steps)).unwrap_err();
     assert_issue(&err, ValidationCode::InvalidStrategySteps, "steps[1].kind");
+
+    // Combining fake and hostfakesplit steps must also fail (matches policy.rs).
+    let fake_hfs_conflict = r#"
+version = 1
+
+[[strategies]]
+id = "bad_fake_hfs"
+enabled = true
+risk = "medium"
+cost = 25
+[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 3
+[[strategies.steps]]
+kind = "hostfakesplit"
+fake_host = "www.iana.org"
+ttl = 4
+"#;
+    let err = validate_bundle(&parse(SERVICE, hfs_domains, fake_hfs_conflict)).unwrap_err();
+    assert_issue(&err, ValidationCode::InvalidStrategySteps, "steps[1].kind");
+
+    // Flat tls_fake_sni must reject seqovl_pattern until fake_tls.rs supports it.
+    let fake_sni_pattern = r#"
+version = 1
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+[strategies.parameters]
+fake_host = "www.google.com"
+ttl = 3
+split_positions = ["sni"]
+seqovl = 480
+seqovl_pattern = "google"
+"#;
+    let err = validate_bundle(&parse(SERVICE, hfs_domains, fake_sni_pattern)).unwrap_err();
+    assert_issue(
+        &err,
+        ValidationCode::UnknownStrategyParameter,
+        "seqovl_pattern",
+    );
 }

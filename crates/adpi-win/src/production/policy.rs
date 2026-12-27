@@ -269,7 +269,7 @@ pub(super) fn reject_unknown_step_parameters(
 ) -> Result<(), DataPathError> {
     let Some(allowed) = adpi_config::strategy_step_parameter_names(kind) else {
         return Err(policy_error(format!(
-            "{} has unknown step kind {kind:?}; expected fake or split",
+            "{} has unknown step kind {kind:?}; expected fake, split or hostfakesplit",
             params.owner
         )));
     };

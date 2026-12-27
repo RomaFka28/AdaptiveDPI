@@ -799,12 +799,12 @@ fn validate_strategy_steps(
             "hostfakesplit" => has_hostfakesplit = true,
             _ => {}
         }
-        if has_split && has_hostfakesplit {
+        if (has_split || fake_parameters.is_some()) && has_hostfakesplit {
             push(
                 issues,
                 ValidationCode::InvalidStrategySteps,
                 kind_field,
-                "split and hostfakesplit steps are mutually exclusive; keep only one",
+                "hostfakesplit cannot be combined with fake or split steps; keep only hostfakesplit",
             );
             continue;
         }
@@ -1202,13 +1202,6 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         kind: ParameterKind::Integer {
             min: 0,
             max: MAX_SEQOVL,
-        },
-        required: false,
-    },
-    ParameterSpec {
-        name: "seqovl_pattern",
-        kind: ParameterKind::Enum {
-            allowed: &SEQOVL_PATTERN_NAMES,
         },
         required: false,
     },
@@ -1899,12 +1892,14 @@ fn validate_cross_field_parameters(
                 "seqovl requires a real split (split_offset or split_positions); without one the ClientHello stays whole",
             );
         }
-        validate_seqovl_pattern(
-            &strategy.parameters,
-            seqovl,
-            parameter_field(index, "seqovl_pattern"),
-            issues,
-        );
+        if matches!(strategy.id.as_str(), "tls_split" | "tls_multidisorder") {
+            validate_seqovl_pattern(
+                &strategy.parameters,
+                seqovl,
+                parameter_field(index, "seqovl_pattern"),
+                issues,
+            );
+        }
     }
 }
 

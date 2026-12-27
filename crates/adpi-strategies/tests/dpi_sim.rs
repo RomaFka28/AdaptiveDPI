@@ -591,6 +591,15 @@ fn hostfakesplit_reassembles_byte_for_byte_and_covers_all_variants() {
         assert_eq!(fakes.len(), expected_fakes, "{label}: fake count");
         for fake in &fakes {
             assert!(fake.impostor, "{label}: fake must be marked impostor");
+            assert!(
+                fake.address.impostor,
+                "{label}: fake.address.impostor must be true"
+            );
+            assert_eq!(
+                fake.address.preserve_tcp_checksum,
+                label == "badsum_md5",
+                "{label}: fake.address.preserve_tcp_checksum must match badsum"
+            );
             let fview = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
             assert_eq!(
                 fview.tcp().expect("tcp").header.seq,
@@ -785,5 +794,122 @@ fn sniext_and_host_positions_resolve_with_deltas_and_reassemble() {
         assert!(!plan.is_fail_open(), "{name} must split");
         let reassembled = rfc9293_reassemble(&plan, SEQ, payload.len());
         assert_eq!(reassembled, payload, "{name} reassembly mismatch");
+    }
+}
+
+#[test]
+fn seqovl_pattern_handles_u32_wraparound_and_rejects_above_max() {
+    use adpi_strategies::{ProfileError, SeqOvlPattern};
+
+    let payload = client_hello(TEST_SNI);
+    let initial_seq = 100_u32;
+    let mut packet = ipv4_header(payload.len());
+    packet.extend_from_slice(&tcp_header(initial_seq));
+    packet.extend_from_slice(&payload);
+    fix_ipv4_checksum(&mut packet).expect("ipv4");
+    fix_tcp_checksum(&mut packet).expect("tcp");
+    let view = PacketView::parse(&packet, &outbound_addr()).expect("packet parses");
+
+    let profile = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::SNI])
+        .expect("valid positions")
+        .with_desync(false, 480)
+        .expect("valid desync")
+        .with_seqovl_pattern(SeqOvlPattern::Stun)
+        .expect("valid pattern");
+    let strategy = Strategy::new(
+        StrategyId::new("tls_split_wrap"),
+        StrategyProfile::TlsRecordSplit(profile),
+    );
+    let plan = strategy.apply(&view);
+    assert!(!plan.is_fail_open());
+    let reassembled = rfc9293_reassemble(&plan, initial_seq, payload.len());
+    assert_eq!(reassembled, payload);
+
+    // seqovl > MAX_SEQOVL must be rejected by the profile constructor.
+    let err = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::SNI])
+        .expect("valid positions")
+        .with_desync(false, TlsRecordSplitProfile::MAX_SEQOVL + 1)
+        .unwrap_err();
+    assert_eq!(err, ProfileError::SeqOvlTooLarge);
+}
+
+#[test]
+fn hostfakesplit_md5_option_overflow_fails_open_and_auto_ttl_resolves() {
+    use adpi_strategies::{ApplyContext, AutoTtl, HostFakeSplitProfile, OutPacketKind};
+
+    let payload = client_hello(TEST_SNI);
+
+    // Build a packet whose TCP options already fill 36 bytes (9 * 4-byte blocks)
+    // so appending an 18-byte MD5 option overflows the 40-byte TCP option cap.
+    let mut full_opts = vec![0x02, 0x04, 0x05, 0xb4]; // MSS (4)
+    full_opts.extend_from_slice(&[0x04, 0x02, 0x01, 0x01]); // SACK perm + 2 NOPs (4)
+    full_opts.extend_from_slice(&[0x08, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8, 0x01, 0x01]); // TS (12)
+    full_opts.extend_from_slice(&[0x05, 0x10]); // SACK block option (16 bytes total)
+    full_opts.extend_from_slice(&[0xaa; 14]);
+    assert_eq!(full_opts.len(), 36);
+
+    let mut packet = vec![0_u8; 20];
+    let total_len = u16::try_from(20 + 20 + full_opts.len() + payload.len()).expect("fits u16");
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&total_len.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 6;
+    packet[12..16].copy_from_slice(&SRC_IP);
+    packet[16..20].copy_from_slice(&DST_IP);
+    let mut tcp = tcp_header(SEQ);
+    tcp[12] = u8::try_from((20 + full_opts.len()) / 4).expect("fits") << 4;
+    packet.extend_from_slice(&tcp);
+    packet.extend_from_slice(&full_opts);
+    packet.extend_from_slice(&payload);
+    fix_ipv4_checksum(&mut packet).expect("ipv4");
+    fix_tcp_checksum(&mut packet).expect("tcp");
+    let view = PacketView::parse(&packet, &outbound_addr()).expect("packet parses");
+
+    let md5_profile = HostFakeSplitProfile::new(adpi_strategies::HostFakeSplitOptions {
+        tcp_md5: true,
+        ..default_hostfakesplit_options()
+    })
+    .expect("valid profile");
+    let md5_strategy = Strategy::new(
+        StrategyId::new("hfs_md5_overflow"),
+        StrategyProfile::HostFakeSplit(md5_profile),
+    );
+    assert!(
+        md5_strategy.apply(&view).is_fail_open(),
+        "tcp_md5 overflow past 40-byte TCP option area must fail open"
+    );
+
+    // auto_ttl resolves relative to server_hops.
+    let auto_profile = HostFakeSplitProfile::new(adpi_strategies::HostFakeSplitOptions {
+        ttl: 3,
+        auto_ttl: Some(AutoTtl {
+            delta: 3,
+            min: 2,
+            max: 16,
+        }),
+        ..default_hostfakesplit_options()
+    })
+    .expect("valid auto_ttl profile");
+    let auto_strategy = Strategy::new(
+        StrategyId::new("hfs_auto_ttl"),
+        StrategyProfile::HostFakeSplit(auto_profile),
+    );
+    let base_bytes = tcp_packet(&payload);
+    let base_view = PacketView::parse(&base_bytes, &outbound_addr()).expect("parses");
+    let plan = auto_strategy.apply_with_context(
+        &base_view,
+        ApplyContext {
+            server_hops: Some(10),
+            injector_hops: None,
+        },
+    );
+    assert!(!plan.is_fail_open());
+    for fake in plan
+        .outputs
+        .iter()
+        .filter(|o| o.kind == OutPacketKind::Fake)
+    {
+        let fview = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+        assert_eq!(fview.ipv4().ttl, 7, "10 hops - delta 3 = ttl 7");
     }
 }

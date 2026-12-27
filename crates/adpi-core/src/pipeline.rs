@@ -2034,12 +2034,17 @@ where
         let first = held.payload.get(..expected)?;
         let (boundaries, disorder, seqovl, fakes) = match &strategy.profile {
             StrategyProfile::TcpSplit(profile) => (vec![profile.split_at()], false, 0, Vec::new()),
-            StrategyProfile::TlsRecordSplit(profile) => (
-                profile.boundaries(first)?,
-                profile.disorder(),
-                profile.seqovl(),
-                Vec::new(),
-            ),
+            StrategyProfile::TlsRecordSplit(profile) => {
+                if profile.seqovl_pattern() != adpi_strategies::SeqOvlPattern::Real {
+                    return None;
+                }
+                (
+                    profile.boundaries(first)?,
+                    profile.disorder(),
+                    profile.seqovl(),
+                    Vec::new(),
+                )
+            }
             StrategyProfile::FakeTls(profile) => {
                 let fakes = held_fake_packets(strategy, held, state.origin, expected, ctx)?;
                 let split = profile.real_split_profile();
@@ -2047,6 +2052,12 @@ where
                 (boundaries, disorder, seqovl, fakes)
             }
             StrategyProfile::Composite(profile) => {
+                if profile
+                    .split()
+                    .is_some_and(|s| s.seqovl_pattern() != adpi_strategies::SeqOvlPattern::Real)
+                {
+                    return None;
+                }
                 let fakes = if profile.fake().is_some() {
                     held_fake_packets(strategy, held, state.origin, expected, ctx)?
                 } else {
@@ -4712,6 +4723,94 @@ mod t2_auto_ttl_and_wssize_tests {
                 other => panic!("expected Rewritten delivery, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn held_release_fails_open_when_seqovl_pattern_is_not_real() {
+        use adpi_strategies::{
+            CompositeProfile, SeqOvlPattern, TlsRecordSplitProfile, TlsSplitPosition,
+        };
+
+        let port = 42_203_u16;
+        let flow = FlowKey::new(
+            IpAddr::V4(Ipv4Addr::from(generate::CLIENT_IP)),
+            IpAddr::V4(Ipv4Addr::from(generate::SERVER_IP)),
+            port,
+            TLS_PORT,
+            Protocol::Tcp,
+        );
+        let full_hello = with_source_port(
+            generate::tls_client_hello(generate::ALLOWED_HOST, 100),
+            port,
+        );
+        let payload = {
+            let parsed = PacketView::parse(full_hello.bytes(), &full_hello.addr).expect("parses");
+            parsed.tcp_payload().expect("tcp payload").to_vec()
+        };
+        let expected_len = payload.len();
+
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+        let held = HeldClientHello {
+            segments: vec![HeldSegment {
+                packet: full_hello,
+                seq: 100,
+                flags: 0x18,
+                offset: 0,
+                len: expected_len,
+            }],
+            payload: payload.clone(),
+            started: Duration::from_secs(0),
+        };
+        pipeline.segmented_client_hellos.insert(
+            flow,
+            SegmentedClientHello {
+                origin: 100,
+                flow_first_seen: Duration::from_secs(0),
+                next_seq: 100 + u32::try_from(expected_len).expect("fits u32"),
+                prefix: payload,
+                expected_len: Some(expected_len),
+                total_len: expected_len,
+                fragments: 2,
+                invalid: false,
+                last_seen: Duration::from_secs(0),
+                held: Some(held),
+            },
+        );
+
+        let pattern_split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::SNI])
+            .expect("valid positions")
+            .with_desync(false, 480)
+            .expect("valid desync")
+            .with_seqovl_pattern(SeqOvlPattern::Google)
+            .expect("valid pattern");
+        let flat = Strategy::new(
+            StrategyId::new("tls_split_pat"),
+            StrategyProfile::TlsRecordSplit(pattern_split.clone()),
+        );
+        assert!(
+            pipeline.held_release_plan(&flow, &flat, 1460).is_none(),
+            "flat TlsRecordSplit with non-Real seqovl_pattern must fail open on held release"
+        );
+
+        let composite = Strategy::new(
+            StrategyId::new("comp_pat"),
+            StrategyProfile::Composite(
+                CompositeProfile::new(None, Some(pattern_split)).expect("valid composite"),
+            ),
+        );
+        assert!(
+            pipeline
+                .held_release_plan(&flow, &composite, 1460)
+                .is_none(),
+            "Composite with non-Real seqovl_pattern must fail open on held release"
+        );
     }
 }
 
