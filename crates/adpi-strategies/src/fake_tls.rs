@@ -96,7 +96,10 @@ pub struct FakeTlsOptions {
     /// область опций уводят план в fail-open Direct.
     pub tcp_ts_offset: i32,
     /// Явный знаковый сдвиг sequence number подделки (`wrapping_add_signed`).
-    /// Несовместим с `seq_offset > 0`.
+    /// Несовместим с `seq_offset > 0`. Значения `Some(delta)`, попадающие в
+    /// окно приёма сервера, должны сочетаться с другим механизмом отбрасывания
+    /// (`ttl`, `badsum`, `tcp_ts_offset`, `tcp_md5`), чтобы подделка не
+    /// попала в реальный TCP-поток.
     pub tcp_seq_offset: Option<i32>,
     /// Снять флаг `TCP_FLAG_ACK` с поддельного сегмента и пропустить `ack_offset`.
     pub tcp_flags_unset_ack: bool,
@@ -785,10 +788,12 @@ enum FakeTcpOptions {
 
 /// Возвращает опции TCP для подделки.
 ///
-/// Вызывается только при включённом `tcp_md5` или `tcp_ts_up`. При
-/// выключенных параметрах (и при отсутствии timestamp) заголовок копируется
-/// побайтово, как раньше. Если `tcp_md5` запрошен, но опция не помещается в
-/// 40-байтовую область, результат — [FakeTcpOptions::Unrepresentable].
+/// Вызывается только при включённом `tcp_md5`, `tcp_ts_up` или
+/// `tcp_ts_offset != 0`. При выключенных параметрах (и при отсутствии
+/// timestamp для `tcp_ts_up`) заголовок копируется побайтово, как раньше.
+/// Если `tcp_md5` не помещается в 40-байтовую область или `tcp_ts_offset != 0`
+/// не находит корректную опцию timestamp, результат —
+/// [FakeTcpOptions::Unrepresentable].
 fn fake_tcp_options(
     packet: &PacketView<'_>,
     profile: &FakeTlsProfile,

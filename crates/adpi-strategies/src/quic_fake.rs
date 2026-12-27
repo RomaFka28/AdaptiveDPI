@@ -13,7 +13,7 @@
 
 use adpi_model::DomainName;
 use adpi_packet::{
-    checksum16,
+    checksum16, parse_quic_initial,
     quic_crypto::{
         aes128_gcm_seal, aes128_header_protection_mask, quic_nonce, quic_v1_client_initial_keys,
     },
@@ -141,7 +141,9 @@ pub fn apply_udp_padding(packet: &PacketView<'_>, udplen: &UdpLenProfile) -> Tra
 
 /// Fragments an outbound UDP/QUIC Initial datagram at `pos_udp`.
 ///
-/// Falls back to a fail-open Direct plan when `pos_udp` is invalid or the
+/// Only fragments packets targeting UDP port 443 whose payload parses as a
+/// valid QUIC Initial datagram. Falls back to a fail-open Direct plan when
+/// `pos_udp` is invalid, the packet is not a QUIC Initial on port 443, or the
 /// packet cannot be fragmented.
 #[must_use]
 pub fn fragment_quic_initial(
@@ -149,6 +151,12 @@ pub fn fragment_quic_initial(
     pos_udp: usize,
     disorder: bool,
 ) -> TransformPlan {
+    let Some(udp) = packet.udp() else {
+        return TransformPlan::direct_view(packet);
+    };
+    if udp.header.dst_port != QUIC_PORT || parse_quic_initial(udp.payload).is_err() {
+        return TransformPlan::direct_view(packet);
+    }
     match IpFragProfile::new(None, Some(pos_udp), disorder) {
         Ok(profile) => profile.apply(packet),
         Err(_) => TransformPlan::direct_view(packet),

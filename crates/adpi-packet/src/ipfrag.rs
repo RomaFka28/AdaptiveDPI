@@ -97,6 +97,11 @@ pub const fn valid_tcp_fragment_bytes(pos_tcp: usize) -> bool {
 ///
 /// Returns `None` on invalid `pos_tcp`, IPv4 options, already fragmented packets,
 /// non-TCP packets, malformed TCP headers, or when `pos_tcp >= transport.len()`.
+///
+/// Note: per RFC 1858, splitting a TCP header containing options with
+/// `pos_tcp < 32` can trigger stateless firewall drops on fragments that split
+/// the TCP header/options boundary; prefer `pos_tcp >= 32` when TCP options may
+/// be present.
 #[must_use]
 pub fn fragment_tcp_segment(packet: &[u8], pos_tcp: usize) -> Option<Ipv4FragmentPair> {
     if !valid_tcp_fragment_bytes(pos_tcp) {

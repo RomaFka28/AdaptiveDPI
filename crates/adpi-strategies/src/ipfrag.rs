@@ -6,11 +6,12 @@
 //! Every unsupported or too-short packet falls back to fail-open Direct.
 
 use adpi_packet::{
-    fragment_tcp_segment, fragment_udp_datagram, valid_fragment_bytes, valid_tcp_fragment_bytes,
-    PacketView,
+    client_hello_info, extract_http_host, fragment_tcp_segment, fragment_udp_datagram,
+    valid_fragment_bytes, valid_tcp_fragment_bytes, PacketView,
 };
 
 use crate::plan::{self, has_control_flags, TransformPlan};
+use crate::tls_record_split::client_hello_record;
 use crate::ProfileError;
 
 /// Checked parameters for opt-in IPv4 fragmentation.
@@ -89,6 +90,12 @@ impl IpFragProfile {
                 return TransformPlan::direct_view(packet);
             };
             if has_control_flags(tcp.header.flags) || tcp.payload.is_empty() {
+                return TransformPlan::direct_view(packet);
+            }
+            let is_client_hello =
+                client_hello_info(tcp.payload).is_ok() || client_hello_record(packet).is_some();
+            let is_http_head = extract_http_host(tcp.payload).is_ok();
+            if !is_client_hello && !is_http_head {
                 return TransformPlan::direct_view(packet);
             }
             fragment_tcp_segment(packet.bytes(), pos)

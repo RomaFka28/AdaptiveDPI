@@ -2809,8 +2809,37 @@ fn fake_tls_tcp_ts_offset_shifts_tsval_and_fails_open_when_missing() {
     // Without timestamp option -> fail-open Direct.
     let without_ts = tcp_packet(&payload);
     let view_no_ts = PacketView::parse(&without_ts, &addr).expect("packet parses");
-    let fail_open = fake_tls_with_options(opts).apply(&view_no_ts);
+    let fail_open = fake_tls_with_options(opts.clone()).apply(&view_no_ts);
     assert!(fail_open.is_fail_open());
+
+    // Combined with tcp_ts_up and tcp_md5.
+    let mut combo = opts.clone();
+    combo.tcp_ts_up = true;
+    combo.tcp_md5 = true;
+    let combo_plan = fake_tls_with_options(combo).apply(&view);
+    assert_eq!(combo_plan.fake_packets.len(), 1);
+    let combo_bytes = &combo_plan.fake_packets[0].bytes;
+    let combo_view = PacketView::parse(combo_bytes, &addr).expect("combo fake parses");
+    let combo_tcp = combo_view.tcp().expect("tcp");
+    let combo_ip_len = usize::from(combo_view.ipv4().header_len);
+    let combo_opts =
+        &combo_bytes[combo_ip_len + 20..combo_ip_len + usize::from(combo_tcp.header.header_len)];
+    assert_eq!(combo_opts[0], 8, "tcp_ts_up moves timestamp first");
+    let combo_ts = tcp_timestamp_option(combo_opts).expect("timestamp preserved");
+    assert_eq!(combo_ts.ts_val, 1u32.wrapping_add_signed(-5));
+    assert_eq!(combo_ts.ts_ecr, 2);
+    assert!(
+        combo_opts.windows(2).any(|w| w == [19, 18]),
+        "tcp_md5 option appended"
+    );
+    assert_valid_checksums(combo_bytes);
+
+    // Malformed TCP options -> fail-open Direct.
+    let malformed_opts: [u8; 4] = [0x08, 0x05, 0x00, 0x00];
+    let with_bad_opts = tcp_packet_with_options(&payload, SEQ, TCP_PSH_ACK, &[], &malformed_opts);
+    let view_bad_opts = PacketView::parse(&with_bad_opts, &addr).expect("packet parses");
+    let bad_opts_plan = fake_tls_with_options(opts).apply(&view_bad_opts);
+    assert!(bad_opts_plan.is_fail_open());
 }
 
 #[test]
@@ -2908,6 +2937,20 @@ fn ipfrag_profile_validation_tcp_udp_disorder_and_mss_passthrough() {
     let limited = mss::limit_plan(tcp_plan.clone(), 1_460).expect("mss passthrough");
     assert_eq!(limited.outputs, tcp_plan.outputs);
 
+    // mss::limit_plan rejects an oversized fragment (total_len > 20 + 20 + mss)
+    let first_len = tcp_plan.outputs[0].bytes.len(); // 52 bytes
+    assert!(mss::limit_plan(tcp_plan.clone(), first_len - 41).is_none());
+
+    // Fail-open on non-ClientHello / non-HTTP TCP payload
+    let opaque_tcp = tcp_packet(&[0xab; 80]);
+    let opaque_view = PacketView::parse(&opaque_tcp, &addr).expect("opaque parses");
+    assert!(tcp_strategy.apply(&opaque_view).is_fail_open());
+
+    // HTTP request head is accepted
+    let http_tcp = tcp_packet(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    let http_view = PacketView::parse(&http_tcp, &addr).expect("http parses");
+    assert_eq!(tcp_strategy.apply(&http_view).outputs.len(), 2);
+
     // Fail-open on SYN, RST, and small payload
     for flags in [TCP_FLAG_SYN, TCP_FLAG_RST] {
         let mut ctrl = tcp_packet(&[]);
@@ -2966,7 +3009,21 @@ fn udplen_profile_and_quic_fake_helpers() {
     // quic_fake helpers
     let helper_pad = quic_fake::apply_udp_padding(&udp_view, &profile);
     assert_eq!(helper_pad, plan);
-    let helper_frag = quic_fake::fragment_quic_initial(&udp_view, 8, true);
+
+    // Negative: non-QUIC UDP on port 443 fails open
+    assert!(quic_fake::fragment_quic_initial(&udp_view, 8, true).is_fail_open());
+
+    // Build a real QUIC v1 Initial datagram via quic_fake::fake_initial
+    let quic_profile =
+        quic_fake::QuicFakeProfile::new(DomainName::parse("decoy.example").expect("domain"), 3, 1)
+            .expect("valid quic profile");
+    let quic_bytes = quic_fake::fake_initial(&udp_view, &quic_profile)
+        .into_iter()
+        .next()
+        .expect("fake QUIC Initial built")
+        .bytes;
+    let quic_view = PacketView::parse(&quic_bytes, &addr).expect("quic packet parses");
+    let helper_frag = quic_fake::fragment_quic_initial(&quic_view, 8, true);
     assert_eq!(helper_frag.outputs.len(), 2);
     assert_eq!(
         u16::from_be_bytes([
@@ -2975,4 +3032,10 @@ fn udplen_profile_and_quic_fake_helpers() {
         ]),
         2
     );
+
+    // Negative: non-443 UDP carrying a QUIC Initial payload fails open
+    let mut non_443 = quic_bytes.clone();
+    non_443[22..24].copy_from_slice(&8443u16.to_be_bytes());
+    let non_443_view = PacketView::parse(&non_443, &addr).expect("non-443 parses");
+    assert!(quic_fake::fragment_quic_initial(&non_443_view, 8, true).is_fail_open());
 }

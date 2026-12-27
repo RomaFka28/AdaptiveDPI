@@ -374,6 +374,23 @@ fn tcp_fragment_pos_32_reassembles_with_valid_checksums_and_flags() {
 }
 
 #[test]
+fn tcp_fragment_odd_payload_length_reassembles_with_valid_checksum() {
+    let original = tcp_segment(121, 0x2223);
+    let pair = fragment_tcp_segment(&original, 32).expect("odd-length TCP split succeeds");
+    let reassembled_tcp = reassemble(&pair.first, &pair.second);
+    assert_eq!(reassembled_tcp, original[20..].to_vec());
+
+    let mut full_pseudo = Vec::with_capacity(12 + reassembled_tcp.len());
+    full_pseudo.extend_from_slice(&SRC);
+    full_pseudo.extend_from_slice(&DST);
+    full_pseudo.push(0);
+    full_pseudo.push(6);
+    full_pseudo.extend_from_slice(&(reassembled_tcp.len() as u16).to_be_bytes());
+    full_pseudo.extend_from_slice(&reassembled_tcp);
+    assert_eq!(sum16(&full_pseudo), u16::MAX);
+}
+
+#[test]
 fn tcp_fragment_zero_id_and_invalid_inputs() {
     let zero_id = tcp_segment(64, 0);
     let pair = fragment_tcp_segment(&zero_id, 32).expect("valid tcp split");
