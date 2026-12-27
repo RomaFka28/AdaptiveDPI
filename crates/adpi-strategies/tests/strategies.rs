@@ -3,12 +3,13 @@
 use adpi_model::{DomainName, PacketAddr, StrategyId};
 use adpi_packet::{
     client_hello_info, extract_sni, fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum,
-    tcp_checksum, PacketView, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
+    tcp_checksum, tcp_timestamp_option, PacketView, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST,
+    TCP_FLAG_SYN,
 };
 use adpi_strategies::{
-    ApplyContext, AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile, OutPacketKind,
-    ProfileError, Strategy, StrategyProfile, TcpSplitProfile, TlsRecordSplitProfile,
-    TlsSplitPosition, TransformPlan,
+    mss, quic_fake, ApplyContext, AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile,
+    IpFragProfile, OutPacketKind, ProfileError, Strategy, StrategyProfile, TcpSplitProfile,
+    TlsRecordSplitProfile, TlsSplitPosition, TransformPlan, UdpLenProfile,
 };
 
 const SRC_IP: [u8; 4] = [203, 0, 113, 10];
@@ -274,6 +275,9 @@ fn fake_options(sni: &str) -> FakeTlsOptions {
         ip_id_zero: false,
         badsum: false,
         auto_ttl: None,
+        tcp_ts_offset: 0,
+        tcp_seq_offset: None,
+        tcp_flags_unset_ack: false,
     }
 }
 
@@ -1688,6 +1692,9 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             ip_id_zero: false,
             badsum: false,
             auto_ttl: None,
+            tcp_ts_offset: 0,
+            tcp_seq_offset: None,
+            tcp_flags_unset_ack: false,
         }),
         Err(ProfileError::SplitConflict)
     );
@@ -1710,6 +1717,9 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             ip_id_zero: false,
             badsum: false,
             auto_ttl: None,
+            tcp_ts_offset: 0,
+            tcp_seq_offset: None,
+            tcp_flags_unset_ack: false,
         }),
         Err(ProfileError::AckOffsetTooLarge)
     );
@@ -2121,6 +2131,9 @@ fn composite_fake_profile(sni: &str) -> FakeTlsProfile {
         ip_id_zero: false,
         badsum: false,
         auto_ttl: None,
+        tcp_ts_offset: 0,
+        tcp_seq_offset: None,
+        tcp_flags_unset_ack: false,
     })
     .expect("valid fake step")
 }
@@ -2172,6 +2185,9 @@ fn composite_fake_and_split_is_byte_identical_to_tls_fake_sni() {
         ip_id_zero: false,
         badsum: false,
         auto_ttl: None,
+        tcp_ts_offset: 0,
+        tcp_seq_offset: None,
+        tcp_flags_unset_ack: false,
     });
     let split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MID_SLD])
         .expect("pos")
@@ -2249,6 +2265,9 @@ fn composite_fake_only_matches_the_flat_fake() {
         ip_id_zero: false,
         badsum: false,
         auto_ttl: None,
+        tcp_ts_offset: 0,
+        tcp_seq_offset: None,
+        tcp_flags_unset_ack: false,
     });
     let composite = composite_strategy(Some(composite_fake_profile("www.google.com")), None);
 
@@ -2759,4 +2778,201 @@ fn composite_apply_with_context_sets_resolved_ttl_on_fake_packets() {
             assert_valid_checksums(&fake.bytes);
         }
     }
+}
+
+fn udp_packet_of_len(payload_len: usize) -> Vec<u8> {
+    let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+    udp_packet(&payload)
+}
+
+#[test]
+fn fake_tls_tcp_ts_offset_shifts_tsval_and_fails_open_when_missing() {
+    let payload = client_hello("discord.com");
+    let with_ts = tcp_packet_with_options(&payload, SEQ, TCP_PSH_ACK, &[], &TCP_TIMESTAMP_OPTIONS);
+    let addr = outbound_addr();
+    let view = PacketView::parse(&with_ts, &addr).expect("packet parses");
+
+    let mut opts = fake_options("decoy.example");
+    opts.tcp_ts_offset = -5;
+    let plan = fake_tls_with_options(opts.clone()).apply(&view);
+    assert_eq!(plan.fake_packets.len(), 1);
+    let fake_bytes = &plan.fake_packets[0].bytes;
+    let fake_view = PacketView::parse(fake_bytes, &addr).expect("fake parses");
+    let fake_tcp = fake_view.tcp().expect("tcp");
+    let ip_len = usize::from(fake_view.ipv4().header_len);
+    let fake_opts = &fake_bytes[ip_len + 20..ip_len + usize::from(fake_tcp.header.header_len)];
+    let ts = tcp_timestamp_option(fake_opts).expect("timestamp preserved");
+    assert_eq!(ts.ts_val, 1u32.wrapping_add_signed(-5));
+    assert_eq!(ts.ts_ecr, 2);
+    assert_valid_checksums(fake_bytes);
+
+    // Without timestamp option -> fail-open Direct.
+    let without_ts = tcp_packet(&payload);
+    let view_no_ts = PacketView::parse(&without_ts, &addr).expect("packet parses");
+    let fail_open = fake_tls_with_options(opts).apply(&view_no_ts);
+    assert!(fail_open.is_fail_open());
+}
+
+#[test]
+fn fake_tls_tcp_seq_offset_and_conflict() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let addr = outbound_addr();
+    let view = PacketView::parse(&bytes, &addr).expect("packet parses");
+
+    for delta in [-100i32, 100i32] {
+        let mut opts = fake_options("decoy.example");
+        opts.tcp_seq_offset = Some(delta);
+        let plan = fake_tls_with_options(opts).apply(&view);
+        assert_eq!(plan.fake_packets.len(), 1);
+        let fake_view = PacketView::parse(&plan.fake_packets[0].bytes, &addr).expect("fake parses");
+        assert_eq!(
+            fake_view.tcp().expect("tcp").header.seq,
+            SEQ.wrapping_add_signed(delta)
+        );
+        assert_valid_checksums(&plan.fake_packets[0].bytes);
+    }
+
+    let mut conflict = fake_options("decoy.example");
+    conflict.seq_offset = 10;
+    conflict.tcp_seq_offset = Some(-10);
+    assert_eq!(
+        FakeTlsProfile::with_options(conflict),
+        Err(ProfileError::SeqOffsetConflict)
+    );
+}
+
+#[test]
+fn fake_tls_tcp_flags_unset_ack_clears_ack_and_skips_ack_offset() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let addr = outbound_addr();
+    let view = PacketView::parse(&bytes, &addr).expect("packet parses");
+
+    let mut opts = fake_options("decoy.example");
+    opts.tcp_flags_unset_ack = true;
+    opts.ack_offset = -123;
+    let plan = fake_tls_with_options(opts).apply(&view);
+    assert_eq!(plan.fake_packets.len(), 1);
+    let fake_view = PacketView::parse(&plan.fake_packets[0].bytes, &addr).expect("fake parses");
+    let tcp = fake_view.tcp().expect("tcp");
+    assert_eq!(tcp.header.flags & TCP_FLAG_ACK, 0);
+    assert_eq!(tcp.header.ack, ACK);
+    assert_valid_checksums(&plan.fake_packets[0].bytes);
+}
+
+#[test]
+fn ipfrag_profile_validation_tcp_udp_disorder_and_mss_passthrough() {
+    assert_eq!(
+        IpFragProfile::new(None, None, false),
+        Err(ProfileError::InvalidIpFrag)
+    );
+    assert_eq!(
+        IpFragProfile::new(Some(16), None, false),
+        Err(ProfileError::InvalidIpFrag)
+    );
+    assert_eq!(
+        IpFragProfile::new(None, Some(12), false),
+        Err(ProfileError::InvalidIpFrag)
+    );
+
+    let addr = outbound_addr();
+
+    // TCP pos_tcp = 32
+    let tcp_bytes = tcp_packet(&client_hello("discord.com"));
+    let tcp_view = PacketView::parse(&tcp_bytes, &addr).expect("tcp parses");
+    let tcp_profile =
+        IpFragProfile::new(Some(IpFragProfile::DEFAULT_POS_TCP), None, false).expect("valid");
+    let tcp_strategy = Strategy::new(
+        StrategyId::new("ipfrag_tcp"),
+        StrategyProfile::IpFrag(tcp_profile),
+    );
+    assert_eq!(tcp_strategy.chain(), vec!["ipfrag"]);
+    let tcp_plan = tcp_strategy.apply(&tcp_view);
+    assert_eq!(tcp_plan.outputs.len(), 2);
+    assert!(tcp_plan
+        .outputs
+        .iter()
+        .all(|o| o.kind == OutPacketKind::Rewritten));
+    assert_eq!(tcp_plan.outputs[0].bytes.len(), 20 + 32);
+    assert_eq!(
+        u16::from_be_bytes([tcp_plan.outputs[0].bytes[6], tcp_plan.outputs[0].bytes[7]]),
+        0x2000
+    );
+    assert_eq!(
+        u16::from_be_bytes([tcp_plan.outputs[1].bytes[6], tcp_plan.outputs[1].bytes[7]]),
+        32 / 8
+    );
+
+    // mss::limit_plan passes valid IPv4 fragments through unchanged
+    let limited = mss::limit_plan(tcp_plan.clone(), 1_460).expect("mss passthrough");
+    assert_eq!(limited.outputs, tcp_plan.outputs);
+
+    // Fail-open on SYN, RST, and small payload
+    for flags in [TCP_FLAG_SYN, TCP_FLAG_RST] {
+        let mut ctrl = tcp_packet(&[]);
+        ctrl[33] = flags;
+        fix_tcp_checksum(&mut ctrl).expect("ck");
+        let view = PacketView::parse(&ctrl, &addr).expect("ctrl parses");
+        assert!(tcp_strategy.apply(&view).is_fail_open());
+    }
+    let small = tcp_packet(&[0u8; 8]); // transport len 28 <= pos_tcp 32
+    let small_view = PacketView::parse(&small, &addr).expect("small parses");
+    assert!(tcp_strategy.apply(&small_view).is_fail_open());
+
+    // UDP pos_udp = 8 and 16 with disorder
+    let udp_bytes = udp_packet_of_len(120);
+    let udp_view = PacketView::parse(&udp_bytes, &addr).expect("udp parses");
+    for pos in [IpFragProfile::UDP_POS_8, IpFragProfile::UDP_POS_16] {
+        let ordered = IpFragProfile::new(None, Some(pos), false)
+            .expect("valid")
+            .apply(&udp_view);
+        let disordered = IpFragProfile::new(None, Some(pos), true)
+            .expect("valid")
+            .apply(&udp_view);
+        assert_eq!(ordered.outputs.len(), 2);
+        assert_eq!(disordered.outputs.len(), 2);
+        assert_eq!(disordered.outputs[0].bytes, ordered.outputs[1].bytes);
+        assert_eq!(disordered.outputs[1].bytes, ordered.outputs[0].bytes);
+    }
+}
+
+#[test]
+fn udplen_profile_and_quic_fake_helpers() {
+    assert_eq!(UdpLenProfile::new(1), Err(ProfileError::InvalidUdpLen));
+    assert_eq!(UdpLenProfile::new(65), Err(ProfileError::InvalidUdpLen));
+    assert_eq!(
+        UdpLenProfile::with_max_mtu(8, 500),
+        Err(ProfileError::InvalidUdpLen)
+    );
+
+    let addr = outbound_addr();
+    let udp_bytes = udp_packet_of_len(100);
+    let udp_view = PacketView::parse(&udp_bytes, &addr).expect("udp parses");
+    let profile = UdpLenProfile::new(16).expect("valid");
+    let strategy = Strategy::new(StrategyId::new("udplen"), StrategyProfile::UdpLen(profile));
+    assert_eq!(strategy.chain(), vec!["udplen"]);
+    let plan = strategy.apply(&udp_view);
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.outputs[0].kind, OutPacketKind::Rewritten);
+    assert_eq!(plan.outputs[0].bytes.len(), udp_bytes.len() + 16);
+
+    // MTU exceed -> fail-open
+    let tight = UdpLenProfile::with_max_mtu(16, 576).expect("valid");
+    let large_udp = udp_packet_of_len(548); // total = 576
+    let large_view = PacketView::parse(&large_udp, &addr).expect("parses");
+    assert!(tight.apply(&large_view).is_fail_open());
+
+    // quic_fake helpers
+    let helper_pad = quic_fake::apply_udp_padding(&udp_view, &profile);
+    assert_eq!(helper_pad, plan);
+    let helper_frag = quic_fake::fragment_quic_initial(&udp_view, 8, true);
+    assert_eq!(helper_frag.outputs.len(), 2);
+    assert_eq!(
+        u16::from_be_bytes([
+            helper_frag.outputs[0].bytes[6],
+            helper_frag.outputs[0].bytes[7]
+        ]),
+        2
+    );
 }

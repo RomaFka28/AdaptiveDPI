@@ -13,12 +13,14 @@
 pub mod composite;
 pub mod direct;
 pub mod fake_tls;
+pub mod ipfrag;
 pub mod mss;
 pub mod plan;
 pub mod quic_fake;
 pub mod split_position;
 pub mod tcp_split;
 pub mod tls_record_split;
+pub mod udplen;
 pub mod voice_fake;
 pub mod wssize;
 
@@ -29,11 +31,13 @@ use adpi_packet::PacketView;
 
 pub use composite::CompositeProfile;
 pub use fake_tls::{AutoTtl, FakeTlsOptions, FakeTlsProfile};
+pub use ipfrag::IpFragProfile;
 pub use plan::{OutPacket, OutPacketKind, TransformPlan};
 pub use quic_fake::QuicFakeProfile;
 pub use split_position::TlsSplitPosition;
 pub use tcp_split::TcpSplitProfile;
 pub use tls_record_split::TlsRecordSplitProfile;
+pub use udplen::UdpLenProfile;
 pub use voice_fake::VoiceFakeProfile;
 
 /// Ошибка проверки параметров профиля стратегии.
@@ -76,6 +80,12 @@ pub enum ProfileError {
     FakeStepHasSplit,
     /// Параметры адаптивного TTL (`auto_ttl`) выходят за допустимые границы.
     InvalidAutoTtl,
+    /// Одновременно заданы `tcp_seq_offset` и `seq_offset > 0`.
+    SeqOffsetConflict,
+    /// Недопустимые параметры IPv4-фрагментации (`ipfrag`).
+    InvalidIpFrag,
+    /// Недопустимые параметры UDP-паддинга (`udplen`).
+    InvalidUdpLen,
 }
 
 impl fmt::Display for ProfileError {
@@ -104,6 +114,9 @@ impl fmt::Display for ProfileError {
                 "the fake step must not carry split parameters; add a split step instead"
             }
             Self::InvalidAutoTtl => "auto_ttl parameters are out of valid bounds",
+            Self::SeqOffsetConflict => "tcp_seq_offset and seq_offset > 0 are mutually exclusive",
+            Self::InvalidIpFrag => "ipfrag requires a valid TCP or UDP split offset",
+            Self::InvalidUdpLen => "udplen increment or max_mtu is out of valid bounds",
         };
         f.write_str(message)
     }
@@ -134,6 +147,10 @@ pub enum StrategyProfile {
     FakeTls(FakeTlsProfile),
     /// Типизированная композиция шагов `fake` и/или `split`.
     Composite(CompositeProfile),
+    /// Опциональная IPv4-фрагментация TCP-сегмента или UDP-дейтаграммы.
+    IpFrag(IpFragProfile),
+    /// Опциональный паддинг длины UDP-дейтаграммы.
+    UdpLen(UdpLenProfile),
 }
 
 /// Одна стратегия: стабильный идентификатор и проверенный профиль.
@@ -301,6 +318,8 @@ impl Strategy {
             StrategyProfile::Composite(profile) => {
                 composite::apply_with_context(profile, packet, ctx)
             }
+            StrategyProfile::IpFrag(profile) => profile.apply(packet),
+            StrategyProfile::UdpLen(profile) => profile.apply(packet),
         };
         match self.window_size {
             Some(window) => wssize::clamp_plan(plan, window),
@@ -321,6 +340,8 @@ impl Strategy {
             StrategyProfile::TcpSplit(_) => vec!["tcp_split"],
             StrategyProfile::FakeTls(_) => vec!["fake"],
             StrategyProfile::Composite(profile) => profile.chain(),
+            StrategyProfile::IpFrag(_) => vec!["ipfrag"],
+            StrategyProfile::UdpLen(_) => vec!["udplen"],
         }
     }
 

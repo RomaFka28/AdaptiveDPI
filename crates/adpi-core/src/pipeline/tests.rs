@@ -775,6 +775,9 @@ fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
         ip_id_zero: false,
         badsum: false,
         auto_ttl: None,
+        tcp_ts_offset: 0,
+        tcp_seq_offset: None,
+        tcp_flags_unset_ack: false,
     };
     let sni_midsld_split = |disorder: bool| {
         TlsRecordSplitProfile::with_positions(vec![

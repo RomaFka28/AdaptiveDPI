@@ -2055,7 +2055,9 @@ where
                 let (boundaries, disorder, seqovl) = held_split_parameters(profile.split(), first);
                 (boundaries, disorder, seqovl, fakes)
             }
-            StrategyProfile::Direct => return None,
+            StrategyProfile::Direct | StrategyProfile::IpFrag(_) | StrategyProfile::UdpLen(_) => {
+                return None;
+            }
         };
         let (plan, tail_bytes) = held_release_plan(
             state.origin,
@@ -4557,6 +4559,9 @@ mod t2_auto_ttl_and_wssize_tests {
                 min: 2,
                 max: 16,
             }),
+            tcp_ts_offset: 0,
+            tcp_seq_offset: None,
+            tcp_flags_unset_ack: false,
         }
     }
 

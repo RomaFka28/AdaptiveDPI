@@ -21,7 +21,9 @@ use adpi_packet::{
 };
 
 use crate::fake_tls::expand_random;
-use crate::plan::{self, OutPacket};
+use crate::ipfrag::IpFragProfile;
+use crate::plan::{self, OutPacket, TransformPlan};
+use crate::udplen::UdpLenProfile;
 use crate::ProfileError;
 
 /// Destination port of the opt-in QUIC capture.
@@ -129,6 +131,28 @@ pub fn fake_initial(packet: &PacketView<'_>, profile: &QuicFakeProfile) -> Vec<O
     (0..profile.repeats())
         .map(|_| plan::fake(bytes.clone(), address))
         .collect()
+}
+
+/// Applies UDP padding to a captured datagram using `udplen`.
+#[must_use]
+pub fn apply_udp_padding(packet: &PacketView<'_>, udplen: &UdpLenProfile) -> TransformPlan {
+    udplen.apply(packet)
+}
+
+/// Fragments an outbound UDP/QUIC Initial datagram at `pos_udp`.
+///
+/// Falls back to a fail-open Direct plan when `pos_udp` is invalid or the
+/// packet cannot be fragmented.
+#[must_use]
+pub fn fragment_quic_initial(
+    packet: &PacketView<'_>,
+    pos_udp: usize,
+    disorder: bool,
+) -> TransformPlan {
+    match IpFragProfile::new(None, Some(pos_udp), disorder) {
+        Ok(profile) => profile.apply(packet),
+        Err(_) => TransformPlan::direct_view(packet),
+    }
 }
 
 /// Builds one complete IPv4/UDP fake Initial datagram.

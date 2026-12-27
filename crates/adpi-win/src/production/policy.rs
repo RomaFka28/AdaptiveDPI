@@ -299,6 +299,9 @@ pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfil
         ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
         badsum: optional_boolean_parameter(params, "badsum")?,
         auto_ttl: auto_ttl_parameter(params)?,
+        tcp_ts_offset: 0,
+        tcp_seq_offset: None,
+        tcp_flags_unset_ack: false,
     })
     .map_err(|error| profile_error(&params.owner, error))
 }
@@ -465,6 +468,9 @@ pub(super) fn build_fake_tls_strategy(
         ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
         badsum: optional_boolean_parameter(params, "badsum")?,
         auto_ttl: auto_ttl_parameter(params)?,
+        tcp_ts_offset: 0,
+        tcp_seq_offset: None,
+        tcp_flags_unset_ack: false,
     };
     Strategy::fake_tls_with_options(id, options)
         .map_err(|error| profile_error(&params.owner, error))

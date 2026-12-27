@@ -16,12 +16,16 @@
 //! Every rejection returns `None`; the caller then forwards the original
 //! datagram unchanged.
 
-use crate::checksum::{checksum16, ipv4_udp_checksum};
-use crate::ip::{parse_ipv4, IPPROTO_UDP, IPV4_MIN_HEADER_LEN};
+use crate::checksum::{checksum16, ipv4_udp_checksum, tcp_checksum};
+use crate::ip::{parse_ipv4, IPPROTO_TCP, IPPROTO_UDP, IPV4_MIN_HEADER_LEN};
+use crate::tcp::parse_tcp;
 use crate::udp::{parse_udp, UDP_MIN_HEADER_LEN};
 
 /// Smallest accepted split position, in bytes of the UDP payload.
 pub const IPV4_FRAGMENT_MIN_BYTES: usize = 8;
+
+/// Smallest accepted split position, in bytes of the TCP segment (including the 20-byte header).
+pub const IPV4_TCP_FRAGMENT_MIN_BYTES: usize = 24;
 
 /// Largest accepted split position, in bytes of the UDP payload.
 ///
@@ -48,13 +52,25 @@ const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
 /// FNV-1a prime for the identification fallback.
 const FNV_PRIME: u32 = 0x0100_0193;
 
-/// Two fragments that replace one IPv4/UDP datagram on the wire.
+/// Two fragments that replace one IPv4 datagram on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ipv4FragmentPair {
-    /// First fragment: IPv4 header, UDP header and the first payload bytes.
+    /// First fragment: IPv4 header, transport header and the first payload bytes.
     pub first: Vec<u8>,
     /// Second fragment: IPv4 header and the remaining payload bytes.
     pub second: Vec<u8>,
+}
+
+impl Ipv4FragmentPair {
+    /// Returns the two fragments in wire order (`[second, first]` when `disorder` is true).
+    #[must_use]
+    pub fn into_packets(self, disorder: bool) -> [Vec<u8>; 2] {
+        if disorder {
+            [self.second, self.first]
+        } else {
+            [self.first, self.second]
+        }
+    }
 }
 
 /// Returns true when `fragment_bytes` is an accepted UDP-payload split.
@@ -63,6 +79,76 @@ pub const fn valid_fragment_bytes(fragment_bytes: usize) -> bool {
     fragment_bytes >= IPV4_FRAGMENT_MIN_BYTES
         && fragment_bytes <= IPV4_FRAGMENT_MAX_BYTES
         && fragment_bytes.is_multiple_of(FRAGMENT_UNIT_BYTES)
+}
+
+/// Returns true when `pos_tcp` is an accepted IPv4/TCP fragment split offset in bytes.
+#[must_use]
+pub const fn valid_tcp_fragment_bytes(pos_tcp: usize) -> bool {
+    pos_tcp >= IPV4_TCP_FRAGMENT_MIN_BYTES
+        && pos_tcp <= IPV4_FRAGMENT_MAX_BYTES
+        && pos_tcp.is_multiple_of(FRAGMENT_UNIT_BYTES)
+}
+
+/// Splits one unfragmented IPv4/TCP segment into two IPv4 fragments at byte offset `pos_tcp`.
+///
+/// Computes the full TCP checksum over the original segment before splitting, clears DF,
+/// sets MF=1/offset=0 on the first fragment and MF=0/offset=`pos_tcp / 8` on the second,
+/// shares a non-zero IPv4 identification, and recomputes both IPv4 header checksums.
+///
+/// Returns `None` on invalid `pos_tcp`, IPv4 options, already fragmented packets,
+/// non-TCP packets, malformed TCP headers, or when `pos_tcp >= transport.len()`.
+#[must_use]
+pub fn fragment_tcp_segment(packet: &[u8], pos_tcp: usize) -> Option<Ipv4FragmentPair> {
+    if !valid_tcp_fragment_bytes(pos_tcp) {
+        return None;
+    }
+    let (header, transport) = parse_ipv4(packet).ok()?;
+    if header.protocol != IPPROTO_TCP || usize::from(header.header_len) != IPV4_MIN_HEADER_LEN {
+        return None;
+    }
+    parse_tcp(transport).ok()?;
+    if pos_tcp >= transport.len() {
+        return None;
+    }
+
+    let identification = fragment_identification(packet, header.identification);
+    let full_tcp_checksum = tcp_checksum(packet).ok()?;
+    let first_len = IPV4_MIN_HEADER_LEN + pos_tcp;
+    let second_len = IPV4_MIN_HEADER_LEN + (transport.len() - pos_tcp);
+    let first_total = u16::try_from(first_len).ok()?;
+    let second_total = u16::try_from(second_len).ok()?;
+    let second_offset = u16::try_from(pos_tcp / FRAGMENT_UNIT_BYTES).ok()?;
+    if second_offset > FRAGMENT_OFFSET_MASK {
+        return None;
+    }
+    let base = packet.get(..IPV4_MIN_HEADER_LEN)?;
+
+    let mut first = Vec::with_capacity(first_len);
+    first.extend_from_slice(base);
+    first[2..4].copy_from_slice(&first_total.to_be_bytes());
+    first[4..6].copy_from_slice(&identification.to_be_bytes());
+    first[6..8].copy_from_slice(&FLAG_MORE_FRAGMENTS.to_be_bytes());
+    first[IPV4_CHECKSUM_OFFSET..IPV4_CHECKSUM_OFFSET + 2].copy_from_slice(&[0, 0]);
+    first.extend_from_slice(&transport[..pos_tcp]);
+    // pos_tcp >= IPV4_TCP_FRAGMENT_MIN_BYTES (24), so TCP checksum field (16..18) is in first.
+    first[IPV4_MIN_HEADER_LEN + 16..IPV4_MIN_HEADER_LEN + 18]
+        .copy_from_slice(&full_tcp_checksum.to_be_bytes());
+    let first_checksum = checksum16(&first[..IPV4_MIN_HEADER_LEN]);
+    first[IPV4_CHECKSUM_OFFSET..IPV4_CHECKSUM_OFFSET + 2]
+        .copy_from_slice(&first_checksum.to_be_bytes());
+
+    let mut second = Vec::with_capacity(second_len);
+    second.extend_from_slice(base);
+    second[2..4].copy_from_slice(&second_total.to_be_bytes());
+    second[4..6].copy_from_slice(&identification.to_be_bytes());
+    second[6..8].copy_from_slice(&second_offset.to_be_bytes());
+    second[IPV4_CHECKSUM_OFFSET..IPV4_CHECKSUM_OFFSET + 2].copy_from_slice(&[0, 0]);
+    second.extend_from_slice(&transport[pos_tcp..]);
+    let second_checksum = checksum16(&second[..IPV4_MIN_HEADER_LEN]);
+    second[IPV4_CHECKSUM_OFFSET..IPV4_CHECKSUM_OFFSET + 2]
+        .copy_from_slice(&second_checksum.to_be_bytes());
+
+    Some(Ipv4FragmentPair { first, second })
 }
 
 /// Splits one IPv4/UDP datagram into two IPv4 fragments.
