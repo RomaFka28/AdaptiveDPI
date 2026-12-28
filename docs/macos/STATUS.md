@@ -2,6 +2,15 @@
 
 **Автономный прототип macOS (`macOS 14.0+ arm64`) с подтверждённым live-обходом на домашнем провайдере (`macOS 27.3.1 arm64`).** Ветка `macos/native`, HEAD `baedbe5` (`Tier 1 DoH singleflight/retry budget`, `IPv6 guard`, `service packs`, `Clash Verge extraDomains sync`). Правки `adpi-config`, профиль и исследования находятся в рабочем дереве. Старый [срез окружения](research/environment.md) не является текущим baseline. Системное расширение `NETransparentProxyProvider`, `.dmg` и notarization заблокированы без Apple Developer Team; физический запуск на macOS 14 Sonoma, сон/пробуждение Mac и смена Wi-Fi, Windows runner и soak не тестировались.
 
+> **Сверка с текущим приложением (v1.1.4).** Встроенная диагностика
+> (`macos/Sources/AdaptiveCore/DiagnosticsService.swift`) в матрице сервисов
+> показывает YouTube как direct/passthrough (QUIC/UDP не модифицируется),
+> Discord Web/TLS — direct и голосовой UDP — не поддерживается, Roblox Web/API —
+> direct и игровой UDP — не поддерживается, GitHub — direct. Таблица ниже —
+> журнал экспериментальных live-прогонов Tier 0/Tier 1 прототипа; он не
+> означает, что эти возможности отражены в текущей матрице диагностики
+> приложения.
+
 | Этап | Результат | Доказательство или предел |
 |---|---|---|
 | Окружение | PASS | sw_vers 27.3.1 (26C91), uname Darwin 27.3.0 arm64, Xcode 27.3 (27C47), SDK 27.3, Swift 6.4.4. Выбраны CommandLineTools, для Xcode задан DEVELOPER_DIR только процессам. [Release notes](https://developer.apple.com/documentation/macos-release-notes). |

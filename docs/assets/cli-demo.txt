@@ -1,0 +1,42 @@
+[SYNTHETIC EXAMPLE — not a live network measurement]
+
+Formatting follows adpi-cli doctor --local and adpi-cli diagnose --suite as
+rendered by crates/adpi-cli/src/commands/{doctor,diagnose}.rs. All statuses,
+latencies, strategies and service states below are fabricated for illustration.
+Text output does not print IP addresses; when sharing JSON or log excerpts,
+mask them with scripts/collect-diag.ps1 (<IP-N>, <user>, <REDACTED>,
+\\<host>\<share>; loopback, link-local, multicast and unspecified addresses
+stay readable).
+
+$ adpi-cli doctor --local
+AdaptiveDPI doctor
+service: ok (service is running)
+driver: ok (WinDivert 2.2 is loaded and signed)
+config: ok (configuration is valid)
+conflicts: ok (no conflicting DPI components detected)
+fail-open: warning (fail-open state was not probed)
+bfe: ok (service is running)
+service start mode: ok (demand)
+dns fallback: no observation source
+verdict: degraded
+
+$ adpi-cli diagnose --suite
+Пакетная диагностика AdaptiveDPI (diagnose --suite)
+Прикладной результат не проверялся.
+Служба: работает (running), pipeline=attached, IPC=доступен
+
+Домен          Роль          DNS/DoH        TCP/443              TLS/SNI                      Диагноз       Стратегия
+-------------------------------------------------------------------------------------------------------------------
+example.com    контрольный   match          ok (18 ms)           ok (42 ms)                   ok            -
+youtube.com    сервис        match          ok (21 ms)           blocked_or_failed (203 ms)   sni_blocked   tls_multidisorder
+discord.com    сервис        dns_blocked    skipped              skipped                      dns_blocked   tls_fake_sni
+roblox.com     сервис        match          timeout (3001 ms)    skipped                      ip_blocked    tls_fake_sni
+x.com          сервис        inconclusive   skipped              skipped                      inconclusive  tls_fake_sni
+
+Итого: всего 5 | доступно 1 | заблокировано 3 | неопределено 1
+Вывод: контрольный сайт доступен; обнаружены блокировки: 3 из 5 (проверьте правила/стратегии)
+Детали:
+  - youtube.com (sni_blocked): TCP/443 connects but TLS/SNI fails; classic DPI SNI block — add domain to domains.toml
+  - discord.com (dns_blocked): system DNS failed or returned a sinkhole while DoH resolved; enable [dns_pin] or DoH
+  - roblox.com (ip_blocked): TCP port 443 is unreachable; likely an IP/routing block (DPI splitting alone cannot bypass IP blocks)
+  - x.com (inconclusive): no IPv4 address could be resolved to test TCP/TLS reachability

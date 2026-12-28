@@ -5,13 +5,57 @@ body:
   - type: markdown
     attributes:
       value: |
-        Спасибо за отчёт. Не прикладывайте секреты, cookies, токены, домены пользователя или содержимое трафика.
+        Спасибо за отчёт. **Не прикладывайте** секреты, cookies, токены, сырые `pcap`, полные конфиги и личные домены.
+        Для Windows соберите маскированный отчёт `scripts/collect-diag.ps1` (см. `CONTRIBUTING.md`) и проверьте его глазами перед отправкой.
+
+        **Для macOS:** приложите скриншот или копию экрана «Диагностика/Журнал» — журнал `RedactedLogEntry` хранится только в памяти и не экспортируется в файл. Также укажите вывод `sw_vers`, `uname -m` и версию сборки `vX.Y.Z (MMdd-HHmm)` из футера приложения.
   - type: textarea
     id: description
     attributes:
       label: Описание
       description: Что произошло и что ожидалось.
       placeholder: Опишите дефект и ожидаемое поведение.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Операционная система
+      description: Поддерживаемые платформы — Windows 10/11 x64 и macOS 14+ (Apple Silicon).
+      options:
+        - Windows 11 x64
+        - Windows 10 x64
+        - macOS 14+ (Apple Silicon)
+        - Другая / неподдерживаемая
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия приложения / движка / commit
+      description: Укажите версию приложения, движка (если известна) и commit/тег; для macOS — версию сборки из футера приложения.
+      placeholder: 1.1.4 / f57f39b
+    validations:
+      required: true
+  - type: input
+    id: provider_region
+    attributes:
+      label: Провайдер и регион
+      description: Оператор связи и регион без точного домашнего адреса.
+      placeholder: Провайдер, город/регион, страна
+    validations:
+      required: true
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: Затронутые протоколы
+      description: Можно выбрать несколько вариантов.
+      multiple: true
+      options:
+        - TCP (HTTP/TLS)
+        - UDP (голос/игры)
+        - QUIC / HTTP3
+        - Не знаю
     validations:
       required: true
   - type: dropdown
@@ -26,22 +70,9 @@ body:
         - WinDivert adapter
         - Config / strategies
         - Updater / release
+        - macOS app / Tier 1
         - Docs / CI
         - Other
-    validations:
-      required: true
-  - type: input
-    id: version
-    attributes:
-      label: Версия или commit
-      placeholder: 1.0.0 / SHA
-    validations:
-      required: true
-  - type: input
-    id: windows
-    attributes:
-      label: Windows
-      placeholder: Windows 11 Pro 23H2 x64
     validations:
       required: true
   - type: textarea
@@ -55,11 +86,17 @@ body:
     validations:
       required: true
   - type: textarea
-    id: logs
+    id: diagnostics
     attributes:
-      label: Логи и диагностика
-      description: Без секретов и содержимого пользовательского трафика.
+      label: Маскированный отчёт или ссылка
+      description: |
+        Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\collect-diag.ps1` — вставьте содержимое отчёта или ссылку на него.
+        macOS: вставьте копию экрана «Диагностика/Журнал», `sw_vers`, `uname -m` и версию сборки из футера; скриншот можно прикрепить в комментарии после создания Issue.
+        Не вставляйте сырые IP, имена пользователей, токены, cookies, сырые pcap и полные конфиги.
+      placeholder: Вставьте маскированный отчёт или ссылку.
       render: text
+    validations:
+      required: true
   - type: dropdown
     id: impact
     attributes:
@@ -71,3 +108,10 @@ body:
         - Требуется немедленный rollback
     validations:
       required: true
+  - type: checkboxes
+    id: pii_confirmation
+    attributes:
+      label: Подтверждение удаления персональных данных
+      options:
+        - label: Я проверил(а) отчёт и удалил(а) персональные данные (IP, имена пользователей, пути, токены, cookies, сырые pcap и полные конфиги).
+          required: true
