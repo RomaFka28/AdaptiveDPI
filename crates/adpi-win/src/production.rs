@@ -459,6 +459,7 @@ impl RecoverableSourceError for DivertError {
             | Self::Version { .. }
             | Self::Param { .. }
             | Self::Send { .. }
+            | Self::CloseFailed
             | Self::Closed => false,
         }
     }
@@ -507,9 +508,9 @@ pub trait DataPathFactory {
     ///
     /// # Errors
     ///
-    /// Returns [DataPathError::Adapter] when the handle cannot be opened or
-    /// configured. The loader stays owned by the caller and is dropped after
-    /// this error.
+    /// Returns [DataPathError::Adapter] when opening or configuration fails
+    /// cleanly. If rollback cannot release a native handle, return
+    /// [DataPathError::CloseFailed] so the caller keeps the loader resident.
     ///
     /// Calling it without an unsafe block must not compile:
     ///
@@ -682,6 +683,11 @@ impl DataPathState {
     /// Atomically enters the stopping state and clears maintenance mode.
     fn mark_stopping(&self) {
         let _gate = self.transition_gate();
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        self.paused_at_exit
+            .store(self.is_paused(), Ordering::SeqCst);
         self.stopping.store(true, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
     }
@@ -701,8 +707,6 @@ impl DataPathState {
     }
 
     fn close_from_worker(&self) -> CloseOutcome {
-        self.paused_at_exit
-            .store(self.is_paused(), Ordering::SeqCst);
         self.close_inner(true)
     }
 
@@ -1674,7 +1678,15 @@ where
     // SAFETY: the loader is moved into DataPath (or leaked on a fatal
     // rollback) and stays alive for the whole adapter lifetime; the adapter is
     // closed before DataPath releases the loader.
-    let opened = unsafe { factory.open(&loader, &config, &metrics) }?;
+    let opened = match unsafe { factory.open(&loader, &config, &metrics) } {
+        Ok(opened) => opened,
+        Err(
+            error @ (DataPathError::CloseFailed | DataPathError::Adapter(DivertError::CloseFailed)),
+        ) => {
+            return Err(release_after_rollback(loader, CloseOutcome::Failed, error));
+        }
+        Err(error) => return Err(error),
+    };
     // The state exists before the policy so every startup rollback uses the
     // same sticky close path as stop.
     let mut state = DataPathState::new(Arc::clone(&opened.handle), metrics.clone());
@@ -2090,18 +2102,24 @@ mod test_override_tests {
     #[derive(Debug)]
     struct OpenTestHandle {
         open: AtomicBool,
+        close_barrier: Option<Arc<std::sync::Barrier>>,
     }
 
     impl OpenTestHandle {
         fn open() -> Self {
             Self {
                 open: AtomicBool::new(true),
+                close_barrier: None,
             }
         }
     }
 
     impl AdapterHandle for OpenTestHandle {
         fn close(&self) -> CloseOutcome {
+            if let Some(barrier) = &self.close_barrier {
+                barrier.wait();
+                barrier.wait();
+            }
             if self.open.swap(false, Ordering::SeqCst) {
                 CloseOutcome::Closed
             } else {
@@ -2144,6 +2162,37 @@ mod test_override_tests {
     }
 
     #[test]
+    fn recovery_keeps_pause_and_resume_accepted_during_worker_close() {
+        for paused in [true, false] {
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let handle = OpenTestHandle {
+                close_barrier: Some(Arc::clone(&barrier)),
+                ..OpenTestHandle::open()
+            };
+            let state = Arc::new(DataPathState::new(Arc::new(handle), LocalMetrics::new()));
+            if !paused {
+                state.pause().unwrap();
+            }
+            let worker = Arc::clone(&state);
+            let thread = std::thread::spawn(move || {
+                worker.close_from_worker();
+                worker.mark_stopping();
+            });
+            barrier.wait();
+            let result = if paused {
+                state.pause()
+            } else {
+                state.resume()
+            };
+            barrier.wait();
+            thread.join().unwrap();
+            result.unwrap();
+            state.mark_stopping();
+            assert_eq!(state.paused_at_exit.load(Ordering::SeqCst), paused);
+        }
+    }
+
+    #[test]
     fn recovery_requires_a_finished_worker_and_confirmed_release() {
         let (control, _) = control_with_policy(policy_with_strategy("active"));
         let mut path = DataPath {
@@ -2168,7 +2217,12 @@ mod test_override_tests {
 
     #[test]
     fn recovery_reopens_once_after_watchdog_and_honours_stop() {
-        struct TestLoader;
+        struct TestLoader(Arc<AtomicBool>);
+        impl Drop for TestLoader {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
         impl DataPathLoader for TestLoader {
             unsafe fn binding(&self) -> crate::divert::WinDivertBinding {
                 unreachable!("no native driver")
@@ -2184,14 +2238,19 @@ mod test_override_tests {
             }
         }
 
-        struct TestFactory(AtomicUsize);
+        #[derive(Default)]
+        struct TestFactory {
+            opens: AtomicUsize,
+            loader_dropped: Arc<AtomicBool>,
+            fail_close: bool,
+        }
         impl DataPathFactory for TestFactory {
             type Loader = TestLoader;
             type Source = EndOfCapture;
             type Sink = adpi_core::testing::FakePacketSink;
 
             fn load(&self, _: &Path) -> Result<TestLoader, DataPathError> {
-                Ok(TestLoader)
+                Ok(TestLoader(Arc::clone(&self.loader_dropped)))
             }
 
             fn audit_event_log(&self) -> bool {
@@ -2208,7 +2267,10 @@ mod test_override_tests {
                     capture_filter(config),
                     crate::filter::build_filter(&ServiceConfig::default())
                 );
-                self.0.fetch_add(1, Ordering::SeqCst);
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                if self.fail_close {
+                    return Err(DataPathError::Adapter(DivertError::CloseFailed));
+                }
                 Ok(OpenedAdapter {
                     source: EndOfCapture,
                     sink: Self::Sink::new(),
@@ -2217,14 +2279,14 @@ mod test_override_tests {
             }
         }
 
-        let factory = TestFactory(AtomicUsize::new(0));
+        let factory = TestFactory::default();
         let (control, live) = control_with_policy(policy_with_strategy("active"));
         control.set_policy_snapshot_version(Some(7));
         control.pause().unwrap();
         let worker = Arc::clone(&control.state);
         let mut path = DataPath {
             control: control.clone(),
-            handle: Some(TestLoader),
+            handle: Some(TestLoader(Arc::new(AtomicBool::new(false)))),
             thread: Some(std::thread::spawn(move || {
                 assert_eq!(worker.handle.close(), CloseOutcome::Closed);
                 assert_eq!(worker.close_from_worker(), CloseOutcome::AlreadyClosed);
@@ -2242,6 +2304,28 @@ mod test_override_tests {
             log_dir: std::env::temp_dir(),
             learned: None,
         };
+        let failing = TestFactory {
+            fail_close: true,
+            ..TestFactory::default()
+        };
+        assert!(matches!(
+            start_with_factory(&failing, config.clone(), LocalMetrics::new()),
+            Err(DataPathError::CloseFailed)
+        ));
+        assert!(!failing.loader_dropped.load(Ordering::SeqCst));
+
+        let interrupted = TestFactory::default();
+        let cancelled = || interrupted.opens.load(Ordering::SeqCst) != 0;
+        assert!(matches!(
+            start_component(
+                &interrupted,
+                config.clone(),
+                LocalMetrics::new(),
+                Some((&control, &cancelled))
+            ),
+            Err(DataPathError::Stopped)
+        ));
+        assert!(interrupted.loader_dropped.load(Ordering::SeqCst));
         config.config.service.filter.narrow_inbound = true;
         let mut restart = |stop: bool| {
             path.restart_after_failure_with_factory(
@@ -2253,9 +2337,9 @@ mod test_override_tests {
             .unwrap()
         };
         assert!(!restart(true));
-        assert_eq!(factory.0.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.opens.load(Ordering::SeqCst), 0);
         assert!(restart(false));
-        assert_eq!(factory.0.load(Ordering::SeqCst), 1);
+        assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
         assert!(path.is_paused());
         assert!(Arc::ptr_eq(
             &live.selection,

@@ -186,6 +186,8 @@ pub enum DivertError {
     },
     /// Handle уже закрыт.
     Closed,
+    /// После отказа настройки WinDivertClose не подтвердил освобождение handle.
+    CloseFailed,
     /// Очередь in-flight переполнена; источник уступает драйверу.
     Overloaded,
 }
@@ -252,6 +254,7 @@ impl fmt::Display for DivertError {
                 write_win32_code(f, *code)
             }
             Self::Closed => f.write_str("WinDivert handle is closed"),
+            Self::CloseFailed => f.write_str("WinDivertClose failed during adapter initialization"),
             Self::Overloaded => f.write_str("WinDivert adapter is overloaded"),
         }
     }
@@ -774,6 +777,8 @@ impl WindowsPacketSource {
     /// `DivertError::Open` — драйвер не открылся (с кодом Win32);
     /// `DivertError::Version` — версия отличается от 2.2;
     /// `DivertError::Param` — параметр не принят (с кодом Win32);
+    /// `DivertError::CloseFailed` — откат настройки не смог закрыть handle,
+    /// библиотека должна остаться загруженной до завершения процесса;
     /// `DivertError::FilterNul` — в фильтре есть NUL.
     pub fn open(ffi: WinDivertBinding, config: &ServiceConfig) -> Result<Self, DivertError> {
         Self::open_inner(ffi, config, build_filter(config), None)
@@ -1082,7 +1087,7 @@ fn open_channel(
         });
     }
 
-    let mut channel = Channel {
+    let channel = Channel {
         ffi,
         handle: handle as usize,
         closed: false,
@@ -1100,8 +1105,7 @@ fn open_channel(
     };
 
     if let Err(error) = verify_version(&channel) {
-        drop_handle(&mut channel, false);
-        return Err(error);
+        return Err(rollback_open(channel, error));
     }
 
     for (param, value) in [
@@ -1112,12 +1116,20 @@ fn open_channel(
         (binding::param::QUEUE_TIME, QUEUE_TIME_MS),
     ] {
         if let Err(error) = set_param(&channel, param, value) {
-            drop_handle(&mut channel, false);
-            return Err(error);
+            return Err(rollback_open(channel, error));
         }
     }
 
     Ok(channel)
+}
+
+fn rollback_open(mut channel: Channel, error: DivertError) -> DivertError {
+    drop_handle(&mut channel, false);
+    if channel.handle == 0 {
+        error
+    } else {
+        DivertError::CloseFailed
+    }
 }
 
 fn verify_version(channel: &Channel) -> Result<(), DivertError> {
@@ -1675,7 +1687,7 @@ fn drop_handle(channel: &mut Channel, already_shut_down: bool) {
             channel.stats.shutdown_failures += 1;
         }
     }
-    // SAFETY: handle закрывается ровно один раз; после вызова поле обнуляется.
+    // SAFETY: закрываем один раз. Обнуляем поле только при подтверждённом успехе.
     if unsafe { (ffi.close)(handle) } == binding::TRUE {
         channel.handle = 0;
     } else {
@@ -1873,6 +1885,28 @@ mod tests {
         assert_eq!(channel.stats.captured, 1);
         assert_eq!(channel.stats.lost_after_close, 1);
         assert_eq!(counter.queue_drops(), 1);
+    }
+
+    #[test]
+    fn recovery_detects_failed_native_close_during_open_rollback() {
+        extern "C" fn mock_open(
+            _: *const std::ffi::c_char,
+            _: binding::Layer,
+            _: i16,
+            _: u64,
+        ) -> Handle {
+            std::ptr::dangling_mut()
+        }
+
+        let ffi = WinDivertBinding {
+            open: mock_open,
+            ..unused_binding()
+        };
+        // The mock rejects GetParam and then rejects the rollback close.
+        let error = open_channel(ffi, "true", &ServiceConfig::default(), None)
+            .err()
+            .unwrap();
+        assert_eq!(error, DivertError::CloseFailed);
     }
 
     #[test]
