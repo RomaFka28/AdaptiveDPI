@@ -251,6 +251,70 @@ fn expired_entries_are_evicted_before_overflow() {
 }
 
 #[test]
+fn zero_capacity_and_zero_ttl_keep_their_overflow_rules() {
+    let first = flow(HTTP_PORT);
+    let second = flow(TLS_PORT);
+    let mut disabled = table(0, 60);
+    assert!(disabled.get_or_create(first, Duration::ZERO).is_none());
+    assert!(disabled.is_empty());
+
+    let mut immediate = table(1, 0);
+    assert!(immediate.get_or_create(first, Duration::ZERO).is_some());
+    assert!(immediate.get_or_create(second, Duration::ZERO).is_some());
+    assert_eq!(immediate.prune(Duration::ZERO), 1);
+}
+
+#[test]
+fn overflow_rechecks_refreshed_and_replaced_flows_at_the_ttl_boundary() {
+    let mut table = table(2, 10);
+    let first = flow(HTTP_PORT);
+    let second = flow(TLS_PORT);
+    let third = flow(8443);
+    let fourth = flow(8080);
+    let at = Duration::from_secs;
+
+    assert!(table.get_or_create(first, at(0)).is_some());
+    assert!(table.get_or_create(second, at(2)).is_some());
+    assert!(table.get_or_create(third, at(3)).is_none());
+    assert!(table.get_or_create(first, at(5)).is_some());
+    assert!(table.get_or_create(third, at(10)).is_none());
+    assert!(table.get_or_create(third, at(11)).is_none());
+    assert!(table.get_or_create(third, at(12)).is_some());
+    assert!(table.lookup(&first, at(12)).is_some());
+    assert_eq!(table.len(), 2);
+
+    assert!(table.get_or_create(second, at(12)).is_none());
+    assert!(table.remove(&first).is_some());
+    // A replacement may carry an earlier timestamp after a clock rollback.
+    assert!(table.get_or_create(fourth, at(4)).is_some());
+    assert!(table.get_or_create(second, at(14)).is_some());
+    assert!(table.lookup(&third, at(14)).is_some());
+    assert_eq!(table.prune(at(22)), 1);
+    assert_eq!(table.prune(at(24)), 1);
+}
+
+#[test]
+fn a_mutable_entry_can_be_replaced_by_an_older_flow() {
+    let first = flow(HTTP_PORT);
+    let second = flow(TLS_PORT);
+    let at = Duration::from_secs;
+    for refresh in [false, true] {
+        let mut old = table(1, 10);
+        old.get_or_create(first, at(0)).unwrap();
+        let mut current = table(1, 10);
+        current.get_or_create(first, at(5)).unwrap();
+        assert!(current.get_or_create(second, at(6)).is_none());
+        let entry = if refresh {
+            current.get_or_create(first, at(7))
+        } else {
+            current.entry_mut(&first, at(7))
+        };
+        *entry.unwrap() = old.remove(&first).unwrap();
+        assert!(current.get_or_create(second, at(10)).is_some());
+    }
+}
+
+#[test]
 fn a_live_entry_is_never_evicted() {
     let clock = FakeClock::new();
     let mut table = table(1, 60);

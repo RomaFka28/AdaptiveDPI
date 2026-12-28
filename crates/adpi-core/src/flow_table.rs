@@ -369,6 +369,8 @@ impl FlowEntry {
 pub struct FlowTable {
     config: FlowTableConfig,
     entries: HashMap<FlowKey, FlowEntry>,
+    /// Нижняя граница следующего истечения. None требует полного обхода при заполнении.
+    earliest_expiry: Option<Duration>,
 }
 
 impl FlowTable {
@@ -378,6 +380,7 @@ impl FlowTable {
         Self {
             config,
             entries: HashMap::new(),
+            earliest_expiry: None,
         }
     }
 
@@ -428,6 +431,9 @@ impl FlowTable {
 
         if !self.entries.contains_key(&key) {
             if self.entries.len() >= self.config.capacity {
+                if self.earliest_expiry.is_some_and(|deadline| now < deadline) {
+                    return None;
+                }
                 self.prune(now);
                 if self.entries.len() >= self.config.capacity {
                     return None;
@@ -438,6 +444,8 @@ impl FlowTable {
 
         let entry = self.entries.get_mut(&key)?;
         entry.touch(now);
+        // Через &mut вызывающий может заменить запись более старой даже при вставке.
+        self.earliest_expiry = None;
         Some(entry)
     }
 
@@ -447,9 +455,12 @@ impl FlowTable {
     /// не создаёт запись, не становится pin'ом и не меняет решение.
     pub fn entry_mut(&mut self, key: &FlowKey, now: Duration) -> Option<&mut FlowEntry> {
         let ttl = self.config.ttl;
-        self.entries
+        let entry = self
+            .entries
             .get_mut(key)
-            .filter(|entry| !entry.is_expired(now, ttl))
+            .filter(|entry| !entry.is_expired(now, ttl))?;
+        self.earliest_expiry = None;
+        Some(entry)
     }
 
     /// Возвращает живую запись без создания и без продления TTL.
@@ -491,7 +502,15 @@ impl FlowTable {
     pub fn prune(&mut self, now: Duration) -> usize {
         let ttl = self.config.ttl;
         let before = self.entries.len();
-        self.entries.retain(|_, entry| !entry.is_expired(now, ttl));
+        let mut oldest = Duration::MAX;
+        self.entries.retain(|_, entry| {
+            if entry.is_expired(now, ttl) {
+                return false;
+            }
+            oldest = oldest.min(entry.last_seen);
+            true
+        });
+        self.earliest_expiry = (!self.entries.is_empty()).then(|| oldest.saturating_add(ttl));
         before - self.entries.len()
     }
 }
@@ -499,5 +518,36 @@ impl FlowTable {
 impl Default for FlowTable {
     fn default() -> Self {
         Self::new(FlowTableConfig::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, FlowKey, FlowTable, FlowTableConfig};
+    use adpi_model::Protocol;
+
+    #[test]
+    fn overflow_caches_the_earliest_deadline_until_mutable_access() {
+        let at = Duration::from_secs;
+        let key = |port| {
+            FlowKey::new(
+                [192, 0, 2, 1].into(),
+                [198, 51, 100, 1].into(),
+                port,
+                443,
+                Protocol::Tcp,
+            )
+        };
+        let mut table = FlowTable::new(FlowTableConfig::new(2, at(10)));
+        table.get_or_create(key(1), at(4)).unwrap();
+        table.get_or_create(key(2), at(2)).unwrap();
+        assert!(table.get_or_create(key(3), at(6)).is_none());
+        assert_eq!(table.earliest_expiry, Some(at(12)));
+        assert!(table.get_or_create(key(3), at(11)).is_none());
+        assert_eq!(table.earliest_expiry, Some(at(12)));
+        table.get_or_create(key(2), at(11)).unwrap();
+        assert_eq!(table.earliest_expiry, None);
+        assert_eq!(table.prune(at(12)), 0);
+        assert_eq!(table.earliest_expiry, Some(at(14)));
     }
 }
