@@ -538,11 +538,16 @@ mod tests {
                 Protocol::Tcp,
             )
         };
-        let mut table = FlowTable::new(FlowTableConfig::new(2, at(10)));
+        let mut table = FlowTable::new(FlowTableConfig::new(3, at(10)));
+        table.get_or_create(key(4), at(2)).unwrap();
         table.get_or_create(key(1), at(4)).unwrap();
-        table.get_or_create(key(2), at(2)).unwrap();
+        table.get_or_create(key(2), at(5)).unwrap();
         assert!(table.get_or_create(key(3), at(6)).is_none());
         assert_eq!(table.earliest_expiry, Some(at(12)));
+
+        // Сохраняем заполненность и заведомо раннюю границу: лишний обход сдвинет её на 14 с.
+        table.remove(&key(4)).unwrap();
+        table.config.capacity = 2;
         assert!(table.get_or_create(key(3), at(11)).is_none());
         assert_eq!(table.earliest_expiry, Some(at(12)));
         table.get_or_create(key(2), at(11)).unwrap();
