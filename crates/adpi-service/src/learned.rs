@@ -131,6 +131,11 @@ impl LearnedWriter {
         self.lock.refresh()
     }
 
+    fn is_due(&self, now: Duration) -> bool {
+        self.last_write
+            .is_none_or(|last| now.saturating_sub(last) >= self.interval)
+    }
+
     /// Сохраняет снимок, если с прошлой записи прошёл интервал debounce.
     ///
     /// Возвращает true только когда файл действительно перезаписан.
@@ -139,10 +144,7 @@ impl LearnedWriter {
     ///
     /// Возвращает ошибку ввода-вывода атомарной записи.
     pub fn tick(&mut self, snapshot: &RankSnapshot, now: Duration) -> io::Result<bool> {
-        if self
-            .last_write
-            .is_some_and(|last| now.saturating_sub(last) < self.interval)
-        {
+        if !self.is_due(now) {
             return Ok(false);
         }
         self.write(snapshot)?;
@@ -187,12 +189,27 @@ impl LearnedWriter {
     }
 
     fn run_with(
-        mut self,
+        self,
         runtime: &SelectionRuntime,
-        mut wait: impl FnMut() -> bool,
-        mut report: impl FnMut(WriterEvent),
+        wait: impl FnMut() -> bool,
+        report: impl FnMut(WriterEvent),
     ) -> WriterExit {
         let origin = Instant::now();
+        self.run_loop(
+            wait,
+            || origin.elapsed(),
+            || runtime.rank_snapshot(),
+            report,
+        )
+    }
+
+    fn run_loop(
+        mut self,
+        mut wait: impl FnMut() -> bool,
+        elapsed: impl Fn() -> Duration,
+        mut snapshot: impl FnMut() -> RankSnapshot,
+        mut report: impl FnMut(WriterEvent),
+    ) -> WriterExit {
         let mut tracker = HeartbeatTracker::default();
         let mut failed = false;
         loop {
@@ -211,7 +228,11 @@ impl LearnedWriter {
                 }
                 continue;
             }
-            let snapshot = runtime.rank_snapshot();
+            let now = elapsed();
+            if !stopping && !self.is_due(now) {
+                continue;
+            }
+            let snapshot = snapshot();
             if stopping {
                 if self.flush(&snapshot).is_err() {
                     return WriterExit::FlushFailed;
@@ -221,7 +242,7 @@ impl LearnedWriter {
                 }
                 return WriterExit::Flushed;
             }
-            match self.tick(&snapshot, origin.elapsed()) {
+            match self.tick(&snapshot, now) {
                 Err(_) if !failed => {
                     failed = true;
                     report(WriterEvent::WriteFailed);
@@ -664,6 +685,36 @@ mod tests {
         let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open despite corrupt state");
         assert!(writer.state().is_none());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshots_are_requested_only_when_due_or_stopping() {
+        let dir = temp_dir("due");
+        let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open");
+        let path = writer.path();
+        let runtime = SelectionRuntime::new();
+        let now = std::cell::Cell::new(0);
+        let mut requests = Vec::new();
+        let mut ticks = (0_u32..=45).step_by(5).chain([89]);
+        let exit = writer.run_loop(
+            || {
+                let seconds = ticks.next().expect("stop at 89");
+                now.set(seconds);
+                runtime.publish_rank(snapshot(vec![observation("a", seconds + 1, 0, 0)], 0));
+                seconds == 89
+            },
+            || Duration::from_secs(u64::from(now.get())),
+            || {
+                requests.push(now.get());
+                runtime.rank_snapshot()
+            },
+            |_| panic!("unexpected event"),
+        );
+        assert_eq!(exit, WriterExit::Flushed);
+        assert_eq!(requests, [0, 45, 89]);
+        let saved = LearnedState::from_json(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved.entries[0].attempts, 90);
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[test]
