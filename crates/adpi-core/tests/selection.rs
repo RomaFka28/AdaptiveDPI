@@ -3139,10 +3139,6 @@ fn replay(rows: &[[Handshake; 2]], passive: bool, adaptive: bool) -> Replay {
         if !adaptive && !passive {
             assert!(shadow.is_none());
         }
-        if let Some(prediction) = shadow {
-            assert_ne!(Some(prediction.candidate), current);
-            assert_eq!(prediction.budget_remaining, remaining);
-        }
 
         let chosen = match decision {
             Decision::Apply(id) | Decision::Probe(id) => id,
@@ -3181,6 +3177,23 @@ fn replay(rows: &[[Handshake; 2]], passive: bool, adaptive: bool) -> Replay {
             now + latency,
             ownership,
         );
+        // The next passive decision will already have performed failover.
+        // Inspect the prediction while the first candidate is still current.
+        if passive
+            && !adaptive
+            && now >= policy.min_dwell
+            && first_failure.is_some_and(|start| tick == start + 2)
+        {
+            let at = now + latency;
+            let state = selector.domain_state(&name).unwrap();
+            let prediction = state
+                .would_switch(&candidates, &policy, None, false, at)
+                .expect("three consecutive failures predict passive failover");
+            assert_eq!(prediction.candidate, candidates[1]);
+            assert_eq!(prediction.budget_remaining, remaining);
+            assert_eq!(state.current(), Some(&candidates[0]));
+            assert_eq!(state.switch_budget().remaining(at), remaining);
+        }
         selector.complete_flow(&key);
     }
 
@@ -3191,10 +3204,7 @@ fn replay(rows: &[[Handshake; 2]], passive: bool, adaptive: bool) -> Replay {
         // Passive feedback updates only breakers. Fixed mode has both gates off.
         let count = if adaptive { count } else { 0 };
         assert_eq!(score.attempts(), count);
-        assert_eq!(
-            score.is_eligible(policy.min_samples),
-            count >= u64::from(policy.min_samples)
-        );
+        assert_eq!(score.is_eligible(policy.min_samples), count >= policy.min_samples);
         if count == 0 {
             assert_eq!(score.score(), 0.0);
         }
