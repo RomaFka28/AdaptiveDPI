@@ -461,6 +461,13 @@ fn direct_baseline_2_of_2_marks_accessible_without_strategy_enumeration() {
     assert_eq!(result.code, ExitCode::Ok);
     let doc: Value = serde_json::from_str(&result.stdout).expect("valid json");
     assert_eq!(doc["targets"][0]["direct_accessible"], true);
+    assert_eq!(doc["targets"][0]["application_status"], "not_checked");
+    assert_eq!(doc["targets"][0]["application_checks"], 0);
+    assert_eq!(
+        doc["targets"][0].get("application_success_rate"),
+        Some(&Value::Null)
+    );
+    assert_eq!(doc["targets"][0]["application_verified"], false);
     assert_eq!(doc["targets"][0]["winner"], "direct");
     assert_eq!(doc["targets"][0]["trials"].as_array().unwrap().len(), 0);
     assert_eq!(doc["apply"]["requested"], true);
@@ -2019,7 +2026,10 @@ fn apply_reports_applied_false_when_service_returns_applied_false() {
     let rendered = render_report(&report, OutputFormat::Text);
     assert!(!rendered.contains("domains.toml не изменён"), "{rendered}");
     assert!(rendered.contains("правила доменов сохранены"), "{rendered}");
+    assert!(rendered.contains("Прикладные проверки: 1/1"), "{rendered}");
     let doc: Value = serde_json::from_str(&render_report(&report, OutputFormat::Json)).unwrap();
+    assert_eq!(doc["targets"][0]["application_status"], "checked");
+    assert_eq!(doc["targets"][0]["application_success_rate"], 1.0);
     assert_eq!(doc["apply"]["saved"], true);
     assert_eq!(doc["apply"]["effective"], false);
     assert_eq!(doc["apply"]["state"], "pending");
@@ -2339,6 +2349,10 @@ fn stage2_rejects_mid_body_rst_and_selects_second_candidate() {
     assert_eq!(target["stage2_schannel_inconclusive"], false);
     assert_eq!(target["trials"][0]["stage2"]["status"], "fail");
     assert_eq!(target["trials"][1]["stage2"]["status"], "pass");
+    assert_eq!(target["application_successes"], 1);
+    assert_eq!(target["application_checks"], 2);
+    assert_eq!(target["application_success_rate"], 0.5);
+    assert_eq!(target["application_verified"], true);
     assert_eq!(
         prober.stage2_calls,
         vec![
@@ -2442,6 +2456,8 @@ fn stage2_rejects_mid_body_timeout_when_content_length_absent_and_drops_all() {
     assert_eq!(target["stage2_schannel_inconclusive"], false);
     assert_eq!(target["trials"][0]["stage2"]["status"], "fail");
     assert_eq!(target["trials"][1]["stage2"]["status"], "fail");
+    assert_eq!(target["application_status"], "checked");
+    assert_eq!(target["application_success_rate"], 0.0);
 }
 
 #[test]
@@ -2473,6 +2489,8 @@ fn stage2_fail_open_on_schannel_pre_body_error_preserves_winner_and_warns() {
     assert_eq!(target["stage2_schannel_inconclusive"], true);
     assert_eq!(target["trials"][0]["stage2"]["status"], "inconclusive");
     assert_eq!(target["trials"][1]["stage2"]["status"], "inconclusive");
+    assert_eq!(target["application_status"], "not_checked");
+    assert_eq!(target["application_checks"], 0);
 
     // Verify text report also includes explicit warning token.
     let mut ipc_text = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
@@ -2732,6 +2750,8 @@ fn stage2_treats_redirects_short_errors_and_empty_bodies_as_inconclusive() {
     assert_eq!(target["winner"], "tls_fake_sni");
     assert_eq!(target["trials"][0]["stage2"]["status"], "inconclusive");
     assert_eq!(target["trials"][1]["stage2"]["status"], "pass");
+    assert_eq!(target["application_checks"], 1);
+    assert_eq!(target["application_success_rate"], 1.0);
 }
 
 #[test]

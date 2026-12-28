@@ -893,6 +893,7 @@ enum PendingDelivery {
     /// куском: они не заменяют реальные байты и не занимают отдельный шаг
     /// FIFO.
     Rewritten {
+        flow: FlowKey,
         output: OutPacket,
         original: PacketRecord,
         index: usize,
@@ -1970,11 +1971,12 @@ where
     /// Подделки fake-профиля прикрепляются к первому куску и уходят перед ним:
     /// порядок совпадает с обычным `inject` (fake, затем outputs), а
     /// per-packet FIFO сохраняет учёт выпущенных сегментов.
-    fn enqueue_release(&mut self, plan: TransformPlan) -> PipelineStep {
+    fn enqueue_release(&mut self, flow: FlowKey, plan: TransformPlan) -> PipelineStep {
         let original = plan.original.clone();
         let mut fakes = plan.fake_packets;
         for (index, output) in plan.outputs.into_iter().enumerate() {
             self.pending_delivery.push_back(PendingDelivery::Rewritten {
+                flow,
                 output,
                 original: original.clone(),
                 index,
@@ -2322,6 +2324,7 @@ where
                 Ok(Some(PipelineStep::Forwarded(packet)))
             }
             PendingDelivery::Rewritten {
+                flow,
                 output,
                 original,
                 index,
@@ -2336,6 +2339,7 @@ where
                         // поэтому отказ decoy не отменяет реальный сегмент.
                         self.pending_delivery
                             .push_front(PendingDelivery::Rewritten {
+                                flow,
                                 output,
                                 original,
                                 index,
@@ -2355,8 +2359,14 @@ where
                 let packet = packet_from_output(&output);
                 if let Err(error) = self.deliver(&packet) {
                     self.increment_id(CounterId::SinkErrors, 1);
+                    // Повторная доставка сохраняет FIFO, но локальный сбой
+                    // прерывает наблюдение до возможного сетевого тайм-аута.
+                    if self.pending_handshakes.contains_key(&flow) {
+                        self.complete_handshake(&flow);
+                    }
                     self.pending_delivery
                         .push_front(PendingDelivery::Rewritten {
+                            flow,
                             output,
                             original,
                             index,
@@ -3313,7 +3323,7 @@ where
         );
         let held_release = held_complete;
         let result = if held_release {
-            Ok(self.enqueue_release(plan))
+            Ok(self.enqueue_release(key, plan))
         } else {
             self.inject(plan)
         };

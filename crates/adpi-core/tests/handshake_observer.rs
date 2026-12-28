@@ -1083,6 +1083,45 @@ fn split_outputs_are_not_treated_as_client_hello_retransmissions() {
 }
 
 #[test]
+fn local_send_error_on_held_tail_releases_observation_even_after_retry() {
+    let clock = FakeClock::new();
+    let ttl = Duration::from_secs(10);
+    let payload = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let segments = generate::tcp_segments(&payload, generate::HTTPS_PORT, 1, payload.len() / 2);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b"");
+    let strategy = tcp_tail_split(payload.len() - 5);
+    let log = Rc::new(RefCell::new(ObservationLog::default()));
+    let controller = ObserverController::new(Rc::clone(&log), &strategy.id);
+    let mut pipeline = Pipeline::new(
+        config(vec![strategy], ttl),
+        FakePacketSource::new(std::iter::once(syn).chain(segments.iter().cloned())),
+        FakePacketSink::failing_after(2),
+        clock.clone(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+    pipeline.run_next().expect("SYN");
+    for _ in &segments {
+        assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    }
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert!(pipeline.run_next().is_err());
+    assert_eq!(log.borrow().completes, 1);
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    clock.advance(ttl);
+    pipeline.prune_pending_handshakes();
+    assert!(outcomes(&log).is_empty());
+    assert_eq!(log.borrow().completes, 1);
+}
+
+#[test]
 fn reassembled_tail_split_observes_success_without_false_retransmit() {
     let clock = FakeClock::new();
     let payload = generate::tls_client_hello_payload(generate::ALLOWED_HOST);

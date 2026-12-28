@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::apply::ApplySummary;
+use super::apply::{has_applicable_winners, ApplySummary};
 use super::probe::{ControlCheck, Stage2Verdict, TargetCalibration};
 use super::{CalibrateService, OutputFormat};
 
@@ -11,6 +11,21 @@ pub(crate) struct CalibrationReport {
     pub(crate) enabled_strategies: Vec<String>,
     pub(crate) targets: Vec<TargetCalibration>,
     pub(crate) apply: ApplySummary,
+}
+
+// Только определённый результат чтения тела даёт прикладную проверку.
+fn application_counts(target: &TargetCalibration) -> (u32, u32) {
+    let mut successes = 0;
+    let mut checks = 0;
+    for trial in &target.strategy_trials {
+        match trial.stage2_verdict {
+            Some(Stage2Verdict::Pass { .. }) => successes += 1,
+            Some(Stage2Verdict::Fail { .. }) => {}
+            Some(Stage2Verdict::Inconclusive { .. }) | None => continue,
+        }
+        checks += 1;
+    }
+    (successes, checks)
 }
 
 /// Рендерит итоговый отчёт калибровки (русская таблица или JSON).
@@ -59,6 +74,12 @@ pub(crate) fn render_report(report: &CalibrationReport, format: OutputFormat) ->
             target.resolution.domain, target.resolution.dns_status
         ));
 
+        let (successes, checks) = application_counts(target);
+        if checks == 0 {
+            out.push_str("  Прикладные проверки: нет данных (not_checked)\n");
+        } else {
+            out.push_str(&format!("  Прикладные проверки: {successes}/{checks}\n"));
+        }
         if let Some(direct) = &target.direct_trial {
             let direct_med = direct
                 .median_latency_ms()
@@ -183,6 +204,8 @@ fn render_json(report: &CalibrationReport) -> String {
         .targets
         .iter()
         .map(|target| {
+            let (successes, checks) = application_counts(target);
+            let rate = (checks > 0).then(|| f64::from(successes) / f64::from(checks));
             let trials: Vec<Value> = target
                 .strategy_trials
                 .iter()
@@ -236,7 +259,11 @@ fn render_json(report: &CalibrationReport) -> String {
                 "doh_addresses": target.resolution.doh_addresses,
                 "target_ip": target.resolution.target_ip.map(|ip| ip.to_string()),
                 "direct_accessible": target.direct_accessible,
-                "application_verified": false,
+                "application_verified": has_applicable_winners(std::slice::from_ref(target)),
+                "application_status": if checks == 0 { "not_checked" } else { "checked" },
+                "application_successes": successes,
+                "application_checks": checks,
+                "application_success_rate": rate,
                 "direct": target.direct_trial.as_ref().map(|trial| json!({
                     "successes": trial.initial_successes,
                     "attempts": trial.initial_attempts,
