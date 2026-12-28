@@ -579,27 +579,27 @@ impl Shared {
             // Фаза 3: учёт результата под мьютексом.
             let mut channel = self.lock();
             let absorbed = match received {
-                Ok(mut packets) => {
+                Ok(packets) => {
                     channel.recv_watchdog.feed(true);
                     let count = packets.len() as u64;
                     channel.stats.captured += count;
-                    if packets.is_empty() {
-                        Absorbed::Again
-                    } else if channel.closed {
-                        channel.stats.lost_after_close += count;
-                        count_lost_packets(&channel, count);
-                        Absorbed::Done(Ok(None))
-                    } else if channel.closing || channel.close_failed {
-                        for pkt in packets {
-                            channel.pending.push_back(pkt);
+                    let mut packets = packets.into_iter();
+                    match packets.next() {
+                        None => Absorbed::Again,
+                        Some(_) if channel.closed => {
+                            channel.stats.lost_after_close += count;
+                            count_lost_packets(&channel, count);
+                            Absorbed::Done(Ok(None))
                         }
-                        Absorbed::Done(Ok(None))
-                    } else {
-                        let first = packets.remove(0);
-                        for pkt in packets {
-                            channel.staged_batch.push_back(pkt);
+                        Some(first) if channel.closing || channel.close_failed => {
+                            channel.pending.push_back(first);
+                            channel.pending.extend(packets);
+                            Absorbed::Done(Ok(None))
                         }
-                        absorb_packet(&mut channel, first, &mut drained)
+                        Some(first) => {
+                            channel.staged_batch.extend(packets);
+                            absorb_packet(&mut channel, first, &mut drained)
+                        }
                     }
                 }
                 Err(code) => {

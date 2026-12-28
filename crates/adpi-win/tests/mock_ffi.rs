@@ -1027,6 +1027,131 @@ fn a_panicking_metrics_sink_does_not_break_close_with_a_lost_packet() {
     );
 }
 
+extern "C" fn mock_recv_batch(
+    _handle: Handle,
+    packet: *mut c_void,
+    packet_len: u32,
+    recv_len: *mut u32,
+    _flags: u64,
+    addr: *mut Address,
+    addr_len: *mut u32,
+    _overlapped: *mut binding::Overlapped,
+) -> Bool {
+    let mut state = mock();
+    state.events.push(Event::Recv);
+    // SAFETY: синхронный адаптер передаёт ёмкость массива адресов в байтах.
+    let capacity = unsafe { *addr_len as usize } / std::mem::size_of::<Address>();
+    let mut count = 0;
+    let mut offset = 0;
+    while count < capacity {
+        let Some((bytes, address)) = state.plan.recv_queue.pop_front() else {
+            if count == 0 {
+                state.last_error = DEFAULT_FAIL_CODE;
+                return binding::FALSE;
+            }
+            break;
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        if bytes.len() > packet_len as usize - offset {
+            state.last_error = state.plan.fail_code;
+            return binding::FALSE;
+        }
+        // SAFETY: обе записи ограничены размером переданных адаптером буферов.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                packet.cast::<u8>().add(offset),
+                bytes.len(),
+            );
+            addr.add(count).write(address);
+        }
+        offset += bytes.len();
+        count += 1;
+    }
+    // SAFETY: адаптер передал указатели на выходные длины.
+    unsafe {
+        *recv_len = offset as u32;
+        *addr_len = (count * std::mem::size_of::<Address>()) as u32;
+    }
+    state.last_error = 0;
+    binding::TRUE
+}
+
+fn batch_source() -> WindowsPacketSource {
+    let mut config = ServiceConfig::default();
+    config.queue.batch_size = 8;
+    WindowsPacketSource::open(mock_binding().with_recv_ex(mock_recv_batch), &config).unwrap()
+}
+
+#[test]
+fn batch_skips_empty_result_and_delivers_packets_in_order() {
+    let _serial = reset();
+    mock()
+        .plan
+        .recv_queue
+        .push_back((Vec::new(), Address::default()));
+    queue_three_captures();
+    let mut source = batch_source();
+    let mut sink = source.sink();
+    for id in 1_u8..=3 {
+        let packet = source.recv().unwrap().unwrap();
+        assert_eq!(packet.addr.timestamp, i64::from(id));
+        assert_eq!(packet.bytes(), tcp_packet(443, &[id]));
+        sink.send(&packet).unwrap();
+    }
+    source.close();
+    let state = mock();
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Recv))
+            .count(),
+        2
+    );
+    assert_eq!(
+        sends(&state.events)
+            .iter()
+            .map(|p| p.timestamp)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    drop(state);
+    let stats = source.stats();
+    assert_eq!(stats.captured, 3);
+    assert_eq!(stats.sent, 3);
+    assert_eq!(stats.reinjected_on_close, 0);
+    assert_eq!(stats.lost_after_close, 0);
+    assert_eq!(stats.errors, 0);
+}
+
+#[test]
+fn batch_close_returns_pending_before_staged_and_counts_failure_once() {
+    let _serial = reset();
+    queue_three_captures();
+    let mut source = batch_source();
+    let first = source.recv().unwrap().unwrap();
+    assert_eq!(first.addr.timestamp, 1);
+    assert_eq!(source.stats().captured, 3);
+    mock().plan.send_failures = 1;
+    source.close();
+    assert_single_shutdown_and_close(&mut source);
+    let attempts = sends(&mock().events);
+    assert_eq!(
+        attempts.iter().map(|p| p.timestamp).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    for (packet, id) in attempts.iter().zip(1_u8..=3) {
+        assert_eq!(packet.bytes, tcp_packet(443, &[id]));
+    }
+    let stats = source.stats();
+    assert_eq!(stats.reinjected_on_close, 2);
+    assert_eq!(stats.lost_after_close, 1);
+    assert_eq!(stats.errors, 1);
+}
+
 fn queue_three_captures() {
     let mut state = mock();
     for id in 1_u8..=3 {
