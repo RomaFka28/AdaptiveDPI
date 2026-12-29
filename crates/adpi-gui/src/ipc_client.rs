@@ -190,9 +190,9 @@ pub fn send_doctor(client: &mut dyn IpcClient) -> Result<Response, IpcClientErro
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CalibrateTarget {
     /// All supported services (`youtube`, `discord`, `roblox`, `x`).
-    #[default]
     All,
-    /// YouTube only (faster).
+    /// YouTube only (faster default).
+    #[default]
     YouTube,
     /// Discord only (faster).
     Discord,
@@ -205,11 +205,11 @@ pub enum CalibrateTarget {
 impl CalibrateTarget {
     /// All selectable targets in UI order.
     pub const ALL: [Self; 5] = [
-        Self::All,
         Self::YouTube,
         Self::Discord,
         Self::Roblox,
         Self::X,
+        Self::All,
     ];
 
     /// Returns the fixed `--service` CLI value.
@@ -228,11 +228,11 @@ impl CalibrateTarget {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::All => "Все",
-            Self::YouTube => "YouTube",
-            Self::Discord => "Discord",
-            Self::Roblox => "Roblox",
-            Self::X => "X",
+            Self::All => "Все (~2-3 мин)",
+            Self::YouTube => "YouTube (~30с)",
+            Self::Discord => "Discord (~30с)",
+            Self::Roblox => "Roblox (~30с)",
+            Self::X => "X (~30с)",
         }
     }
 }
@@ -513,8 +513,11 @@ pub fn pick_yaml_file_dialog(initial_dir: Option<&Path>) -> Result<Option<String
     }
     const SCRIPT: &str = "\
 Add-Type -AssemblyName System.Windows.Forms | Out-Null;\
+Add-Type -AssemblyName System.Drawing | Out-Null;\
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\
 $owner = New-Object System.Windows.Forms.Form;\
+$d = $null;\
+try {\
 $owner.TopMost = $true;\
 $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual;\
 $owner.Location = New-Object System.Drawing.Point(-32000, -32000);\
@@ -524,12 +527,17 @@ $d = New-Object System.Windows.Forms.OpenFileDialog;\
 $d.Title = 'Выберите профиль Clash Verge (.yaml)';\
 $d.Filter = 'YAML файлы (*.yaml;*.yml)|*.yaml;*.yml|Все файлы (*.*)|*.*';\
 if ($env:ADPI_PICKER_DIR -and (Test-Path -LiteralPath $env:ADPI_PICKER_DIR)) { $d.InitialDirectory = $env:ADPI_PICKER_DIR };\
-try { if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) } } finally { $owner.Dispose() }";
+if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }\
+} finally { if ($d) { $d.Dispose() }; $owner.Dispose() }";
 
     let sys_root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
         .ok_or_else(|| "переменная SystemRoot не задана".to_owned())?;
-    let ps_exe = PathBuf::from(sys_root)
+    let sys_root_path = PathBuf::from(sys_root);
+    if !sys_root_path.is_absolute() {
+        return Err("переменная SystemRoot должна быть абсолютным путём".to_owned());
+    }
+    let ps_exe = sys_root_path
         .join("System32")
         .join("WindowsPowerShell")
         .join("v1.0")

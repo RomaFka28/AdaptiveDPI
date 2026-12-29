@@ -12,7 +12,8 @@ use serde_json::Value;
 use crate::ipc_client::{pick_yaml_file_dialog, CliAction, CliRunner, ProcessCliRunner};
 use crate::model::{
     default_clash_profiles_dir, discover_clash_profiles, format_calibrate_summary,
-    format_cli_error, format_diagnose_summary,
+    format_clash_action_summary, format_clash_status_summary, format_cli_error,
+    format_diagnose_summary,
 };
 use crate::redact::format_issue_report;
 use crate::state::GuiState;
@@ -221,6 +222,9 @@ impl AdaptiveDpiApp {
                             let summary = match action {
                                 CliAction::Diagnose => format_diagnose_summary(&out),
                                 CliAction::Calibrate => format_calibrate_summary(&out),
+                                CliAction::ClashStatus => format_clash_status_summary(&out),
+                                CliAction::ClashSetup => format_clash_action_summary(false, &out),
+                                CliAction::ClashRestore => format_clash_action_summary(true, &out),
                                 _ => None,
                             };
                             self.state.apply_action_result_with_summary(
@@ -253,8 +257,13 @@ impl AdaptiveDpiApp {
                     match result {
                         Ok(Some(path)) => {
                             self.state.clash_profile_path = path.clone();
-                            self.state
-                                .apply_action_result("Выбран профиль Clash Verge", path);
+                            self.state.apply_action_result_with_summary(
+                                "Профиль Clash Verge выбран",
+                                Some(format!(
+                                    "Выбран файл: {path}\nНажмите «Применить (patch)», чтобы добавить DIRECT-правила AdaptiveDPI."
+                                )),
+                                path,
+                            );
                             self.start_refresh();
                         }
                         Ok(None) => {}

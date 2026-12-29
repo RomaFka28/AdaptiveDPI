@@ -156,6 +156,32 @@ pub fn render_simple_view(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction>
                 action = Some(UiAction::PickClashProfile);
             }
         });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!state.busy, egui::Button::new("Проверить статус"))
+                .clicked()
+            {
+                action = Some(UiAction::CheckClashVerge);
+            }
+            if ui
+                .add_enabled(!state.busy, egui::Button::new("Применить (patch)"))
+                .clicked()
+            {
+                action = Some(UiAction::SetupClashVerge);
+            }
+            if ui
+                .add_enabled(!state.busy, egui::Button::new("Откатить"))
+                .clicked()
+            {
+                action = Some(UiAction::RestoreClashVerge);
+            }
+        });
+        ui.label(
+            RichText::new("1. Выберите .yaml (или оставьте Автопоиск) → 2. Нажмите «Применить (patch)», чтобы направить сайты AdaptiveDPI в DIRECT.")
+                .small()
+                .weak(),
+        );
     });
 
     action
@@ -271,24 +297,6 @@ pub fn render_actions_bar(ui: &mut Ui, state: &mut GuiState, can_cancel: bool) -
 
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(!state.busy, egui::Button::new("Проверить Clash"))
-            .clicked()
-        {
-            action = Some(UiAction::CheckClashVerge);
-        }
-        if ui
-            .add_enabled(!state.busy, egui::Button::new("Настроить с Clash Verge"))
-            .clicked()
-        {
-            action = Some(UiAction::SetupClashVerge);
-        }
-        if ui
-            .add_enabled(!state.busy, egui::Button::new("Откатить Clash"))
-            .clicked()
-        {
-            action = Some(UiAction::RestoreClashVerge);
-        }
-        if ui
             .add_enabled(!state.busy, egui::Button::new("Диагностика"))
             .clicked()
         {
@@ -302,7 +310,7 @@ pub fn render_actions_bar(ui: &mut Ui, state: &mut GuiState, can_cancel: bool) -
         }
         ui.add_enabled_ui(!state.busy, |ui| {
             egui::ComboBox::from_id_salt("calibrate_target_combo")
-                .width(86.0)
+                .width(120.0)
                 .selected_text(state.calibrate_target.label())
                 .show_ui(ui, |ui| {
                     for target in CalibrateTarget::ALL {

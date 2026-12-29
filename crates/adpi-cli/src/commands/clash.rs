@@ -334,22 +334,51 @@ fn parse_current_profile_uid(profiles_yaml: &str) -> Option<String> {
 }
 
 fn resolve_config_dir(explicit: Option<&str>) -> Result<PathBuf, (&'static str, String)> {
+    let program_data = std::env::var_os("ProgramData").map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    resolve_config_dir_with(
+        explicit,
+        program_data.as_deref(),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+    )
+}
+
+fn resolve_config_dir_with(
+    explicit: Option<&str>,
+    program_data: Option<&Path>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, (&'static str, String)> {
     if let Some(raw) = explicit {
         let path = PathBuf::from(raw);
         validate_safe_path(&path)?;
         return Ok(path);
     }
-    if let Some(program_data) = std::env::var_os("ProgramData") {
-        let candidate = PathBuf::from(program_data)
-            .join("AdaptiveDPI")
-            .join("config");
+    if let Some(pd) = program_data {
+        let data_root = pd.join("AdaptiveDPI");
+        if data_root.join(DOMAINS_FILE).is_file() {
+            return Ok(data_root);
+        }
+        let nested_cfg = data_root.join("config");
+        if nested_cfg.join(DOMAINS_FILE).is_file() {
+            return Ok(nested_cfg);
+        }
+    }
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join("config");
         if candidate.join(DOMAINS_FILE).is_file() {
             return Ok(candidate);
         }
     }
-    let cwd_cfg = PathBuf::from("config");
-    if cwd_cfg.join(DOMAINS_FILE).is_file() {
-        return Ok(cwd_cfg);
+    if let Some(dir) = cwd {
+        let candidate = dir.join("config");
+        if candidate.join(DOMAINS_FILE).is_file() {
+            return Ok(candidate);
+        }
     }
     Err((
         "config_not_found",
@@ -1015,6 +1044,23 @@ mod tests {
         fs::write(&active, "rules: []\n").unwrap();
 
         assert_eq!(discover_active_profile(&dir), Some(active));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_config_dir_finds_program_data_root_first() {
+        let dir = temp_dir("cfg-root");
+        let pd = dir.join("ProgramData");
+        let data_root = pd.join("AdaptiveDPI");
+        let nested = data_root.join("config");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(data_root.join(DOMAINS_FILE), "version = 1\nrules = []\n").unwrap();
+        fs::write(nested.join(DOMAINS_FILE), "version = 1\nrules = []\n").unwrap();
+
+        assert_eq!(
+            resolve_config_dir_with(None, Some(&pd), None, None),
+            Ok(data_root)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -658,4 +658,22 @@ mod tests {
         );
         assert!(res.unwrap_err().contains("отменена"));
     }
+
+    #[test]
+    fn format_clash_status_and_action_summaries() {
+        let status = r#"{"backup_exists":false,"has_rules_section":true,"malformed_markers":false,"managed_rule_count":0,"patched":false,"profile":"C:\\p.yaml"}"#;
+        let text = crate::model::format_clash_status_summary(status).expect("status summary");
+        assert!(text.contains("ещё не добавлены"), "got: {text}");
+
+        let restore_noop =
+            "profile: C:\\p.yaml\nchanged: false\nremoved_rules: 0\nrestored_from_backup: false\n";
+        let rtext = crate::model::format_clash_action_summary(true, restore_noop).expect("restore");
+        assert!(rtext.contains("не было"), "got: {rtext}");
+
+        let patched =
+            "profile: C:\\p.yaml\nchanged: true\nadded_rules: 18\nbackup: C:\\p.yaml.adpi-backup\n";
+        let ptext = crate::model::format_clash_action_summary(false, patched).expect("patch");
+        assert!(ptext.contains("18 DIRECT-правил"), "got: {ptext}");
+        assert!(ptext.contains("резервная копия"), "got: {ptext}");
+    }
 }
