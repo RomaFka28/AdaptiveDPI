@@ -762,6 +762,53 @@ mod tests {
     }
 
     #[test]
+    fn headless_layout_smoke_at_min_and_default_sizes() {
+        let ctx = eframe::egui::Context::default();
+        let state = GuiState::new();
+        for (w, h) in [(800.0_f32, 560.0_f32), (1040.0_f32, 700.0_f32)] {
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::pos2(0.0_f32, 0.0_f32),
+                    eframe::egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                let mut st = state.clone();
+                eframe::egui::CentralPanel::default()
+                    .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
+                    .show(ctx, |ui| {
+                        let total = ui.max_rect();
+                        let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
+                        let sidebar_rect = eframe::egui::Rect::from_min_max(
+                            total.min,
+                            eframe::egui::pos2(total.left() + sidebar_w, total.bottom()),
+                        );
+                        let content_rect = eframe::egui::Rect::from_min_max(
+                            eframe::egui::pos2(sidebar_rect.right() + 14.0_f32, total.top()),
+                            total.max,
+                        );
+                        let mut s_ui =
+                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(sidebar_rect));
+                        let _ = crate::views::render_sidebar(
+                            &mut s_ui,
+                            &mut st,
+                            crate::theme::BackdropMood::Active,
+                        );
+                        let mut c_ui =
+                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(content_rect));
+                        let _ = crate::views::render_overview_tab(
+                            &mut c_ui,
+                            &st,
+                            crate::theme::BackdropMood::Active,
+                        );
+                    });
+            });
+            assert!(!output.shapes.is_empty());
+        }
+    }
+
+    #[test]
     fn clash_snapshot_stores_profile_rules_and_backup_and_effective_path() {
         let mut state = GuiState::new();
         assert_eq!(state.effective_clash_profile_path(), None);

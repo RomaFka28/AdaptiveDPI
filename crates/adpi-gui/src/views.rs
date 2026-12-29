@@ -225,11 +225,12 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut GuiState, mood: BackdropMood) -> 
             action = Some(UiAction::CopyIssueReport);
         }
         ui.add_space(8.0_f32);
-        let sep_y = ui.cursor().top();
+        let (sep_rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 1.0_f32), Sense::hover());
         ui.painter().line_segment(
             [
-                pos2(inner_rect.left(), sep_y),
-                pos2(inner_rect.right(), sep_y),
+                pos2(sep_rect.left(), sep_rect.center().y),
+                pos2(sep_rect.right(), sep_rect.center().y),
             ],
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
         );
@@ -290,63 +291,91 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
 
     // Hero Liquid Glass card with luminous protection orb.
     glass_card(ui, |ui| {
+        let btn_color = if !state.service_available {
+            theme::ACCENT_BLUE
+        } else if state.snapshot.paused {
+            theme::ACCENT_GREEN
+        } else {
+            theme::ACCENT_BLUE
+        };
+        let stack_button = ui.available_width() < 590.0_f32;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0_f32;
             let (orb_rect, _) = ui.allocate_exact_size(vec2(64.0_f32, 64.0_f32), Sense::hover());
             theme::paint_hero_orb(ui.painter(), orb_rect.center(), 26.0_f32, mood);
 
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0_f32;
-                ui.label(
-                    RichText::new(state.service_status_headline())
-                        .size(21.0_f32)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Локальный обход блокировок без VPN и подмены сертификатов")
-                        .size(12.5_f32)
-                        .color(theme::TEXT_SECONDARY),
-                );
-                ui.add_space(4.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    let main_color = match mood {
-                        BackdropMood::Active => theme::ACCENT_GREEN,
-                        BackdropMood::Paused => theme::ACCENT_AMBER,
-                        BackdropMood::Offline => theme::ACCENT_RED,
-                    };
-                    status_badge(ui, state.service_status_headline(), main_color);
-                    let pills = state.status_pills();
-                    let clash_badge_text = match pills[3].status {
-                        PillStatus::Healthy => "Clash Verge настроен",
-                        PillStatus::Warning => "Clash Verge: нужна настройка",
-                        _ => "Clash Verge: не проверен",
-                    };
-                    status_badge(ui, clash_badge_text, pill_color(pills[3].status));
-                });
-            });
+            let text_max_w = if stack_button {
+                (ui.available_width() - 4.0_f32).max(120.0_f32)
+            } else {
+                (ui.available_width() - 210.0_f32).max(180.0_f32)
+            };
+            ui.allocate_ui_with_layout(
+                vec2(text_max_w, 0.0_f32),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(text_max_w);
+                    ui.spacing_mut().item_spacing.y = 4.0_f32;
+                    ui.label(
+                        RichText::new(state.service_status_headline())
+                            .size(21.0_f32)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("Локальный обход блокировок без VPN и подмены сертификатов")
+                            .size(12.5_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        let main_color = match mood {
+                            BackdropMood::Active => theme::ACCENT_GREEN,
+                            BackdropMood::Paused => theme::ACCENT_AMBER,
+                            BackdropMood::Offline => theme::ACCENT_RED,
+                        };
+                        status_badge(ui, state.service_status_headline(), main_color);
+                        let pills = state.status_pills();
+                        let clash_badge_text = match pills[3].status {
+                            PillStatus::Healthy => "Clash Verge настроен",
+                            PillStatus::Warning => "Clash Verge: нужна настройка",
+                            _ => "Clash Verge: не проверен",
+                        };
+                        status_badge(ui, clash_badge_text, pill_color(pills[3].status));
+                    });
+                },
+            );
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn_color = if !state.service_available {
-                    theme::ACCENT_BLUE
-                } else if state.snapshot.paused {
-                    theme::ACCENT_GREEN
-                } else {
-                    theme::ACCENT_BLUE
-                };
-                if accent_button(
-                    ui,
-                    !state.busy,
-                    state.primary_button_label(),
-                    btn_color,
-                    vec2(178.0_f32, 42.0_f32),
-                )
-                .clicked()
-                {
-                    action = Some(UiAction::PrimaryToggle);
-                }
-            });
+            if !stack_button {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if accent_button(
+                        ui,
+                        !state.busy,
+                        state.primary_button_label(),
+                        btn_color,
+                        vec2(178.0_f32, 42.0_f32),
+                    )
+                    .clicked()
+                    {
+                        action = Some(UiAction::PrimaryToggle);
+                    }
+                });
+            }
         });
+
+        if stack_button {
+            ui.add_space(12.0_f32);
+            if accent_button(
+                ui,
+                !state.busy,
+                state.primary_button_label(),
+                btn_color,
+                vec2(ui.available_width().min(220.0_f32), 40.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::PrimaryToggle);
+            }
+        }
 
         if let Some(err) = &state.last_error {
             ui.add_space(10.0_f32);

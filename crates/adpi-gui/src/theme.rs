@@ -223,7 +223,8 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 fn with_alpha(color: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
 /// Emits smooth clockwise perimeter points for a rounded rectangle.
@@ -277,6 +278,78 @@ fn rounded_rect_gradient_shape(
     }
     let height = rect.height().max(1.0_f32);
     let center = rect.center();
+    let center_t = ((center.y - rect.top()) / height).clamp(0.0_f32, 1.0_f32);
+    let mut mesh = Mesh::default();
+    mesh.vertices.push(Vertex {
+        pos: center,
+        uv: egui::epaint::WHITE_UV,
+        color: lerp_color(top, bottom, center_t),
+    });
+    for p in &pts {
+        let t = ((p.y - rect.top()) / height).clamp(0.0_f32, 1.0_f32);
+        mesh.vertices.push(Vertex {
+            pos: *p,
+            uv: egui::epaint::WHITE_UV,
+            color: lerp_color(top, bottom, t),
+        });
+    }
+    let count = pts.len() as u32;
+    for i in 0..count {
+        let next = (i + 1) % count;
+        mesh.indices.push(0);
+        mesh.indices.push(1 + i);
+        mesh.indices.push(1 + next);
+    }
+    Shape::mesh(mesh)
+}
+
+fn rounded_top_sheen_shape(
+    rect: Rect,
+    radius: f32,
+    height_frac: f32,
+    top: Color32,
+    bottom: Color32,
+    segments: usize,
+) -> Shape {
+    if !rect.is_positive() {
+        return Shape::Noop;
+    }
+    let r = radius.clamp(0.0_f32, rect.width().min(rect.height()) * 0.5_f32);
+    let sheen_h = (rect.height() * height_frac.clamp(0.05_f32, 1.0_f32))
+        .max(r + 1.0_f32)
+        .min(rect.height());
+    let sheen_bottom = rect.top() + sheen_h;
+    let segs = segments.max(1);
+    let mut pts = Vec::with_capacity((segs + 1) * 2 + 2);
+    // Bottom-right -> bottom-left -> top-left arc -> top-right arc (clockwise).
+    pts.push(pos2(rect.right(), sheen_bottom));
+    pts.push(pos2(rect.left(), sheen_bottom));
+    if r <= 0.01_f32 {
+        pts.push(rect.left_top());
+        pts.push(rect.right_top());
+    } else {
+        let tl_center = pos2(rect.left() + r, rect.top() + r);
+        for i in 0..=segs {
+            let angle = PI + FRAC_PI_2 * (i as f32 / segs as f32);
+            pts.push(pos2(
+                tl_center.x + r * angle.cos(),
+                tl_center.y + r * angle.sin(),
+            ));
+        }
+        let tr_center = pos2(rect.right() - r, rect.top() + r);
+        for i in 0..=segs {
+            let angle = -FRAC_PI_2 + FRAC_PI_2 * (i as f32 / segs as f32);
+            pts.push(pos2(
+                tr_center.x + r * angle.cos(),
+                tr_center.y + r * angle.sin(),
+            ));
+        }
+    }
+    if pts.len() < 3 {
+        return Shape::Noop;
+    }
+    let center = pos2(rect.center().x, (rect.top() + sheen_bottom) * 0.5_f32);
+    let height = (sheen_bottom - rect.top()).max(1.0_f32);
     let center_t = ((center.y - rect.top()) / height).clamp(0.0_f32, 1.0_f32);
     let mut mesh = Mesh::default();
     mesh.vertices.push(Vertex {
@@ -461,14 +534,11 @@ fn glass_surface_shapes(
         6,
     ));
 
-    // Upper specular glass sheen band (top 44%).
-    let sheen_rect = Rect::from_min_max(
-        rect.min,
-        pos2(rect.right(), rect.top() + rect.height() * 0.44_f32),
-    );
-    shapes.push(rounded_rect_gradient_shape(
-        sheen_rect,
+    // Upper specular glass sheen band (exact top corner radius, flat bottom edge).
+    shapes.push(rounded_top_sheen_shape(
+        rect,
         radius,
+        0.44_f32,
         Color32::from_rgba_unmultiplied(255, 255, 255, if hovered { 24 } else { 17 }),
         Color32::from_rgba_unmultiplied(255, 255, 255, 0),
         6,
@@ -553,7 +623,11 @@ pub fn glass_card<R>(
         .fill(Color32::TRANSPARENT)
         .inner_margin(egui::Margin::same(18))
         .show(ui, add_contents);
-    let pointer = ui.ctx().pointer_hover_pos();
+    let pointer = if ui.rect_contains_pointer(inner.response.rect) {
+        ui.ctx().pointer_hover_pos()
+    } else {
+        None
+    };
     let shapes = glass_surface_shapes(
         inner.response.rect,
         CARD_RADIUS,
@@ -706,14 +780,11 @@ pub fn accent_button(
             shapes.push(rounded_rect_gradient_shape(
                 rect, radius, base_top, base_bot, 6,
             ));
-            // Upper glass specular shine.
-            let sheen = Rect::from_min_max(
-                rect.min,
-                pos2(rect.right(), rect.top() + rect.height() * 0.48_f32),
-            );
-            shapes.push(rounded_rect_gradient_shape(
-                sheen,
+            // Upper glass specular shine (exact top corner radius, no bleed).
+            shapes.push(rounded_top_sheen_shape(
+                rect,
                 radius,
+                0.48_f32,
                 Color32::from_rgba_unmultiplied(255, 255, 255, if hovered { 56 } else { 40 }),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 0),
                 5,
@@ -772,7 +843,7 @@ pub fn liquid_completed_pill(
     color: Color32,
     min_size: Vec2,
 ) -> egui::Response {
-    let text_color = Color32::from_rgb(228, 255, 238);
+    let text_color = lerp_color(color, Color32::WHITE, 0.72_f32);
     let galley = ui.painter().layout_no_wrap(
         text.to_owned(),
         egui::FontId::proportional(13.5_f32),
@@ -800,13 +871,10 @@ pub fn liquid_completed_pill(
             with_alpha(lerp_color(color, Color32::BLACK, 0.35_f32), 64),
             6,
         ));
-        let sheen = Rect::from_min_max(
-            rect.min,
-            pos2(rect.right(), rect.top() + rect.height() * 0.45_f32),
-        );
-        shapes.push(rounded_rect_gradient_shape(
-            sheen,
+        shapes.push(rounded_top_sheen_shape(
+            rect,
             radius,
+            0.45_f32,
             Color32::from_rgba_unmultiplied(255, 255, 255, 26),
             Color32::from_rgba_unmultiplied(255, 255, 255, 0),
             5,
@@ -1333,10 +1401,13 @@ pub fn render_traffic_lights(ui: &mut egui::Ui) {
 /// Handles frameless window edge and corner resizing via `ViewportCommand::BeginResize`.
 pub fn handle_window_resize(ctx: &egui::Context) {
     let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    if is_maximized {
+    if is_maximized || ctx.is_using_pointer() {
         return;
     }
     let rect = ctx.screen_rect();
+    if !rect.is_positive() {
+        return;
+    }
     let (hover_pos, pressed) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
     let Some(pos) = hover_pos else {
         return;
