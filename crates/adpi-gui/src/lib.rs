@@ -5,6 +5,7 @@
 //! pure headless modules so they can be verified without a window or GPU.
 
 pub mod app;
+pub mod icon;
 pub mod ipc_client;
 pub mod model;
 pub mod redact;
@@ -939,6 +940,64 @@ mod tests {
         assert_eq!(
             state.effective_clash_profile_path(),
             Some(r"C:\manual.yaml")
+        );
+    }
+
+    #[test]
+    fn app_window_icon_loads_from_repo_logo_ico() {
+        let icon = crate::icon::load_app_icon().expect("docs/assets/logo.ico must decode");
+        assert_eq!(icon.width, 128);
+        assert_eq!(icon.height, 128);
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        assert!(
+            icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+            "decoded icon must contain opaque pixels"
+        );
+    }
+
+    #[test]
+    fn extract_ico_png_handles_malformed_and_fallback() {
+        assert_eq!(crate::icon::extract_ico_png(&[], 128), None);
+        assert_eq!(crate::icon::extract_ico_png(&[0, 0, 2, 0, 1, 0], 128), None);
+        assert_eq!(crate::icon::extract_ico_png(&[0, 0, 1, 0, 0, 0], 128), None);
+        assert_eq!(
+            crate::icon::extract_ico_png(&[0, 0, 1, 0, 1, 0, 0, 0], 128),
+            None
+        );
+
+        // Overflowing offset + size must return None without panicking.
+        let mut overflow_ico = vec![0u8; 22];
+        overflow_ico[..6].copy_from_slice(&[0, 0, 1, 0, 1, 0]);
+        overflow_ico[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
+        overflow_ico[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(crate::icon::extract_ico_png(&overflow_ico, 128), None);
+
+        // Synthetic 2-entry ICO (16x16 and 256x256 encoded as 0x0): fallback picks 256x256.
+        let small_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1];
+        let large_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 2, 3];
+        let header_and_dir = 6 + 16 * 2;
+        let off_small = header_and_dir as u32;
+        let off_large = off_small + small_png.len() as u32;
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&[0, 0, 1, 0, 2, 0]);
+        // Entry 0: 16x16
+        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(small_png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&off_small.to_le_bytes());
+        // Entry 1: 256x256 (0x0)
+        ico.extend_from_slice(&[0, 0, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(large_png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&off_large.to_le_bytes());
+        ico.extend_from_slice(&small_png);
+        ico.extend_from_slice(&large_png);
+
+        assert_eq!(
+            crate::icon::extract_ico_png(&ico, 128),
+            Some(large_png.as_slice())
+        );
+        assert_eq!(
+            crate::icon::extract_ico_png(&ico, 16),
+            Some(small_png.as_slice())
         );
     }
 }
