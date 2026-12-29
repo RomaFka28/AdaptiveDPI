@@ -295,10 +295,14 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             theme::ACCENT_BLUE
         };
         let stack_button = ui.available_width() < 590.0_f32;
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0_f32;
-            let (orb_rect, _) = ui.allocate_exact_size(vec2(64.0_f32, 64.0_f32), Sense::hover());
-            theme::paint_hero_orb(ui.painter(), orb_rect.center(), 26.0_f32, mood);
+            ui.vertical(|ui| {
+                ui.add_space(6.0_f32);
+                let (orb_rect, _) =
+                    ui.allocate_exact_size(vec2(64.0_f32, 64.0_f32), Sense::hover());
+                theme::paint_hero_orb(ui.painter(), orb_rect.center(), 26.0_f32, mood);
+            });
 
             let text_max_w = if stack_button {
                 (ui.available_width() - 4.0_f32).max(120.0_f32)
@@ -347,18 +351,21 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             );
 
             if !stack_button {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if accent_button(
-                        ui,
-                        !state.busy,
-                        state.primary_button_label(),
-                        btn_color,
-                        vec2(178.0_f32, 42.0_f32),
-                    )
-                    .clicked()
-                    {
-                        action = Some(UiAction::PrimaryToggle);
-                    }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    ui.vertical(|ui| {
+                        ui.add_space(16.0_f32);
+                        if accent_button(
+                            ui,
+                            !state.busy,
+                            state.primary_button_label(),
+                            btn_color,
+                            vec2(178.0_f32, 42.0_f32),
+                        )
+                        .clicked()
+                        {
+                            action = Some(UiAction::PrimaryToggle);
+                        }
+                    });
                 });
             }
         });
@@ -434,7 +441,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
     // Quick site check glass card.
     glass_card(ui, |ui| {
         let text_w = (ui.available_width() - 180.0_f32).max(180.0_f32);
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
                 vec2(text_w, 0.0_f32),
                 egui::Layout::top_down(egui::Align::Min),
@@ -453,18 +460,21 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
                     );
                 },
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if accent_button(
-                    ui,
-                    !state.busy,
-                    "Проверить сайты",
-                    theme::ACCENT_BLUE,
-                    vec2(154.0_f32, 36.0_f32),
-                )
-                .clicked()
-                {
-                    action = Some(UiAction::Diagnose);
-                }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                ui.vertical(|ui| {
+                    ui.add_space(2.0_f32);
+                    if accent_button(
+                        ui,
+                        !state.busy,
+                        "Проверить сайты",
+                        theme::ACCENT_BLUE,
+                        vec2(154.0_f32, 36.0_f32),
+                    )
+                    .clicked()
+                    {
+                        action = Some(UiAction::Diagnose);
+                    }
+                });
             });
         });
 
@@ -650,7 +660,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
 
         glass_subpanel(ui, |ui| {
             let text_w = (ui.available_width() - 152.0_f32).max(180.0_f32);
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
                     vec2(text_w, 0.0_f32),
                     egui::Layout::top_down(egui::Align::Min),
@@ -670,10 +680,14 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
                         );
                     },
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if secondary_button(ui, !state.busy, "Выбрать файл...").clicked() {
-                        action = Some(UiAction::PickClashProfile);
-                    }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    ui.vertical(|ui| {
+                        ui.add_space(2.0_f32);
+                        if secondary_button(ui, !state.busy, "Выбрать файл...").clicked()
+                        {
+                            action = Some(UiAction::PickClashProfile);
+                        }
+                    });
                 });
             });
         });

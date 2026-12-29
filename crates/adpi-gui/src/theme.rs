@@ -1306,12 +1306,15 @@ pub fn paint_hero_orb(painter: &egui::Painter, center: Pos2, radius: f32, mood: 
     shapes.push(Shape::circle_filled(
         center,
         radius,
-        Color32::from_rgba_unmultiplied(18, 26, 44, 198),
+        Color32::from_rgba_unmultiplied(16, 24, 40, 210),
     ));
-    shapes.push(Shape::circle_filled(
-        center,
-        radius * 0.96_f32,
-        with_alpha(accent, 44),
+    let orb_rect = Rect::from_center_size(center, vec2(radius * 2.0_f32, radius * 2.0_f32));
+    shapes.push(rounded_rect_gradient_shape(
+        orb_rect,
+        radius,
+        with_alpha(lerp_color(accent, Color32::WHITE, 0.14_f32), 62),
+        with_alpha(lerp_color(accent, Color32::BLACK, 0.28_f32), 78),
+        10,
     ));
     shapes.push(Shape::circle_stroke(
         center,
@@ -1320,11 +1323,6 @@ pub fn paint_hero_orb(painter: &egui::Painter, center: Pos2, radius: f32, mood: 
             1.5_f32,
             with_alpha(lerp_color(accent, Color32::WHITE, 0.3_f32), 165),
         ),
-    ));
-    shapes.push(Shape::circle_filled(
-        pos2(center.x, center.y - radius * 0.34_f32),
-        radius * 0.44_f32,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
     ));
 
     let glyph = Color32::from_rgb(245, 252, 250);
