@@ -2771,20 +2771,256 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
         StrategyProfile::SynData(SynDataProfile::tls_client_hello(fake_host)),
     );
 
-    // Pure single-packet ML-KEM ClientHello check: syndata is strictly fail-open on ClientHello;
-    // the other 3 profiles never panic.
     let first_cut = 1400_usize;
-    let seg1 = generate::tcp_packet(TLS_PORT, 11, 0x18, &hello[..first_cut]);
-    let view1 = PacketView::parse(&seg1.bytes, &addr).expect("parse seg1");
-    assert!(syndata.apply(&view1).is_fail_open());
-    let _ = hfs.apply(&view1);
-    let _ = fake_ts.apply(&view1);
-    let _ = seqovl_681.apply(&view1);
+    let origin = 100_u32;
+    let ctx = ApplyContext {
+        server_hops: Some(12),
+        injector_hops: None,
+    };
 
-    // On a pure SYN, syndata succeeds and emits valid checksums.
-    let syn = generate::tcp_packet(TLS_PORT, 10, TCP_FLAG_SYN, b"");
-    let syn_view = PacketView::parse(&syn.bytes, &addr).expect("parse syn");
-    let syn_plan = syndata.apply(&syn_view);
-    assert!(!syn_plan.is_fail_open());
-    assert_eq!(syn_plan.outputs.len(), 1);
+    // 1. tls_hostfakesplit: held_release_plan_with_context fails open (None, per T2.1);
+    //    on full reassembled >1460B ClientHello, apply() emits MD5 fake + disordered outputs.
+    {
+        let flow = key_with_client_port(43_000);
+        let mut pipeline = empty_pipeline();
+        seed_reassembly(
+            &mut pipeline,
+            flow,
+            origin,
+            &[&hello[..first_cut], &hello[first_cut..]],
+            &[0x10, 0x18],
+        );
+        assert!(
+            pipeline
+                .held_release_plan_with_context(&flow, &hfs, DEFAULT_MSS, ctx)
+                .is_none(),
+            "tls_hostfakesplit currently fails open in held_release_plan_with_context"
+        );
+
+        let full_pkt = generate::tcp_packet(TLS_PORT, origin, 0x18, &hello);
+        let full_view = PacketView::parse(&full_pkt.bytes, &addr).expect("parse full hello");
+        let plan = hfs.apply(&full_view);
+        assert!(!plan.is_fail_open());
+        assert!(
+            plan.fake_packets.is_empty(),
+            "tls_hostfakesplit interleaves fakes inside plan.outputs"
+        );
+        let hfs_fakes: Vec<_> = plan.outputs.iter().filter(|o| o.impostor).collect();
+        assert!(
+            !hfs_fakes.is_empty(),
+            "tls_hostfakesplit must emit impostor fake segments in outputs"
+        );
+        for fake in &hfs_fakes {
+            assert_eq!(fake.kind, OutPacketKind::Fake);
+            assert_packet_checksums(&fake.bytes, &fake.address, false);
+            let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+            let ip_len = usize::from(fake_view.ipv4().header_len);
+            let tcp_len = usize::from(fake_view.tcp().expect("tcp").header.header_len);
+            assert!(
+                has_tcp_md5_option(&fake.bytes[ip_len + 20..ip_len + tcp_len]),
+                "tls_hostfakesplit fake must include TCP MD5 option"
+            );
+        }
+        let hfs_real: Vec<_> = plan.outputs.iter().filter(|o| !o.impostor).collect();
+        assert!(
+            hfs_real.len() >= 2,
+            "tls_hostfakesplit must emit split real outputs"
+        );
+        for output in &hfs_real {
+            assert_eq!(output.kind, OutPacketKind::Rewritten);
+            assert_packet_checksums(&output.bytes, &output.address, false);
+        }
+        let segments = release_segments(&plan);
+        assert!(
+            segments.windows(2).any(|pair| pair[0].0 > pair[1].0),
+            "tls_hostfakesplit with disorder_after=true must emit out-of-order segments"
+        );
+    }
+
+    // 2. tls_fake_ts_md5 over reassembled >1460B ML-KEM + GREASE ECH ClientHello
+    //    (segments carry TCP Timestamp option so tcp_ts_offset = -600_000 is applied)
+    {
+        let flow = key_with_client_port(43_001);
+        let mut pipeline = empty_pipeline();
+        let ts_val: u32 = 1_000_000;
+        let mut ts_opt = [1u8, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
+        ts_opt[4..8].copy_from_slice(&ts_val.to_be_bytes());
+        let tcp_with_ts = |seq: u32, flags: u8, payload: &[u8]| -> PacketRecord {
+            let tcp_len = 20 + ts_opt.len();
+            let total_len = 20 + tcp_len + payload.len();
+            let mut bytes = vec![0u8; total_len];
+            bytes[0] = 0x45;
+            bytes[2..4].copy_from_slice(&u16::try_from(total_len).expect("len").to_be_bytes());
+            bytes[8] = 64;
+            bytes[9] = adpi_packet::IPPROTO_TCP;
+            bytes[12..16].copy_from_slice(&[10, 0, 0, 1]);
+            bytes[16..20].copy_from_slice(&[1, 1, 1, 1]);
+            bytes[20..22].copy_from_slice(&flow.src_port.to_be_bytes());
+            bytes[22..24].copy_from_slice(&TLS_PORT.to_be_bytes());
+            bytes[24..28].copy_from_slice(&seq.to_be_bytes());
+            bytes[32] = u8::try_from(tcp_len / 4).expect("words") << 4;
+            bytes[33] = flags;
+            bytes[34..36].copy_from_slice(&65_535u16.to_be_bytes());
+            bytes[40..40 + ts_opt.len()].copy_from_slice(&ts_opt);
+            bytes[40 + ts_opt.len()..].copy_from_slice(payload);
+            adpi_packet::fix_ipv4_checksum(&mut bytes).expect("ipv4");
+            adpi_packet::fix_tcp_checksum(&mut bytes).expect("tcp");
+            PacketRecord::new(bytes, addr)
+        };
+        let pkt1 = tcp_with_ts(origin, 0x10, &hello[..first_cut]);
+        let pkt2 = tcp_with_ts(
+            origin + u32::try_from(first_cut).expect("cut fits u32"),
+            0x18,
+            &hello[first_cut..],
+        );
+        let mut state = SegmentedClientHello::new(origin, Duration::ZERO, Duration::ZERO);
+        let _ = state.observe(None, origin, &hello[..first_cut], 0x10, Duration::ZERO);
+        state.start_hold(&pkt1, &hello[..first_cut], 0x10, Duration::ZERO);
+        assert_eq!(
+            state.observe(
+                Some(&pkt2),
+                origin + u32::try_from(first_cut).expect("cut fits u32"),
+                &hello[first_cut..],
+                0x18,
+                Duration::ZERO,
+            ),
+            SegmentedObserve::Complete
+        );
+        pipeline.segmented_client_hellos.insert(flow, state);
+
+        let (plan, tail_bytes) = pipeline
+            .held_release_plan_with_context(&flow, &fake_ts, DEFAULT_MSS, ctx)
+            .expect("tls_fake_ts_md5 release plan");
+        assert_eq!(tail_bytes, 0);
+        assert!(!plan.is_fail_open());
+        assert_eq!(plan.fake_packets.len(), 2, "repeats=2 must emit 2 fakes");
+        for fake in &plan.fake_packets {
+            assert!(fake.impostor);
+            assert_eq!(fake.kind, OutPacketKind::Fake);
+            assert_packet_checksums(&fake.bytes, &fake.address, false);
+            let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+            let ip_len = usize::from(fake_view.ipv4().header_len);
+            let tcp_len = usize::from(fake_view.tcp().expect("tcp").header.header_len);
+            let opts = &fake.bytes[ip_len + 20..ip_len + tcp_len];
+            assert!(
+                has_tcp_md5_option(opts),
+                "tls_fake_ts_md5 fake must include TCP MD5 option"
+            );
+            // Verify TSval was shifted by -600_000 (1_000_000 -> 400_000).
+            let mut idx = 0;
+            let mut found_ts = None;
+            while idx < opts.len() {
+                match opts[idx] {
+                    0 => break,
+                    1 => idx += 1,
+                    8 if opts.get(idx + 1) == Some(&10) && idx + 10 <= opts.len() => {
+                        found_ts = Some(u32::from_be_bytes([
+                            opts[idx + 2],
+                            opts[idx + 3],
+                            opts[idx + 4],
+                            opts[idx + 5],
+                        ]));
+                        break;
+                    }
+                    _ => idx += usize::from(opts[idx + 1]),
+                }
+            }
+            assert_eq!(
+                found_ts,
+                Some(400_000),
+                "tls_fake_ts_md5 fake must shift TCP TSval by -600_000"
+            );
+        }
+        let mut segments = release_segments(&plan);
+        assert!(segments.len() >= 2, "expected sni+midsld split outputs");
+        for output in &plan.outputs {
+            assert_packet_checksums(&output.bytes, &output.address, false);
+            let out_view = PacketView::parse(&output.bytes, &output.address).expect("out parses");
+            assert!(out_view.tcp().expect("tcp").payload.len() <= DEFAULT_MSS);
+        }
+        segments.sort_by_key(|(seq, _, _, _)| *seq);
+        let mut expected_seq = origin;
+        let mut wire = Vec::new();
+        for (seq, payload, _, _) in segments {
+            assert_eq!(seq, expected_seq, "contiguous TCP sequence");
+            expected_seq =
+                expected_seq.wrapping_add(u32::try_from(payload.len()).expect("len fits u32"));
+            wire.extend_from_slice(&payload);
+        }
+        assert_eq!(wire, hello);
+    }
+
+    // 3. tls_seqovl_681: held_release_plan_with_context fails open (None, non-Real seqovl_pattern);
+    //    on full reassembled >1460B ClientHello, apply() emits disordered 681B-overlap segments.
+    {
+        let flow = key_with_client_port(43_002);
+        let mut pipeline = empty_pipeline();
+        seed_reassembly(
+            &mut pipeline,
+            flow,
+            origin,
+            &[&hello[..first_cut], &hello[first_cut..]],
+            &[0x10, 0x18],
+        );
+        assert!(
+            pipeline
+                .held_release_plan_with_context(&flow, &seqovl_681, DEFAULT_MSS, ctx)
+                .is_none(),
+            "tls_seqovl_681 (SeqOvlPattern::Google) currently fails open in held_release_plan_with_context"
+        );
+
+        let full_pkt = generate::tcp_packet(TLS_PORT, origin, 0x18, &hello);
+        let full_view = PacketView::parse(&full_pkt.bytes, &addr).expect("parse full hello");
+        let plan = seqovl_681.apply(&full_view);
+        assert!(!plan.is_fail_open());
+        assert!(plan.fake_packets.is_empty());
+        for output in &plan.outputs {
+            assert_packet_checksums(&output.bytes, &output.address, false);
+        }
+        let segments = release_segments(&plan);
+        assert!(segments.len() >= 2, "expected split outputs");
+        assert!(
+            segments.windows(2).any(|pair| {
+                let a = pair[0].0.wrapping_sub(origin) as i32;
+                let b = pair[1].0.wrapping_sub(origin) as i32;
+                a > b
+            }),
+            "tls_seqovl_681 with disorder=true must emit out-of-order segments"
+        );
+        // First logical segment carries 681 bytes of prepended overlap before origin.
+        let min_seq_delta = segments
+            .iter()
+            .map(|(seq, _, _, _)| seq.wrapping_sub(origin) as i32)
+            .min()
+            .expect("at least one segment");
+        assert_eq!(
+            min_seq_delta, -681,
+            "tls_seqovl_681 must prepend 681-byte overlap before origin seq"
+        );
+    }
+
+    // 4. tls_syndata fails open (None) on reassembled ClientHello; succeeds only on pure SYN.
+    {
+        let flow = key_with_client_port(43_003);
+        let mut pipeline = empty_pipeline();
+        seed_reassembly(
+            &mut pipeline,
+            flow,
+            origin,
+            &[&hello[..first_cut], &hello[first_cut..]],
+            &[0x10, 0x18],
+        );
+        assert!(
+            pipeline
+                .held_release_plan_with_context(&flow, &syndata, DEFAULT_MSS, ctx)
+                .is_none(),
+            "tls_syndata must return None in held_release_plan_with_context"
+        );
+
+        let syn = generate::tcp_packet(TLS_PORT, 10, TCP_FLAG_SYN, b"");
+        let syn_view = PacketView::parse(&syn.bytes, &addr).expect("parse syn");
+        let syn_plan = syndata.apply(&syn_view);
+        assert!(!syn_plan.is_fail_open());
+        assert_eq!(syn_plan.outputs.len(), 1);
+    }
 }

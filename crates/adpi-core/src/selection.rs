@@ -3786,4 +3786,147 @@ mod tests {
         );
         assert!(controller.is_override_flow(&extra_flow));
     }
+
+    #[test]
+    fn peek_active_strategy_and_peek_strategy_are_read_only_and_honor_precedence() {
+        use crate::{AttemptOutcome, DomainState, RuleCandidates, RuleIndex};
+
+        let domain = DomainName::parse("example.com").expect("valid domain");
+        let missing_domain = DomainName::parse("no-candidates.example").expect("valid domain");
+        let ip = Ipv4Addr::new(198, 51, 100, 42);
+        let s1 = StrategyId::new("s1");
+        let s2 = StrategyId::new("s2");
+        let s_ip = StrategyId::new("s_ip");
+        let s_override = StrategyId::new("s_override");
+
+        let mut domain_candidates = BTreeMap::new();
+        domain_candidates.insert(domain.clone(), vec![s1.clone(), s2.clone()]);
+        let mut index = RuleIndex::default();
+        index.insert_ipv4(
+            adpi_model::Ipv4Cidr::parse("198.51.100.42/32").expect("valid cidr"),
+            vec![s_ip.clone()],
+        );
+        let rule_candidates = RuleCandidates::new(domain_candidates.clone(), index);
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        let controller = SelectorController::with_runtime(
+            SelectionPolicy::default(),
+            domain_candidates,
+            Arc::clone(&runtime),
+        );
+        *controller.candidates.lock().expect("candidates lock") = rule_candidates;
+
+        let now = Duration::from_secs(100);
+        let before_gen = controller
+            .selector
+            .lock()
+            .expect("selector lock")
+            .status_generation();
+        let before_last_now = *controller.last_now.lock().expect("last_now lock");
+        let before_override_flows = controller
+            .override_flows
+            .lock()
+            .expect("override_flows lock")
+            .len();
+
+        // 1. Default domain peek picks first candidate.
+        assert_eq!(
+            Controller::peek_strategy(&controller, Some(&domain), ip, now),
+            Some(s1.clone())
+        );
+
+        // 2. Some(domain) with no domain candidates must NOT fall through to IP.
+        assert_eq!(
+            Controller::peek_strategy(&controller, Some(&missing_domain), ip, now),
+            None
+        );
+
+        // 3. None domain falls back to IP candidates.
+        assert_eq!(
+            Controller::peek_strategy(&controller, None, ip, now),
+            Some(s_ip.clone())
+        );
+
+        // 4. Direct override on Some(domain) returns None and must NOT fall through to IP.
+        runtime.set_test_override(domain.clone(), None, Duration::from_secs(60));
+        assert_eq!(
+            Controller::peek_strategy(&controller, Some(&domain), ip, now),
+            None
+        );
+
+        // 5. Apply override on Some(domain) wins over domain candidates.
+        runtime.set_test_override(
+            domain.clone(),
+            Some(s_override.clone()),
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            Controller::peek_strategy(&controller, Some(&domain), ip, now),
+            Some(s_override)
+        );
+        runtime.clear_test_override();
+
+        // 6. Quarantine skipping in Selector::peek_active_strategy (and via peek_strategy).
+        let key = RuleKey::domain(domain.clone());
+        let list = vec![s1.clone(), s2.clone()];
+        {
+            let mut sel = controller.selector.lock().expect("selector lock");
+            let policy = sel.policy;
+            let failures = policy.breaker.failures;
+            {
+                let entry = sel
+                    .domains
+                    .entry(key.clone())
+                    .or_insert_with(|| DomainState::new(key.clone(), &list, policy, now));
+                // Trigger breaker quarantine on s1.
+                for _ in 0..failures {
+                    let _ =
+                        entry.observe(&s1, AttemptOutcome::Failure, Duration::from_millis(10), now);
+                }
+            }
+            assert_eq!(
+                sel.peek_active_strategy(&key, &list, now),
+                Some(s2.clone()),
+                "quarantined current strategy must be skipped"
+            );
+            {
+                let entry = sel.domains.get_mut(&key).expect("entry exists");
+                for _ in 0..failures {
+                    let _ =
+                        entry.observe(&s2, AttemptOutcome::Failure, Duration::from_millis(10), now);
+                }
+            }
+            assert_eq!(
+                sel.peek_active_strategy(&key, &list, now),
+                None,
+                "all quarantined returns None"
+            );
+        }
+        assert_eq!(
+            Controller::peek_strategy(&controller, Some(&domain), ip, now),
+            None
+        );
+
+        // 7. Read-only guarantees: last_now, override_flows, status_generation untouched.
+        assert_eq!(
+            *controller.last_now.lock().expect("last_now lock"),
+            before_last_now
+        );
+        assert_eq!(
+            controller
+                .override_flows
+                .lock()
+                .expect("override_flows lock")
+                .len(),
+            before_override_flows
+        );
+        assert_eq!(
+            controller
+                .selector
+                .lock()
+                .expect("selector lock")
+                .status_generation(),
+            before_gen
+        );
+    }
 }
