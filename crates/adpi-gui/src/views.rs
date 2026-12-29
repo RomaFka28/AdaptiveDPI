@@ -285,7 +285,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
     let pills = state.status_pills();
     let titles = [
         ("Защита сети", friendly_pipeline_value(&pills[0])),
-        ("Голос и игры", ("Готово", "Discord и Roblox")),
+        ("Голос и игры", friendly_voice_game_value(&pills[1])),
         ("Защита DNS", friendly_dns_value(&pills[2])),
         ("Clash Verge", friendly_clash_value(&pills[3])),
     ];
@@ -346,6 +346,15 @@ fn friendly_pipeline_value(pill: &StatusPill) -> (&'static str, &str) {
         PillStatus::Warning => ("Ожидание", pill.detail.as_str()),
         PillStatus::Offline => ("Выключена", "Служба не запущена"),
         PillStatus::Unknown => ("Нет данных", pill.detail.as_str()),
+    }
+}
+
+fn friendly_voice_game_value(pill: &StatusPill) -> (&'static str, &str) {
+    match pill.status {
+        PillStatus::Healthy => ("Готово", "Discord и Roblox"),
+        PillStatus::Warning => ("На паузе", "Прямой режим без обхода"),
+        PillStatus::Offline => ("Недоступно", "Служба не запущена или сбой"),
+        PillStatus::Unknown => ("Нет данных", "Discord и Roblox"),
     }
 }
 
@@ -526,7 +535,10 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
         });
 
         let is_clash_result = state.last_action_label.as_deref().is_some_and(|l| {
-            l.contains("Clash") || l.starts_with("Профиль Clash") || l.starts_with("Выбор файла")
+            l.contains("Clash")
+                || l.starts_with("Профиль Clash")
+                || l.starts_with("Выбор файла")
+                || l.starts_with("Показать в папке")
         });
         if is_clash_result {
             render_action_feedback(ui, state);

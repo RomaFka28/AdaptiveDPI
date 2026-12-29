@@ -262,7 +262,7 @@ impl AdaptiveDpiApp {
                             self.state.apply_action_result_with_summary(
                                 "Профиль Clash Verge выбран",
                                 Some(format!(
-                                    "Выбран файл: {path}\nНажмите «Применить (patch)», чтобы добавить DIRECT-правила AdaptiveDPI."
+                                    "Выбран файл: {path}\nНажмите «Добавить правила в файл», чтобы направить сайты AdaptiveDPI в DIRECT."
                                 )),
                                 path,
                             );

@@ -706,6 +706,8 @@ mod tests {
         assert_eq!(state.mode, GuiMode::Simple);
 
         assert!(crate::ipc_client::reveal_file_in_explorer(r"\\server\share\a.yaml").is_err());
+        assert!(crate::ipc_client::reveal_file_in_explorer("//server/share/a.yaml").is_err());
+        assert!(crate::ipc_client::reveal_file_in_explorer("relative/a.yaml").is_err());
         assert!(
             crate::ipc_client::reveal_file_in_explorer(r"C:\definitely-missing-adpi.yaml").is_err()
         );

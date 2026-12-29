@@ -585,10 +585,13 @@ pub fn reveal_file_in_explorer(raw_path: &str) -> Result<(), String> {
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("путь к файлу не указан".to_owned());
     }
-    if trimmed.starts_with(r"\\") {
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
         return Err("сетевые UNC-пути не поддерживаются".to_owned());
     }
     let target = PathBuf::from(trimmed);
+    if !target.is_absolute() {
+        return Err("путь к файлу должен быть абсолютным".to_owned());
+    }
     if !target.is_file() {
         return Err(format!("файл не найден: {trimmed}"));
     }
