@@ -722,6 +722,7 @@ fn lost_apply_reply_then_network_change_and_stop_preserve_one_version() {
     struct Control {
         app: ServiceApp,
         starts: usize,
+        network_checks: usize,
         selector: Mutex<SelectorController>,
     }
     impl Lifecycle for Control {
@@ -742,6 +743,7 @@ fn lost_apply_reply_then_network_change_and_stop_preserve_one_version() {
             self.app.service_resume().map_err(|e| e.to_string())
         }
         fn check_network(&mut self, _: NetworkEvent) {
+            self.network_checks += 1;
             self.selector.get_mut().unwrap().network_changed();
         }
     }
@@ -777,6 +779,7 @@ fn lost_apply_reply_then_network_change_and_stop_preserve_one_version() {
         Control {
             app,
             starts: 0,
+            network_checks: 0,
             selector: Mutex::new(selector),
         },
     );
@@ -796,9 +799,12 @@ fn lost_apply_reply_then_network_change_and_stop_preserve_one_version() {
     let now = Instant::now();
     events.signal(NetworkEvent::NetworkChanged, now);
     driver.poll_network(&events, now + Duration::from_secs(2));
+    assert_eq!(driver.lifecycle().network_checks, 1);
     driver.handle(ControlEvent::Stop).unwrap();
+    events.signal(NetworkEvent::NetworkChanged, now + Duration::from_secs(3));
     driver.poll_network(&events, now + Duration::from_secs(5));
     driver.finish().unwrap();
+    assert_eq!(driver.lifecycle().network_checks, 1);
     assert_eq!(driver.state(), RuntimeState::Stopped);
     assert_eq!(driver.lifecycle().starts, 1);
     let mut selector = driver.lifecycle().selector.lock().unwrap();
