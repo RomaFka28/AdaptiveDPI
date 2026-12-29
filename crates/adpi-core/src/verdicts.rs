@@ -226,8 +226,6 @@ impl GoodputJudge {
 }
 
 /// Запись о DPI-подмене через HTTP-редирект 302/307.
-///
-/// Выделена в отдельный тип до интеграционной склейки с `enum Verdict` в `pipeline.rs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DpiRedirect {
     /// HTTP-статус ответа (`302` или `307`).
@@ -615,8 +613,11 @@ impl StrategyEvidence {
             .is_some_and(|at| now.saturating_sub(at) < DEFAULT_VERDICT_WINDOW);
         // Guard смешанных свидетельств не применяется к Throttled: мелкие
         // успехи не опровергают троттлинг больших потоков.
-        let guarded =
-            healthy_recent && matches!(kind, Verdict::TlsFailing | Verdict::InjectedReset);
+        let guarded = healthy_recent
+            && matches!(
+                kind,
+                Verdict::TlsFailing | Verdict::InjectedReset | Verdict::DpiRedirect
+            );
         if ports.len() < MIN_FAILED_PORTS || guarded {
             return None;
         }
@@ -3229,5 +3230,17 @@ mod tests {
         );
         assert_eq!(ev.ban_reason, Some(Verdict::DpiRedirect));
         assert!(ev.is_banned(Duration::from_secs(2)));
+
+        let mut guarded = StrategyEvidence::default();
+        guarded.record_healthy(Duration::from_secs(1));
+        assert_eq!(
+            guarded.record_failure(40_200, Verdict::DpiRedirect, Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            guarded.record_failure(40_201, Verdict::DpiRedirect, Duration::from_secs(3)),
+            None
+        );
+        assert!(!guarded.is_banned(Duration::from_secs(3)));
     }
 }
