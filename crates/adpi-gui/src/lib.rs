@@ -596,6 +596,7 @@ mod tests {
         std::fs::write(dir.join("profiles.yaml"), "current: abc").expect("write index");
         std::fs::write(dir.join("Merge.yaml"), "").expect("write merge");
         std::fs::write(dir.join("Script.yaml"), "").expect("write script");
+        std::fs::write(dir.join("script.yml"), "").expect("write script yml");
         std::fs::write(dir.join("R123.yaml"), "proxies: []").expect("write profile");
         std::fs::write(dir.join("notes.txt"), "ignore").expect("write txt");
 

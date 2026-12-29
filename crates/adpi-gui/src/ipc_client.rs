@@ -476,6 +476,12 @@ impl CliRunner for ProcessCliRunner {
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return Err(format!(
                         "failed to wait for {}: {err}",
                         self.executable.display()
@@ -508,13 +514,33 @@ pub fn pick_yaml_file_dialog(initial_dir: Option<&Path>) -> Result<Option<String
     const SCRIPT: &str = "\
 Add-Type -AssemblyName System.Windows.Forms | Out-Null;\
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\
+$owner = New-Object System.Windows.Forms.Form;\
+$owner.TopMost = $true;\
+$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual;\
+$owner.Location = New-Object System.Drawing.Point(-32000, -32000);\
+$owner.Size = New-Object System.Drawing.Size(1, 1);\
+$owner.ShowInTaskbar = $false;\
 $d = New-Object System.Windows.Forms.OpenFileDialog;\
 $d.Title = 'Выберите профиль Clash Verge (.yaml)';\
 $d.Filter = 'YAML файлы (*.yaml;*.yml)|*.yaml;*.yml|Все файлы (*.*)|*.*';\
 if ($env:ADPI_PICKER_DIR -and (Test-Path -LiteralPath $env:ADPI_PICKER_DIR)) { $d.InitialDirectory = $env:ADPI_PICKER_DIR };\
-if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }";
+try { if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) } } finally { $owner.Dispose() }";
 
-    let mut cmd = ProcessCommand::new("powershell.exe");
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .ok_or_else(|| "переменная SystemRoot не задана".to_owned())?;
+    let ps_exe = PathBuf::from(sys_root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !ps_exe.is_file() {
+        return Err(format!(
+            "системный PowerShell не найден: {}",
+            ps_exe.display()
+        ));
+    }
+    let mut cmd = ProcessCommand::new(ps_exe);
     cmd.args([
         "-NoProfile",
         "-NonInteractive",

@@ -300,14 +300,16 @@ pub fn render_actions_bar(ui: &mut Ui, state: &mut GuiState, can_cancel: bool) -
         {
             action = Some(UiAction::Calibrate);
         }
-        egui::ComboBox::from_id_salt("calibrate_target_combo")
-            .width(86.0)
-            .selected_text(state.calibrate_target.label())
-            .show_ui(ui, |ui| {
-                for target in CalibrateTarget::ALL {
-                    ui.selectable_value(&mut state.calibrate_target, target, target.label());
-                }
-            });
+        ui.add_enabled_ui(!state.busy, |ui| {
+            egui::ComboBox::from_id_salt("calibrate_target_combo")
+                .width(86.0)
+                .selected_text(state.calibrate_target.label())
+                .show_ui(ui, |ui| {
+                    for target in CalibrateTarget::ALL {
+                        ui.selectable_value(&mut state.calibrate_target, target, target.label());
+                    }
+                });
+        });
         if ui.button("Скопировать отчёт для Issue").clicked() {
             action = Some(UiAction::CopyIssueReport);
         }
