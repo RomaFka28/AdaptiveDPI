@@ -327,38 +327,90 @@ impl AdaptiveDpiApp {
 }
 
 impl eframe::App for AdaptiveDpiApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         if self.state.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
+        crate::theme::handle_window_resize(ctx);
+
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let outer_radius = if is_maximized { 0.0_f32 } else { 18.0_f32 };
+        let mood = if !self.state.service_available || self.state.snapshot.fatal.is_some() {
+            crate::theme::BackdropMood::Offline
+        } else if self.state.snapshot.paused {
+            crate::theme::BackdropMood::Paused
+        } else {
+            crate::theme::BackdropMood::Active
+        };
+
         let mut pending = None;
 
-        egui::SidePanel::left("nav_sidebar")
-            .resizable(false)
-            .exact_width(190.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(crate::theme::BG_SIDEBAR)
-                    .stroke(egui::Stroke::new(1.0_f32, crate::theme::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(12, 12)),
-            )
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
             .show(ctx, |ui| {
-                if let Some(a) = views::render_sidebar(ui, &mut self.state) {
+                crate::theme::paint_window_backdrop(
+                    ui.painter(),
+                    ctx.screen_rect(),
+                    outer_radius,
+                    mood,
+                );
+
+                let total_rect = ui.max_rect();
+                let gap = 14.0_f32;
+                let sidebar_w = 212.0_f32.min(total_rect.width() * 0.34_f32);
+                let sidebar_rect = egui::Rect::from_min_max(
+                    total_rect.min,
+                    egui::pos2(total_rect.left() + sidebar_w, total_rect.bottom()),
+                );
+                let content_rect = egui::Rect::from_min_max(
+                    egui::pos2(sidebar_rect.right() + gap, total_rect.top()),
+                    total_rect.max,
+                );
+
+                // Floating Liquid Glass sidebar.
+                let mut sidebar_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(sidebar_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                if let Some(a) = views::render_sidebar(&mut sidebar_ui, &mut self.state, mood) {
                     pending = Some(a);
                 }
-            });
 
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(crate::theme::BG_WINDOW)
-                    .inner_margin(egui::Margin::same(18)),
-            )
-            .show(ctx, |ui| {
+                // Right main glass canvas.
+                let mut main_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(content_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                let header_title = match self.state.active_tab {
+                    crate::model::NavTab::Overview => "Обзор",
+                    crate::model::NavTab::ClashVerge => "Связка с Clash Verge",
+                    crate::model::NavTab::Calibrate => "Подбор стратегии",
+                    crate::model::NavTab::Expert => "Для профи",
+                };
+                let status_pill = match mood {
+                    crate::theme::BackdropMood::Active => {
+                        Some(("Активна", crate::theme::ACCENT_GREEN))
+                    }
+                    crate::theme::BackdropMood::Paused => {
+                        Some(("Пауза", crate::theme::ACCENT_AMBER))
+                    }
+                    crate::theme::BackdropMood::Offline => {
+                        Some(("Нет связи", crate::theme::ACCENT_RED))
+                    }
+                };
+                crate::theme::render_titlebar_drag_strip(&mut main_ui, header_title, status_pill);
+                main_ui.add_space(6.0_f32);
+
                 if let Some(a) =
-                    views::render_busy_banner(ui, &self.state, self.cancel_flag.is_some())
+                    views::render_busy_banner(&mut main_ui, &self.state, self.cancel_flag.is_some())
                 {
                     pending = Some(a);
                 }
@@ -366,10 +418,10 @@ impl eframe::App for AdaptiveDpiApp {
                 egui::ScrollArea::vertical()
                     .id_salt("main_content_scroll")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .show(&mut main_ui, |ui| {
                         let tab_action = match self.state.active_tab {
                             crate::model::NavTab::Overview => {
-                                views::render_overview_tab(ui, &self.state)
+                                views::render_overview_tab(ui, &self.state, mood)
                             }
                             crate::model::NavTab::ClashVerge => {
                                 views::render_clash_tab(ui, &mut self.state)
@@ -384,6 +436,7 @@ impl eframe::App for AdaptiveDpiApp {
                         if let Some(a) = tab_action {
                             pending = Some(a);
                         }
+                        ui.add_space(10.0_f32);
                     });
             });
 

@@ -585,7 +585,8 @@ pub fn reveal_file_in_explorer(raw_path: &str) -> Result<(), String> {
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("путь к файлу не указан".to_owned());
     }
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
         return Err("сетевые UNC-пути не поддерживаются".to_owned());
     }
     let target = PathBuf::from(trimmed);

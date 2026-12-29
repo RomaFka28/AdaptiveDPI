@@ -695,7 +695,9 @@ mod tests {
     fn theme_format_bytes_and_nav_tab_sync_and_explorer_guard() {
         assert_eq!(crate::theme::format_bytes_human(512), "512 Б");
         assert_eq!(crate::theme::format_bytes_human(2048), "2 КБ");
+        assert_eq!(crate::theme::format_bytes_human(1_048_575), "1.0 МБ");
         assert_eq!(crate::theme::format_bytes_human(15_244_247), "14.5 МБ");
+        assert_eq!(crate::theme::format_bytes_human(1_073_741_823), "1.00 ГБ");
 
         let mut state = GuiState::new();
         assert_eq!(state.active_tab, crate::model::NavTab::Overview);
@@ -707,6 +709,12 @@ mod tests {
 
         assert!(crate::ipc_client::reveal_file_in_explorer(r"\\server\share\a.yaml").is_err());
         assert!(crate::ipc_client::reveal_file_in_explorer("//server/share/a.yaml").is_err());
+        let mixed1 = crate::ipc_client::reveal_file_in_explorer(r"\/server\share\a.yaml")
+            .expect_err("mixed UNC prefix must fail");
+        assert!(mixed1.contains("UNC"), "got: {mixed1}");
+        let mixed2 = crate::ipc_client::reveal_file_in_explorer(r"/\server\share\a.yaml")
+            .expect_err("mixed UNC prefix must fail");
+        assert!(mixed2.contains("UNC"), "got: {mixed2}");
         assert!(crate::ipc_client::reveal_file_in_explorer("relative/a.yaml").is_err());
         assert!(
             crate::ipc_client::reveal_file_in_explorer(r"C:\definitely-missing-adpi.yaml").is_err()
@@ -714,6 +722,43 @@ mod tests {
         assert!(!crate::ipc_client::CalibrateTarget::YouTube
             .label()
             .contains("30с"));
+    }
+
+    #[test]
+    fn liquid_glass_geometry_bounds_and_mood_accents() {
+        let rect = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(10.0_f32, 20.0_f32),
+            eframe::egui::vec2(200.0_f32, 100.0_f32),
+        );
+        let pts = crate::theme::rounded_rect_perimeter_points(rect, 16.0_f32, 6);
+        assert!(!pts.is_empty());
+        for p in &pts {
+            assert!(
+                p.x >= rect.left() - 0.01_f32
+                    && p.x <= rect.right() + 0.01_f32
+                    && p.y >= rect.top() - 0.01_f32
+                    && p.y <= rect.bottom() + 0.01_f32,
+                "point out of bounds: {p:?} for {rect:?}"
+            );
+        }
+
+        let zero_pts = crate::theme::rounded_rect_perimeter_points(rect, 0.0_f32, 6);
+        assert_eq!(zero_pts.len(), 4);
+        let huge_pts = crate::theme::rounded_rect_perimeter_points(rect, 999.0_f32, 4);
+        assert!(!huge_pts.is_empty());
+        assert!(crate::theme::rounded_rect_perimeter_points(
+            eframe::egui::Rect::NOTHING,
+            8.0_f32,
+            4
+        )
+        .is_empty());
+
+        let a = crate::theme::mood_accent(crate::theme::BackdropMood::Active);
+        let p = crate::theme::mood_accent(crate::theme::BackdropMood::Paused);
+        let o = crate::theme::mood_accent(crate::theme::BackdropMood::Offline);
+        assert_ne!(a, p);
+        assert_ne!(a, o);
+        assert_ne!(p, o);
     }
 
     #[test]
