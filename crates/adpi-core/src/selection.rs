@@ -53,7 +53,7 @@
 //! `Decision::Probe` действительно эмитится. Актуальными остаются только
 //! задокументированное отклонение M8 (серия отказов вместо буквального окна).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,7 +75,10 @@ use crate::learned::{
     LearnedApplyReport, LearnedSeed, RankObservation, RankSnapshot, LEARNED_CLOCK_SKEW,
 };
 use crate::scoring::{AttemptOutcome, MIN_SCORE_SAMPLES};
-use crate::verdicts::{Verdict, DEFAULT_VERDICT_WINDOW};
+use crate::verdicts::{DpiRedirect, Verdict, DEFAULT_VERDICT_WINDOW};
+
+/// Число разных достижимых хостов, после которого накладывается план-широкий штраф.
+pub const PLAN_WIDE_HOST_THRESHOLD: usize = 2;
 
 /// Порог устойчивого преимущества по умолчанию.
 ///
@@ -900,6 +903,8 @@ pub struct Selector {
     /// Хранится, чтобы решения и исходы проверяли наступление cooldown/probe
     /// window O(1), а не обходили все домены на каждом событии.
     next_status_event: Option<Duration>,
+    /// План-широкие отказы стратегий по разным достижимым хостам.
+    plan_wide_failures: BTreeMap<StrategyId, BTreeSet<RuleKey>>,
 }
 
 impl Selector {
@@ -931,6 +936,7 @@ impl Selector {
             metrics,
             status_generation: 1,
             next_status_event: None,
+            plan_wide_failures: BTreeMap::new(),
         }
     }
 
@@ -2001,6 +2007,91 @@ impl Selector {
         }
     }
 
+    /// Обрабатывает DPI-редирект HTTP `302`/`307`, баня стратегию на адресе `(rule, ip)`.
+    ///
+    /// Обновляется только существующий домен, аналогично [`Self::note_verdict_ban`].
+    pub fn note_dpi_redirect(
+        &mut self,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        redirect: &DpiRedirect,
+        until: Duration,
+        now: Duration,
+    ) {
+        let before_status = self.status_marker(rule, self.last_now);
+        self.last_now = self.last_now.max(now);
+        let policy = self.policy;
+        let ip_blocked = self.ip_blocked(ip, now);
+        let Some(state) = self.domains.get_mut(rule) else {
+            return;
+        };
+        state.note_verdict_ban(ip, strategy, redirect.label(), until, now);
+        state.refresh_would_switch(&policy, Some(ip), ip_blocked, now);
+        state.touch(now);
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if due || self.status_changed(rule, &before_status) {
+            self.bump_status_generation();
+        }
+    }
+
+    /// Регистрирует отказ стратегии на достижимом хосте и проверяет план-широкий штраф.
+    ///
+    /// Если IP заблокирован (`tcp_failing` или `intercepted`), отказ игнорируется.
+    /// Возвращает `true`, когда набралось не менее [`PLAN_WIDE_HOST_THRESHOLD`]
+    /// разных достижимых хостов.
+    pub fn note_reachable_host_failure(
+        &mut self,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        now: Duration,
+    ) -> bool {
+        self.last_now = self.last_now.max(now);
+        if self.ip_blocked(ip, now) {
+            return self.is_plan_wide_penalized(strategy);
+        }
+        let hosts = self.plan_wide_failures.entry(strategy.clone()).or_default();
+        hosts.insert(rule.clone());
+        hosts.len() >= PLAN_WIDE_HOST_THRESHOLD
+    }
+
+    /// Возвращает `true`, если на стратегию наложен план-широкий штраф.
+    #[must_use]
+    pub fn is_plan_wide_penalized(&self, strategy: &StrategyId) -> bool {
+        self.plan_wide_failures
+            .get(strategy)
+            .is_some_and(|hosts| hosts.len() >= PLAN_WIDE_HOST_THRESHOLD)
+    }
+
+    /// Снимает план-широкий штраф стратегии.
+    pub fn clear_plan_wide_penalty(&mut self, strategy: &StrategyId) {
+        self.plan_wide_failures.remove(strategy);
+    }
+
+    /// Пытается выполнить `auto_upgrade` для домена; строго требует `auto_switch == true`.
+    pub fn try_auto_upgrade(
+        &mut self,
+        rule: &RuleKey,
+        auto_switch: bool,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        if !auto_switch {
+            return None;
+        }
+        self.last_now = self.last_now.max(now);
+        let state = self.domains.get_mut(rule)?;
+        let candidates = state.candidates().to_vec();
+        let upgraded = state.maybe_auto_upgrade(&candidates, auto_switch, now);
+        if upgraded.is_some() {
+            self.bump_status_generation();
+        }
+        upgraded
+    }
+
     fn record_failure_internal(
         &mut self,
         key: &RuleKey,
@@ -2201,6 +2292,40 @@ impl SelectorController {
             override_flows: Mutex::new(HashMap::new()),
             runtime,
         }
+    }
+
+    /// Обрабатывает DPI-редирект HTTP `302`/`307` через контроллер.
+    pub fn note_dpi_redirect(
+        &mut self,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        redirect: &DpiRedirect,
+        until: Duration,
+        now: Duration,
+    ) {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_dpi_redirect(rule, ip, strategy, redirect, until, now);
+        self.publish_selection_status(false);
+    }
+
+    /// Пытается выполнить `auto_upgrade` для домена; строго учитывает `runtime.auto_switch()`.
+    pub fn try_auto_upgrade(&mut self, rule: &RuleKey, now: Duration) -> Option<StrategyId> {
+        let auto_switch = self.runtime.auto_switch();
+        if !auto_switch {
+            return None;
+        }
+        let upgraded = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_auto_upgrade(rule, auto_switch, now);
+        if upgraded.is_some() {
+            self.publish_selection_status(false);
+        }
+        upgraded
     }
 
     /// Заменяет карту кандидатов после config apply и снимает старые pins.

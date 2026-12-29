@@ -30,6 +30,21 @@ pub const LATENCY_BUDGET: Duration = Duration::from_millis(20);
 /// Максимальный штраф за задержку: половина единицы успешности.
 pub const LATENCY_PENALTY_WEIGHT: f64 = 0.5;
 
+/// Период полураспада (half-life) экспоненциального затухания оценки.
+pub const DECAY_HALF_LIFE: Duration = Duration::from_secs(600);
+
+/// Коэффициент экспоненциального затухания за прошедшее время.
+///
+/// При `elapsed == 0` возвращает `1.0`, при `elapsed == DECAY_HALF_LIFE` — `0.5`.
+#[must_use]
+pub fn decay_factor(elapsed: Duration) -> f64 {
+    if elapsed.is_zero() {
+        return 1.0;
+    }
+    let half_life_secs = DECAY_HALF_LIFE.as_secs_f64();
+    0.5_f64.powf(elapsed.as_secs_f64() / half_life_secs)
+}
+
 /// Коэффициент EWMA успешности. Первое наблюдение задаёт значение напрямую.
 ///
 /// α=0.2 — граница recency: два свежих отказа после длинной успешной истории
@@ -237,6 +252,18 @@ impl StrategyScore {
         (self.wilson_lower_bound() * self.ewma_success - self.latency_penalty()).max(0.0)
     }
 
+    /// Возвращает итоговый счёт с экспоненциальным затуханием к моменту `now`.
+    ///
+    /// При `now <= evidence_at` коэффициент затухания равен `1.0`, поэтому
+    /// значение совпадает с [`Self::score`]. Сама нижняя граница Wilson не
+    /// искажается затуханием.
+    #[must_use]
+    pub fn score_at(&self, now: Duration) -> f64 {
+        let elapsed = now.saturating_sub(self.evidence_at);
+        let decayed = self.wilson_lower_bound() * self.ewma_success * decay_factor(elapsed);
+        (decayed - self.latency_penalty()).max(0.0)
+    }
+
     /// Число попыток в этой сети без сохранённого ранга предыдущего запуска.
     pub(crate) const fn live_attempts(&self) -> u64 {
         if self.evidence_wall_ms.is_some() {
@@ -313,5 +340,26 @@ mod tests {
 
         score.seed(3, 3, Duration::ZERO, Duration::ZERO, Some(1));
         assert!(!score.is_eligible(2));
+    }
+
+    #[test]
+    fn exponential_decay_uses_ten_minute_half_life_without_mutating_wilson() {
+        let mut score = StrategyScore::new();
+        for _ in 0..10 {
+            score.record_success(Duration::ZERO, Duration::ZERO);
+        }
+        let base = score.score();
+        let wilson = score.wilson_lower_bound();
+
+        assert!((score.score_at(Duration::ZERO) - base).abs() < 1e-12);
+        let at_half_life = score.score_at(super::DECAY_HALF_LIFE);
+        assert!(
+            (at_half_life - base * 0.5).abs() < 1e-9,
+            "expected half score {expected}, got {at_half_life}",
+            expected = base * 0.5
+        );
+        let at_two_half_lives = score.score_at(super::DECAY_HALF_LIFE * 2);
+        assert!((at_two_half_lives - base * 0.25).abs() < 1e-9);
+        assert!((score.wilson_lower_bound() - wilson).abs() < 1e-12);
     }
 }

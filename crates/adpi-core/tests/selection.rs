@@ -3354,3 +3354,169 @@ fn compare_selection_modes_on_identical_handshake_timelines() {
         }
     }
 }
+
+#[test]
+fn t32_auto_upgrade_requires_auto_switch_ratio_and_cooldown() {
+    use adpi_core::domain_state::{DomainState, AUTO_UPGRADE_COOLDOWN, SUCCESS_GUARD};
+
+    let secs = Duration::from_secs;
+    let key = adpi_core::rules::RuleKey::Domain(domain("stream.example"));
+    let s1 = strategy("s1");
+    let s2 = strategy("s2");
+    let s3 = strategy("s3");
+    let candidates = vec![s1.clone(), s2.clone(), s3.clone()];
+    let mut state = DomainState::new(key, &candidates, SelectionPolicy::default(), Duration::ZERO);
+
+    state.record_goodput(&s1, 100_000, Duration::ZERO);
+    state.record_goodput(&s2, 129_000, Duration::ZERO);
+    // Ниже 1.3x: перехода нет даже при auto_switch = true.
+    assert_eq!(state.maybe_auto_upgrade(&candidates, true, secs(20)), None);
+
+    state.record_goodput(&s2, 130_000, secs(20));
+    // При auto_switch = false переход строго запрещён.
+    assert_eq!(state.maybe_auto_upgrade(&candidates, false, secs(20)), None);
+    assert_eq!(state.current(), Some(&s1));
+
+    // При auto_switch = true и >= 1.3x: переход на s2.
+    assert_eq!(
+        state.maybe_auto_upgrade(&candidates, true, secs(20)),
+        Some(s2.clone())
+    );
+    assert_eq!(state.current(), Some(&s2));
+
+    // Внутри cooldown 60 s повторный upgrade заблокирован.
+    state.record_goodput(&s3, 300_000, secs(25));
+    assert_eq!(
+        state.maybe_auto_upgrade(
+            &candidates,
+            true,
+            secs(20) + AUTO_UPGRADE_COOLDOWN - secs(1)
+        ),
+        None
+    );
+    // После cooldown переход разрешён.
+    assert_eq!(
+        state.maybe_auto_upgrade(&candidates, true, secs(20) + AUTO_UPGRADE_COOLDOWN),
+        Some(s3.clone())
+    );
+
+    // Проверка success_guard = 12 s.
+    let _ = state.observe(
+        &s3,
+        adpi_core::scoring::AttemptOutcome::Success,
+        millis(5),
+        secs(100),
+    );
+    assert!(state.success_guard_active(secs(100)));
+    assert!(state.success_guard_active(secs(100) + SUCCESS_GUARD - secs(1)));
+    assert!(!state.success_guard_active(secs(100) + SUCCESS_GUARD));
+    state.record_goodput(&s1, 1_000_000, secs(105));
+    assert_eq!(state.maybe_auto_upgrade(&candidates, true, secs(105)), None);
+}
+
+#[test]
+fn t32_sweep_cap_and_backoff_with_one_full_sweep() {
+    use adpi_core::domain_state::{
+        DomainState, SWEEP_BACKOFF_INITIAL, SWEEP_BACKOFF_MAX, SWEEP_CAP,
+    };
+
+    let key = adpi_core::rules::RuleKey::Domain(domain("sweep.example"));
+    let candidates: Vec<_> = (0..6).map(|i| strategy(&format!("s{i}"))).collect();
+    let mut state = DomainState::new(key, &candidates, SelectionPolicy::default(), Duration::ZERO);
+
+    // Первый полный свип нового хоста: 6 проб без backoff.
+    for i in 0..candidates.len() {
+        assert!(state.sweep_allows_probe(Duration::ZERO), "probe {i}");
+        state.record_sweep_probe(candidates.len(), Duration::ZERO);
+    }
+    assert!(!state.sweep_allows_probe(Duration::ZERO));
+    assert_eq!(
+        state.sweep_backoff_remaining(Duration::ZERO),
+        Some(SWEEP_BACKOFF_INITIAL)
+    );
+
+    // После 120 s включается sweep_cap = 4 и backoff удваивается до 240 s.
+    let mut now = SWEEP_BACKOFF_INITIAL;
+    for _ in 0..SWEEP_CAP {
+        assert!(state.sweep_allows_probe(now));
+        state.record_sweep_probe(candidates.len(), now);
+    }
+    assert!(!state.sweep_allows_probe(now));
+    assert_eq!(
+        state.sweep_backoff_remaining(now),
+        Some(SWEEP_BACKOFF_INITIAL * 2)
+    );
+
+    // Доводим backoff до потолка 1800 s.
+    for _ in 0..6 {
+        now += SWEEP_BACKOFF_MAX;
+        for _ in 0..SWEEP_CAP {
+            state.record_sweep_probe(candidates.len(), now);
+        }
+    }
+    assert_eq!(state.sweep_backoff_remaining(now), Some(SWEEP_BACKOFF_MAX));
+
+    // Успех сбрасывает backoff.
+    state.reset_sweep_backoff();
+    assert!(state.sweep_allows_probe(now));
+    assert_eq!(state.sweep_backoff_remaining(now), None);
+}
+
+#[test]
+fn t32_plan_wide_penalty_and_dpi_redirect_ban() {
+    use adpi_core::rules::RuleKey;
+    use adpi_core::verdicts::{DpiRedirect, DPI_REDIRECT_LABEL};
+    use std::net::Ipv4Addr;
+
+    let secs = Duration::from_secs;
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        min_samples: 0,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let s1 = strategy("s1");
+    let s2 = strategy("s2");
+    let d1 = domain("one.example");
+    let r1 = RuleKey::Domain(d1.clone());
+    let r2 = RuleKey::Domain(domain("two.example"));
+    let ip1 = Ipv4Addr::new(198, 51, 100, 1);
+    let ip2 = Ipv4Addr::new(198, 51, 100, 2);
+    let blocked_ip = Ipv4Addr::new(198, 51, 100, 99);
+
+    // Недоступный IP (tcp_failing) не должен засчитываться в план-широкий штраф.
+    selector.note_ip_state(blocked_ip, true, false, secs(1));
+    assert!(!selector.note_reachable_host_failure(&r1, blocked_ip, &s1, secs(1)));
+    assert!(!selector.note_reachable_host_failure(&r2, blocked_ip, &s1, secs(1)));
+    assert!(!selector.is_plan_wide_penalized(&s1));
+
+    // 1 достижимый хост (даже повторно) ещё не включает план-широкий штраф.
+    assert!(!selector.note_reachable_host_failure(&r1, ip1, &s1, secs(2)));
+    assert!(!selector.note_reachable_host_failure(&r1, ip1, &s1, secs(3)));
+    assert!(!selector.is_plan_wide_penalized(&s1));
+
+    // 2-й разный достижимый хост включает штраф.
+    assert!(selector.note_reachable_host_failure(&r2, ip2, &s1, secs(4)));
+    assert!(selector.is_plan_wide_penalized(&s1));
+
+    selector.clear_plan_wide_penalty(&s1);
+    assert!(!selector.is_plan_wide_penalized(&s1));
+
+    // DPI-редирект 302 банит стратегию на существующем домене с меткой dpi_redirect.
+    let mut f = flow(40_001);
+    f.dst_ip = std::net::IpAddr::V4(ip1);
+    let _ = selector.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(5));
+    let redirect = DpiRedirect::new(302, "http://block.isp.local/").unwrap();
+    selector.note_dpi_redirect(&r1, ip1, &s1, &redirect, secs(600), secs(6));
+    let state = selector.rule_state(&r1).unwrap();
+    let would = state
+        .would_switch
+        .as_ref()
+        .expect("would_switch should be populated");
+    assert_eq!(
+        would.reason,
+        adpi_core::domain_state::WouldSwitchReason::Verdict
+    );
+    assert_eq!(would.evidence, DPI_REDIRECT_LABEL);
+    assert_eq!(would.candidate, s2);
+}

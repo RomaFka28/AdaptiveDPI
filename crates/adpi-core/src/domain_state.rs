@@ -33,6 +33,90 @@ pub const VERDICT_BAN_CAPACITY: usize = 64;
 /// одной серии отказов.
 pub const PASSIVE_EPISODE_WINDOW: Duration = Duration::from_secs(600);
 
+/// Минимальное превосходство скорости альтернативы для `auto_upgrade` (1.3×).
+pub const AUTO_UPGRADE_RATIO: f64 = 1.3;
+
+/// Cooldown между последовательными `auto_upgrade` переходами.
+pub const AUTO_UPGRADE_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Защита свежего успеха от мгновенного переключения или штрафа.
+pub const SUCCESS_GUARD: Duration = Duration::from_secs(12);
+
+/// Лимит проб за один цикл свипа после первого полного свипа нового хоста.
+pub const SWEEP_CAP: u32 = 4;
+
+/// Начальный backoff после исчерпания цикла свипа.
+pub const SWEEP_BACKOFF_INITIAL: Duration = Duration::from_secs(120);
+
+/// Максимальный backoff между циклами свипа.
+pub const SWEEP_BACKOFF_MAX: Duration = Duration::from_secs(1_800);
+
+/// Состояние анти-флаппинг свипа для одного хоста.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SweepState {
+    /// Выполнен ли уже единственный полный свип нового хоста.
+    full_sweep_used: bool,
+    /// Число проб, выполненных в текущем цикле свипа.
+    probes_in_cycle: u32,
+    /// Текущая длительность backoff (120 -> 240 -> 480 -> 960 -> 1800 s).
+    current_backoff: Duration,
+    /// Момент окончания текущего backoff.
+    backoff_until: Option<Duration>,
+}
+
+impl Default for SweepState {
+    fn default() -> Self {
+        Self {
+            full_sweep_used: false,
+            probes_in_cycle: 0,
+            current_backoff: SWEEP_BACKOFF_INITIAL,
+            backoff_until: None,
+        }
+    }
+}
+
+impl SweepState {
+    fn allows_probe(&self, now: Duration) -> bool {
+        self.backoff_until.is_none_or(|until| now >= until)
+    }
+
+    fn backoff_remaining(&self, now: Duration) -> Option<Duration> {
+        let until = self.backoff_until?;
+        (now < until).then(|| until.saturating_sub(now))
+    }
+
+    fn record_probe(&mut self, total_candidates: usize, now: Duration) {
+        if let Some(until) = self.backoff_until {
+            if now >= until {
+                self.backoff_until = None;
+                self.probes_in_cycle = 0;
+            }
+        }
+        let limit = if self.full_sweep_used {
+            SWEEP_CAP
+        } else {
+            u32::try_from(total_candidates.max(1)).unwrap_or(u32::MAX)
+        };
+        self.probes_in_cycle = self.probes_in_cycle.saturating_add(1);
+        if self.probes_in_cycle >= limit {
+            self.full_sweep_used = true;
+            self.probes_in_cycle = 0;
+            let delay = self.current_backoff.min(SWEEP_BACKOFF_MAX);
+            self.backoff_until = Some(now.saturating_add(delay));
+            self.current_backoff = self
+                .current_backoff
+                .saturating_mul(2)
+                .min(SWEEP_BACKOFF_MAX);
+        }
+    }
+
+    fn reset_on_success(&mut self) {
+        self.probes_in_cycle = 0;
+        self.current_backoff = SWEEP_BACKOFF_INITIAL;
+        self.backoff_until = None;
+    }
+}
+
 /// Сохранённый ранг, который заполняет пустую оценку стратегии.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RankPrior {
@@ -147,6 +231,14 @@ pub struct DomainState {
     pub would_switch: Option<WouldSwitch>,
     /// Момент последней пассивной смены в текущем эпизоде отказов.
     passive_switch_at: Option<Duration>,
+    /// Последний измеренный goodput (байт/с) по стратегии.
+    last_rates: BTreeMap<StrategyId, u64>,
+    /// Момент последнего `auto_upgrade`.
+    last_upgrade_at: Option<Duration>,
+    /// Момент последнего свежего успеха текущей стратегии (для `success_guard`).
+    last_success_at: Option<Duration>,
+    /// Состояние свипа и экспоненциального backoff.
+    sweep: SweepState,
     last_seen: Duration,
     switches: u64,
 }
@@ -197,6 +289,10 @@ impl DomainState {
             last_ip: None,
             would_switch: None,
             passive_switch_at: None,
+            last_rates: BTreeMap::new(),
+            last_upgrade_at: None,
+            last_success_at: None,
+            sweep: SweepState::default(),
             last_seen: now,
             switches: 0,
         }
@@ -576,6 +672,166 @@ impl DomainState {
         }
     }
 
+    /// Фиксирует свежий успех текущей стратегии для `success_guard` и сбрасывает backoff свипа.
+    fn note_current_success_at(&mut self, strategy: &StrategyId, now: Duration) {
+        if self.current.as_ref() == Some(strategy) {
+            self.passive_switch_at = None;
+            self.last_success_at = Some(self.last_success_at.map_or(now, |prev| prev.max(now)));
+            self.sweep.reset_on_success();
+        }
+    }
+
+    /// Возвращает `true`, пока активна защита свежего успеха (`success_guard = 12 s`).
+    #[must_use]
+    pub fn success_guard_active(&self, now: Duration) -> bool {
+        self.last_success_at
+            .is_some_and(|at| now.saturating_sub(at) < SUCCESS_GUARD)
+    }
+
+    /// Запоминает последнюю измеренную скорость goodput (байт/с) стратегии.
+    pub fn record_goodput(&mut self, strategy: &StrategyId, bps: u64, now: Duration) {
+        self.last_rates.insert(strategy.clone(), bps);
+        self.touch(now);
+    }
+
+    /// Возвращает последний измеренный goodput (байт/с) стратегии.
+    #[must_use]
+    pub fn last_rate(&self, strategy: &StrategyId) -> Option<u64> {
+        self.last_rates.get(strategy).copied()
+    }
+
+    /// Выполняет `auto_upgrade` на альтернативу быстрее в `>= 1.3×` с cooldown `60 s`.
+    ///
+    /// Работает **строго** при `auto_switch == true`.
+    pub fn maybe_auto_upgrade(
+        &mut self,
+        candidates: &[StrategyId],
+        auto_switch: bool,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        if !auto_switch {
+            return None;
+        }
+        if self.success_guard_active(now) {
+            return None;
+        }
+        if self
+            .last_upgrade_at
+            .is_some_and(|at| now.saturating_sub(at) < AUTO_UPGRADE_COOLDOWN)
+        {
+            return None;
+        }
+        let current = self.current.clone()?;
+        let current_rate = *self.last_rates.get(&current)?;
+        if current_rate == 0 {
+            return None;
+        }
+        let ip = self.last_ip;
+        let threshold = (current_rate as f64) * AUTO_UPGRADE_RATIO;
+
+        let mut best: Option<(StrategyId, u64)> = None;
+        for candidate in candidates {
+            if candidate == &current
+                || !self.strategy_ready(candidate, now)
+                || self.verdict_banned(ip, candidate, now)
+            {
+                continue;
+            }
+            let Some(&alt_rate) = self.last_rates.get(candidate) else {
+                continue;
+            };
+            if (alt_rate as f64) >= threshold {
+                let replace = best.as_ref().is_none_or(|(best_id, best_rate)| {
+                    alt_rate.cmp(best_rate).then_with(|| best_id.cmp(candidate))
+                        == std::cmp::Ordering::Greater
+                });
+                if replace {
+                    best = Some((candidate.clone(), alt_rate));
+                }
+            }
+        }
+
+        let (chosen, _) = best?;
+        self.current = Some(chosen.clone());
+        self.switches = self.switches.saturating_add(1);
+        self.last_switch = now;
+        self.last_upgrade_at = Some(now);
+        self.last_switch_reason = Some(SwitchReason::SustainedAdvantage);
+        self.touch(now);
+        Some(chosen)
+    }
+
+    /// Обрабатывает `own_collapse` goodput: decisive-переход на альтернативу с лучшим `last_rate`.
+    pub fn handle_goodput_collapse(
+        &mut self,
+        candidates: &[StrategyId],
+        current_bps: u64,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        if self.success_guard_active(now) {
+            return None;
+        }
+        let current = self.current.clone()?;
+        let ip = self.last_ip;
+
+        let mut best_rated: Option<(StrategyId, u64)> = None;
+        let mut first_unrated: Option<StrategyId> = None;
+        for candidate in candidates {
+            if candidate == &current
+                || !self.strategy_ready(candidate, now)
+                || self.verdict_banned(ip, candidate, now)
+            {
+                continue;
+            }
+            if let Some(&alt_rate) = self.last_rates.get(candidate) {
+                if alt_rate > current_bps {
+                    let replace = best_rated.as_ref().is_none_or(|(best_id, best_rate)| {
+                        alt_rate.cmp(best_rate).then_with(|| best_id.cmp(candidate))
+                            == std::cmp::Ordering::Greater
+                    });
+                    if replace {
+                        best_rated = Some((candidate.clone(), alt_rate));
+                    }
+                }
+            } else if first_unrated.is_none() {
+                first_unrated = Some(candidate.clone());
+            }
+        }
+
+        let chosen = best_rated.map(|(id, _)| id).or(first_unrated)?;
+        self.current = Some(chosen.clone());
+        self.switches = self.switches.saturating_add(1);
+        self.last_switch = now;
+        self.last_switch_reason = Some(SwitchReason::BreakerRecovery);
+        self.touch(now);
+        Some(chosen)
+    }
+
+    /// Возвращает `true`, если свип разрешает очередную пробу в момент `now`.
+    #[must_use]
+    pub fn sweep_allows_probe(&self, now: Duration) -> bool {
+        self.sweep.allows_probe(now)
+    }
+
+    /// Регистрирует пробу в текущем цикле свипа.
+    ///
+    /// Новый хост получает `1` полный свип (`total_candidates` проб), затем
+    /// включается `sweep_cap = 4` и экспоненциальный backoff `120 -> 1800 s`.
+    pub fn record_sweep_probe(&mut self, total_candidates: usize, now: Duration) {
+        self.sweep.record_probe(total_candidates, now);
+    }
+
+    /// Сбрасывает backoff свипа после подтверждённого успеха.
+    pub fn reset_sweep_backoff(&mut self) {
+        self.sweep.reset_on_success();
+    }
+
+    /// Возвращает остаток backoff свипа, если он активен.
+    #[must_use]
+    pub fn sweep_backoff_remaining(&self, now: Duration) -> Option<Duration> {
+        self.sweep.backoff_remaining(now)
+    }
+
     /// Возвращает true, когда в текущем эпизоде смена уже была.
     ///
     /// Эпизод заканчивается успехом текущей стратегии или окном
@@ -765,7 +1021,7 @@ impl DomainState {
                 .get(strategy)
                 .is_some_and(|breaker| breaker.state() == CircuitBreaker::Closed)
         {
-            self.note_current_success(strategy);
+            self.note_current_success_at(strategy, now);
         }
         changed
     }
@@ -832,7 +1088,7 @@ impl DomainState {
                     .get(strategy)
                     .is_some_and(|breaker| breaker.state() == CircuitBreaker::Closed)
             {
-                self.note_current_success(strategy);
+                self.note_current_success_at(strategy, now);
             }
         }
         probe_settled
