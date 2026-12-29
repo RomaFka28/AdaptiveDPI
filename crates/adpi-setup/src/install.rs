@@ -55,7 +55,11 @@ const LOCK_VIOLATION: i32 = 33;
 pub(crate) const STAGING_DIR: &str = ".adpi-setup-staging";
 
 /// Installs or refreshes AdaptiveDPI.
-pub fn run_install(launch_gui: bool) -> Result<(), SetupFailure> {
+///
+/// Returns `Ok(true)` when the pipeline is attached and `adpi-gui.exe` was
+/// successfully spawned de-elevated, allowing the installer console to close
+/// automatically without waiting for Enter.
+pub fn run_install(launch_gui: bool) -> Result<bool, SetupFailure> {
     let install_root = install_root()?;
     let service_dir = service_dir()?;
     let data_root = data_root()?;
@@ -120,7 +124,7 @@ fn fresh_install(
     install_root: &Path,
     service_dir: &Path,
     launch_gui: bool,
-) -> Result<(), SetupFailure> {
+) -> Result<bool, SetupFailure> {
     // The installer creates both product roots itself and refuses to run when
     // either already exists, so nothing is staged below them. The payload is
     // staged in a protected sibling directory instead of %TEMP%: the verifier
@@ -153,10 +157,8 @@ fn fresh_install(
     let launch_exe = front_end_launch_exe(service_dir, &setup_exe);
     register_front_end(&setup_exe, &launch_exe)?;
     print_summary(attached);
-    if launch_gui {
-        launch_gui_non_elevated(&launch_exe);
-    }
-    Ok(())
+    let launched = launch_gui && launch_gui_non_elevated(&launch_exe);
+    Ok(attached && launched)
 }
 
 /// Copies the verified payload into a protected sibling staging directory.
@@ -198,7 +200,7 @@ fn reinstall(
     service_dir: &Path,
     data_root: &Path,
     launch_gui: bool,
-) -> Result<(), SetupFailure> {
+) -> Result<bool, SetupFailure> {
     prepare_directory(install_root)?;
     let _lock = adpi_win::update_lock::UpdateLock::acquire(install_root).map_err(|error| {
         SetupFailure::plain(format!("Не удалось заблокировать установку: {error}"))
@@ -275,10 +277,8 @@ fn reinstall(
         Ok(launch_exe) => {
             transaction.commit()?;
             print_summary(true);
-            if launch_gui {
-                launch_gui_non_elevated(&launch_exe);
-            }
-            Ok(())
+            let launched = launch_gui && launch_gui_non_elevated(&launch_exe);
+            Ok(launched)
         }
         Err(cause) => match transaction.restore(service_dir, &previous_state) {
             Ok(()) if frontend_started => Err(SetupFailure::plain(format!(
@@ -1133,22 +1133,24 @@ fn validate_gui_launch_target(gui_exe: &Path) -> Result<(), String> {
 
 /// Launches `adpi-gui.exe` via Windows Explorer so it runs de-elevated (Medium Integrity)
 /// in the interactive user's session even though `adpi-setup.exe` is elevated.
-fn launch_gui_non_elevated(gui_exe: &Path) {
+///
+/// Returns `true` only when `explorer.exe` was spawned successfully.
+fn launch_gui_non_elevated(gui_exe: &Path) -> bool {
     if validate_gui_launch_target(gui_exe).is_err() {
-        return;
+        return false;
     }
     #[cfg(windows)]
     {
         let Ok(sys) = adpi_win::installer_windows::system_powershell() else {
             println!("Не удалось автоматически открыть окно AdaptiveDPI; запустите ярлык на рабочем столе.");
-            return;
+            return false;
         };
         let explorer = sys.windows_directory.join("explorer.exe");
         let valid_explorer = fs::symlink_metadata(&explorer)
             .is_ok_and(|meta| meta.is_file() && !is_reparse_point(&meta));
         if !valid_explorer {
             println!("Не удалось автоматически открыть окно AdaptiveDPI; запустите ярлык на рабочем столе.");
-            return;
+            return false;
         }
         if Command::new(explorer)
             .arg(gui_exe)
@@ -1156,10 +1158,18 @@ fn launch_gui_non_elevated(gui_exe: &Path) {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .is_err()
+            .is_ok()
         {
+            true
+        } else {
             println!("Не удалось автоматически открыть окно AdaptiveDPI; запустите ярлык на рабочем столе.");
+            false
         }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = gui_exe;
+        false
     }
 }
 
