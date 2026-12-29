@@ -698,6 +698,125 @@ fn apply(app: &ServiceApp, directory: &Path) -> Result<Value, adpi_ipc::ErrorPay
     .result
 }
 
+#[cfg(windows)]
+#[test]
+fn lost_apply_reply_then_network_change_and_stop_preserve_one_version() {
+    use adpi_config::ConfigBundle;
+    use adpi_core::selection::{SelectionPolicy, SelectorController};
+    use adpi_core::traits::{Controller, HandshakeOutcome};
+    use adpi_model::{Decision, DomainName, FlowKey, Protocol};
+    use adpi_win::service::{
+        ControlEvent, Lifecycle, LifecycleDriver, NetworkEvent, NetworkEvents, RuntimeState,
+        RuntimeStatus, StatusReporter,
+    };
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    struct Reporter;
+    impl StatusReporter for Reporter {
+        fn report(&mut self, _: RuntimeStatus) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct Control {
+        app: ServiceApp,
+        starts: usize,
+        selector: Mutex<SelectorController>,
+    }
+    impl Lifecycle for Control {
+        fn start(&mut self) -> Result<(), String> {
+            self.starts += 1;
+            self.app.service_start().map_err(|e| e.to_string())
+        }
+        fn stop(&mut self) -> Result<(), String> {
+            self.app.service_stop().map_err(|e| e.to_string())
+        }
+        fn shutdown(&mut self) -> Result<(), String> {
+            self.app.service_shutdown().map_err(|e| e.to_string())
+        }
+        fn pause(&mut self) -> Result<(), String> {
+            self.app.service_pause().map_err(|e| e.to_string())
+        }
+        fn resume(&mut self) -> Result<(), String> {
+            self.app.service_resume().map_err(|e| e.to_string())
+        }
+        fn check_network(&mut self, _: NetworkEvent) {
+            self.selector.get_mut().unwrap().network_changed();
+        }
+    }
+
+    let directory = TestDir::new("lost-apply");
+    let store = directory.store("active", INITIAL_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner)).unwrap();
+    let candidate = directory.sources("candidate", APPLIED_DOMAINS);
+    let bundle = ConfigBundle::load(&candidate).unwrap();
+    let rule = &bundle.domains[0];
+    let domain = DomainName::parse(&rule.pattern).unwrap();
+    let strategy = &rule.strategy_candidates[0];
+    let mut selector = SelectorController::new(
+        SelectionPolicy::default(),
+        BTreeMap::from([(domain.clone(), rule.strategy_candidates.clone())]),
+    );
+    selector.set_auto_switch(true);
+    let flow = FlowKey::new(
+        [192, 0, 2, 1].into(),
+        [198, 51, 100, 1].into(),
+        42000,
+        443,
+        Protocol::Tcp,
+    );
+    assert_eq!(
+        selector.decide_at(&flow, Some(&domain), Duration::ZERO),
+        Decision::Apply(strategy.clone())
+    );
+    let mut driver = LifecycleDriver::new(
+        Reporter,
+        Control {
+            app,
+            starts: 0,
+            selector: Mutex::new(selector),
+        },
+    );
+    driver.begin().unwrap();
+    // Drop the reply at the transport boundary. Only persisted state can confirm the write.
+    drop(dispatch(
+        &driver.lifecycle().app,
+        &request(
+            2,
+            Command::Config(ConfigCommand::Apply(
+                candidate.to_string_lossy().into_owned(),
+            )),
+        ),
+    ));
+    assert_eq!(status.snapshot().version, Some(2));
+    let events = NetworkEvents::default();
+    let now = Instant::now();
+    events.signal(NetworkEvent::NetworkChanged, now);
+    driver.poll_network(&events, now + Duration::from_secs(2));
+    driver.handle(ControlEvent::Stop).unwrap();
+    driver.poll_network(&events, now + Duration::from_secs(5));
+    driver.finish().unwrap();
+    assert_eq!(driver.state(), RuntimeState::Stopped);
+    assert_eq!(driver.lifecycle().starts, 1);
+    let mut selector = driver.lifecycle().selector.lock().unwrap();
+    selector.record_outcome(
+        &flow,
+        &domain,
+        strategy,
+        HandshakeOutcome::Timeout,
+        Duration::ZERO,
+        Duration::from_secs(5),
+    );
+    assert!(selector.pinned_strategy(&flow).is_none());
+    assert!(selector.domain_state(&domain).is_none());
+    let reopened =
+        FileConfigStore::open(store.directory().to_owned(), Arc::new(SystemClock::new())).unwrap();
+    assert_eq!(adpi_service::app::config_version(&reopened), 2);
+}
+
 #[test]
 fn startup_store_omits_excluded_rules_from_the_domain_view() {
     let directory = TestDir::new("startup");
