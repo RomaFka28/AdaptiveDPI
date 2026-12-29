@@ -74,7 +74,7 @@ impl Default for GuiState {
             active_action: None,
             clash_profile_path: String::new(),
             detected_clash_profiles: Vec::new(),
-            calibrate_target: CalibrateTarget::All,
+            calibrate_target: CalibrateTarget::YouTube,
             action_started_at: None,
             issue_report_copied: false,
             busy: false,

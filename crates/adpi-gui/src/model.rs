@@ -977,3 +977,110 @@ pub fn format_cli_error(raw: &str) -> String {
     }
     trimmed.to_owned()
 }
+
+/// Formats `adpi-cli clash status --json` into a clear Russian summary.
+#[must_use]
+pub fn format_clash_status_summary(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let patched = value
+        .get("patched")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_rules = value
+        .get("has_rules_section")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let malformed = value
+        .get("malformed_markers")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rule_count = value
+        .get("managed_rule_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let backup = value
+        .get("backup_exists")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let profile = value.get("profile").and_then(Value::as_str).unwrap_or("?");
+
+    if malformed {
+        return Some(format!(
+            "В профиле `{profile}` повреждены маркеры AdaptiveDPI. Сначала восстановите из резервной копии."
+        ));
+    }
+    if !has_rules {
+        return Some(format!(
+            "В профиле `{profile}` нет секции `rules:` — патчер не сможет добавить DIRECT-правила."
+        ));
+    }
+    if patched {
+        let backup_note = if backup { ", бэкап есть" } else { "" };
+        Some(format!(
+            "Профиль уже настроен: добавлено {rule_count} DIRECT-правил{backup_note}."
+        ))
+    } else {
+        Some(
+            "Профиль найден, правила AdaptiveDPI ещё не добавлены. Нажмите «Применить (patch)»."
+                .to_owned(),
+        )
+    }
+}
+
+/// Formats `adpi-cli clash patch` or `clash restore` text output into a clear Russian summary.
+#[must_use]
+pub fn format_clash_action_summary(is_restore: bool, raw: &str) -> Option<String> {
+    let mut changed = None;
+    let mut rule_count = None;
+    let mut backup = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("changed:") {
+            let val = v.trim();
+            if val.eq_ignore_ascii_case("true") {
+                changed = Some(true);
+            } else if val.eq_ignore_ascii_case("false") {
+                changed = Some(false);
+            }
+        } else if let Some(v) = if is_restore {
+            trimmed.strip_prefix("removed_rules:")
+        } else {
+            trimmed.strip_prefix("managed_rules:")
+        } {
+            rule_count = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = if is_restore {
+            trimmed.strip_prefix("restored_from_backup:")
+        } else {
+            trimmed.strip_prefix("backup_created:")
+        } {
+            backup = v.trim().eq_ignore_ascii_case("true");
+        }
+    }
+
+    let changed = changed?;
+    if is_restore {
+        if !changed {
+            Some(
+                "Откат не требуется: правил AdaptiveDPI в этом файле не было, файл не изменён."
+                    .to_owned(),
+            )
+        } else if backup {
+            Some("Профиль полностью восстановлен из резервной копии (.adpi-backup).".to_owned())
+        } else {
+            let n = rule_count.unwrap_or(0);
+            Some(format!("Откат выполнен: удалено {n} правил AdaptiveDPI."))
+        }
+    } else if changed {
+        let n = rule_count.unwrap_or(0);
+        let b = if backup {
+            ", резервная копия создана"
+        } else {
+            ""
+        };
+        Some(format!(
+            "Готово: профиль обновлён ({n} DIRECT-правил){b}. Перезагрузите профиль в Clash Verge."
+        ))
+    } else {
+        Some("Профиль уже настроен (изменений не потребовалось).".to_owned())
+    }
+}
