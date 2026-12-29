@@ -2154,6 +2154,175 @@ fn udp_silence_emits_rate_limited_icmp_port_unreachable_and_resets_on_reply() {
 }
 
 #[test]
+fn udp_silence_resets_on_inbound_reply_and_enforces_cooldown() {
+    use adpi_core::decision::UdpSilenceConfig;
+    use adpi_core::pipeline::METRIC_UDP_SILENCE_ICMP_SENT;
+    use adpi_model::PacketDirection;
+
+    let payload = vec![0u8; 64];
+    let out_pkt = udp_packet(QUIC_PORT, &payload);
+    let mut in_bytes = out_pkt.bytes.as_slice().to_vec();
+    let (src_ip, dst_ip) = (
+        [in_bytes[12], in_bytes[13], in_bytes[14], in_bytes[15]],
+        [in_bytes[16], in_bytes[17], in_bytes[18], in_bytes[19]],
+    );
+    in_bytes[12..16].copy_from_slice(&dst_ip);
+    in_bytes[16..20].copy_from_slice(&src_ip);
+    let (src_port, dst_port) = ([in_bytes[20], in_bytes[21]], [in_bytes[22], in_bytes[23]]);
+    in_bytes[20..22].copy_from_slice(&dst_port);
+    in_bytes[22..24].copy_from_slice(&src_port);
+    let in_pkt = PacketRecord {
+        addr: PacketAddr::new(PacketDirection::Inbound),
+        bytes: std::sync::Arc::new(in_bytes),
+    };
+
+    let metrics = FakeMetrics::new();
+    let clock = FakeClock::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(vec![
+            out_pkt.clone(),
+            out_pkt.clone(),
+            in_pkt.clone(),
+            out_pkt.clone(),
+            out_pkt.clone(),
+            out_pkt.clone(),
+            out_pkt.clone(),
+            out_pkt.clone(),
+        ]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_udp_silence(UdpSilenceConfig {
+        threshold: Duration::from_secs(2),
+        min_outbound_packets: 2,
+        cooldown: Duration::from_secs(5),
+        max_icmp_per_flow: 2,
+    });
+
+    // t=0s: out 1; t=1s: out 2 (below threshold).
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(out_pkt.clone())
+    );
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(out_pkt.clone())
+    );
+    // t=2s: inbound reply resets outbound count & silence timer.
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(in_pkt)
+    );
+    // t=3s: out 1 after reply -> no ICMP (count reset to 1, only 1s since reply).
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(out_pkt.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_SILENCE_ICMP_SENT), 0);
+    // t=4s: out 2 after reply, 2s since last reply (t=2s) -> emits 1st ICMP.
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(out_pkt.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_SILENCE_ICMP_SENT), 1);
+    // t=6s: only 2s elapsed (< 5s cooldown) -> suppressed.
+    clock.advance(Duration::from_secs(2));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(out_pkt.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_SILENCE_ICMP_SENT), 1);
+    // t=8s: only 4s elapsed (< 5s cooldown) -> suppressed.
+    clock.advance(Duration::from_secs(2));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(out_pkt.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_SILENCE_ICMP_SENT), 1);
+    // t=10s: 6s elapsed (>= 5s cooldown) -> emits 2nd ICMP (cap reached).
+    clock.advance(Duration::from_secs(2));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(out_pkt)
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_SILENCE_ICMP_SENT), 2);
+}
+
+#[test]
+fn udp_silence_skips_voice_flows_and_fails_open_on_sink_error() {
+    use adpi_core::decision::UdpSilenceConfig;
+    use adpi_core::pipeline::METRIC_UDP_SILENCE_ICMP_SENT;
+
+    // 1. Voice flow (Discord IP discovery) on port 443 must never trigger udp_silence ICMP.
+    let voice_pkt = udp_packet(QUIC_PORT, &voice_discovery());
+    let metrics_voice = FakeMetrics::new();
+    let clock_voice = FakeClock::new();
+    let mut voice_pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(vec![voice_pkt.clone(), voice_pkt.clone()]),
+        FakePacketSink::new(),
+        clock_voice.clone(),
+        metrics_voice.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_udp_silence(UdpSilenceConfig {
+        threshold: Duration::from_secs(1),
+        min_outbound_packets: 1,
+        cooldown: Duration::from_secs(1),
+        max_icmp_per_flow: 2,
+    });
+    assert_eq!(
+        voice_pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(voice_pkt.clone())
+    );
+    clock_voice.advance(Duration::from_secs(5));
+    assert_eq!(
+        voice_pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(voice_pkt)
+    );
+    assert_eq!(metrics_voice.counter(METRIC_UDP_SILENCE_ICMP_SENT), 0);
+
+    // 2. Sink error when injecting synthetic ICMP must fail open and forward the original.
+    let payload = vec![0u8; 64];
+    let p1 = udp_packet(QUIC_PORT, &payload);
+    let p2 = udp_packet(QUIC_PORT, &payload);
+    let metrics_err = FakeMetrics::new();
+    let clock_err = FakeClock::new();
+    let mut err_pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(vec![p1.clone(), p2.clone()]),
+        FakePacketSink::failing_after(1),
+        clock_err.clone(),
+        metrics_err.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_udp_silence(UdpSilenceConfig {
+        threshold: Duration::from_secs(1),
+        min_outbound_packets: 2,
+        cooldown: Duration::from_secs(5),
+        max_icmp_per_flow: 1,
+    });
+    assert_eq!(
+        err_pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(p1)
+    );
+    clock_err.advance(Duration::from_secs(2));
+    assert_eq!(
+        err_pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(p2)
+    );
+    assert_eq!(metrics_err.counter(METRIC_UDP_SILENCE_ICMP_SENT), 0);
+    assert_eq!(metrics_err.counter(METRIC_SINK_ERRORS), 1);
+}
+
+#[test]
 fn udp_voice_pipeline_tracks_class_and_first_reply_metric() {
     use adpi_core::pipeline::{METRIC_UDP_CLASS_DISCORD_DISCOVERY, METRIC_UDP_VOICE_REPLY};
     use adpi_model::PacketDirection;

@@ -197,7 +197,13 @@ impl FlowEntry {
     }
 
     /// Records the observed raw-IP UDP protocol class for this flow.
+    ///
+    /// A previously classified voice class (`Stun` / `DiscordIpDiscovery`) is
+    /// never downgraded to a non-voice class.
     pub fn observe_udp_proto_class(&mut self, class: UdpProtoClass) {
+        if self.is_udp_voice() && !class.is_voice() {
+            return;
+        }
         if class != UdpProtoClass::Unknown {
             self.udp_proto_class = Some(class);
         } else if self.udp_proto_class.is_none() {
@@ -245,12 +251,13 @@ impl FlowEntry {
     /// counting/penalties so microphone or voice silence does not trigger false
     /// positives. Returns `true` only on the first reply for a voice flow.
     pub fn observe_udp_server_reply(&mut self) -> bool {
-        let first_voice_reply = self.is_udp_voice() && !self.udp_voice_reply_seen;
-        self.udp_voice_reply_seen = true;
-        if self.is_udp_voice() {
-            self.udp_loss_suppressed = true;
-            self.udp_loss_count = 0;
+        if !self.is_udp_voice() {
+            return false;
         }
+        let first_voice_reply = !self.udp_voice_reply_seen;
+        self.udp_voice_reply_seen = true;
+        self.udp_loss_suppressed = true;
+        self.udp_loss_count = 0;
         first_voice_reply
     }
 

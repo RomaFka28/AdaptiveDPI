@@ -386,6 +386,9 @@ impl RuleIndex {
         group_key: DomainName,
         candidates: Vec<StrategyId>,
     ) {
+        if self.no_direct_exact.contains(&domain) {
+            self.no_direct_exact.insert(group_key.clone());
+        }
         self.exact_groups.insert(domain, group_key.clone());
         if !candidates.is_empty() {
             self.group_candidates.insert(group_key, candidates);
@@ -404,6 +407,9 @@ impl RuleIndex {
         candidates: Vec<StrategyId>,
     ) {
         let key = suffix_key(apex.as_str());
+        if self.no_direct_suffixes.contains(&key) {
+            self.no_direct_exact.insert(group_key.clone());
+        }
         self.suffix_groups.insert(key, group_key.clone());
         if !candidates.is_empty() {
             self.group_candidates.insert(group_key, candidates);
@@ -412,14 +418,25 @@ impl RuleIndex {
 
     /// Marks an exact domain (or canonical zone group key) as `no_direct`.
     ///
-    /// Fail-open on malformed packets or runtime errors still applies.
+    /// Fail-open on malformed packets or runtime errors still applies. If this
+    /// domain belongs to a zone group, the group key is also marked `no_direct`.
     pub fn mark_no_direct_exact(&mut self, domain: DomainName) {
+        if let Some(group_key) = self.exact_groups.get(&domain).cloned() {
+            self.no_direct_exact.insert(group_key);
+        }
         self.no_direct_exact.insert(domain);
     }
 
     /// Marks strict subdomains of `apex` as `no_direct`.
+    ///
+    /// If `apex` belongs to a zone group, the group key is also marked
+    /// `no_direct` regardless of whether the group name is a subdomain of `apex`.
     pub fn mark_no_direct_suffix(&mut self, apex: DomainName) {
-        self.no_direct_suffixes.insert(suffix_key(apex.as_str()));
+        let key = suffix_key(apex.as_str());
+        if let Some(group_key) = self.suffix_groups.get(&key).cloned() {
+            self.no_direct_exact.insert(group_key);
+        }
+        self.no_direct_suffixes.insert(key);
     }
 
     /// Returns the number of configured zone group keys.
@@ -664,8 +681,13 @@ impl RuleCandidates {
 
     /// Returns true when `domain` (or its zone group) forbids downgrading to
     /// direct passthrough during strategy selection.
+    ///
+    /// Exclude rules always win over `no_direct`.
     #[must_use]
     pub fn is_no_direct(&self, domain: &DomainName) -> bool {
+        if self.is_domain_excluded(domain) {
+            return false;
+        }
         if self.index.no_direct_exact.contains(domain)
             || self.no_direct_suffixes.lookup(domain).is_some()
         {
@@ -1246,9 +1268,29 @@ mod tests {
         assert!(rules.is_no_direct(&domain("gateway.discord.gg")));
         assert!(!rules.is_no_direct(&domain("example.com")));
 
-        // Excluded subdomain keeps its own key and returns no group.
+        // Excluded subdomain keeps its own key, returns no group, and exclude wins over no_direct.
         let excluded = domain("excluded.discord.media");
         assert_eq!(rules.group_for(&excluded), None);
-        assert_eq!(rules.rule_key_for(&excluded), RuleKey::Domain(excluded));
+        assert_eq!(
+            rules.rule_key_for(&excluded),
+            RuleKey::Domain(excluded.clone())
+        );
+        assert!(!rules.is_no_direct(&excluded));
+
+        // Arbitrary group key (not a subdomain of the suffix) still inherits no_direct.
+        let arbitrary_group = zone_group_domain("voice").expect("valid group");
+        assert_eq!(arbitrary_group.as_str(), "group.voice");
+        let mut idx2 = RuleIndex::default();
+        let apex2 = domain("media.example");
+        idx2.insert_suffix(apex2.clone(), strats.clone(), Vec::new());
+        idx2.insert_suffix_group(apex2.clone(), arbitrary_group.clone(), strats.clone());
+        idx2.mark_no_direct_suffix(apex2);
+        let rules2 = RuleCandidates::new(exact(&[]), idx2);
+        let sub = domain("eu1.media.example");
+        let gk = rules2.rule_key_for(&sub);
+        assert_eq!(gk, RuleKey::Domain(arbitrary_group));
+        assert!(rules2.is_no_direct(&sub));
+        assert!(rules2.is_rule_key_no_direct(&gk));
+        assert_eq!(rules2.candidates_for_rule_key(&gk), Some(strats.as_slice()));
     }
 }

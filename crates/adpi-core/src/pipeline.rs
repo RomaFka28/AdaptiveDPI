@@ -1036,6 +1036,8 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     udp_silence: Option<UdpSilenceConfig>,
     /// Per-flow outbound/inbound activity for `udp_silence` detection.
     udp_silence_flows: HashMap<FlowKey, UdpSilenceState>,
+    /// Last instant a full TTL sweep ran on `udp_silence_flows` when at capacity.
+    last_udp_silence_prune: Option<Duration>,
     /// Последний фоновый проход timeout-проверки.
     last_handshake_reap: Option<Duration>,
     /// Последний периодический maintenance-проход packet loop.
@@ -1121,6 +1123,7 @@ where
             last_quic_full_prune: None,
             udp_silence: None,
             udp_silence_flows: HashMap::new(),
+            last_udp_silence_prune: None,
             last_handshake_reap: None,
             last_maintenance_prune: None,
             #[cfg(debug_assertions)]
@@ -1202,6 +1205,7 @@ where
             last_quic_full_prune: self.last_quic_full_prune,
             udp_silence: self.udp_silence,
             udp_silence_flows: self.udp_silence_flows,
+            last_udp_silence_prune: self.last_udp_silence_prune,
             last_handshake_reap: self.last_handshake_reap,
             last_maintenance_prune: self.last_maintenance_prune,
             #[cfg(debug_assertions)]
@@ -1447,6 +1451,7 @@ where
             .retain(|_, flow| now.saturating_sub(flow.last_seen) < QUIC_FLOW_TTL);
         self.udp_silence_flows
             .retain(|_, state| now.saturating_sub(state.last_seen) < QUIC_FLOW_TTL);
+        self.last_udp_silence_prune = Some(now);
         self.direct_flows.retain(|_, sticky| sticky.until > now);
         let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
         let _ = catch_unwind(AssertUnwindSafe(|| self.verdicts.prune(now)));
@@ -3578,8 +3583,14 @@ where
         if self.udp_silence_flows.len() >= MAX_QUIC_FLOWS
             && !self.udp_silence_flows.contains_key(&flow_key)
         {
-            self.udp_silence_flows
-                .retain(|_, state| now.saturating_sub(state.last_seen) < QUIC_FLOW_TTL);
+            let prune_due = self
+                .last_udp_silence_prune
+                .is_none_or(|last| now.saturating_sub(last) >= QUIC_FULL_PRUNE_INTERVAL);
+            if prune_due {
+                self.last_udp_silence_prune = Some(now);
+                self.udp_silence_flows
+                    .retain(|_, state| now.saturating_sub(state.last_seen) < QUIC_FLOW_TTL);
+            }
             if self.udp_silence_flows.len() >= MAX_QUIC_FLOWS {
                 return;
             }

@@ -1405,9 +1405,11 @@ pub(crate) fn valid_rule_pattern(pattern: &str) -> bool {
 
 /// Returns true for a valid domain rule `group` identifier.
 ///
-/// Accepts non-empty ASCII labels separated by `.` using only alphanumeric
-/// characters, `-`, and `_` (no whitespace, leading/trailing dots or hyphens,
-/// or empty labels), up to 128 bytes.
+/// Matches `adpi_model::DomainName::parse` constraints so any accepted group
+/// name converts cleanly to a canonical zone [`DomainName`]: non-empty ASCII
+/// labels (1..=63 bytes) separated by `.`, using only alphanumeric characters
+/// and `-` (no whitespace, underscores, leading/trailing dots or hyphens, or
+/// empty labels), up to 128 bytes total.
 #[must_use]
 pub(crate) fn valid_group_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 128 {
@@ -1418,11 +1420,12 @@ pub(crate) fn valid_group_name(name: &str) -> bool {
     }
     name.split('.').all(|label| {
         !label.is_empty()
+            && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
             && label
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 

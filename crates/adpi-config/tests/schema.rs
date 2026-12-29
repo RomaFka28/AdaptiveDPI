@@ -3326,8 +3326,17 @@ strategy_candidates = ["tls_split"]
     assert_eq!(bundle.domains[1].group, None);
     assert!(!bundle.domains[1].no_direct);
 
-    // Invalid group names (whitespace, empty, leading dot) are rejected.
-    for bad in ["", "bad group", ".leading.dot", "trailing.dot.", "a..b"] {
+    // Invalid group names (whitespace, empty, leading dot, underscore, >63-byte label) are rejected.
+    let overlong_label = "a".repeat(64);
+    for bad in [
+        "",
+        "bad group",
+        ".leading.dot",
+        "trailing.dot.",
+        "a..b",
+        "discord_voice",
+        overlong_label.as_str(),
+    ] {
         let bad_domains = format!(
             r#"
 version = 1
