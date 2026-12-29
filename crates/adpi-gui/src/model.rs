@@ -5,6 +5,50 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Primary sidebar navigation tab in the redesigned macOS-style window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavTab {
+    /// Simple user dashboard: big toggle, 4 status cards, quick site check.
+    #[default]
+    Overview,
+    /// Dedicated Clash Verge YAML setup screen.
+    ClashVerge,
+    /// Strategy calibration screen.
+    Calibrate,
+    /// Expert telemetry screen (Ladder + Verdict Board + Issue report).
+    Expert,
+}
+
+impl NavTab {
+    /// All tabs in sidebar display order.
+    pub const ALL: [Self; 4] = [
+        Self::Overview,
+        Self::ClashVerge,
+        Self::Calibrate,
+        Self::Expert,
+    ];
+
+    /// Short Russian label shown in the sidebar.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Обзор",
+            Self::ClashVerge => "Clash Verge",
+            Self::Calibrate => "Подбор",
+            Self::Expert => "Для профи",
+        }
+    }
+
+    /// Maps a sidebar tab to the legacy `GuiMode` enum for report compatibility.
+    #[must_use]
+    pub const fn to_gui_mode(self) -> GuiMode {
+        match self {
+            Self::Expert => GuiMode::Expert,
+            Self::Overview | Self::ClashVerge | Self::Calibrate => GuiMode::Simple,
+        }
+    }
+}
+
 /// Top-level presentation mode for the GUI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GuiMode {
@@ -1030,12 +1074,18 @@ pub fn format_clash_status_summary(raw: &str) -> Option<String> {
 /// Formats `adpi-cli clash patch` or `clash restore` text output into a clear Russian summary.
 #[must_use]
 pub fn format_clash_action_summary(is_restore: bool, raw: &str) -> Option<String> {
+    let mut profile_path: Option<&str> = None;
     let mut changed = None;
     let mut rule_count = None;
     let mut backup = false;
     for line in raw.lines() {
         let trimmed = line.trim();
-        if let Some(v) = trimmed.strip_prefix("changed:") {
+        if let Some(v) = trimmed.strip_prefix("profile:") {
+            let p = v.trim();
+            if !p.is_empty() {
+                profile_path = Some(p);
+            }
+        } else if let Some(v) = trimmed.strip_prefix("changed:") {
             let val = v.trim();
             if val.eq_ignore_ascii_case("true") {
                 changed = Some(true);
@@ -1072,15 +1122,20 @@ pub fn format_clash_action_summary(is_restore: bool, raw: &str) -> Option<String
         }
     } else if changed {
         let n = rule_count.unwrap_or(0);
-        let b = if backup {
-            ", резервная копия создана"
-        } else {
-            ""
-        };
-        Some(format!(
-            "Готово: профиль обновлён ({n} DIRECT-правил){b}. Перезагрузите профиль в Clash Verge."
-        ))
+        let mut msg = format!(
+            "Файл обновлён прямо на месте (ничего не скачивалось): добавлено {n} DIRECT-правил."
+        );
+        if let Some(p) = profile_path {
+            msg.push_str(&format!("\nФайл: {p}"));
+            if backup {
+                msg.push_str(&format!("\nРезервная копия: {p}.adpi-backup"));
+            }
+        } else if backup {
+            msg.push_str("\nРезервная копия (.adpi-backup) создана рядом с файлом.");
+        }
+        msg.push_str("\nДальше: откройте Clash Verge и обновите этот профиль.");
+        Some(msg)
     } else {
-        Some("Профиль уже настроен (изменений не потребовалось).".to_owned())
+        Some("Этот файл уже настроен — новых изменений не потребовалось.".to_owned())
     }
 }

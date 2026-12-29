@@ -8,8 +8,8 @@ use serde_json::Value;
 use crate::ipc_client::{CalibrateTarget, CliAction};
 use crate::model::{
     build_ladder, build_pills, build_verdict_board, parse_clash_status, parse_selection_entries,
-    parse_status_snapshot, ClashSnapshot, GuiMode, LadderEntry, SelectionEntry, ServiceSnapshot,
-    StatusPill, VerdictEntry,
+    parse_status_snapshot, ClashSnapshot, GuiMode, LadderEntry, NavTab, SelectionEntry,
+    ServiceSnapshot, StatusPill, VerdictEntry,
 };
 use crate::redact::redact_secrets;
 use crate::tray::{TrayState, TrayStatusKind};
@@ -19,6 +19,10 @@ use crate::tray::{TrayState, TrayStatusKind};
 pub struct GuiState {
     /// Current view mode (`Simple` or `Expert`).
     pub mode: GuiMode,
+    /// Active sidebar navigation tab.
+    pub active_tab: NavTab,
+    /// When true, Expert Verdict Board shows only active/interesting domains (hiding idle wildcards).
+    pub expert_only_active: bool,
     /// Whether the last IPC `status` call succeeded.
     pub service_available: bool,
     /// Last IPC or action error message (redacted).
@@ -61,6 +65,8 @@ impl Default for GuiState {
     fn default() -> Self {
         let mut state = Self {
             mode: GuiMode::Simple,
+            active_tab: NavTab::Overview,
+            expert_only_active: true,
             service_available: false,
             last_error: None,
             snapshot: ServiceSnapshot::default(),
@@ -95,11 +101,21 @@ impl GuiState {
     /// Switches explicitly between `Simple` and `Expert`.
     pub fn set_mode(&mut self, mode: GuiMode) {
         self.mode = mode;
+        self.active_tab = match mode {
+            GuiMode::Simple => NavTab::Overview,
+            GuiMode::Expert => NavTab::Expert,
+        };
+    }
+
+    /// Selects a sidebar navigation tab and keeps `mode` synchronized.
+    pub fn set_tab(&mut self, tab: NavTab) {
+        self.active_tab = tab;
+        self.mode = tab.to_gui_mode();
     }
 
     /// Toggles between `Simple` and `Expert`.
     pub fn toggle_mode(&mut self) {
-        self.mode = self.mode.toggled();
+        self.set_mode(self.mode.toggled());
     }
 
     /// Computes the four Simple-mode status pills.

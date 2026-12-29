@@ -228,11 +228,11 @@ impl CalibrateTarget {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::All => "Все (~2-3 мин)",
-            Self::YouTube => "YouTube (~30с)",
-            Self::Discord => "Discord (~30с)",
-            Self::Roblox => "Roblox (~30с)",
-            Self::X => "X (~30с)",
+            Self::All => "Все сервисы",
+            Self::YouTube => "YouTube",
+            Self::Discord => "Discord",
+            Self::Roblox => "Roblox",
+            Self::X => "X",
         }
     }
 }
@@ -576,4 +576,40 @@ if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Consol
     } else {
         Ok(Some(selected))
     }
+}
+
+/// Reveals an existing local file in Windows Explorer without shell interpolation.
+/// Rejects UNC paths, NUL bytes, and missing files; resolves `explorer.exe` strictly from `SystemRoot`.
+pub fn reveal_file_in_explorer(raw_path: &str) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("путь к файлу не указан".to_owned());
+    }
+    if trimmed.starts_with(r"\\") {
+        return Err("сетевые UNC-пути не поддерживаются".to_owned());
+    }
+    let target = PathBuf::from(trimmed);
+    if !target.is_file() {
+        return Err(format!("файл не найден: {trimmed}"));
+    }
+    if !cfg!(windows) {
+        return Err("открытие папки поддерживается только на Windows".to_owned());
+    }
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .ok_or_else(|| "переменная SystemRoot не задана".to_owned())?;
+    let sys_root_path = PathBuf::from(sys_root);
+    if !sys_root_path.is_absolute() {
+        return Err("переменная SystemRoot должна быть абсолютным путём".to_owned());
+    }
+    let explorer = sys_root_path.join("explorer.exe");
+    if !explorer.is_file() {
+        return Err(format!("explorer.exe не найден: {}", explorer.display()));
+    }
+    let select_arg = format!("/select,{trimmed}");
+    ProcessCommand::new(explorer)
+        .arg(select_arg)
+        .spawn()
+        .map_err(|err| format!("не удалось открыть папку: {err}"))?;
+    Ok(())
 }
