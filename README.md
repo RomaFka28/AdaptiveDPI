@@ -1,34 +1,100 @@
-# AdaptiveDPI
+<div align="center">
 
-[![CI](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml/badge.svg)](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/RomaFka28/AdaptiveDPI)](https://github.com/RomaFka28/AdaptiveDPI/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/RomaFka28/AdaptiveDPI/total)](https://github.com/RomaFka28/AdaptiveDPI/releases)
-[![License: MIT](https://img.shields.io/github/license/RomaFka28/AdaptiveDPI)](LICENSE)
+<img src="docs/assets/logo.png" alt="AdaptiveDPI" width="112" />
 
-AdaptiveDPI помогает открывать YouTube, Discord, Roblox и X в сетях с DPI-фильтрацией. Приложение обрабатывает трафик на вашем устройстве. Программа не скрывает ваш IP-адрес.
+<h1>AdaptiveDPI</h1>
 
-[Скачать](#установка) · [Windows](#windows-1011-x64) · [macOS](#macos-apple-silicon-macos-140) · [Диагностика](#диагностика) · [English](#english)
+<p>
+  <strong>Локальный обход DPI-блокировок для Windows и macOS на Rust</strong><br />
+  YouTube, Discord, Roblox и X работают напрямую — без VPN, чужих серверов и подмены сертификатов.
+</p>
+
+<p>
+  <a href="https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RomaFka28/AdaptiveDPI/ci.yml?style=for-the-badge&logo=githubactions&logoColor=white&label=CI" alt="CI" /></a>
+  <a href="https://github.com/RomaFka28/AdaptiveDPI/releases/latest"><img src="https://img.shields.io/github/v/release/RomaFka28/AdaptiveDPI?style=for-the-badge&logo=github&logoColor=white&color=0ea5e9&label=Release" alt="Release" /></a>
+  <a href="https://github.com/RomaFka28/AdaptiveDPI/releases"><img src="https://img.shields.io/github/downloads/RomaFka28/AdaptiveDPI/total?style=for-the-badge&color=10b981&label=Downloads" alt="Downloads" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/RomaFka28/AdaptiveDPI?style=for-the-badge&color=6366f1&label=License" alt="License: MIT" /></a>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
+  <img src="https://img.shields.io/badge/Rust-Native%20Service-F97316?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
+</p>
+
+<p>
+  <a href="#установка">Скачать</a> ·
+  <a href="#возможности">Возможности</a> ·
+  <a href="#windows-1011-x64">Windows</a> ·
+  <a href="#macos-apple-silicon-macos-140">macOS</a> ·
+  <a href="#как-подключить-clash-verge">Clash Verge</a> ·
+  <a href="#диагностика">Диагностика</a> ·
+  <a href="#english">English</a>
+</p>
+
+</div>
+
+---
+
+### Приложение для Windows
+
+<div align="center">
+  <img src="docs/assets/windows-overview.png" alt="AdaptiveDPI в Windows. Вкладка «Обзор» со статусом защиты сети, голоса и игр, DNS и Clash Verge и кнопкой «Проверить сайты»." width="860" />
+  <br />
+  <sub><em>Вкладка «Обзор» в <a href="https://github.com/RomaFka28/AdaptiveDPI/pull/32">тестовой сборке 1.2.0 для Windows</a>. Снимок сделан до смены номера версии.</em></sub>
+</div>
+
+<br />
+
+> [!IMPORTANT]
+> AdaptiveDPI — **не VPN** и не инструмент анонимности. Трафик обрабатывается локально на вашем устройстве, не проходит через чужие серверы и не скрывает ваш IP-адрес.
+
+---
+
+## Возможности
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🛡️ Локально и без просадки скорости</strong><br />
+      Работает напрямую через WinDivert 2.2.2 на Windows и нативное приложение в строке меню на macOS. Без TLS MITM и чужих прокси.
+    </td>
+    <td width="50%" valign="top">
+      <strong>⚡ Автономная служба на Rust</strong><br />
+      Работает в фоне даже при закрытом окне, сама восстанавливается после сна и смены сети и уходит в fail-open при любой ошибке.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🧩 Совместная работа с Clash Verge</strong><br />
+      В 2 клика добавляет правила <code>DIRECT</code> для доменов AdaptiveDPI с резервной копией <code>.adpi-backup</code>, сохраняя ваши прокси и секреты.
+    </td>
+    <td width="50%" valign="top">
+      <strong>🎮 Голос, игры и защита DNS</strong><br />
+      Отдельная обработка UDP для Discord и Roblox, а также сверка системного DNS с DNS over HTTPS для доменов из <code>[dns_pin]</code>.
+    </td>
+  </tr>
+</table>
+
+---
 
 ## Установка
 
-**Версия 1.2.0 в разработке.** На странице показано новое приложение для Windows. Ссылки в таблице ведут на [последний опубликованный выпуск][latest].
+> [!NOTE]
+> **Версия 1.2.0 в разработке.** На странице показан новый графический интерфейс для Windows. Ссылки в таблице ведут на [последний опубликованный выпуск][latest].
 
 | Система | Файлы | Инструкция |
 | --- | --- | --- |
 | **Windows 10/11 x64** | [AdaptiveDPI-Setup.exe][setup] · [SHA-256][checksums] | [Установить в Windows](#установка-и-первый-запуск) |
 | **macOS 14+ · Apple Silicon** | [ZIP для arm64][mac-zip] · [SHA-256][mac-sums] | [Установить на Mac](#установка-на-mac) |
 
-### Приложение для Windows
-
-![AdaptiveDPI в Windows. Вкладка «Обзор» со статусом защиты сети, голоса и игр, DNS и Clash Verge и кнопкой «Проверить сайты».](docs/assets/windows-overview.png)
-
-*Вкладка «Обзор» в [тестовой сборке для Windows](https://github.com/RomaFka28/AdaptiveDPI/pull/32). Снимок сделан до смены номера версии.*
+---
 
 ## Windows 10/11 x64
 
 ### Установка и первый запуск
 
-1. Скачайте [AdaptiveDPI-Setup.exe][setup] и [checksums.txt][checksums] из одного выпуска. В папке загрузки откройте PowerShell и вычислите контрольную сумму установщика.
+1. Скачайте [AdaptiveDPI-Setup.exe][setup] и [checksums.txt][checksums] из одного выпуска. В папке загрузки откройте PowerShell и вычислите контрольную сумму установщика:
 
    ```powershell
    Get-FileHash .\AdaptiveDPI-Setup.exe -Algorithm SHA256
@@ -42,13 +108,14 @@ AdaptiveDPI помогает открывать YouTube, Discord, Roblox и X в
 
 | Задача | Что нажать |
 | --- | --- |
-| Проверить доступность сайтов | **Обзор → Проверить сайты**. Внизу окна появятся результаты для каждого сервиса. |
-| Сделать паузу | На вкладке **«Обзор»** нажмите **«Приостановить защиту»**. Для продолжения нажмите **«Возобновить защиту»**. |
-| Проверить настройки для сервиса | На вкладке **«Подбор»** выберите сервис и нажмите **«Запустить подбор»**. Проверка занимает около минуты на один сервис. Результат появится на экране, настройки останутся прежними. |
-| Проверить выбор стратегии | На вкладке **«Для профи»** найдите нужный домен и посмотрите столбцы **«Стратегия»** и **«Причина»**. |
-| Использовать AdaptiveDPI вместе с Clash Verge | Откройте **«Clash Verge»** и [проверьте активный профиль](#как-подключить-clash-verge). |
+| **Проверить доступность сайтов** | **Обзор → Проверить сайты**. Внизу окна появятся результаты для каждого сервиса. |
+| **Сделать паузу** | На вкладке **«Обзор»** нажмите **«Приостановить защиту»**. Для продолжения нажмите **«Возобновить защиту»**. |
+| **Проверить настройки для сервиса** | На вкладке **«Подбор»** выберите сервис и нажмите **«Запустить подбор»**. Проверка занимает около минуты на один сервис. Результат появится на экране, настройки останутся прежними. |
+| **Проверить выбор стратегии** | На вкладке **«Для профи»** найдите нужный домен и посмотрите столбцы **«Стратегия»** и **«Причина»**. |
+| **Использовать вместе с Clash Verge** | Откройте **«Clash Verge»** и [проверьте активный профиль](#как-подключить-clash-verge). |
 
-Если при запуске подбора, приостановке или возобновлении защиты появляется ошибка доступа, откройте AdaptiveDPI от имени администратора.
+> [!TIP]
+> Если при запуске подбора, приостановке или возобновлении защиты появляется ошибка доступа, откройте AdaptiveDPI от имени администратора.
 
 ### Как подключить Clash Verge
 
@@ -82,7 +149,7 @@ AdaptiveDPI помогает открывать YouTube, Discord, Roblox и X в
 
 Если проблема сохраняется после проверки сайтов, выберите **«Для профи» → «Скопировать отчёт для Issue»**. Перед [отправкой отчёта](CONTRIBUTING.md#отправка-дампов) удалите из него личные данные.
 
-Журнал службы находится в `%ProgramData%\AdaptiveDPI\logs\adaptivedpi.log`. Для подробной проверки откройте PowerShell и перейдите в каталог службы.
+Журнал службы находится в `%ProgramData%\AdaptiveDPI\logs\adaptivedpi.log`. Для подробной проверки откройте PowerShell и перейдите в каталог службы:
 
 ```powershell
 Set-Location "$env:ProgramFiles\AdaptiveDPI\service"
@@ -96,7 +163,7 @@ Set-Location "$env:ProgramFiles\AdaptiveDPI\service"
 | `.\adpi-cli.exe log-tail 200` | Последние 200 строк журнала |
 | `.\adpi-cli.exe doctor --issue` | Краткий отчёт для GitHub Issue |
 
-Если у вас есть исходники, [скрипт диагностики](scripts/collect-diag.ps1) соберёт результаты проверок и последние 200 строк журнала в один файл в `%TEMP%`. Запустите скрипт из корня репозитория и проверьте файл перед публикацией.
+Если у вас есть исходники, [скрипт диагностики](scripts/collect-diag.ps1) соберёт результаты проверок и последние 200 строк журнала в один файл в `%TEMP%`. Запустите скрипт из корня репозитория и проверьте файл перед публикацией:
 
 ```powershell
 powershell -NoProfile -File .\scripts\collect-diag.ps1
@@ -104,21 +171,23 @@ powershell -NoProfile -File .\scripts\collect-diag.ps1
 
 ### Пример проверки сайтов
 
-В Томске 29 декабря 2026 года в сети ЭР-Телеком (AS56981) на Windows сравнили результаты `diagnose --suite --json` при остановленной и запущенной службе.
+В Томске 29 декабря 2026 года в сети ЭР-Телеком (AS56981) на Windows сравнили результаты `diagnose --suite --json` при остановленной и запущенной службе:
 
 | Результат | Служба остановлена | Служба запущена |
 | --- | ---: | ---: |
-| Успешные проверки | 2 из 5 | 5 из 5 |
-| Время всей проверки | 26,4 с | 2,9 с |
-| Время TLS-проверки YouTube, Discord и X | 7,0–7,8 с | 0,29–0,37 с |
+| **Успешные проверки** | 2 из 5 | **5 из 5** |
+| **Время всей проверки** | 26,4 с | **2,9 с** |
+| **Время TLS-проверки YouTube, Discord и X** | 7,0–7,8 с | **0,29–0,37 с** |
 
-Результаты относятся к этой сети. Здесь измеряли доступность сайтов и время установления соединения. Скорость загрузки файлов не проверяли.
+*Результаты относятся к этой сети. Измеряли доступность сайтов и время установления соединения; скорость загрузки файлов не проверяли.*
+
+---
 
 ## Для опытных пользователей Windows
 
 ### Команды adpi-cli
 
-Откройте PowerShell от имени администратора и выполните команды ниже. Первая откроет каталог службы, вторая покажет справку.
+Откройте PowerShell от имени администратора и выполните команды ниже. Первая откроет каталог службы, вторая покажет справку:
 
 ```powershell
 Set-Location "$env:ProgramFiles\AdaptiveDPI\service"
@@ -136,7 +205,7 @@ Set-Location "$env:ProgramFiles\AdaptiveDPI\service"
 | `autostart status` / `autostart enable` / `autostart disable` | Проверка, включение и отключение отложенного запуска службы |
 | `update --check` / `update --recover` | Проверка версии или восстановление прерванного обновления |
 
-На вкладке **«Подбор»** можно посмотреть результат без изменения настроек. Чтобы применить настройки для Discord, запустите новую проверку в PowerShell. Программа запросит подтверждение перед записью результата.
+На вкладке **«Подбор»** можно посмотреть результат без изменения настроек. Чтобы применить настройки для Discord, запустите новую проверку в PowerShell — программа запросит подтверждение перед записью результата:
 
 ```powershell
 .\adpi-cli.exe calibrate --service discord --ask-apply
@@ -144,7 +213,7 @@ Set-Location "$env:ProgramFiles\AdaptiveDPI\service"
 
 ### Конфигурация
 
-Служба хранит настройки в `%ProgramData%\AdaptiveDPI`. В [папке config](config) лежат примеры файлов из комплекта поставки.
+Служба хранит настройки в `%ProgramData%\AdaptiveDPI`. В [папке config](config) лежат примеры файлов из комплекта поставки:
 
 | Файл | Назначение |
 | --- | --- |
@@ -153,7 +222,7 @@ Set-Location "$env:ProgramFiles\AdaptiveDPI\service"
 | `domains.user.toml` | Пользовательские правила, которые сохраняются при обновлении |
 | `strategies.toml` | Параметры стратегий |
 
-Сохраните копию файлов перед правкой. Затем в PowerShell из каталога службы выполните команды ниже. Настройки применятся, если проверка пройдёт успешно.
+Сохраните копию файлов перед правкой. Затем в PowerShell из каталога службы выполните команды ниже — настройки применятся, если проверка пройдёт успешно:
 
 ```powershell
 $config = Join-Path $env:ProgramData 'AdaptiveDPI'
@@ -171,7 +240,7 @@ if ($LASTEXITCODE -eq 0) {
 
 ### Сборка из исходников
 
-Установите набор инструментов из [rust-toolchain.toml](rust-toolchain.toml) с целевой платформой `x86_64-pc-windows-gnu`. Минимальная версия Rust указана в [Cargo.toml](Cargo.toml). Выполните команды из корня репозитория.
+Установите набор инструментов из [rust-toolchain.toml](rust-toolchain.toml) с целевой платформой `x86_64-pc-windows-gnu`. Минимальная версия Rust указана в [Cargo.toml](Cargo.toml). Выполните команды из корня репозитория:
 
 ```powershell
 cargo fmt --all -- --check
@@ -182,19 +251,21 @@ cargo build --release --locked --target x86_64-pc-windows-gnu
 
 Для сборки установщика задайте в `ADPI_WINDIVERT_PACKAGE` путь к официальному ZIP-архиву WinDivert 2.2.2. [Скрипт сборки](scripts/release.ps1) проверит SHA-256 по [контрольной сумме из репозитория](installer/windivert-trust.json).
 
+---
+
 ## macOS (Apple Silicon, macOS 14.0+)
 
 AdaptiveDPI работает из строки меню Mac. Для запуска нужен Mac с процессором Apple Silicon. Сборка пока без подписи и нотариального заверения Apple.
 
 ### Установка на Mac
 
-Откройте Терминал и скачайте [скрипт установки](macos/scripts/install.sh).
+Откройте Терминал и скачайте [скрипт установки](macos/scripts/install.sh):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/RomaFka28/AdaptiveDPI/main/macos/scripts/install.sh -o AdaptiveDPI-install.sh
 ```
 
-Просмотрите скачанный файл и запустите его для установки [последнего выпуска][latest].
+Просмотрите скачанный файл и запустите его для установки [последнего выпуска][latest]:
 
 ```sh
 sh AdaptiveDPI-install.sh
@@ -221,10 +292,10 @@ sh AdaptiveDPI-install.sh
 
 ### Диагностика на Mac
 
-Здесь перечислены возможности встроенной диагностики. Голосовую связь Discord и игровое соединение Roblox нужно проверять отдельно.
+Здесь перечислены возможности встроенной диагностики. Голосовую связь Discord и игровое соединение Roblox нужно проверять отдельно:
 
 | Сервис | TCP / Web | UDP |
-|--------|-----------|-----|
+| --- | --- | --- |
 | YouTube (`www.youtube.com`) | direct / passthrough | QUIC/UDP не модифицируется |
 | Discord (`discord.com`) | Web/TLS direct | голосовой UDP не поддерживается |
 | Roblox (`www.roblox.com`) | Web/API direct | игровой UDP не поддерживается |
@@ -235,7 +306,7 @@ sh AdaptiveDPI-install.sh
 
 ### Удаление на Mac
 
-Если вы добавляли правила для `/etc/hosts`, откройте в приложении **«Правила» → «Очистить /etc/hosts»**. Затем запустите [скрипт удаления](macos/scripts/uninstall.sh) из корня репозитория.
+Если вы добавляли правила для `/etc/hosts`, откройте в приложении **«Правила» → «Очистить /etc/hosts»**. Затем запустите [скрипт удаления](macos/scripts/uninstall.sh) из корня репозитория:
 
 ```sh
 sh macos/scripts/uninstall.sh --apply
@@ -245,7 +316,7 @@ sh macos/scripts/uninstall.sh --apply
 
 ### Сборка для macOS
 
-Выполните эти команды из корня репозитория. Готовое приложение появится в `target/mac-app/AdaptiveDPI.app`.
+Выполните эти команды из корня репозитория. Готовое приложение появится в `target/mac-app/AdaptiveDPI.app`:
 
 ```sh
 sh macos/check-offline.sh
@@ -254,6 +325,8 @@ sh macos/scripts/build-app.sh
 ```
 
 [Результаты проверок и ограничения macOS](docs/macos/STATUS.md) · [Сборка приложения](docs/macos/BUILD_AND_SIGN.md)
+
+---
 
 ## Как это работает
 
@@ -287,11 +360,14 @@ sh macos/scripts/build-app.sh
 - **macOS** · [Архитектура](docs/macos/ARCHITECTURE.md) · [Результаты проверок](docs/macos/STATUS.md)
 - **Примеры** · [Схемы и образцы вывода команд](docs/assets/README.md)
 
+---
+
 ## English
 
-AdaptiveDPI processes traffic on your device to help you access services affected by DPI filtering. Results depend on your network. The app provides no additional encryption or anonymity.
+> [!NOTE]
+> **Version 1.2.0 is in development.** The screenshot above shows the upcoming Windows app. Download links point to the [latest published release][latest].
 
-**Version 1.2.0 is in development.** The screenshot shows the upcoming Windows app. Download links point to the [latest published release][latest].
+AdaptiveDPI processes traffic on your device to help you access services affected by DPI filtering. Results depend on your network. The app provides no additional encryption or anonymity.
 
 - **Windows 10/11 x64** — verify [AdaptiveDPI-Setup.exe][setup] against [checksums.txt][checksums] and run the installer as administrator. In version 1.2.0, use **Обзор → Проверить сайты** to check connectivity. Select **Приостановить защиту** to pause protection and **Возобновить защиту** to resume it.
 - **macOS 14+ on Apple Silicon** — use the [installer script](macos/scripts/install.sh) or verify the [arm64 ZIP][mac-zip] against the [SHA-256 checksums][mac-sums]. The app is unsigned. For standalone use, select **Самостоятельно** and click **Включить прокси**. To use Clash Verge, select your local YAML file under **Clash Verge → Настроить мой конфиг (.yaml)...**. Save the new profile, import and select it in Clash Verge, then choose **С Clash Verge** in AdaptiveDPI and start the proxy.
@@ -302,6 +378,8 @@ AdaptiveDPI processes traffic on your device to help you access services affecte
 [mac-zip]: https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-macOS-arm64.zip
 [mac-sums]: https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-macOS-SHA256SUMS.txt
 [latest]: https://github.com/RomaFka28/AdaptiveDPI/releases/latest
+
+---
 
 ## Лицензия
 
