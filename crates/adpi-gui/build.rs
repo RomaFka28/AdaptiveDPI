@@ -9,7 +9,9 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu")
+    {
         return;
     }
 
@@ -40,9 +42,19 @@ fn main() {
     fs::write(&rc_path, "1 ICON \"logo.ico\"\n").expect("write adpi_gui_icon.rc");
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let candidates = ["windres", "x86_64-w64-mingw32-windres"];
+    let candidates: &[&str] = if target_arch == "x86_64" {
+        &["windres", "x86_64-w64-mingw32-windres"]
+    } else {
+        &["windres"]
+    };
 
-    for tool in candidates {
+    if let Err(err) = fs::remove_file(&obj_path) {
+        if err.kind() != ErrorKind::NotFound {
+            panic!("failed to remove stale {}: {err}", obj_path.display());
+        }
+    }
+
+    for &tool in candidates {
         let mut cmd = Command::new(tool);
         cmd.current_dir(&out_dir).args([
             "--use-temp-file",
