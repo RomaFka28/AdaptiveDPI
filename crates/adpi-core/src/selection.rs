@@ -2727,19 +2727,38 @@ impl SelectorController {
                 flows.remove(flow);
             }
         }
-        let key = RuleKey::domain(domain.clone());
-        let candidates = self
-            .candidates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let empty = Vec::new();
-        let candidates = candidates.candidates_for_rule_key(&key).unwrap_or(&empty);
+        let (key, candidates, no_direct) = {
+            let table = self
+                .candidates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(list) = table.candidates_for(domain) else {
+                return Decision::Direct;
+            };
+            let key = table.rule_key_for(domain);
+            let no_direct = table.is_no_direct(domain) || table.is_rule_key_no_direct(&key);
+            (key, list.to_vec(), no_direct)
+        };
         let adaptive = self.runtime.auto_switch();
-        let decision = self
-            .selector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .decide_key_adaptive(flow, &key, candidates, now, adaptive);
+        let decision = {
+            let mut selector = self
+                .selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let decision = selector.decide_key_adaptive(flow, &key, &candidates, now, adaptive);
+            if matches!(decision, Decision::Direct) && no_direct && !candidates.is_empty() {
+                if let Some(strategy) = selector
+                    .peek_active_strategy(&key, &candidates, now)
+                    .or_else(|| candidates.first().cloned())
+                {
+                    Decision::Apply(strategy)
+                } else {
+                    decision
+                }
+            } else {
+                decision
+            }
+        };
         self.publish_selection_status(false);
         decision
     }
@@ -3120,6 +3139,19 @@ impl Controller for SelectorController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .note_verdict_ban(rule, ip, strategy, kind, until, now);
         self.publish_selection_status(false);
+    }
+
+    fn auto_switch(&self) -> bool {
+        self.runtime.auto_switch()
+    }
+
+    fn handle_goodput_collapse(
+        &mut self,
+        rule: &RuleKey,
+        current_bps: u64,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        SelectorController::handle_goodput_collapse(self, rule, current_bps, now)
     }
 }
 

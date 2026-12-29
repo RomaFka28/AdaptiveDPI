@@ -276,6 +276,9 @@ pub struct PipelineConfig {
     /// Disabled by default so inbound packets remain strictly observed and
     /// forwarded unless explicitly enabled.
     pub drop_injected_rst: bool,
+    /// Opt-in rate-limited synthetic ICMPv4 Port Unreachable for silent
+    /// non-voice QUIC/UDP flows (`udp_silence`).
+    pub udp_silence: Option<UdpSilenceConfig>,
 }
 
 impl Default for PipelineConfig {
@@ -290,6 +293,7 @@ impl Default for PipelineConfig {
             quic: None,
             handshake_outcome_timeout: None,
             drop_injected_rst: false,
+            udp_silence: None,
         }
     }
 }
@@ -319,6 +323,7 @@ impl PipelineConfig {
         self.handshake_capacity = self.handshake_capacity.min(MAX_HANDSHAKE_CAPACITY);
         self.max_data_packets = self.max_data_packets.min(MAX_DATA_PACKETS);
         self.flow_ttl = self.flow_ttl.max(MIN_FLOW_TTL);
+        self.udp_silence = self.udp_silence.map(UdpSilenceConfig::sanitized);
         // The shortened outcome bound may only tighten the pin lifetime, never
         // extend it or collapse to zero: both would change the documented
         // flow_ttl contract for a config that bypassed validation.

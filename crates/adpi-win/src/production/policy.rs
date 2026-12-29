@@ -9,6 +9,8 @@ use super::{
     TlsRecordSplitProfile, TlsSplitPosition, VoiceFakeProfile, DEFAULT_FLOW_TTL,
     DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
+use adpi_core::decision::UdpSilenceConfig;
+use adpi_core::rules::zone_group_domain;
 use adpi_strategies::AutoTtl;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,6 +68,10 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // the status snapshot.
             quic: quic.clone(),
             drop_injected_rst: service.filter.drop_injected_rst,
+            udp_silence: service
+                .quic
+                .udp_silence_icmp
+                .then(UdpSilenceConfig::default),
             ..PipelineConfig::default()
         },
         selection: selection_policy(service),
@@ -1145,7 +1151,13 @@ pub(super) fn build_rule_index(
                 ));
                 continue;
             }
-            index.insert_suffix(apex, enabled, exclusions);
+            index.insert_suffix(apex.clone(), enabled.clone(), exclusions);
+            if let Some(group) = rule.group.as_deref().and_then(zone_group_domain) {
+                index.insert_suffix_group(apex.clone(), group, enabled);
+            }
+            if rule.no_direct {
+                index.mark_no_direct_suffix(apex);
+            }
         } else if rule.pattern.contains('/') {
             if !rule.exclusions.is_empty() {
                 skipped.push(format!(
@@ -1170,6 +1182,24 @@ pub(super) fn build_rule_index(
                 continue;
             }
             index.insert_ipv4(cidr, enabled);
+        } else if rule.group.is_some() || rule.no_direct {
+            let Some(domain) = exact_domain(&rule.pattern) else {
+                continue;
+            };
+            if !rule.matches(&domain) {
+                continue;
+            }
+            let mut unused = Vec::new();
+            let enabled = enabled_candidates(rule, strategies, &mut unused);
+            if enabled.is_empty() {
+                continue;
+            }
+            if let Some(group) = rule.group.as_deref().and_then(zone_group_domain) {
+                index.insert_exact_group(domain.clone(), group, enabled);
+            }
+            if rule.no_direct {
+                index.mark_no_direct_exact(domain);
+            }
         }
     }
 
@@ -1540,5 +1570,64 @@ cooldown_seconds = 60
         assert_eq!(voice.delay_ms(), 5);
         assert_eq!(voice.ttl(), 3);
         assert_eq!(voice.repeats(), 2);
+    }
+
+    #[test]
+    fn build_rule_index_forwards_group_and_no_direct_and_udp_silence_icmp() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let mut bundle = ConfigBundle::load(&dir).expect("load shipped config");
+        let enabled_id = bundle
+            .strategies
+            .iter()
+            .find(|s| s.enabled)
+            .expect("enabled strategy")
+            .id
+            .clone();
+        assert!(!bundle.service.quic.udp_silence_icmp);
+        let default_policy = build_runtime_policy(&bundle).expect("default policy");
+        assert!(default_policy.pipeline.udp_silence.is_none());
+
+        bundle.service.quic.udp_silence_icmp = true;
+        bundle.domains = vec![
+            DomainRule {
+                pattern: "*.discord.media".to_owned(),
+                action: RuleAction::Allow,
+                strategy_candidates: vec![enabled_id.clone()],
+                exclusions: vec!["excluded.discord.media".to_owned()],
+                group: Some("discord.media".to_owned()),
+                no_direct: true,
+            },
+            DomainRule {
+                pattern: "api.example.com".to_owned(),
+                action: RuleAction::Allow,
+                strategy_candidates: vec![enabled_id],
+                exclusions: Vec::new(),
+                group: Some("example-zone".to_owned()),
+                no_direct: true,
+            },
+        ];
+
+        let policy = build_runtime_policy(&bundle).expect("policy with group/no_direct");
+        assert_eq!(
+            policy.pipeline.udp_silence,
+            Some(UdpSilenceConfig::default())
+        );
+
+        let table = RuleCandidates::new(policy.candidates, policy.rule_index);
+        let voice = DomainName::parse("rtc.discord.media").expect("domain");
+        let group_key = zone_group_domain("discord.media").expect("group");
+        assert_eq!(table.group_for(&voice), Some(&group_key));
+        assert!(table.is_no_direct(&voice));
+        assert!(table.is_rule_key_no_direct(&adpi_core::rules::RuleKey::Domain(group_key)));
+
+        let api = DomainName::parse("api.example.com").expect("domain");
+        let api_group = zone_group_domain("example-zone").expect("group");
+        assert_eq!(table.group_for(&api), Some(&api_group));
+        assert!(table.is_no_direct(&api));
+
+        let excluded = DomainName::parse("excluded.discord.media").expect("domain");
+        assert!(table.candidates_for(&excluded).is_none());
+        assert!(table.group_for(&excluded).is_none());
+        assert!(!table.is_no_direct(&excluded));
     }
 }

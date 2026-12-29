@@ -2509,7 +2509,7 @@ fn validate_domains(
                     ValidationCode::InvalidPattern,
                     format!("domains[{index}].group"),
                     format!(
-                        "rule group {group:?} must be non-empty ASCII alphanumeric with optional '.', '-', '_' and no whitespace"
+                        "rule group {group:?} must be non-empty ASCII alphanumeric with optional '.', '-' and no whitespace"
                     ),
                 );
             }

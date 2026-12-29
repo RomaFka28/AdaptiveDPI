@@ -664,6 +664,16 @@ impl RuleCandidates {
         if let Some(group) = self.index.exact_groups.get(domain) {
             return Some(group);
         }
+        if self.exact.contains_key(domain) {
+            return None;
+        }
+        if self
+            .suffix
+            .lookup(domain)
+            .is_some_and(|rule| !rule.applies_to(domain))
+        {
+            return None;
+        }
         self.suffix_groups.lookup(domain)
     }
 
@@ -688,9 +698,22 @@ impl RuleCandidates {
         if self.is_domain_excluded(domain) {
             return false;
         }
-        if self.index.no_direct_exact.contains(domain)
-            || self.no_direct_suffixes.lookup(domain).is_some()
+        if self.index.no_direct_exact.contains(domain) {
+            return true;
+        }
+        if self.exact.contains_key(domain) {
+            return self
+                .group_for(domain)
+                .is_some_and(|group| self.index.no_direct_exact.contains(group));
+        }
+        if self
+            .suffix
+            .lookup(domain)
+            .is_some_and(|rule| !rule.applies_to(domain))
         {
+            return false;
+        }
+        if self.no_direct_suffixes.lookup(domain).is_some() {
             return true;
         }
         if let Some(group) = self.group_for(domain) {
