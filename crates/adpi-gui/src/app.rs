@@ -300,7 +300,12 @@ impl AdaptiveDpiApp {
             UiAction::SelectTab(tab) => self.state.set_tab(tab),
             UiAction::PickClashProfile => self.start_file_picker(),
             UiAction::RevealClashProfile => {
-                if let Err(err) = reveal_file_in_explorer(&self.state.clash_profile_path) {
+                let target = self
+                    .state
+                    .effective_clash_profile_path()
+                    .unwrap_or("")
+                    .to_owned();
+                if let Err(err) = reveal_file_in_explorer(&target) {
                     self.state
                         .apply_action_result("Показать в папке (ошибка)", err);
                 }

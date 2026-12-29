@@ -219,6 +219,17 @@ impl GuiState {
         self.issue_report_copied = false;
     }
 
+    /// Returns the effective Clash profile path (manual selection or auto-discovered path).
+    #[must_use]
+    pub fn effective_clash_profile_path(&self) -> Option<&str> {
+        let manual = self.clash_profile_path.trim();
+        if !manual.is_empty() {
+            Some(manual)
+        } else {
+            self.clash.profile_path.as_deref()
+        }
+    }
+
     /// Recomputes Verdict Board, Ladder, and TrayState from current snapshot and selection.
     pub fn refresh_derived(&mut self) {
         self.verdicts = build_verdict_board(&self.snapshot, &self.selection);
