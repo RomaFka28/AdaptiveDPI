@@ -1,14 +1,18 @@
-//! Modern macOS / Apple HIG inspired `egui` views with a clean 4-tab sidebar.
+//! macOS Tahoe Liquid Glass `egui` views with floating sidebar and 4 clean tabs.
 
 use std::path::Path;
 
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Ui};
+use eframe::egui::{
+    self, pos2, vec2, Color32, CornerRadius, CursorIcon, RichText, Sense, Shape, Stroke,
+    StrokeKind, Ui, ViewportCommand,
+};
 
 use crate::ipc_client::CalibrateTarget;
 use crate::model::{NavTab, PillStatus, StatusPill, VerdictKind};
 use crate::state::GuiState;
 use crate::theme::{
-    self, accent_button, card_frame, format_bytes_human, secondary_button, status_badge,
+    self, accent_button, format_bytes_human, glass_card, glass_subpanel, liquid_completed_pill,
+    secondary_button, status_badge, BackdropMood, MetricIcon,
 };
 
 /// User action emitted by rendering controls.
@@ -58,85 +62,151 @@ fn verdict_color(kind: VerdictKind) -> Color32 {
     }
 }
 
-/// Renders the left macOS-style navigation sidebar.
-pub fn render_sidebar(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
+/// Renders the detached floating macOS Tahoe Liquid Glass sidebar.
+pub fn render_sidebar(ui: &mut Ui, state: &mut GuiState, mood: BackdropMood) -> Option<UiAction> {
     let mut action = None;
+    let sidebar_rect = ui.max_rect();
+    let bg_idx = ui.painter().add(Shape::Noop);
 
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        let dot_color = if !state.service_available || state.snapshot.fatal.is_some() {
-            theme::ACCENT_RED
-        } else if state.snapshot.paused {
-            theme::ACCENT_AMBER
-        } else {
-            theme::ACCENT_GREEN
-        };
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-        ui.painter().circle_filled(rect.center(), 5.0, dot_color);
-        ui.label(
-            RichText::new("AdaptiveDPI")
-                .size(18.0)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
+    let inner_rect = sidebar_rect.shrink2(vec2(14.0_f32, 14.0_f32));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+
+    // Top row: authentic macOS traffic lights + drag region.
+    child.horizontal(|ui| {
+        theme::render_traffic_lights(ui);
+        let drag_w = ui.available_width().max(16.0_f32);
+        let (_, drag_resp) =
+            ui.allocate_exact_size(vec2(drag_w, 18.0_f32), Sense::click_and_drag());
+        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if drag_resp.double_clicked() {
+            let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!max));
+        }
     });
-    ui.add_space(14.0);
 
+    child.add_space(16.0_f32);
+
+    // Brand emblem + title + state caption.
+    let accent = theme::mood_accent(mood);
+    child.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0_f32;
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(34.0_f32, 34.0_f32), Sense::hover());
+        theme::paint_app_emblem(ui.painter(), icon_rect, accent);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0_f32;
+            ui.label(
+                RichText::new("AdaptiveDPI")
+                    .size(16.5_f32)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            let sub = match mood {
+                BackdropMood::Active => "Защита активна",
+                BackdropMood::Paused => "Режим паузы",
+                BackdropMood::Offline => "Служба недоступна",
+            };
+            ui.label(RichText::new(sub).size(11.0_f32).color(accent));
+        });
+    });
+
+    child.add_space(18.0_f32);
+
+    // 4 Liquid Glass navigation capsules with custom vector icons.
     for tab in NavTab::ALL {
         let selected = state.active_tab == tab;
-        let fill = if selected {
-            Color32::from_rgba_unmultiplied(
-                theme::ACCENT_BLUE.r(),
-                theme::ACCENT_BLUE.g(),
-                theme::ACCENT_BLUE.b(),
-                48,
-            )
-        } else {
-            Color32::TRANSPARENT
-        };
-        let text_color = if selected {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_SECONDARY
-        };
-        let btn = egui::Button::new(
-            RichText::new(tab.label())
-                .size(14.0)
-                .color(text_color)
-                .strong(),
-        )
-        .fill(fill)
-        .stroke(if selected {
-            Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(
-                    theme::ACCENT_BLUE.r(),
-                    theme::ACCENT_BLUE.g(),
-                    theme::ACCENT_BLUE.b(),
-                    110,
+        let (row_rect, resp) =
+            child.allocate_exact_size(vec2(child.available_width(), 38.0_f32), Sense::click());
+        let hovered = resp.hovered();
+        if child.is_rect_visible(row_rect) {
+            let cr = CornerRadius::same(11);
+            if selected {
+                child.painter().rect_filled(
+                    row_rect,
+                    cr,
+                    Color32::from_rgba_unmultiplied(
+                        theme::ACCENT_BLUE.r(),
+                        theme::ACCENT_BLUE.g(),
+                        theme::ACCENT_BLUE.b(),
+                        72,
+                    ),
+                );
+                child.painter().rect_stroke(
+                    row_rect,
+                    cr,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 195, 255, 130)),
+                    StrokeKind::Inside,
+                );
+                child.painter().line_segment(
+                    [
+                        pos2(row_rect.left() + 12.0_f32, row_rect.top() + 1.0_f32),
+                        pos2(row_rect.right() - 12.0_f32, row_rect.top() + 1.0_f32),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                );
+            } else if hovered {
+                child.painter().rect_filled(
+                    row_rect,
+                    cr,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                );
+                child.painter().rect_stroke(
+                    row_rect,
+                    cr,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+                    StrokeKind::Inside,
+                );
+            }
+
+            let icon_color = if selected {
+                Color32::WHITE
+            } else if hovered {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            let icon_rect = egui::Rect::from_center_size(
+                pos2(row_rect.left() + 20.0_f32, row_rect.center().y),
+                vec2(18.0_f32, 18.0_f32),
+            );
+            theme::paint_nav_icon(child.painter(), icon_rect, tab, icon_color);
+
+            let galley = child.painter().layout_no_wrap(
+                tab.label().to_owned(),
+                egui::FontId::proportional(13.5_f32),
+                icon_color,
+            );
+            child.painter().galley(
+                pos2(
+                    row_rect.left() + 38.0_f32,
+                    row_rect.center().y - galley.size().y * 0.5_f32,
                 ),
-            )
-        } else {
-            Stroke::NONE
-        })
-        .corner_radius(CornerRadius::same(9))
-        .min_size(egui::vec2(ui.available_width(), 36.0));
-        if ui.add(btn).clicked() && !selected {
+                galley,
+                icon_color,
+            );
+        }
+        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
             action = Some(UiAction::SelectTab(tab));
         }
-        ui.add_space(2.0);
+        child.add_space(4.0_f32);
     }
 
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-        ui.add_space(6.0);
+    // Bottom utility actions.
+    child.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+        ui.add_space(2.0_f32);
         if let Some(version) = &state.snapshot.version {
             ui.label(
                 RichText::new(format!("Версия {version}"))
-                    .size(11.5)
+                    .size(11.0_f32)
                     .color(theme::TEXT_SECONDARY),
             );
         }
-        ui.add_space(4.0);
+        ui.add_space(6.0_f32);
         let refresh_label = if state.busy {
             "Обновление..."
         } else {
@@ -145,7 +215,7 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
         if secondary_button(ui, !state.busy, refresh_label).clicked() {
             action = Some(UiAction::Refresh);
         }
-        ui.add_space(2.0);
+        ui.add_space(4.0_f32);
         let copy_label = if state.issue_report_copied {
             "Отчёт скопирован"
         } else {
@@ -154,10 +224,19 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
         if secondary_button(ui, true, copy_label).clicked() {
             action = Some(UiAction::CopyIssueReport);
         }
-        ui.add_space(6.0);
-        ui.separator();
+        ui.add_space(8.0_f32);
+        let (sep_rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 1.0_f32), Sense::hover());
+        ui.painter().line_segment(
+            [
+                pos2(sep_rect.left(), sep_rect.center().y),
+                pos2(sep_rect.right(), sep_rect.center().y),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+        );
     });
 
+    theme::set_glass_sidebar_backdrop(ui, bg_idx, sidebar_rect);
     action
 }
 
@@ -172,18 +251,13 @@ pub fn render_busy_banner(ui: &mut Ui, state: &GuiState, can_cancel: bool) -> Op
             theme::ACCENT_BLUE.r(),
             theme::ACCENT_BLUE.g(),
             theme::ACCENT_BLUE.b(),
-            28,
+            36,
         ))
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(
-                theme::ACCENT_BLUE.r(),
-                theme::ACCENT_BLUE.g(),
-                theme::ACCENT_BLUE.b(),
-                90,
-            ),
+            Color32::from_rgba_unmultiplied(120, 195, 255, 118),
         ))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(14))
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -195,7 +269,7 @@ pub fn render_busy_banner(ui: &mut Ui, state: &GuiState, can_cancel: bool) -> Op
                     .unwrap_or_default();
                 ui.label(
                     RichText::new(format!("Выполняется: {what}{elapsed}"))
-                        .size(13.5)
+                        .size(13.5_f32)
                         .strong(),
                 );
                 if can_cancel {
@@ -207,111 +281,163 @@ pub fn render_busy_banner(ui: &mut Ui, state: &GuiState, can_cancel: bool) -> Op
                 }
             });
         });
-    ui.add_space(12.0);
+    ui.add_space(12.0_f32);
     action
 }
 
-/// Renders Tab 1: Simple user Overview dashboard.
-pub fn render_overview_tab(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
+/// Renders Tab 1: Simple user Overview dashboard in Liquid Glass style.
+pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) -> Option<UiAction> {
     let mut action = None;
 
-    // Hero card
-    card_frame().show(ui, |ui| {
+    // Hero Liquid Glass card with luminous protection orb.
+    glass_card(ui, |ui| {
+        let btn_color = if !state.service_available {
+            theme::ACCENT_BLUE
+        } else if state.snapshot.paused {
+            theme::ACCENT_GREEN
+        } else {
+            theme::ACCENT_BLUE
+        };
+        let stack_button = ui.available_width() < 590.0_f32;
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(state.service_status_headline())
-                        .size(22.0)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("Локальный обход блокировок без VPN и подмены сертификатов")
-                        .size(13.0)
-                        .color(theme::TEXT_SECONDARY),
-                );
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    let main_color = if !state.service_available || state.snapshot.fatal.is_some() {
-                        theme::ACCENT_RED
-                    } else if state.snapshot.paused {
-                        theme::ACCENT_AMBER
-                    } else {
-                        theme::ACCENT_GREEN
-                    };
-                    status_badge(ui, state.service_status_headline(), main_color);
-                    let pills = state.status_pills();
-                    let clash_badge_text = match pills[3].status {
-                        PillStatus::Healthy => "Clash Verge настроен",
-                        PillStatus::Warning => "Clash Verge: нужна настройка",
-                        _ => "Clash Verge: не проверен",
-                    };
-                    status_badge(ui, clash_badge_text, pill_color(pills[3].status));
-                });
-            });
+            ui.spacing_mut().item_spacing.x = 16.0_f32;
+            let (orb_rect, _) = ui.allocate_exact_size(vec2(64.0_f32, 64.0_f32), Sense::hover());
+            theme::paint_hero_orb(ui.painter(), orb_rect.center(), 26.0_f32, mood);
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn_color = if !state.service_available {
-                    theme::ACCENT_BLUE
-                } else if state.snapshot.paused {
-                    theme::ACCENT_GREEN
-                } else {
-                    theme::ACCENT_BLUE
-                };
-                if accent_button(
-                    ui,
-                    !state.busy,
-                    state.primary_button_label(),
-                    btn_color,
-                    egui::vec2(170.0, 44.0),
-                )
-                .clicked()
-                {
-                    action = Some(UiAction::PrimaryToggle);
-                }
-            });
+            let text_max_w = if stack_button {
+                (ui.available_width() - 4.0_f32).max(120.0_f32)
+            } else {
+                (ui.available_width() - 210.0_f32).max(180.0_f32)
+            };
+            ui.allocate_ui_with_layout(
+                vec2(text_max_w, 0.0_f32),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(text_max_w);
+                    ui.spacing_mut().item_spacing.y = 4.0_f32;
+                    ui.label(
+                        RichText::new(state.service_status_headline())
+                            .size(21.0_f32)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("Локальный обход блокировок без VPN и подмены сертификатов")
+                            .size(12.5_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        let main_color = match mood {
+                            BackdropMood::Active => theme::ACCENT_GREEN,
+                            BackdropMood::Paused => theme::ACCENT_AMBER,
+                            BackdropMood::Offline => theme::ACCENT_RED,
+                        };
+                        status_badge(ui, state.service_status_headline(), main_color);
+                        let pills = state.status_pills();
+                        let clash_badge_text = match pills[3].status {
+                            PillStatus::Healthy => "Clash Verge настроен",
+                            PillStatus::Warning => "Clash Verge: нужна настройка",
+                            _ => "Clash Verge: не проверен",
+                        };
+                        status_badge(ui, clash_badge_text, pill_color(pills[3].status));
+                    });
+                },
+            );
+
+            if !stack_button {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if accent_button(
+                        ui,
+                        !state.busy,
+                        state.primary_button_label(),
+                        btn_color,
+                        vec2(178.0_f32, 42.0_f32),
+                    )
+                    .clicked()
+                    {
+                        action = Some(UiAction::PrimaryToggle);
+                    }
+                });
+            }
         });
 
+        if stack_button {
+            ui.add_space(12.0_f32);
+            if accent_button(
+                ui,
+                !state.busy,
+                state.primary_button_label(),
+                btn_color,
+                vec2(ui.available_width().min(220.0_f32), 40.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::PrimaryToggle);
+            }
+        }
+
         if let Some(err) = &state.last_error {
-            ui.add_space(8.0);
+            ui.add_space(10.0_f32);
             ui.colored_label(theme::ACCENT_RED, err);
         }
     });
 
-    ui.add_space(12.0);
+    ui.add_space(14.0_f32);
 
-    // 4 clean status cards
+    // 2x2 Liquid Glass status tiles with vector icons.
     let pills = state.status_pills();
-    let titles = [
-        ("Защита сети", friendly_pipeline_value(&pills[0])),
-        ("Голос и игры", friendly_voice_game_value(&pills[1])),
-        ("Защита DNS", friendly_dns_value(&pills[2])),
-        ("Clash Verge", friendly_clash_value(&pills[3])),
-    ];
     ui.columns(2, |cols| {
-        render_simple_card(&mut cols[0], titles[0].0, titles[0].1, pills[0].status);
-        cols[0].add_space(10.0);
-        render_simple_card(&mut cols[0], titles[2].0, titles[2].1, pills[2].status);
+        render_simple_card(
+            &mut cols[0],
+            MetricIcon::Network,
+            "Защита сети",
+            friendly_pipeline_value(&pills[0]),
+            pills[0].status,
+            false,
+        );
+        cols[0].add_space(12.0_f32);
+        render_simple_card(
+            &mut cols[0],
+            MetricIcon::DnsLock,
+            "Защита DNS",
+            friendly_dns_value(&pills[2]),
+            pills[2].status,
+            false,
+        );
 
-        render_simple_card(&mut cols[1], titles[1].0, titles[1].1, pills[1].status);
-        cols[1].add_space(10.0);
-        let resp = render_simple_card(&mut cols[1], titles[3].0, titles[3].1, pills[3].status);
+        render_simple_card(
+            &mut cols[1],
+            MetricIcon::VoiceGame,
+            "Голос и игры",
+            friendly_voice_game_value(&pills[1]),
+            pills[1].status,
+            false,
+        );
+        cols[1].add_space(12.0_f32);
+        let resp = render_simple_card(
+            &mut cols[1],
+            MetricIcon::ClashLayers,
+            "Clash Verge",
+            friendly_clash_value(&pills[3]),
+            pills[3].status,
+            true,
+        );
         if resp.clicked() {
             action = Some(UiAction::SelectTab(NavTab::ClashVerge));
         }
     });
 
-    ui.add_space(12.0);
+    ui.add_space(14.0_f32);
 
-    // Quick site check card
-    card_frame().show(ui, |ui| {
+    // Quick site check glass card.
+    glass_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("Проверка сайтов").size(16.0).strong());
+                ui.label(RichText::new("Проверка сайтов").size(16.0_f32).strong());
                 ui.label(
                     RichText::new("Быстро проверяет, открываются ли YouTube, Discord, Roblox и X.")
-                        .size(12.5)
+                        .size(12.5_f32)
                         .color(theme::TEXT_SECONDARY),
                 );
             });
@@ -321,7 +447,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
                     !state.busy,
                     "Проверить сайты",
                     theme::ACCENT_BLUE,
-                    egui::vec2(148.0, 34.0),
+                    vec2(154.0_f32, 36.0_f32),
                 )
                 .clicked()
                 {
@@ -352,7 +478,13 @@ fn friendly_pipeline_value(pill: &StatusPill) -> (&'static str, &str) {
 fn friendly_voice_game_value(pill: &StatusPill) -> (&'static str, &str) {
     match pill.status {
         PillStatus::Healthy => ("Готово", "Discord и Roblox"),
+        PillStatus::Warning if pill.value.eq_ignore_ascii_case("degraded") => {
+            ("Сбой", "Проверьте диагностику")
+        }
         PillStatus::Warning => ("На паузе", "Прямой режим без обхода"),
+        PillStatus::Offline if pill.value.eq_ignore_ascii_case("degraded") => {
+            ("Сбой", "Ошибка конвейера")
+        }
         PillStatus::Offline => ("Недоступно", "Служба не запущена или сбой"),
         PillStatus::Unknown => ("Нет данных", "Discord и Roblox"),
     }
@@ -376,73 +508,101 @@ fn friendly_clash_value(pill: &StatusPill) -> (&'static str, &str) {
 
 fn render_simple_card(
     ui: &mut Ui,
+    icon: MetricIcon,
     title: &str,
     (value, subtitle): (&str, &str),
     status: PillStatus,
+    show_chevron: bool,
 ) -> egui::Response {
     let color = pill_color(status);
-    let inner = card_frame().show(ui, |ui| {
+    let inner = glass_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
-            ui.painter().circle_filled(rect.center(), 4.5, color);
-            ui.label(RichText::new(title).size(13.0).color(theme::TEXT_SECONDARY));
+            ui.spacing_mut().item_spacing.x = 12.0_f32;
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(34.0_f32, 34.0_f32), Sense::hover());
+            theme::paint_metric_icon(ui.painter(), icon_rect.center(), icon, color);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0_f32;
+                ui.label(
+                    RichText::new(title)
+                        .size(12.5_f32)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.label(
+                    RichText::new(value)
+                        .size(17.5_f32)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+            });
+
+            if show_chevron {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("›")
+                            .size(22.0_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+            }
         });
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(value)
-                .size(17.0)
-                .strong()
-                .color(theme::TEXT_PRIMARY),
-        );
+        ui.add_space(6.0_f32);
         ui.label(
             RichText::new(subtitle)
-                .size(12.0)
+                .size(12.0_f32)
                 .color(theme::TEXT_SECONDARY),
         );
     });
-    inner.response.interact(egui::Sense::click())
+    if show_chevron {
+        inner
+            .response
+            .interact(Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        inner.response
+    }
 }
 
 /// Renders Tab 2: Dedicated Clash Verge YAML setup screen.
 pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
     let mut action = None;
 
-    card_frame().show(ui, |ui| {
-        ui.label(RichText::new("Связка с Clash Verge").size(20.0).strong());
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "Шаг 1. В режиме «Автопоиск» программа сама читает активный профиль из Clash Verge (profiles.yaml, поле current) — или выберите любой .yaml вручную.",
-            )
-            .size(13.0)
-            .color(theme::TEXT_SECONDARY),
+    glass_card(ui, |ui| {
+        ui.label(RichText::new("Как это работает").size(16.0_f32).strong());
+        ui.add_space(8.0_f32);
+        render_step_row(
+            ui,
+            "1",
+            "В режиме «Автопоиск» программа сама читает активный профиль из Clash Verge (profiles.yaml → current) — или выберите любой .yaml вручную.",
         );
-        ui.label(
-            RichText::new(
-                "Шаг 2. Нажмите «Добавить правила в файл» — файл обновится на месте (ничего не скачивается), рядом создастся копия .adpi-backup.",
-            )
-            .size(13.0)
-            .color(theme::TEXT_SECONDARY),
+        ui.add_space(6.0_f32);
+        render_step_row(
+            ui,
+            "2",
+            "Нажмите «Добавить правила в файл» — файл обновится на месте (ничего не скачивается), рядом создастся копия .adpi-backup.",
         );
-        ui.label(
-            RichText::new(
-                "Шаг 3. Откройте Clash Verge → раздел «Профили» (Profiles) → нажмите кнопку обновления профиля, чтобы применить новые правила.",
-            )
-            .size(13.0)
-            .color(theme::TEXT_SECONDARY),
+        ui.add_space(6.0_f32);
+        render_step_row(
+            ui,
+            "3",
+            "Откройте Clash Verge → раздел «Профили» (Profiles) → нажмите кнопку обновления профиля, чтобы применить новые правила.",
         );
     });
 
-    ui.add_space(12.0);
+    ui.add_space(14.0_f32);
 
-    card_frame().show(ui, |ui| {
+    glass_card(ui, |ui| {
         let is_manual = !state.clash_profile_path.trim().is_empty();
         let effective_path = state.effective_clash_profile_path().map(ToOwned::to_owned);
         let already_patched = state.clash.checked && state.clash.patched;
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Рабочий файл профиля").size(15.0).strong());
+            ui.label(
+                RichText::new("Рабочий файл профиля")
+                    .size(16.0_f32)
+                    .strong(),
+            );
             if state.clash.checked {
                 if state.clash.patched {
                     let badge = if state.clash.managed_rule_count > 0 {
@@ -456,7 +616,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
                 }
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0_f32);
 
         let (display_name, display_path) = match effective_path.as_deref() {
             Some(path) => {
@@ -477,42 +637,36 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             ),
         };
 
-        egui::Frame::new()
-            .fill(theme::BG_CONTROL)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(display_name).size(14.5).strong());
-                        ui.label(
-                            RichText::new(display_path)
-                                .size(11.5)
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(ui, !state.busy, "Выбрать файл...").clicked()
-                        {
-                            action = Some(UiAction::PickClashProfile);
-                        }
-                    });
+        glass_subpanel(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(display_name).size(14.0_f32).strong());
+                    ui.label(
+                        RichText::new(display_path)
+                            .size(11.5_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, !state.busy, "Выбрать файл...").clicked() {
+                        action = Some(UiAction::PickClashProfile);
+                    }
                 });
             });
+        });
 
         if !state.detected_clash_profiles.is_empty() {
-            ui.add_space(6.0);
+            ui.add_space(8.0_f32);
             let before = state.clash_profile_path.clone();
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Найденные профили:")
-                        .size(12.0)
+                        .size(12.5_f32)
                         .color(theme::TEXT_SECONDARY),
                 );
                 ui.add_enabled_ui(!state.busy, |ui| {
                     egui::ComboBox::from_id_salt("clash_profile_combo")
-                        .width(280.0)
+                        .width(280.0_f32)
                         .selected_text(if state.clash_profile_path.is_empty() {
                             "Автопоиск активного".to_owned()
                         } else {
@@ -547,7 +701,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             }
         }
 
-        ui.add_space(12.0);
+        ui.add_space(14.0_f32);
         ui.horizontal_wrapped(|ui| {
             let patch_label = if already_patched {
                 if state.clash.managed_rule_count > 0 {
@@ -558,16 +712,19 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             } else {
                 "Добавить правила в файл".to_owned()
             };
-            if accent_button(
+            if already_patched {
+                liquid_completed_pill(
+                    ui,
+                    &patch_label,
+                    theme::ACCENT_GREEN,
+                    vec2(216.0_f32, 36.0_f32),
+                );
+            } else if accent_button(
                 ui,
-                !state.busy && !already_patched,
+                !state.busy,
                 &patch_label,
-                if already_patched {
-                    theme::ACCENT_GREEN
-                } else {
-                    theme::ACCENT_BLUE
-                },
-                egui::vec2(200.0, 36.0),
+                theme::ACCENT_BLUE,
+                vec2(204.0_f32, 36.0_f32),
             )
             .clicked()
             {
@@ -600,30 +757,78 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
     action
 }
 
+fn render_step_row(ui: &mut Ui, num: &str, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0_f32;
+        let (rect, _) = ui.allocate_exact_size(vec2(22.0_f32, 22.0_f32), Sense::hover());
+        ui.painter().circle_filled(
+            rect.center(),
+            10.5_f32,
+            Color32::from_rgba_unmultiplied(
+                theme::ACCENT_BLUE.r(),
+                theme::ACCENT_BLUE.g(),
+                theme::ACCENT_BLUE.b(),
+                58,
+            ),
+        );
+        ui.painter().circle_stroke(
+            rect.center(),
+            10.5_f32,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 195, 255, 130)),
+        );
+        let galley = ui.painter().layout_no_wrap(
+            num.to_owned(),
+            egui::FontId::proportional(11.5_f32),
+            Color32::WHITE,
+        );
+        ui.painter().galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5_f32,
+                rect.center().y - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            Color32::WHITE,
+        );
+        ui.label(
+            RichText::new(text)
+                .size(13.0_f32)
+                .color(theme::TEXT_SECONDARY),
+        );
+    });
+}
+
 /// Renders Tab 3: Strategy calibration screen.
 pub fn render_calibrate_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
     let mut action = None;
 
-    card_frame().show(ui, |ui| {
-        ui.label(RichText::new("Подбор стратегии").size(20.0).strong());
-        ui.add_space(4.0);
+    glass_card(ui, |ui| {
+        ui.label(
+            RichText::new("Автоподбор стратегии")
+                .size(16.0_f32)
+                .strong(),
+        );
+        ui.add_space(4.0_f32);
         ui.label(
             RichText::new(
                 "Проверяет рабочие стратегии для выбранного сервиса в пробном режиме (конфиг не перезаписывается). Обычно занимает 40–60 секунд на один сервис и 2–3 минуты для всех сразу.",
             )
-            .size(13.0)
+            .size(13.0_f32)
             .color(theme::TEXT_SECONDARY),
         );
-        ui.add_space(12.0);
+        ui.add_space(14.0_f32);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Сервис:").size(13.5).strong());
+            ui.label(RichText::new("Сервис:").size(13.5_f32).strong());
             ui.add_enabled_ui(!state.busy, |ui| {
                 egui::ComboBox::from_id_salt("calibrate_target_combo")
-                    .width(160.0)
+                    .width(170.0_f32)
                     .selected_text(state.calibrate_target.label())
                     .show_ui(ui, |ui| {
                         for target in CalibrateTarget::ALL {
-                            ui.selectable_value(&mut state.calibrate_target, target, target.label());
+                            ui.selectable_value(
+                                &mut state.calibrate_target,
+                                target,
+                                target.label(),
+                            );
                         }
                     });
             });
@@ -632,7 +837,7 @@ pub fn render_calibrate_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiActio
                 !state.busy,
                 "Запустить подбор",
                 theme::ACCENT_BLUE,
-                egui::vec2(160.0, 36.0),
+                vec2(168.0_f32, 36.0_f32),
             )
             .clicked()
             {
@@ -656,9 +861,9 @@ pub fn render_calibrate_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiActio
 pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
     let mut action = None;
 
-    card_frame().show(ui, |ui| {
+    glass_card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Стратегии (Ladder)").size(17.0).strong());
+            ui.label(RichText::new("Стратегии (Ladder)").size(16.5_f32).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let copy_text = if state.issue_report_copied {
                     "Скопировано"
@@ -670,7 +875,7 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0_f32);
         if state.ladder.is_empty() {
             ui.label(RichText::new("Активных стратегий пока нет.").color(theme::TEXT_SECONDARY));
         } else {
@@ -679,7 +884,7 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
                 .show(ui, |ui| {
                     egui::Grid::new("ladder_grid")
                         .striped(true)
-                        .spacing([20.0, 6.0])
+                        .spacing([22.0_f32, 7.0_f32])
                         .show(ui, |ui| {
                             ui.label(RichText::new("Стратегия").strong());
                             ui.label(RichText::new("Оценка").strong());
@@ -701,16 +906,20 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
         }
     });
 
-    ui.add_space(12.0);
+    ui.add_space(14.0_f32);
 
-    card_frame().show(ui, |ui| {
+    glass_card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Домены (Verdict Board)").size(17.0).strong());
+            ui.label(
+                RichText::new("Домены (Verdict Board)")
+                    .size(16.5_f32)
+                    .strong(),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.checkbox(&mut state.expert_only_active, "Только активные");
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0_f32);
         let rows: Vec<_> = state
             .verdicts
             .iter()
@@ -731,7 +940,7 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
                 .show(ui, |ui| {
                     egui::Grid::new("verdict_board_grid")
                         .striped(true)
-                        .spacing([18.0, 5.0])
+                        .spacing([20.0_f32, 6.0_f32])
                         .show(ui, |ui| {
                             ui.label(RichText::new("Домен").strong());
                             ui.label(RichText::new("Статус").strong());
@@ -769,35 +978,30 @@ fn render_action_feedback(ui: &mut Ui, state: &GuiState) {
     if output.trim().is_empty() && state.last_action_summary.is_none() {
         return;
     }
-    ui.add_space(10.0);
-    egui::Frame::new()
-        .fill(theme::BG_CONTROL)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            if let Some(label) = &state.last_action_label {
-                ui.label(RichText::new(label).size(12.5).strong());
-                ui.add_space(3.0);
-            }
-            if let Some(summary) = &state.last_action_summary {
-                ui.label(RichText::new(summary).size(13.0));
-                ui.add_space(4.0);
-                ui.collapsing("Подробности (JSON)", |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("raw_action_output_scroll")
-                        .max_height(140.0)
-                        .show(ui, |ui| {
-                            ui.monospace(output);
-                        });
-                });
-            } else {
+    ui.add_space(12.0_f32);
+    glass_subpanel(ui, |ui| {
+        if let Some(label) = &state.last_action_label {
+            ui.label(RichText::new(label).size(12.5_f32).strong());
+            ui.add_space(3.0_f32);
+        }
+        if let Some(summary) = &state.last_action_summary {
+            ui.label(RichText::new(summary).size(13.0_f32));
+            ui.add_space(4.0_f32);
+            ui.collapsing("Подробности (JSON)", |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt("action_output_scroll")
-                    .max_height(140.0)
+                    .id_salt("raw_action_output_scroll")
+                    .max_height(140.0_f32)
                     .show(ui, |ui| {
                         ui.monospace(output);
                     });
-            }
-        });
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("action_output_scroll")
+                .max_height(140.0_f32)
+                .show(ui, |ui| {
+                    ui.monospace(output);
+                });
+        }
+    });
 }
