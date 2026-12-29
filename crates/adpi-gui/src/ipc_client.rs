@@ -212,14 +212,14 @@ impl CliAction {
     pub const fn args(self) -> &'static [&'static str] {
         match self {
             Self::Status => &["status", "--json"],
-            Self::ListSelection => &["domains", "list-selection", "--json"],
+            Self::ListSelection => &["domains", "list", "--selection", "--json"],
             Self::Pause => &["pause", "--json"],
             Self::Resume => &["resume", "--json"],
             Self::ClashStatus => &["clash", "status", "--json"],
             Self::ClashSetup => &["clash", "patch"],
-            Self::Diagnose => &["diagnose-suite", "--json"],
-            Self::Calibrate => &["calibrate", "--service", "all", "--dry-run", "--json"],
-            Self::DoctorIssue => &["doctor-issue"],
+            Self::Diagnose => &["diagnose", "--suite", "--json"],
+            Self::Calibrate => &["calibrate", "--service", "all", "--json"],
+            Self::DoctorIssue => &["doctor", "--issue"],
         }
     }
 

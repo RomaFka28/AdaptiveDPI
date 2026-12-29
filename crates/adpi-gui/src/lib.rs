@@ -288,4 +288,212 @@ mod tests {
         assert_eq!(tray.last_state(), Some(&state.tray));
         assert_eq!(tray.poll_action(), None);
     }
+
+    #[test]
+    fn cli_action_args_match_real_adpi_cli_contract() {
+        assert_eq!(CliAction::Status.args(), &["status", "--json"]);
+        assert_eq!(
+            CliAction::ListSelection.args(),
+            &["domains", "list", "--selection", "--json"]
+        );
+        assert_eq!(CliAction::Pause.args(), &["pause", "--json"]);
+        assert_eq!(CliAction::Resume.args(), &["resume", "--json"]);
+        assert_eq!(
+            CliAction::ClashStatus.args(),
+            &["clash", "status", "--json"]
+        );
+        assert_eq!(CliAction::ClashSetup.args(), &["clash", "patch"]);
+        assert_eq!(
+            CliAction::Diagnose.args(),
+            &["diagnose", "--suite", "--json"]
+        );
+        assert_eq!(
+            CliAction::Calibrate.args(),
+            &["calibrate", "--service", "all", "--json"]
+        );
+        assert_eq!(CliAction::DoctorIssue.args(), &["doctor", "--issue"]);
+    }
+
+    #[test]
+    fn pipeline_pill_maps_real_service_states() {
+        for (pipeline, expected) in [
+            ("attached", PillStatus::Healthy),
+            ("not_attached", PillStatus::Warning),
+            ("control_only", PillStatus::Warning),
+            ("closing", PillStatus::Warning),
+        ] {
+            let mut state = GuiState::new();
+            state.apply_status_json(&json!({
+                "service": "AdaptiveDPI",
+                "state": "running",
+                "paused": false,
+                "pipeline": pipeline
+            }));
+            let pill = &state.status_pills()[0];
+            assert_eq!(pill.value, pipeline);
+            assert_eq!(pill.status, expected, "pipeline={pipeline}");
+        }
+    }
+
+    #[test]
+    fn verdict_distinguishes_breaker_recovery_from_quarantined() {
+        let recovered = SelectionEntry {
+            domain: "recovered.example".to_owned(),
+            active_strategy: Some("fake_split".to_owned()),
+            last_switch_reason: Some("breaker_recovery".to_owned()),
+            quarantined: false,
+            last_probe_outcome: Some("ok".to_owned()),
+            ..SelectionEntry::default()
+        };
+        assert_eq!(classify_verdict(&recovered), VerdictKind::Valid);
+
+        let quarantined = SelectionEntry {
+            domain: "quarantined.example".to_owned(),
+            active_strategy: Some("disorder".to_owned()),
+            last_switch_reason: Some("breaker_failover".to_owned()),
+            quarantined: true,
+            ..SelectionEntry::default()
+        };
+        assert_eq!(classify_verdict(&quarantined), VerdictKind::BreakerOpen);
+
+        let mut state = GuiState::new();
+        state.apply_selection_json(&json!({
+            "entries": [
+                {
+                    "domain": "q.example",
+                    "active_strategy": "s1",
+                    "last_switch_reason": "breaker_recovery",
+                    "quarantined": [{ "strategy": "s1", "remaining_seconds": 30 }]
+                }
+            ]
+        }));
+        assert_eq!(state.verdicts[0].kind, VerdictKind::BreakerOpen);
+    }
+
+    #[test]
+    fn redact_handles_auth_headers_multiple_bearers_unicode_and_quotes() {
+        let input = "\u{00A0}Authorization: Basic dXNlcjpwYXNzMTIz\n\
+                     \u{2003}Proxy-Authorization: Token tok_abc_111\n\
+                     first Bearer secret_one second bearer secret_two\n\
+                     {\"api-key\":\"esc\\\"aped_secret\",\"pwd\":\"unclosed_end\n\
+                     x-api-key=header_key_999 cookie=sid=xyz123; private-key=pemdata";
+        let out = redact_secrets(input);
+        for leak in [
+            "dXNlcjpwYXNzMTIz",
+            "tok_abc_111",
+            "secret_one",
+            "secret_two",
+            "esc\\\"aped_secret",
+            "unclosed_end",
+            "header_key_999",
+            "xyz123",
+            "pemdata",
+        ] {
+            assert!(!out.contains(leak), "leaked secret `{leak}` in: {out}");
+        }
+        assert!(out.contains("[REDACTED]"));
+
+        // Long Cyrillic string must not panic.
+        let long = format!("токен={} {}", "Ж".repeat(4096), "token=long_secret_val");
+        let long_out = redact_secrets(&long);
+        assert!(!long_out.contains("long_secret_val"));
+    }
+
+    #[test]
+    fn ipc_client_reports_malformed_json_mismatch_and_service_error() {
+        // Malformed JSON
+        let (ct, mut st) = MemoryTransport::pair();
+        st.send(encode_frame(b"{not-json").expect("frame"))
+            .expect("send");
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(100));
+        assert!(matches!(
+            client.request(Command::Status),
+            Err(IpcClientError::Protocol(_))
+        ));
+
+        // RequestIdMismatch
+        let (ct, mut st) = MemoryTransport::pair();
+        st.send(response_frame(99, true, Some(json!({}))))
+            .expect("send");
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(100));
+        assert!(matches!(
+            client.request(Command::Status),
+            Err(IpcClientError::RequestIdMismatch {
+                expected: 1,
+                actual: 99
+            })
+        ));
+
+        // ServiceError
+        let (ct, mut st) = MemoryTransport::pair();
+        st.send(response_frame(1, false, None)).expect("send");
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(100));
+        assert!(matches!(
+            client.request(Command::Status),
+            Err(IpcClientError::ServiceError { .. })
+        ));
+    }
+
+    #[test]
+    fn app_refreshes_state_via_mock_cli_runner() {
+        use std::sync::Arc;
+
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+
+        struct MockRunner;
+        impl CliRunner for MockRunner {
+            fn run(&self, action: CliAction) -> Result<CliOutput, String> {
+                let body = match action {
+                    CliAction::Status => json!({
+                        "service": "AdaptiveDPI",
+                        "version": "1.1.4",
+                        "state": "running",
+                        "paused": false,
+                        "pipeline": "attached"
+                    })
+                    .to_string(),
+                    CliAction::ListSelection => json!({
+                        "entries": [{
+                            "domain": "youtube.com",
+                            "active_strategy": "fake_split",
+                            "last_switch_reason": "breaker_recovery",
+                            "last_probe_outcome": "ok",
+                            "traffic": { "server_bytes_after_hello": 4096 }
+                        }]
+                    })
+                    .to_string(),
+                    CliAction::ClashStatus => json!({
+                        "detected": true,
+                        "patched": true,
+                        "status": "ok"
+                    })
+                    .to_string(),
+                    _ => "{}".to_owned(),
+                };
+                Ok(CliOutput {
+                    success: true,
+                    stdout: body,
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(MockRunner));
+        app.start_refresh();
+        for _ in 0..50 {
+            app.drain_events();
+            if !app.state().busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(!app.state().busy);
+        assert!(app.state().service_available);
+        assert_eq!(app.state().status_pills()[0].status, PillStatus::Healthy);
+        assert_eq!(app.state().status_pills()[3].status, PillStatus::Healthy);
+        assert_eq!(app.state().verdicts.len(), 1);
+        assert_eq!(app.state().verdicts[0].kind, VerdictKind::Valid);
+    }
 }

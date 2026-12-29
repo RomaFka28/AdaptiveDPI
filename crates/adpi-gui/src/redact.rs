@@ -8,15 +8,23 @@ const SECRET_KEYS: &[&str] = &[
     "secret",
     "password",
     "passwd",
+    "passphrase",
+    "pwd",
     "api_key",
+    "api-key",
     "apikey",
+    "x-api-key",
     "authorization",
+    "proxy-authorization",
     "credential",
     "private_key",
+    "private-key",
+    "cookie",
+    "set-cookie",
     "session",
 ];
 
-/// Redacts credentials, tokens, passwords, keys, and proxy URL userinfo from free-form text.
+/// Redacts credentials, tokens, passwords, keys, auth headers, and proxy URL userinfo from free-form text.
 #[must_use]
 pub fn redact_secrets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -62,20 +70,25 @@ fn redact_proxy_urls(line: &str) -> String {
 }
 
 fn redact_bearer_tokens(line: &str) -> String {
-    let lower = line.to_ascii_lowercase();
-    let Some(pos) = lower.find("bearer ") else {
-        return line.to_owned();
-    };
-    let prefix_end = pos + "bearer ".len();
-    let rest = &line[prefix_end..];
-    let token_end = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')'))
-        .unwrap_or(rest.len());
-
     let mut out = String::with_capacity(line.len());
-    out.push_str(&line[..prefix_end]);
-    out.push_str(REDACTED);
-    out.push_str(&rest[token_end..]);
+    let mut rest = line;
+
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(pos) = lower.find("bearer ") else {
+            out.push_str(rest);
+            break;
+        };
+        let prefix_end = pos + "bearer ".len();
+        out.push_str(&rest[..prefix_end]);
+        let after = &rest[prefix_end..];
+        let token_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'))
+            .unwrap_or(after.len());
+        out.push_str(REDACTED);
+        rest = &after[token_end..];
+    }
+
     out
 }
 
@@ -85,7 +98,6 @@ fn redact_key_values(line: &str) -> String {
     for sep in ['=', ':'] {
         let mut rebuilt = String::with_capacity(out.len());
         let mut cursor = 0;
-        let bytes = out.as_bytes();
         while let Some(rel) = out[cursor..].find(sep) {
             let sep_idx = cursor + rel;
             let key_token_start = find_key_start(&out, sep_idx);
@@ -93,22 +105,28 @@ fn redact_key_values(line: &str) -> String {
                 .trim()
                 .trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | ',' | '['));
             let is_secret = is_secret_key(raw_key);
+            let is_auth_header = is_auth_header_key(raw_key);
 
             rebuilt.push_str(&out[cursor..=sep_idx]);
             cursor = sep_idx + 1;
 
             if is_secret {
                 let mut val_start = cursor;
-                while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
-                    rebuilt.push(bytes[val_start] as char);
-                    val_start += 1;
+                while let Some(ch) = out[val_start..].chars().next() {
+                    if ch.is_whitespace() {
+                        rebuilt.push(ch);
+                        val_start += ch.len_utf8();
+                    } else {
+                        break;
+                    }
                 }
-                let (val_end, quoted) = find_value_end(&out, val_start);
-                if quoted {
-                    rebuilt.push(bytes[val_start] as char);
+                let (val_end, open_quote, closed_quote) =
+                    find_value_end(&out, val_start, is_auth_header);
+                if let Some(q) = open_quote {
+                    rebuilt.push(q);
                     rebuilt.push_str(REDACTED);
-                    if val_end > val_start + 1 {
-                        rebuilt.push(bytes[val_end - 1] as char);
+                    if closed_quote {
+                        rebuilt.push(q);
                     }
                 } else if val_end > val_start {
                     rebuilt.push_str(REDACTED);
@@ -125,8 +143,10 @@ fn redact_key_values(line: &str) -> String {
 
 fn find_key_start(text: &str, sep_idx: usize) -> usize {
     text[..sep_idx]
-        .rfind(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '{' | '(' | '&' | '?'))
-        .map_or(0, |idx| idx + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || matches!(c, ',' | ';' | '{' | '(' | '&' | '?'))
+        .map_or(0, |(idx, c)| idx + c.len_utf8())
 }
 
 fn is_secret_key(raw_key: &str) -> bool {
@@ -137,20 +157,43 @@ fn is_secret_key(raw_key: &str) -> bool {
     SECRET_KEYS.iter().any(|needle| lower.contains(needle))
 }
 
-fn find_value_end(text: &str, start: usize) -> (usize, bool) {
+fn is_auth_header_key(raw_key: &str) -> bool {
+    let lower = raw_key.to_ascii_lowercase();
+    lower.contains("authorization") || lower == "cookie" || lower == "set-cookie"
+}
+
+fn find_value_end(text: &str, start: usize, allow_spaces: bool) -> (usize, Option<char>, bool) {
     let rest = &text[start..];
     if let Some(first) = rest.chars().next() {
         if first == '"' || first == '\'' {
-            if let Some(close) = rest[1..].find(first) {
-                return (start + 1 + close + 1, true);
+            let mut escaped = false;
+            let content = &rest[first.len_utf8()..];
+            for (idx, ch) in content.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == first {
+                    return (
+                        start + first.len_utf8() + idx + ch.len_utf8(),
+                        Some(first),
+                        true,
+                    );
+                }
             }
-            return (text.len(), true);
+            return (text.len(), Some(first), false);
         }
     }
     let end = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '}' | ')' | '&'))
+        .find(|c: char| {
+            (!allow_spaces && c.is_whitespace()) || matches!(c, ',' | ';' | '}' | ')' | '&')
+        })
         .map_or(text.len(), |rel| start + rel);
-    (end, false)
+    (end, None, false)
 }
 
 /// Formats a compact, redacted diagnostic report suitable for pasting into a GitHub Issue.

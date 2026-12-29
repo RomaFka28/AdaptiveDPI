@@ -64,7 +64,8 @@ impl AdaptiveDpiApp {
         &self.state
     }
 
-    fn start_refresh(&mut self) {
+    /// Starts a background refresh via the configured `CliRunner`.
+    pub fn start_refresh(&mut self) {
         if self.state.busy {
             return;
         }
@@ -118,7 +119,8 @@ impl AdaptiveDpiApp {
         });
     }
 
-    fn drain_events(&mut self) {
+    /// Drains any completed background worker event into `GuiState`.
+    pub fn drain_events(&mut self) {
         let Some(rx) = self.rx.take() else {
             return;
         };

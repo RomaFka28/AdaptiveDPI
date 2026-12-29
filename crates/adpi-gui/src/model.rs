@@ -146,6 +146,10 @@ pub struct SelectionEntry {
     pub verdict_hint: Option<String>,
     /// Explicit score if reported by the service.
     pub score_hint: Option<i64>,
+    /// Whether any strategy is currently quarantined for this domain.
+    pub quarantined: bool,
+    /// Last reported probe outcome string (e.g. `ok`, `timeout`, `rst`).
+    pub last_probe_outcome: Option<String>,
 }
 
 /// Normalized classification for the Expert Verdict Board.
@@ -337,6 +341,16 @@ fn parse_selection_item(item: &Value) -> SelectionEntry {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     let score_hint = item.get("score").and_then(Value::as_i64);
+    let quarantined = match item.get("quarantined") {
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(Value::Bool(flag)) => *flag,
+        _ => false,
+    };
+    let last_probe_outcome = item
+        .get("last_probe_outcome")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let (server_bytes_after_hello, client_bytes_after_hello, attribution) =
         match item.get("traffic").filter(|v| v.is_object()) {
@@ -365,6 +379,8 @@ fn parse_selection_item(item: &Value) -> SelectionEntry {
         attribution,
         verdict_hint,
         score_hint,
+        quarantined,
+        last_probe_outcome,
     }
 }
 
@@ -403,8 +419,10 @@ pub fn build_pills(
             .or(snapshot.state.as_deref())
             .unwrap_or("unknown");
         let status = match state {
-            "active" | "running" | "ready" | "ok" => PillStatus::Healthy,
-            "paused" | "degraded" | "starting" => PillStatus::Warning,
+            "attached" | "active" | "running" | "ready" | "ok" => PillStatus::Healthy,
+            "not_attached" | "control_only" | "closing" | "paused" | "degraded" | "starting" => {
+                PillStatus::Warning
+            }
             "stopped" | "error" | "failed" | "fault" => PillStatus::Offline,
             _ => PillStatus::Unknown,
         };
@@ -554,13 +572,38 @@ pub fn classify_verdict(entry: &SelectionEntry) -> VerdictKind {
         }
     }
 
+    if let Some(probe) = entry.last_probe_outcome.as_deref() {
+        let lower = probe.to_ascii_lowercase();
+        if lower.contains("err")
+            || lower.contains("fail")
+            || lower.contains("timeout")
+            || lower.contains("rst")
+            || lower.contains("block")
+        {
+            return VerdictKind::Error;
+        }
+        if lower.contains("ok") || lower.contains("success") || lower.contains("health") {
+            return VerdictKind::Valid;
+        }
+    }
+
+    if entry.quarantined {
+        return VerdictKind::BreakerOpen;
+    }
+
     let reason_lower = entry
         .last_switch_reason
         .as_deref()
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if reason_lower.contains("breaker") || reason_lower.contains("cooldown") {
+    if reason_lower.contains("recovery") || reason_lower.contains("recovered") {
+        return VerdictKind::Valid;
+    }
+    if reason_lower == "breaker_open"
+        || reason_lower == "breaker_failover"
+        || reason_lower.contains("cooldown")
+    {
         return VerdictKind::BreakerOpen;
     }
     if reason_lower.contains("error")
