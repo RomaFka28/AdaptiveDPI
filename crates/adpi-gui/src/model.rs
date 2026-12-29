@@ -1036,17 +1036,24 @@ pub fn format_clash_action_summary(is_restore: bool, raw: &str) -> Option<String
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(v) = trimmed.strip_prefix("changed:") {
-            changed = Some(v.trim().eq_ignore_ascii_case("true"));
-        } else if let Some(v) = trimmed
-            .strip_prefix("managed_rule_count:")
-            .or_else(|| trimmed.strip_prefix("added_rules:"))
-            .or_else(|| trimmed.strip_prefix("removed_rules:"))
-        {
+            let val = v.trim();
+            if val.eq_ignore_ascii_case("true") {
+                changed = Some(true);
+            } else if val.eq_ignore_ascii_case("false") {
+                changed = Some(false);
+            }
+        } else if let Some(v) = if is_restore {
+            trimmed.strip_prefix("removed_rules:")
+        } else {
+            trimmed.strip_prefix("managed_rules:")
+        } {
             rule_count = v.trim().parse::<u64>().ok();
-        } else if let Some(v) = trimmed.strip_prefix("restored_from_backup:") {
+        } else if let Some(v) = if is_restore {
+            trimmed.strip_prefix("restored_from_backup:")
+        } else {
+            trimmed.strip_prefix("backup_created:")
+        } {
             backup = v.trim().eq_ignore_ascii_case("true");
-        } else if trimmed.starts_with("backup:") && !trimmed.ends_with("none") {
-            backup = true;
         }
     }
 

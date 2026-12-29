@@ -671,9 +671,21 @@ mod tests {
         assert!(rtext.contains("не было"), "got: {rtext}");
 
         let patched =
-            "profile: C:\\p.yaml\nchanged: true\nadded_rules: 18\nbackup: C:\\p.yaml.adpi-backup\n";
+            "profile: C:\\p.yaml\nchanged: true\nmanaged_rules: 18\nbackup_created: true\n";
         let ptext = crate::model::format_clash_action_summary(false, patched).expect("patch");
         assert!(ptext.contains("18 DIRECT-правил"), "got: {ptext}");
         assert!(ptext.contains("резервная копия"), "got: {ptext}");
+
+        let patched_no_backup =
+            "profile: C:\\p.yaml\nchanged: true\nmanaged_rules: 5\nbackup_created: false\n";
+        let ptext2 =
+            crate::model::format_clash_action_summary(false, patched_no_backup).expect("patch2");
+        assert!(ptext2.contains("5 DIRECT-правил"), "got: {ptext2}");
+        assert!(!ptext2.contains("резервная копия"), "got: {ptext2}");
+
+        assert_eq!(
+            crate::model::format_clash_action_summary(false, "changed: maybe\n"),
+            None
+        );
     }
 }
