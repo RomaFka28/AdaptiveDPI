@@ -103,9 +103,11 @@ pub use dns_cache::{
     DnsCache, SharedDnsCache, DEFAULT_CAPACITY, DEFAULT_TTL_MS, MAX_OBSERVATION_TTL_MS,
 };
 pub use doctor::{
-    run as run_doctor, CheckStatus, ConfigCheck, ConfigObservation, ConfigProblem, ConflictReport,
+    active_ts_strategies, evaluate_tcp_timestamps, probe_tcp_timestamps, run as run_doctor,
+    CheckStatus, ConfigCheck, ConfigObservation, ConfigProblem, ConflictReport, DoctorCause,
     DoctorProbes, DoctorReport, DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck,
-    StaticProbes, SystemProbes, DRIVER_FILE, SERVICE_NAME, WINDIVERT_SERVICE_NAME, WINWS_PROCESS,
+    StaticProbes, SystemProbes, Tcp1323RegistryState, TcpTimestampsCheck, DRIVER_FILE,
+    SERVICE_NAME, TCP_TIMESTAMPS_HINT, WINDIVERT_SERVICE_NAME, WINWS_PROCESS,
 };
 #[cfg(windows)]
 pub use eventlog::WindowsEventLog;

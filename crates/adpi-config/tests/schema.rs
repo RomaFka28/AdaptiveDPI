@@ -1244,7 +1244,27 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
         );
     }
     assert!(bundle.strategies.len() >= 3);
-    assert!(bundle.strategies.iter().all(|strategy| strategy.enabled));
+    let enabled_count = bundle
+        .strategies
+        .iter()
+        .filter(|strategy| strategy.enabled)
+        .count();
+    assert!(enabled_count >= 8);
+    let disabled_ids: Vec<&str> = bundle
+        .strategies
+        .iter()
+        .filter(|strategy| !strategy.enabled)
+        .map(|strategy| strategy.id.as_str())
+        .collect();
+    assert_eq!(
+        disabled_ids,
+        vec![
+            "tls_hostfakesplit",
+            "tls_fake_ts_md5",
+            "tls_seqovl_681",
+            "tls_syndata",
+        ]
+    );
 
     let fake = bundle
         .strategies

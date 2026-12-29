@@ -739,7 +739,11 @@ pub(crate) fn expand_random(mut state: u64) -> [u8; 32] {
 }
 
 /// Собирает минимальный корректный TLS ClientHello с указанным SNI.
-fn build_client_hello(sni: &DomainName, random: [u8; 32], session_id: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn build_client_hello(
+    sni: &DomainName,
+    random: [u8; 32],
+    session_id: &[u8],
+) -> Option<Vec<u8>> {
     let name = sni.as_str().as_bytes();
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);

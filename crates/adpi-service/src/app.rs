@@ -1381,6 +1381,7 @@ impl ServiceApp {
         *lock(&self.maintenance) = Some(control);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn doctor_with_probes(
         &self,
         driver: DriverCheck,
@@ -1389,6 +1390,7 @@ impl ServiceApp {
         bfe: Option<ServiceCheck>,
         environment: Option<EnvironmentCheck>,
         event_log: Option<EventLogReport>,
+        tcp_timestamps: Option<adpi_win::doctor::TcpTimestampsCheck>,
     ) -> AppResult {
         let service = match lock(&self.host).state() {
             ServiceState::Running => ServiceCheck::Running,
@@ -1447,6 +1449,7 @@ impl ServiceApp {
             selection,
             environment,
             event_log,
+            tcp_timestamps,
             primary_cause: None,
         };
         report.primary_cause = Some(report.classify_cause());
@@ -2819,6 +2822,11 @@ impl App for ServiceApp {
 
     fn doctor(&self) -> AppResult {
         let probes = adpi_win::doctor::SystemProbes::discover();
+        let active_ts = self
+            .config_store
+            .as_ref()
+            .map(|store| adpi_win::doctor::active_ts_strategies(&store.current()))
+            .unwrap_or_default();
         self.doctor_with_probes(
             probes.driver(),
             probes.conflicts(),
@@ -2826,6 +2834,7 @@ impl App for ServiceApp {
             probes.bfe(),
             probes.environment(),
             probes.event_log(),
+            probes.tcp_timestamps(&active_ts),
         )
     }
 

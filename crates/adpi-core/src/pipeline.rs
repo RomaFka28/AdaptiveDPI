@@ -2069,7 +2069,8 @@ where
             StrategyProfile::Direct
             | StrategyProfile::HostFakeSplit(_)
             | StrategyProfile::IpFrag(_)
-            | StrategyProfile::UdpLen(_) => {
+            | StrategyProfile::UdpLen(_)
+            | StrategyProfile::SynData(_) => {
                 return None;
             }
         };
@@ -2432,7 +2433,7 @@ where
                             && voice_fake::is_discovery_payload(datagram.payload)
                         {
                             let fakes = voice_fake::fake_datagrams(&view, profile);
-                            return self.process_voice(packet, fakes);
+                            return self.process_voice(packet, fakes, profile.delay_ms());
                         }
                     }
                 }
@@ -2814,6 +2815,66 @@ where
             if tcp.header.is_syn() {
                 entry.observe_syn(tcp.header.seq);
                 entry.observe_client_mss(view.tcp_mss());
+            }
+        }
+
+        // Opt-in syndata path on pure client SYN: strictly fail-open and read-only
+        // with respect to selector state and FlowTable classification.
+        if self.config.strategies.has_syndata()
+            && tcp.header.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_FIN | TCP_FLAG_RST)
+                == TCP_FLAG_SYN
+            && payload.is_empty()
+        {
+            let cached_domain = self.clock_wall_ms().and_then(|now_ms| {
+                classify_by_ip_at(&self.resolver, IpAddr::V4(view.ipv4().dst), now_ms)
+                    .domain()
+                    .cloned()
+            });
+            let peeked = catch_unwind(AssertUnwindSafe(|| {
+                self.controller
+                    .peek_strategy(cached_domain.as_ref(), view.ipv4().dst, started)
+            }));
+            if let Ok(Some(strategy_id)) = peeked {
+                if let Some(strategy) = self.config.strategy(&strategy_id).cloned() {
+                    if matches!(strategy.profile, StrategyProfile::SynData(_)) {
+                        let mss = view.tcp_mss().map_or(DEFAULT_MSS, usize::from);
+                        let plan = catch_unwind(AssertUnwindSafe(|| strategy.apply(&view)))
+                            .ok()
+                            .and_then(|plan| {
+                                if plan.is_fail_open() {
+                                    None
+                                } else {
+                                    limit_plan(plan, mss)
+                                }
+                            });
+                        if let Some(plan) = plan {
+                            if let Some(first) = plan.outputs.first() {
+                                let address = output_address(first);
+                                match self.deliver_parts(&first.bytes, &address) {
+                                    Ok(()) => {
+                                        self.increment_id(CounterId::Injected, 1);
+                                        if let Some(domain) = cached_domain.as_ref() {
+                                            self.record_decision(
+                                                &key,
+                                                domain,
+                                                Some(&strategy_id),
+                                                "syndata",
+                                            );
+                                        }
+                                        return Ok(PipelineStep::Injected(plan));
+                                    }
+                                    Err(DeliveryError::Failed(_)) => {
+                                        self.increment_id(CounterId::SinkErrors, 1);
+                                        return self.forward(packet);
+                                    }
+                                    Err(DeliveryError::Panicked) => {
+                                        return self.forward(packet);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -3511,6 +3572,7 @@ where
         &mut self,
         packet: PacketRecord,
         fakes: Vec<OutPacket>,
+        delay_ms: u16,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         self.increment_id(CounterId::UdpCaptured, 1);
         if fakes.is_empty() {
@@ -3519,6 +3581,10 @@ where
         }
         if !matches!(self.deliver_udp_fakes(&fakes), UdpFakeDelivery::All) {
             return self.forward(packet);
+        }
+        if delay_ms > 0 {
+            let clamped = delay_ms.min(voice_fake::VoiceFakeProfile::MAX_DELAY_MS);
+            std::thread::sleep(Duration::from_millis(u64::from(clamped)));
         }
         self.forward(packet)
     }

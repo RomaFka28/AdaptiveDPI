@@ -2522,3 +2522,269 @@ fn inbound_fast_direct_triggers_only_after_verdict_is_closed() {
         "inbound takes fast-direct once cutoff is reached and verdict is closed"
     );
 }
+
+#[test]
+fn syndata_applies_only_to_pure_syn_via_peek_strategy_and_fails_open_when_disabled() {
+    use adpi_model::DomainName;
+    use adpi_strategies::SynDataProfile;
+
+    struct PeekController {
+        strategy: Option<StrategyId>,
+    }
+    impl Controller for PeekController {
+        fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+            Decision::Direct
+        }
+        fn observe(&self, _event: &AuditEvent) {}
+        fn peek_strategy(
+            &self,
+            _domain: Option<&DomainName>,
+            _ip: std::net::Ipv4Addr,
+            _now: Duration,
+        ) -> Option<StrategyId> {
+            self.strategy.clone()
+        }
+    }
+
+    let host = DomainName::parse("www.google.com").expect("host");
+    let syn_id = StrategyId::new("tls_syndata");
+    let syn_strategy = Strategy::new(
+        syn_id.clone(),
+        StrategyProfile::SynData(SynDataProfile::tls_client_hello(host)),
+    );
+    let syn_packet = generate::tcp_packet(TLS_PORT, 100, TCP_FLAG_SYN, b"");
+
+    let config = PipelineConfig {
+        strategies: vec![syn_strategy].into(),
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(vec![syn_packet.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(PeekController {
+        strategy: Some(syn_id),
+    });
+
+    let step = pipeline.run_next().expect("syndata step");
+    let PipelineStep::Injected(plan) = step else {
+        panic!("expected Injected(plan) for pure SYN syndata, got {step:?}");
+    };
+    assert!(!plan.is_fail_open());
+    assert_eq!(pipeline.sink().sent().len(), 1);
+    let sent = &pipeline.sink().sent()[0];
+    let out_view = PacketView::parse(sent.bytes(), &sent.addr).expect("parse rebuilt syn");
+    let ip_len = usize::from(out_view.ipv4().header_len);
+    assert_eq!(
+        u16::from_be_bytes([sent.bytes()[10], sent.bytes()[11]]),
+        adpi_packet::ipv4_header_checksum(sent.bytes()).expect("ipv4 csum")
+    );
+    assert_eq!(
+        u16::from_be_bytes([sent.bytes()[ip_len + 16], sent.bytes()[ip_len + 17]]),
+        adpi_packet::tcp_checksum(sent.bytes()).expect("tcp csum")
+    );
+    assert!(!out_view.tcp().expect("tcp").payload.is_empty());
+
+    // Flow must NOT be marked classified by syndata.
+    let flow = PacketView::parse(&syn_packet.bytes, &syn_packet.addr)
+        .expect("parse")
+        .flow_key();
+    assert!(pipeline
+        .flows
+        .lookup(&flow, Duration::from_secs(0))
+        .is_some_and(|e| !e.is_classified()));
+
+    // Without syndata in config, pure SYN is forwarded unchanged.
+    let mut pipeline2 = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new(vec![syn_packet.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(PeekController {
+        strategy: Some(StrategyId::new("tls_syndata")),
+    });
+    let step2 = pipeline2.run_next().expect("forwarded syn");
+    assert!(matches!(step2, PipelineStep::Forwarded(_)));
+}
+
+#[test]
+fn voice_fake_pre_junk_pipeline_emits_burst_with_and_without_delay() {
+    use adpi_strategies::{VoiceFakeMode, VoiceFakeProfile};
+
+    let mut discovery = vec![0u8; 74];
+    discovery[1] = 0x01;
+    discovery[3] = 0x46;
+    let udp_len = 8 + discovery.len();
+    let total_len = 20 + udp_len;
+    let mut raw = vec![0u8; total_len];
+    raw[0] = 0x45;
+    raw[2..4].copy_from_slice(&u16::try_from(total_len).expect("len").to_be_bytes());
+    raw[8] = 64;
+    raw[9] = adpi_packet::IPPROTO_UDP;
+    raw[12..16].copy_from_slice(&[10, 0, 0, 2]);
+    raw[16..20].copy_from_slice(&[198, 51, 100, 10]);
+    raw[20..22].copy_from_slice(&51_000u16.to_be_bytes());
+    raw[22..24].copy_from_slice(&50_005u16.to_be_bytes());
+    raw[24..26].copy_from_slice(&u16::try_from(udp_len).expect("udp len").to_be_bytes());
+    raw[28..].copy_from_slice(&discovery);
+    let csum = adpi_packet::ipv4_header_checksum(&raw).expect("ipv4 csum");
+    raw[10..12].copy_from_slice(&csum.to_be_bytes());
+    let pkt = PacketRecord::new(raw, PacketAddr::outbound());
+
+    for delay_ms in [0u16, 5u16] {
+        let profile = VoiceFakeProfile::with_mode(0, 2, VoiceFakeMode::PreJunk, delay_ms)
+            .expect("pre_junk profile");
+        let config = PipelineConfig {
+            quic: Some(crate::QuicPipelineConfig {
+                action: crate::QuicAction::Fake,
+                fake: None,
+                allowlist: crate::rules::RuleCandidates::default(),
+                fragment_bytes: 0,
+                voice: Some(profile),
+            }),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(vec![pkt.clone()]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+        let started = std::time::Instant::now();
+        let step = pipeline.run_next().expect("voice pre_junk step");
+        let elapsed = started.elapsed();
+        assert!(matches!(step, PipelineStep::Forwarded(_)));
+        // 1 VOICE_PRE + 2 * 2 junk + 1 real discovery = 6 packets
+        assert_eq!(pipeline.sink().sent().len(), 6, "delay_ms={delay_ms}");
+        if delay_ms > 0 {
+            assert!(
+                elapsed >= Duration::from_millis(3),
+                "expected brief post-burst sleep, got {elapsed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
+    use adpi_strategies::{
+        CompositeProfile, FakeTlsOptions, FakeTlsProfile, HostFakeSplitOptions,
+        HostFakeSplitProfile, SeqOvlPattern, SynDataProfile, TlsRecordSplitProfile,
+        TlsSplitPosition,
+    };
+
+    let hello = mlkem_grease_ech_client_hello(generate::ALLOWED_HOST);
+    assert!(hello.len() > 1460);
+    let fake_host = adpi_model::DomainName::parse("www.google.com").expect("fake host");
+    let addr = PacketAddr::outbound();
+
+    let hfs = Strategy::new(
+        StrategyId::new("tls_hostfakesplit"),
+        StrategyProfile::HostFakeSplit(
+            HostFakeSplitProfile::new(HostFakeSplitOptions {
+                fake_host: fake_host.clone(),
+                ttl: 8,
+                auto_ttl: None,
+                midhost: Some(TlsSplitPosition::MID_SLD),
+                disorder_after: true,
+                altorder: 0,
+                nofake2: false,
+                badsum: false,
+                tcp_md5: true,
+                ip_id_zero: false,
+                ack_offset: 0,
+            })
+            .expect("hfs"),
+        ),
+    );
+    let fake_ts = Strategy::new(
+        StrategyId::new("tls_fake_ts_md5"),
+        StrategyProfile::Composite(
+            CompositeProfile::new(
+                Some(
+                    FakeTlsProfile::with_options(FakeTlsOptions {
+                        sni: fake_host.clone(),
+                        ttl: 8,
+                        repeats: 2,
+                        seq_offset: 1000,
+                        split_at: 0,
+                        split_positions: Vec::new(),
+                        disorder: false,
+                        seqovl: 0,
+                        rnd: false,
+                        dupsid: false,
+                        rndsni: Vec::new(),
+                        tcp_md5: true,
+                        tcp_ts_up: false,
+                        ack_offset: 0,
+                        ip_id_zero: false,
+                        badsum: false,
+                        auto_ttl: None,
+                        tcp_ts_offset: -600_000,
+                        tcp_seq_offset: None,
+                        tcp_flags_unset_ack: false,
+                    })
+                    .expect("fake ts"),
+                ),
+                Some(
+                    TlsRecordSplitProfile::with_positions(vec![
+                        TlsSplitPosition::SNI,
+                        TlsSplitPosition::MID_SLD,
+                    ])
+                    .expect("split"),
+                ),
+            )
+            .expect("composite"),
+        ),
+    );
+    let seqovl_681 = Strategy::new(
+        StrategyId::new("tls_seqovl_681"),
+        StrategyProfile::Composite(
+            CompositeProfile::new(
+                None,
+                Some(
+                    TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::from_name(
+                        "sniext+1",
+                    )
+                    .expect("sniext+1")])
+                    .expect("split")
+                    .with_desync(true, 681)
+                    .expect("desync")
+                    .with_seqovl_pattern(SeqOvlPattern::Google)
+                    .expect("pattern"),
+                ),
+            )
+            .expect("composite"),
+        ),
+    );
+    let syndata = Strategy::new(
+        StrategyId::new("tls_syndata"),
+        StrategyProfile::SynData(SynDataProfile::tls_client_hello(fake_host)),
+    );
+
+    // Pure single-packet ML-KEM ClientHello check: syndata is strictly fail-open on ClientHello;
+    // the other 3 profiles never panic.
+    let first_cut = 1400_usize;
+    let seg1 = generate::tcp_packet(TLS_PORT, 11, 0x18, &hello[..first_cut]);
+    let view1 = PacketView::parse(&seg1.bytes, &addr).expect("parse seg1");
+    assert!(syndata.apply(&view1).is_fail_open());
+    let _ = hfs.apply(&view1);
+    let _ = fake_ts.apply(&view1);
+    let _ = seqovl_681.apply(&view1);
+
+    // On a pure SYN, syndata succeeds and emits valid checksums.
+    let syn = generate::tcp_packet(TLS_PORT, 10, TCP_FLAG_SYN, b"");
+    let syn_view = PacketView::parse(&syn.bytes, &addr).expect("parse syn");
+    let syn_plan = syndata.apply(&syn_view);
+    assert!(!syn_plan.is_fail_open());
+    assert_eq!(syn_plan.outputs.len(), 1);
+}

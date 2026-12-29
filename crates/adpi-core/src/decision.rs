@@ -130,6 +130,17 @@ impl StrategySet {
         self.entries.is_empty()
     }
 
+    /// Истинно, если в наборе есть хотя бы одна стратегия `syndata`.
+    #[must_use]
+    pub fn has_syndata(&self) -> bool {
+        self.entries.iter().any(|strategy| {
+            matches!(
+                strategy.profile,
+                adpi_strategies::StrategyProfile::SynData(_)
+            )
+        })
+    }
+
     /// Добавляет стратегию, не меняя уже записанную позицию дубликата id.
     pub fn push(&mut self, strategy: Arc<Strategy>) {
         let position = self.entries.len();

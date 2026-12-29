@@ -340,6 +340,25 @@ pub struct VoiceConfig {
     pub fake: Option<VoiceFakeConfig>,
 }
 
+/// Payload mode for the voice/RakNet fake burst.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceFakeMode {
+    /// Emit `repeats` decoy QUIC v1 Initial datagrams.
+    #[default]
+    QuicInitial,
+    /// Emit `VOICE_PRE_PAYLOAD` followed by `repeats` pairs of junk datagrams.
+    PreJunk,
+}
+
+impl VoiceFakeMode {
+    /// Returns true when the mode is the default (`quic_initial`).
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::QuicInitial)
+    }
+}
+
 /// Fake burst parameters from the voice section.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -350,6 +369,27 @@ pub struct VoiceFakeConfig {
     /// Number of fake datagrams sent before one real packet, 1..=8.
     #[serde(default = "default_voice_repeats")]
     pub repeats: u32,
+    /// Fake burst payload mode (`quic_initial` or `pre_junk`).
+    #[serde(default, skip_serializing_if = "VoiceFakeMode::is_default")]
+    pub mode: VoiceFakeMode,
+    /// Optional delay in milliseconds after a `pre_junk` burst (0..=50).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub delay_ms: u32,
+}
+
+impl Default for VoiceFakeConfig {
+    fn default() -> Self {
+        Self {
+            ttl: default_voice_ttl(),
+            repeats: default_voice_repeats(),
+            mode: VoiceFakeMode::QuicInitial,
+            delay_ms: 0,
+        }
+    }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Default TTL of a fake voice datagram; zero keeps the captured TTL.
@@ -367,6 +407,9 @@ pub const VOICE_FAKE_MAX_TTL: u32 = 255;
 
 /// Maximum accepted number of fake voice datagrams.
 pub const VOICE_FAKE_MAX_REPEATS: u32 = 8;
+
+/// Maximum accepted delay in milliseconds after a `pre_junk` voice burst.
+pub const VOICE_FAKE_MAX_DELAY_MS: u32 = 50;
 
 /// Opt-in hosts pin for names answered by the provider instead of the site.
 ///

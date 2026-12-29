@@ -652,6 +652,26 @@ fn validate_voice(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valid
             ),
         );
     }
+    if fake.delay_ms > crate::schema::VOICE_FAKE_MAX_DELAY_MS {
+        push(
+            issues,
+            ValidationCode::InvalidVoiceConfig,
+            "service.voice.fake.delay_ms",
+            format!(
+                "delay_ms {} must be at most {}",
+                fake.delay_ms,
+                crate::schema::VOICE_FAKE_MAX_DELAY_MS
+            ),
+        );
+    }
+    if fake.mode == crate::schema::VoiceFakeMode::QuicInitial && fake.delay_ms > 0 {
+        push(
+            issues,
+            ValidationCode::InvalidVoiceConfig,
+            "service.voice.fake.delay_ms",
+            "delay_ms > 0 is only supported when mode = \"pre_junk\"",
+        );
+    }
 }
 
 fn validate_strategies(
@@ -767,6 +787,7 @@ fn validate_strategy_steps(
     let mut fake_parameters: Option<&BTreeMap<String, toml::Value>> = None;
     let mut has_split = false;
     let mut has_hostfakesplit = false;
+    let mut has_syndata = false;
     for (step_index, step) in steps.iter().enumerate() {
         let kind_field = format!("strategies[{index}].steps[{step_index}].kind");
         let Some(specs) = step_parameter_specs(step.kind.as_str()) else {
@@ -775,7 +796,7 @@ fn validate_strategy_steps(
                 ValidationCode::InvalidStrategySteps,
                 kind_field,
                 format!(
-                    "unknown step kind {:?}; expected a fake, split or hostfakesplit step",
+                    "unknown step kind {:?}; expected a fake, split, hostfakesplit or syndata step",
                     step.kind
                 ),
             );
@@ -797,6 +818,7 @@ fn validate_strategy_steps(
             "fake" => fake_parameters = Some(&step.parameters),
             "split" => has_split = true,
             "hostfakesplit" => has_hostfakesplit = true,
+            "syndata" => has_syndata = true,
             _ => {}
         }
         if (has_split || fake_parameters.is_some()) && has_hostfakesplit {
@@ -808,7 +830,24 @@ fn validate_strategy_steps(
             );
             continue;
         }
+        if (has_split || fake_parameters.is_some() || has_hostfakesplit) && has_syndata {
+            push(
+                issues,
+                ValidationCode::InvalidStrategySteps,
+                kind_field,
+                "syndata cannot be combined with other steps; keep only syndata",
+            );
+            continue;
+        }
         validate_step_parameters(index, step_index, strategy, step, specs, issues, warnings);
+    }
+    if has_syndata && strategy.risk != crate::schema::RiskLevel::High {
+        push(
+            issues,
+            ValidationCode::InvalidStrategyParameter,
+            format!("strategies[{index}].risk"),
+            "syndata strategies must declare risk = \"high\"",
+        );
     }
 
     // The decoy alone only helps the first packets; without a split step the
@@ -921,21 +960,56 @@ fn validate_step_cross_fields(
     let prefix = format!("strategies[{index}].steps[{step_index}]");
     let has = |name: &str| step.parameters.contains_key(name);
     match step.kind.as_str() {
-        "fake" if strategy.enabled => match (has("fake_host"), has("sni")) {
+        "fake" => {
+            if strategy.enabled {
+                match (has("fake_host"), has("sni")) {
+                    (false, false) => push(
+                        issues,
+                        ValidationCode::MissingStrategyParameter,
+                        format!("{prefix}.fake_host"),
+                        format!(
+                            "the fake step of strategy {} requires exactly one of fake_host or sni",
+                            strategy.id
+                        ),
+                    ),
+                    (true, true) => push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        format!("{prefix}.sni"),
+                        "fake_host and sni are mutually exclusive; keep only one fake SNI source",
+                    ),
+                    _ => {}
+                }
+            }
+            let seq_offset = step
+                .parameters
+                .get("seq_offset")
+                .and_then(toml::Value::as_integer)
+                .unwrap_or(0);
+            if has("tcp_seq_offset") && seq_offset > 0 {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    format!("{prefix}.tcp_seq_offset"),
+                    "tcp_seq_offset and seq_offset > 0 are mutually exclusive",
+                );
+            }
+        }
+        "syndata" => match (has("fake_host"), has("payload_len")) {
             (false, false) => push(
                 issues,
                 ValidationCode::MissingStrategyParameter,
                 format!("{prefix}.fake_host"),
                 format!(
-                    "the fake step of strategy {} requires exactly one of fake_host or sni",
+                    "the syndata step of strategy {} requires exactly one of fake_host or payload_len",
                     strategy.id
                 ),
             ),
             (true, true) => push(
                 issues,
                 ValidationCode::InvalidStrategyParameter,
-                format!("{prefix}.sni"),
-                "fake_host and sni are mutually exclusive; keep only one fake SNI source",
+                format!("{prefix}.payload_len"),
+                "fake_host and payload_len are mutually exclusive in syndata",
             ),
             _ => {}
         },
@@ -1274,6 +1348,27 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         },
         required: false,
     },
+    ParameterSpec {
+        name: "tcp_ts_offset",
+        kind: ParameterKind::SignedInteger {
+            min: -2_147_483_648,
+            max: 2_147_483_647,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_seq_offset",
+        kind: ParameterKind::SignedInteger {
+            min: -2_147_483_648,
+            max: 2_147_483_647,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_flags_unset_ack",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
 ];
 
 const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
@@ -1394,6 +1489,48 @@ const FAKE_STEP_PARAMETERS: &[ParameterSpec] = &[
         },
         required: false,
     },
+    ParameterSpec {
+        name: "tcp_ts_offset",
+        kind: ParameterKind::SignedInteger {
+            min: -2_147_483_648,
+            max: 2_147_483_647,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_seq_offset",
+        kind: ParameterKind::SignedInteger {
+            min: -2_147_483_648,
+            max: 2_147_483_647,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_flags_unset_ack",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+];
+
+const SYNDATA_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "fake_host",
+        kind: ParameterKind::Domain,
+        required: false,
+    },
+    ParameterSpec {
+        name: "payload_len",
+        kind: ParameterKind::Integer { min: 1, max: 1_200 },
+        required: false,
+    },
+    ParameterSpec {
+        name: "max_mtu",
+        kind: ParameterKind::Integer {
+            min: 68,
+            max: 65_535,
+        },
+        required: false,
+    },
 ];
 
 const HOSTFAKESPLIT_PARAMETERS: &[ParameterSpec] = &[
@@ -1487,6 +1624,7 @@ fn step_parameter_specs(kind: &str) -> Option<&'static [ParameterSpec]> {
         // including the M5 disorder/seqovl pair.
         "split" => Some(TLS_SPLIT_PARAMETERS),
         "hostfakesplit" => Some(HOSTFAKESPLIT_PARAMETERS),
+        "syndata" => Some(SYNDATA_PARAMETERS),
         _ => None,
     }
 }
@@ -1513,6 +1651,7 @@ fn parameter_specs(id: &str) -> Option<&'static [ParameterSpec]> {
         "tls_split" | "tls_multidisorder" => Some(TLS_SPLIT_PARAMETERS),
         "tls_fake_sni" => Some(TLS_FAKE_SNI_PARAMETERS),
         "tls_hostfakesplit" => Some(HOSTFAKESPLIT_PARAMETERS),
+        "tls_syndata" => Some(SYNDATA_PARAMETERS),
         "http_host_split" => Some(HTTP_HOST_SPLIT_PARAMETERS),
         _ => None,
     }
@@ -1861,6 +2000,19 @@ fn validate_cross_field_parameters(
                 &format!("strategies[{index}].parameters"),
                 issues,
             );
+            let seq_offset = strategy
+                .parameters
+                .get("seq_offset")
+                .and_then(toml::Value::as_integer)
+                .unwrap_or(0);
+            if has("tcp_seq_offset") && seq_offset > 0 {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    parameter_field(index, "tcp_seq_offset"),
+                    "tcp_seq_offset and seq_offset > 0 are mutually exclusive",
+                );
+            }
         }
         "tls_hostfakesplit" => {
             validate_auto_ttl_parameters(
@@ -1868,6 +2020,31 @@ fn validate_cross_field_parameters(
                 &format!("strategies[{index}].parameters"),
                 issues,
             );
+        }
+        "tls_syndata" => {
+            if strategy.risk != crate::schema::RiskLevel::High {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    format!("strategies[{index}].risk"),
+                    "tls_syndata must declare risk = \"high\"",
+                );
+            }
+            match (has("fake_host"), has("payload_len")) {
+                (false, false) => push(
+                    issues,
+                    ValidationCode::MissingStrategyParameter,
+                    parameter_field(index, "fake_host"),
+                    "strategy tls_syndata requires exactly one of fake_host or payload_len",
+                ),
+                (true, true) => push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    parameter_field(index, "payload_len"),
+                    "fake_host and payload_len are mutually exclusive in tls_syndata",
+                ),
+                _ => {}
+            }
         }
         _ => {}
     }

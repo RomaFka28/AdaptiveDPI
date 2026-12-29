@@ -152,6 +152,7 @@ pub(super) fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPa
             }
             "tls_fake_sni" => build_fake_tls_strategy(&params, config.id.clone())?,
             "tls_hostfakesplit" => build_hostfakesplit_strategy(&params, config.id.clone())?,
+            "tls_syndata" => build_syndata_strategy(config, &params)?,
             "direct" => Strategy::direct(),
             other => {
                 return Err(policy_error(format!(
@@ -188,6 +189,7 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
     let mut fake: Option<FakeTlsProfile> = None;
     let mut split: Option<TlsRecordSplitProfile> = None;
     let mut hostfakesplit: Option<adpi_strategies::HostFakeSplitProfile> = None;
+    let mut syndata: Option<adpi_strategies::SynDataProfile> = None;
     for (index, step) in steps.iter().enumerate() {
         let params = ParameterSet::step(config, step, index);
         reject_unknown_step_parameters(&params, step.kind.as_str())?;
@@ -196,9 +198,9 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
                 if fake.is_some() {
                     return Err(duplicate_step(&params));
                 }
-                if hostfakesplit.is_some() {
+                if hostfakesplit.is_some() || syndata.is_some() {
                     return Err(policy_error(format!(
-                        "{} cannot combine fake with hostfakesplit",
+                        "{} cannot combine fake with hostfakesplit or syndata",
                         params.owner
                     )));
                 }
@@ -208,9 +210,9 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
                 if split.is_some() {
                     return Err(duplicate_step(&params));
                 }
-                if hostfakesplit.is_some() {
+                if hostfakesplit.is_some() || syndata.is_some() {
                     return Err(policy_error(format!(
-                        "{} cannot combine split with hostfakesplit",
+                        "{} cannot combine split with hostfakesplit or syndata",
                         params.owner
                     )));
                 }
@@ -220,17 +222,29 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
                 if hostfakesplit.is_some() {
                     return Err(duplicate_step(&params));
                 }
-                if split.is_some() || fake.is_some() {
+                if split.is_some() || fake.is_some() || syndata.is_some() {
                     return Err(policy_error(format!(
-                        "{} cannot combine hostfakesplit with split or fake steps",
+                        "{} cannot combine hostfakesplit with split, fake or syndata steps",
                         params.owner
                     )));
                 }
                 hostfakesplit = Some(build_hostfakesplit_step(&params)?);
             }
+            "syndata" => {
+                if syndata.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                if split.is_some() || fake.is_some() || hostfakesplit.is_some() {
+                    return Err(policy_error(format!(
+                        "{} cannot combine syndata with other steps",
+                        params.owner
+                    )));
+                }
+                syndata = Some(build_syndata_step(config, &params)?);
+            }
             other => {
                 return Err(policy_error(format!(
-                    "{} has unknown step kind {other:?}; expected fake, split or hostfakesplit",
+                    "{} has unknown step kind {other:?}; expected fake, split, hostfakesplit or syndata",
                     params.owner
                 )));
             }
@@ -241,6 +255,12 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
         return Ok(Strategy::new(
             config.id.clone(),
             StrategyProfile::HostFakeSplit(hfs),
+        ));
+    }
+    if let Some(syn) = syndata {
+        return Ok(Strategy::new(
+            config.id.clone(),
+            StrategyProfile::SynData(syn),
         ));
     }
 
@@ -314,6 +334,24 @@ pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfil
             params.owner
         ))
     })?;
+    let tcp_ts_offset = optional_signed_integer_parameter(params, "tcp_ts_offset")?.unwrap_or(0);
+    let tcp_ts_offset = i32::try_from(tcp_ts_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter tcp_ts_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let tcp_seq_offset = optional_signed_integer_parameter(params, "tcp_seq_offset")?
+        .map(|value| {
+            i32::try_from(value).map_err(|_| {
+                policy_error(format!(
+                    "{} parameter tcp_seq_offset does not fit 32 bits",
+                    params.owner
+                ))
+            })
+        })
+        .transpose()?;
+    let tcp_flags_unset_ack = optional_boolean_parameter(params, "tcp_flags_unset_ack")?;
     FakeTlsProfile::with_options(FakeTlsOptions {
         sni: host,
         ttl: u8_parameter(params, "ttl")?,
@@ -332,9 +370,9 @@ pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfil
         ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
         badsum: optional_boolean_parameter(params, "badsum")?,
         auto_ttl: auto_ttl_parameter(params)?,
-        tcp_ts_offset: 0,
-        tcp_seq_offset: None,
-        tcp_flags_unset_ack: false,
+        tcp_ts_offset,
+        tcp_seq_offset,
+        tcp_flags_unset_ack,
     })
     .map_err(|error| profile_error(&params.owner, error))
 }
@@ -445,6 +483,68 @@ fn build_hostfakesplit_strategy(
 ) -> Result<Strategy, DataPathError> {
     let profile = build_hostfakesplit_step(params)?;
     Ok(Strategy::new(id, StrategyProfile::HostFakeSplit(profile)))
+}
+
+fn build_syndata_step(
+    config: &StrategyConfig,
+    params: &ParameterSet<'_>,
+) -> Result<adpi_strategies::SynDataProfile, DataPathError> {
+    if config.risk != adpi_config::RiskLevel::High {
+        return Err(policy_error(format!(
+            "{} requires risk = \"high\" for syndata",
+            params.owner
+        )));
+    }
+    let fake_host = optional_domain_parameter(params, "fake_host")?;
+    let payload_len = optional_integer_parameter(params, "payload_len")?;
+    let mut profile = match (fake_host, payload_len) {
+        (Some(host), None) => adpi_strategies::SynDataProfile::tls_client_hello(host),
+        (None, Some(len)) => {
+            let len = usize::try_from(len).map_err(|_| {
+                policy_error(format!(
+                    "{} parameter payload_len does not fit platform size",
+                    params.owner
+                ))
+            })?;
+            adpi_strategies::SynDataProfile::zero(len)
+                .map_err(|error| profile_error(&params.owner, error))?
+        }
+        (Some(_), Some(_)) => {
+            return Err(policy_error(format!(
+                "{} sets both fake_host and payload_len; keep exactly one",
+                params.owner
+            )));
+        }
+        (None, None) => {
+            return Err(policy_error(format!(
+                "{} requires either fake_host or payload_len",
+                params.owner
+            )));
+        }
+    };
+    if let Some(max_mtu) = optional_integer_parameter(params, "max_mtu")? {
+        let max_mtu = usize::try_from(max_mtu).map_err(|_| {
+            policy_error(format!(
+                "{} parameter max_mtu does not fit platform size",
+                params.owner
+            ))
+        })?;
+        profile = profile
+            .with_max_mtu(max_mtu)
+            .map_err(|error| profile_error(&params.owner, error))?;
+    }
+    Ok(profile)
+}
+
+fn build_syndata_strategy(
+    config: &StrategyConfig,
+    params: &ParameterSet<'_>,
+) -> Result<Strategy, DataPathError> {
+    let profile = build_syndata_step(config, params)?;
+    Ok(Strategy::new(
+        config.id.clone(),
+        StrategyProfile::SynData(profile),
+    ))
 }
 
 pub(super) fn reject_fake_sni_conflicts(params: &ParameterSet<'_>) -> Result<(), DataPathError> {
@@ -560,6 +660,24 @@ pub(super) fn build_fake_tls_strategy(
             params.owner
         ))
     })?;
+    let tcp_ts_offset = optional_signed_integer_parameter(params, "tcp_ts_offset")?.unwrap_or(0);
+    let tcp_ts_offset = i32::try_from(tcp_ts_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter tcp_ts_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let tcp_seq_offset = optional_signed_integer_parameter(params, "tcp_seq_offset")?
+        .map(|value| {
+            i32::try_from(value).map_err(|_| {
+                policy_error(format!(
+                    "{} parameter tcp_seq_offset does not fit 32 bits",
+                    params.owner
+                ))
+            })
+        })
+        .transpose()?;
+    let tcp_flags_unset_ack = optional_boolean_parameter(params, "tcp_flags_unset_ack")?;
     let seqovl = seqovl_parameter(params)?;
     if seqovl > 0 && split_at == 0 && split_positions.is_empty() {
         return Err(policy_error(format!(
@@ -586,9 +704,9 @@ pub(super) fn build_fake_tls_strategy(
         ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
         badsum: optional_boolean_parameter(params, "badsum")?,
         auto_ttl: auto_ttl_parameter(params)?,
-        tcp_ts_offset: 0,
-        tcp_seq_offset: None,
-        tcp_flags_unset_ack: false,
+        tcp_ts_offset,
+        tcp_seq_offset,
+        tcp_flags_unset_ack,
     };
     Strategy::fake_tls_with_options(id, options)
         .map_err(|error| profile_error(&params.owner, error))
@@ -1128,7 +1246,14 @@ pub(super) fn build_quic_policy(
         service.voice.fake.as_ref().and_then(|config| {
             let ttl = u8::try_from(config.ttl).ok()?;
             let repeats = u8::try_from(config.repeats).ok()?;
-            VoiceFakeProfile::new(ttl, repeats).ok()
+            let mode = match config.mode {
+                adpi_config::VoiceFakeMode::QuicInitial => {
+                    adpi_strategies::VoiceFakeMode::QuicInitial
+                }
+                adpi_config::VoiceFakeMode::PreJunk => adpi_strategies::VoiceFakeMode::PreJunk,
+            };
+            let delay_ms = u16::try_from(config.delay_ms).ok()?;
+            VoiceFakeProfile::with_mode(ttl, repeats, mode, delay_ms).ok()
         })
     } else {
         None
@@ -1364,5 +1489,56 @@ cooldown_seconds = 60
                 "step fake must reject {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn phase2_opt_in_profiles_build_and_syndata_fails_closed_without_high_risk() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let mut bundle = ConfigBundle::load(&dir).expect("load shipped config");
+        for id in [
+            "tls_hostfakesplit",
+            "tls_fake_ts_md5",
+            "tls_seqovl_681",
+            "tls_syndata",
+        ] {
+            let cfg = bundle
+                .strategies
+                .iter_mut()
+                .find(|s| s.id.as_str() == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cfg.enabled = true;
+            let built = build_strategy(cfg).unwrap_or_else(|e| panic!("{id} failed: {e}"));
+            assert_eq!(built.id.as_str(), id);
+        }
+
+        // Fail-closed: syndata with risk != High must fail policy construction.
+        let mut bad_syn = bundle
+            .strategies
+            .iter()
+            .find(|s| s.id.as_str() == "tls_syndata")
+            .expect("tls_syndata")
+            .clone();
+        bad_syn.risk = adpi_config::RiskLevel::Medium;
+        assert!(matches!(
+            build_strategy(&bad_syn),
+            Err(DataPathError::Policy(_))
+        ));
+
+        // build_quic_policy forwards pre_junk mode and delay_ms.
+        bundle.service.filter.udp = true;
+        bundle.service.voice.enabled = true;
+        bundle.service.voice.fake = Some(adpi_config::VoiceFakeConfig {
+            ttl: 3,
+            repeats: 2,
+            mode: adpi_config::VoiceFakeMode::PreJunk,
+            delay_ms: 5,
+        });
+        let quic = build_quic_policy(&bundle.service, &BTreeMap::new(), &RuleIndex::default())
+            .expect("voice policy");
+        let voice = quic.voice.expect("voice profile");
+        assert_eq!(voice.mode(), adpi_strategies::VoiceFakeMode::PreJunk);
+        assert_eq!(voice.delay_ms(), 5);
+        assert_eq!(voice.ttl(), 3);
+        assert_eq!(voice.repeats(), 2);
     }
 }

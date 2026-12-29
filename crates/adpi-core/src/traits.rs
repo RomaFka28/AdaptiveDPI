@@ -245,6 +245,19 @@ pub trait Controller {
         None
     }
 
+    /// Возвращает активную стратегию для домена или IPv4 без изменения состояния.
+    ///
+    /// Используется opt-in путём `syndata` на чистом `SYN`, чтобы не создавать
+    /// пины, не обновлять `last_now` и не публиковать status-события.
+    fn peek_strategy(
+        &self,
+        _domain: Option<&DomainName>,
+        _ip: Ipv4Addr,
+        _now: Duration,
+    ) -> Option<adpi_model::StrategyId> {
+        None
+    }
+
     /// Принимает audit event, возникший при обработке потока.
     fn observe(&self, event: &AuditEvent);
 

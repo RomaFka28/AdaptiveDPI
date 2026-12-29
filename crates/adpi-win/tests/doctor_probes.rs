@@ -36,6 +36,7 @@ impl DoctorProbes for CountingProbes {
         ConfigObservation {
             check: ConfigCheck::Valid,
             queue_capacity: Some(64),
+            active_ts_strategies: Vec::new(),
         }
     }
 
@@ -110,6 +111,7 @@ impl DoctorProbes for CustomProbes {
         ConfigObservation {
             check: self.config.clone(),
             queue_capacity: Some(4096),
+            active_ts_strategies: Vec::new(),
         }
     }
     fn conflicts(&self) -> ConflictReport {

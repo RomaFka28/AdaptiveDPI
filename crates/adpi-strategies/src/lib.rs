@@ -20,6 +20,7 @@ pub mod plan;
 pub mod quic_fake;
 pub mod seqovl_pattern;
 pub mod split_position;
+pub mod syndata;
 pub mod tcp_split;
 pub mod tls_record_split;
 pub mod udplen;
@@ -39,10 +40,11 @@ pub use plan::{OutPacket, OutPacketKind, TransformPlan};
 pub use quic_fake::QuicFakeProfile;
 pub use seqovl_pattern::SeqOvlPattern;
 pub use split_position::TlsSplitPosition;
+pub use syndata::{SynDataPayload, SynDataProfile};
 pub use tcp_split::TcpSplitProfile;
 pub use tls_record_split::TlsRecordSplitProfile;
 pub use udplen::UdpLenProfile;
-pub use voice_fake::VoiceFakeProfile;
+pub use voice_fake::{VoiceFakeMode, VoiceFakeProfile};
 
 /// Ошибка проверки параметров профиля стратегии.
 ///
@@ -94,6 +96,10 @@ pub enum ProfileError {
     InvalidIpFrag,
     /// Недопустимые параметры UDP-паддинга (`udplen`).
     InvalidUdpLen,
+    /// Недопустимые параметры `syndata` (`payload_len` или `max_mtu`).
+    InvalidSynData,
+    /// Недопустимая задержка `voice_fake` (`delay_ms`).
+    InvalidVoiceDelay,
 }
 
 impl fmt::Display for ProfileError {
@@ -129,6 +135,8 @@ impl fmt::Display for ProfileError {
             Self::SeqOffsetConflict => "tcp_seq_offset and seq_offset > 0 are mutually exclusive",
             Self::InvalidIpFrag => "ipfrag requires a valid TCP or UDP split offset",
             Self::InvalidUdpLen => "udplen increment or max_mtu is out of valid bounds",
+            Self::InvalidSynData => "syndata payload_len or max_mtu is out of valid bounds",
+            Self::InvalidVoiceDelay => "voice fake delay_ms is out of bounds or invalid for mode",
         };
         f.write_str(message)
     }
@@ -165,6 +173,8 @@ pub enum StrategyProfile {
     IpFrag(IpFragProfile),
     /// Опциональный паддинг длины UDP-дейтаграммы.
     UdpLen(UdpLenProfile),
+    /// Опциональная приманка на чистом клиентском TCP `SYN`.
+    SynData(SynDataProfile),
 }
 
 /// Одна стратегия: стабильный идентификатор и проверенный профиль.
@@ -337,6 +347,7 @@ impl Strategy {
             }
             StrategyProfile::IpFrag(profile) => profile.apply(packet),
             StrategyProfile::UdpLen(profile) => profile.apply(packet),
+            StrategyProfile::SynData(profile) => profile.apply(packet),
         };
         match self.window_size {
             Some(window) => wssize::clamp_plan(plan, window),
@@ -360,6 +371,7 @@ impl Strategy {
             StrategyProfile::HostFakeSplit(_) => vec!["hostfakesplit"],
             StrategyProfile::IpFrag(_) => vec!["ipfrag"],
             StrategyProfile::UdpLen(_) => vec!["udplen"],
+            StrategyProfile::SynData(_) => vec!["syndata"],
         }
     }
 

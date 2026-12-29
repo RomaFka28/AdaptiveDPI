@@ -464,3 +464,25 @@ fn cli_run_renders_text_and_json_with_matching_exit_codes() {
     let decoded = parse_json(&json).unwrap();
     assert_eq!(decoded.config.status(), CheckStatus::Error);
 }
+
+#[test]
+fn doctor_renders_tcp_timestamps_in_text_issue_report_and_json() {
+    let mut report = healthy_report();
+    report.tcp_timestamps = Some(adpi_win::doctor::evaluate_tcp_timestamps(
+        &["tls_fake_ts_md5".to_owned()],
+        adpi_win::doctor::Tcp1323RegistryState::Present(0),
+    ));
+    let text = render_text(&report);
+    assert!(text.contains("tcp-timestamps: warning"), "{text}");
+    assert!(text.contains("tcp-timestamps hint:"), "{text}");
+
+    let issue = adpi_cli::doctor::render_issue_report(&report);
+    assert!(
+        issue.contains("tcp_timestamps: status=warning enabled=false readable=true value=0"),
+        "{issue}"
+    );
+
+    let json = render_json(&report).expect("json");
+    let decoded = parse_json(&json).expect("round-trip");
+    assert_eq!(decoded.tcp_timestamps, report.tcp_timestamps);
+}

@@ -1527,6 +1527,26 @@ impl Selector {
         decision
     }
 
+    /// Возвращает активную не-карантинную стратегию для ключа без изменения состояния.
+    #[must_use]
+    pub fn peek_active_strategy(
+        &self,
+        key: &RuleKey,
+        candidates: &[StrategyId],
+        now: Duration,
+    ) -> Option<StrategyId> {
+        let state = self.domains.get(key);
+        let is_quarantined = |id: &StrategyId| {
+            state.is_some_and(|s| s.quarantined(now).iter().any(|(q, _)| q == id))
+        };
+        if let Some(current) = state.and_then(DomainState::current) {
+            if candidates.contains(current) && !is_quarantined(current) {
+                return Some(current.clone());
+            }
+        }
+        candidates.iter().find(|id| !is_quarantined(id)).cloned()
+    }
+
     /// Решение без публикации метрики: публичный decide считает дельту один раз.
     fn decide_flow(
         &mut self,
@@ -2568,6 +2588,43 @@ impl Controller for SelectorController {
         let decision = SelectorController::decide_ip(self, flow, ip, now);
         self.maybe_publish_rank(now);
         decision
+    }
+
+    fn peek_strategy(
+        &self,
+        domain: Option<&DomainName>,
+        ip: Ipv4Addr,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        if let Some(domain) = domain {
+            if let Some(override_decision) = self.runtime.active_override_for(domain, now) {
+                return match override_decision {
+                    Decision::Apply(id) | Decision::Probe(id) => Some(id),
+                    Decision::Direct | Decision::Quarantine(_) => None,
+                };
+            }
+            let key = RuleKey::domain(domain.clone());
+            let candidates = self
+                .candidates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let list = candidates.candidates_for_rule_key(&key)?;
+            return self
+                .selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .peek_active_strategy(&key, list, now);
+        }
+        let candidates = self
+            .candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = candidates.candidates_for_ip(ip)?;
+        let key = RuleKey::ipv4(ip);
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peek_active_strategy(&key, list, now)
     }
 
     fn passive_timeout_active(&self) -> bool {

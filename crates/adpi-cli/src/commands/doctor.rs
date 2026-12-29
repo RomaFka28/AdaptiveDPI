@@ -79,6 +79,16 @@ pub fn render_text(report: &DoctorReport) -> String {
             event_log.summary()
         ));
     }
+    if let Some(ts) = &report.tcp_timestamps {
+        text.push_str(&format!(
+            "tcp-timestamps: {} ({})\n",
+            ts.status(),
+            ts.summary()
+        ));
+        if let Some(hint) = &ts.hint {
+            text.push_str(&format!("tcp-timestamps hint: {hint}\n"));
+        }
+    }
     let verdict = report.verdict();
     let cause = report
         .primary_cause
@@ -222,6 +232,19 @@ pub fn render_issue_report(report: &DoctorReport) -> String {
                 .collect();
             md.push_str(&format!("defender_events: {}\n", ids.join(", ")));
         }
+    }
+    if let Some(ts) = &report.tcp_timestamps {
+        let value = ts
+            .registry_value
+            .map_or_else(|| "absent".to_owned(), |v| v.to_string());
+        md.push_str(&format!(
+            "tcp_timestamps: status={} enabled={} readable={} value={} strategies=[{}]\n",
+            ts.status(),
+            ts.timestamps_enabled,
+            ts.readable,
+            value,
+            ts.active_ts_strategies.join(", ")
+        ));
     }
     if let Some(selection) = &report.selection {
         md.push_str(&format!(
@@ -388,6 +411,7 @@ mod tests {
                 defender_events: Vec::new(),
                 note: None,
             }),
+            tcp_timestamps: None,
             primary_cause: None,
         };
 

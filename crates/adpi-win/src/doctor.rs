@@ -571,6 +571,153 @@ pub struct ConfigObservation {
     pub check: ConfigCheck,
     /// Ёмкость ограниченной очереди из той же конфигурации.
     pub queue_capacity: Option<u32>,
+    /// Включённые стратегии, использующие TCP timestamp fooling (`tcp_ts_up` / `tcp_ts_offset`).
+    pub active_ts_strategies: Vec<String>,
+}
+
+/// Hint printed when active TCP timestamp fooling strategies see disabled/unreadable `Tcp1323Opts`.
+pub const TCP_TIMESTAMPS_HINT: &str = "run as Administrator: netsh int tcp set global timestamps=enabled (or set HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Tcp1323Opts bit 0x2, e.g. DWORD 3, then reboot)";
+
+/// Read-only probe result for `HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Tcp1323Opts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tcp1323RegistryState {
+    /// Registry value is present as `REG_DWORD`.
+    Present(u32),
+    /// Registry value is absent.
+    Absent,
+    /// Registry key or value denied read access.
+    AccessDenied,
+    /// Registry value exists with an unexpected type or size.
+    UnsupportedType,
+    /// Other Win32 error code returned by the registry API.
+    Error(u32),
+}
+
+/// Diagnostic check for Windows TCP timestamps when `tcp_ts_up` or `tcp_ts_offset` strategies are enabled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpTimestampsCheck {
+    /// Enabled strategy IDs that require TCP timestamps.
+    pub active_ts_strategies: Vec<String>,
+    /// Raw `Tcp1323Opts` DWORD value when readable and present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_value: Option<u32>,
+    /// True when `Tcp1323Opts` bit `0x2` is set.
+    pub timestamps_enabled: bool,
+    /// True when the registry value was readable (`Present` or `Absent`).
+    pub readable: bool,
+    /// Operator remediation hint when timestamps are disabled or unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl TcpTimestampsCheck {
+    /// Returns `Ok` when no TS strategies are active or timestamps are enabled, otherwise `Warning`.
+    #[must_use]
+    pub fn status(&self) -> CheckStatus {
+        if self.active_ts_strategies.is_empty() || (self.readable && self.timestamps_enabled) {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warning
+        }
+    }
+
+    /// Returns a concise human-readable summary.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let joined = self.active_ts_strategies.join(", ");
+        if self.active_ts_strategies.is_empty() {
+            return "no active tcp_ts strategies".to_owned();
+        }
+        if self.readable && self.timestamps_enabled {
+            match self.registry_value {
+                Some(value) => format!("enabled (Tcp1323Opts={value}) for [{joined}]"),
+                None => format!("enabled for [{joined}]"),
+            }
+        } else if self.readable {
+            match self.registry_value {
+                Some(value) => format!("disabled (Tcp1323Opts={value}) for [{joined}]"),
+                None => format!("disabled (Tcp1323Opts absent) for [{joined}]"),
+            }
+        } else {
+            format!("unreadable Tcp1323Opts for [{joined}]")
+        }
+    }
+}
+
+/// Lists enabled strategy IDs that set `tcp_ts_up = true` or `tcp_ts_offset != 0`.
+#[must_use]
+pub fn active_ts_strategies(bundle: &adpi_config::ConfigBundle) -> Vec<String> {
+    let uses_ts = |params: &adpi_config::StrategyParameters| {
+        let ts_up = params
+            .get("tcp_ts_up")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let ts_offset = params
+            .get("tcp_ts_offset")
+            .and_then(|value| value.as_integer())
+            .unwrap_or(0);
+        ts_up || ts_offset != 0
+    };
+    let mut ids = Vec::new();
+    for strategy in &bundle.strategies {
+        if !strategy.enabled {
+            continue;
+        }
+        let flat = uses_ts(&strategy.parameters);
+        let step = strategy.steps.as_deref().is_some_and(|steps| {
+            steps
+                .iter()
+                .any(|s| s.kind == "fake" && uses_ts(&s.parameters))
+        });
+        if flat || step {
+            ids.push(strategy.id.as_str().to_owned());
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Evaluates `Tcp1323Opts` state against enabled TCP-timestamp strategies.
+#[must_use]
+pub fn evaluate_tcp_timestamps(
+    active_ts_strategies: &[String],
+    state: Tcp1323RegistryState,
+) -> TcpTimestampsCheck {
+    let strategies = active_ts_strategies.to_vec();
+    let need_hint = !strategies.is_empty();
+    let (registry_value, timestamps_enabled, readable) = match state {
+        Tcp1323RegistryState::Present(value) => (Some(value), (value & 0x2) != 0, true),
+        Tcp1323RegistryState::Absent => (None, false, true),
+        Tcp1323RegistryState::AccessDenied
+        | Tcp1323RegistryState::UnsupportedType
+        | Tcp1323RegistryState::Error(_) => (None, false, false),
+    };
+    let hint = if need_hint && !(readable && timestamps_enabled) {
+        Some(TCP_TIMESTAMPS_HINT.to_owned())
+    } else {
+        None
+    };
+    TcpTimestampsCheck {
+        active_ts_strategies: strategies,
+        registry_value,
+        timestamps_enabled,
+        readable,
+        hint,
+    }
+}
+
+/// Probes `Tcp1323Opts` read-only when at least one TCP-timestamp strategy is enabled.
+#[must_use]
+pub fn probe_tcp_timestamps(active_ts_strategies: &[String]) -> Option<TcpTimestampsCheck> {
+    if active_ts_strategies.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let state = windows_probe::read_tcp1323_opts();
+    #[cfg(not(windows))]
+    let state = Tcp1323RegistryState::Absent;
+    Some(evaluate_tcp_timestamps(active_ts_strategies, state))
 }
 
 /// Найденные конфликты с другими DPI-компонентами.
@@ -827,6 +974,8 @@ pub enum DoctorCause {
     InvalidConfig,
     /// Fail-open path is degraded or unverified.
     FailOpenDegraded,
+    /// Active `tcp_ts_up`/`tcp_ts_offset` strategy needs Windows TCP timestamps enabled.
+    TcpTimestampsDisabled,
     /// No problems detected.
     Healthy,
 }
@@ -847,6 +996,7 @@ impl DoctorCause {
             Self::ConflictingDpiTool => "conflicting_dpi_tool",
             Self::InvalidConfig => "invalid_config",
             Self::FailOpenDegraded => "fail_open_degraded",
+            Self::TcpTimestampsDisabled => "tcp_timestamps_disabled",
             Self::Healthy => "healthy",
         }
     }
@@ -870,6 +1020,9 @@ impl DoctorCause {
             Self::ConflictingDpiTool => "conflicting DPI tool or WinDivert service detected",
             Self::InvalidConfig => "configuration validation failed",
             Self::FailOpenDegraded => "fail-open path is degraded or not verified",
+            Self::TcpTimestampsDisabled => {
+                "TCP timestamps (Tcp1323Opts) are disabled or unreadable for active tcp_ts strategies"
+            }
             Self::Healthy => "no issues detected",
         }
     }
@@ -912,6 +1065,9 @@ pub struct DoctorReport {
     /// Read-only Windows Event Log findings (SCM and Defender).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_log: Option<EventLogReport>,
+    /// Read-only `Tcp1323Opts` check when `tcp_ts_up` or `tcp_ts_offset` strategies are active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_timestamps: Option<TcpTimestampsCheck>,
     /// Deterministic root-cause classification ordered by precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_cause: Option<DoctorCause>,
@@ -1043,7 +1199,18 @@ impl DoctorReport {
         if self.fail_open.status() != CheckStatus::Ok {
             return DoctorCause::FailOpenDegraded;
         }
+        if self.tcp_timestamps_status() != CheckStatus::Ok {
+            return DoctorCause::TcpTimestampsDisabled;
+        }
         DoctorCause::Healthy
+    }
+
+    /// Evaluates the optional TCP timestamps check status.
+    #[must_use]
+    pub fn tcp_timestamps_status(&self) -> CheckStatus {
+        self.tcp_timestamps
+            .as_ref()
+            .map_or(CheckStatus::Ok, TcpTimestampsCheck::status)
     }
 
     /// Возвращает итог по худшему статусу проверок.
@@ -1059,6 +1226,7 @@ impl DoctorReport {
             self.fail_open.status(),
             self.environment_status(),
             self.event_log_status(),
+            self.tcp_timestamps_status(),
         ];
         if statuses.contains(&CheckStatus::Error) {
             DoctorVerdict::Failed
@@ -1105,6 +1273,10 @@ pub trait DoctorProbes {
     fn event_log(&self) -> Option<EventLogReport> {
         None
     }
+    /// Probes Windows `Tcp1323Opts` read-only when `tcp_ts` strategies are enabled.
+    fn tcp_timestamps(&self, _active_ts_strategies: &[String]) -> Option<TcpTimestampsCheck> {
+        None
+    }
     /// Наблюдает состояние fail-open по уже собранным наблюдениям.
     ///
     /// Служба и ёмкость очереди передаются аргументами: doctor опрашивает их
@@ -1120,6 +1292,7 @@ pub trait DoctorProbes {
 pub fn run(probes: &dyn DoctorProbes) -> DoctorReport {
     let service = probes.service();
     let config = probes.config();
+    let tcp_timestamps = probes.tcp_timestamps(&config.active_ts_strategies);
     let mut report = DoctorReport {
         service,
         service_start_mode: probes.service_start_mode(),
@@ -1132,6 +1305,7 @@ pub fn run(probes: &dyn DoctorProbes) -> DoctorReport {
         dns_fallback: Some(DNS_FALLBACK_NO_SOURCE.to_owned()),
         environment: probes.environment(),
         event_log: probes.event_log(),
+        tcp_timestamps,
         primary_cause: None,
     };
     report.primary_cause = Some(report.classify_cause());
@@ -1232,6 +1406,7 @@ impl DoctorProbes for StaticProbes {
         ConfigObservation {
             check: self.config.clone(),
             queue_capacity: None,
+            active_ts_strategies: Vec::new(),
         }
     }
 
@@ -1393,6 +1568,10 @@ impl DoctorProbes for SystemProbes {
     fn fail_open(&self, service: ServiceCheck, queue_capacity: Option<u32>) -> FailOpenCheck {
         local_fail_open(service, queue_capacity)
     }
+
+    fn tcp_timestamps(&self, active_ts_strategies: &[String]) -> Option<TcpTimestampsCheck> {
+        probe_tcp_timestamps(active_ts_strategies)
+    }
 }
 
 /// Picks the AdaptiveDPI install root without falling back to `System32\drivers` or `.`.
@@ -1522,15 +1701,21 @@ fn driver_file_state(path: &Path) -> DriverCheck {
 /// store, поэтому doctor не открывает конфигурацию повторно.
 fn config_observation(directory: &Path) -> ConfigObservation {
     match FileConfigStore::open(directory, Arc::new(SystemClock::new())) {
-        Ok(store) => ConfigObservation {
-            check: ConfigCheck::Valid,
-            queue_capacity: Some(store.current().service.queue.capacity),
-        },
+        Ok(store) => {
+            let bundle = store.current();
+            let active_ts_strategies = active_ts_strategies(&bundle);
+            ConfigObservation {
+                check: ConfigCheck::Valid,
+                queue_capacity: Some(bundle.service.queue.capacity),
+                active_ts_strategies,
+            }
+        }
         Err(error) => ConfigObservation {
             check: ConfigCheck::Invalid {
                 problems: config_error_problems(&error),
             },
             queue_capacity: None,
+            active_ts_strategies: Vec::new(),
         },
     }
 }
@@ -1633,6 +1818,73 @@ mod windows_probe {
         Invalid,
         Unsigned,
         Unverified,
+    }
+
+    pub(super) fn read_tcp1323_opts() -> super::Tcp1323RegistryState {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+            KEY_QUERY_VALUE, KEY_WOW64_64KEY, REG_DWORD,
+        };
+
+        struct KeyGuard(HKEY);
+        impl Drop for KeyGuard {
+            fn drop(&mut self) {
+                // SAFETY: handle was returned by RegOpenKeyExW and is closed exactly once.
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+
+        let subkey = wide(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters");
+        let value_name = wide("Tcp1323Opts");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: subkey is NUL-terminated UTF-16; strictly read-only flags are used.
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+                &mut hkey,
+            )
+        };
+        if open_status == ERROR_ACCESS_DENIED {
+            return super::Tcp1323RegistryState::AccessDenied;
+        }
+        if open_status != ERROR_SUCCESS {
+            return super::Tcp1323RegistryState::Error(open_status);
+        }
+        let _guard = KeyGuard(hkey);
+
+        let mut reg_type = 0u32;
+        let mut value = 0u32;
+        let mut len = u32::try_from(size_of::<u32>()).unwrap_or(4);
+        // SAFETY: hkey is open for query, value_name is NUL-terminated UTF-16,
+        // and the output buffer is a valid 4-byte u32.
+        let query_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                (&mut value as *mut u32).cast::<u8>(),
+                &mut len,
+            )
+        };
+        match query_status {
+            ERROR_SUCCESS => {
+                if reg_type == REG_DWORD && len == 4 {
+                    super::Tcp1323RegistryState::Present(value)
+                } else {
+                    super::Tcp1323RegistryState::UnsupportedType
+                }
+            }
+            ERROR_FILE_NOT_FOUND => super::Tcp1323RegistryState::Absent,
+            ERROR_ACCESS_DENIED => super::Tcp1323RegistryState::AccessDenied,
+            other => super::Tcp1323RegistryState::Error(other),
+        }
     }
 
     pub(super) fn service_state(name: &str) -> ServiceCheck {
@@ -2446,5 +2698,72 @@ mod tests {
         let unknown = run(&healthy_probes().with_bfe(ServiceCheck::Unknown));
         assert_eq!(unknown.bfe_status(), CheckStatus::Warning);
         assert_eq!(unknown.verdict(), DoctorVerdict::Degraded);
+    }
+
+    #[test]
+    fn tcp_timestamps_evaluation_covers_all_states_and_degrades_report() {
+        let active = vec!["tls_fake_ts_md5".to_owned()];
+
+        let enabled = evaluate_tcp_timestamps(&active, Tcp1323RegistryState::Present(3));
+        assert_eq!(enabled.status(), CheckStatus::Ok);
+        assert!(enabled.timestamps_enabled);
+        assert!(enabled.readable);
+        assert_eq!(enabled.registry_value, Some(3));
+        assert!(enabled.hint.is_none());
+
+        for state in [
+            Tcp1323RegistryState::Present(0),
+            Tcp1323RegistryState::Absent,
+        ] {
+            let check = evaluate_tcp_timestamps(&active, state);
+            assert_eq!(check.status(), CheckStatus::Warning);
+            assert!(!check.timestamps_enabled);
+            assert!(check.readable);
+            assert_eq!(check.hint.as_deref(), Some(TCP_TIMESTAMPS_HINT));
+        }
+
+        for state in [
+            Tcp1323RegistryState::AccessDenied,
+            Tcp1323RegistryState::UnsupportedType,
+            Tcp1323RegistryState::Error(5),
+        ] {
+            let check = evaluate_tcp_timestamps(&active, state);
+            assert_eq!(check.status(), CheckStatus::Warning);
+            assert!(!check.timestamps_enabled);
+            assert!(!check.readable);
+            assert_eq!(check.registry_value, None);
+            assert_eq!(check.hint.as_deref(), Some(TCP_TIMESTAMPS_HINT));
+        }
+
+        let mut report = run(&healthy_probes());
+        report.tcp_timestamps = Some(evaluate_tcp_timestamps(
+            &active,
+            Tcp1323RegistryState::Present(0),
+        ));
+        assert_eq!(report.tcp_timestamps_status(), CheckStatus::Warning);
+        assert_eq!(report.verdict(), DoctorVerdict::Degraded);
+        assert_eq!(report.classify_cause(), DoctorCause::TcpTimestampsDisabled);
+        assert_eq!(
+            DoctorCause::TcpTimestampsDisabled.label(),
+            "tcp_timestamps_disabled"
+        );
+    }
+
+    #[test]
+    fn active_ts_strategies_detects_enabled_flat_and_step_ts_params() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let mut bundle = adpi_config::ConfigBundle::load(&dir).expect("load config");
+        assert!(active_ts_strategies(&bundle).is_empty());
+
+        bundle
+            .strategies
+            .iter_mut()
+            .find(|s| s.id.as_str() == "tls_fake_ts_md5")
+            .expect("tls_fake_ts_md5")
+            .enabled = true;
+        assert_eq!(
+            active_ts_strategies(&bundle),
+            vec!["tls_fake_ts_md5".to_owned()]
+        );
     }
 }
