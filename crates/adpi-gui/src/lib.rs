@@ -9,6 +9,7 @@ pub mod ipc_client;
 pub mod model;
 pub mod redact;
 pub mod state;
+pub mod theme;
 pub mod tray;
 pub mod views;
 
@@ -674,18 +675,44 @@ mod tests {
             "profile: C:\\p.yaml\nchanged: true\nmanaged_rules: 18\nbackup_created: true\n";
         let ptext = crate::model::format_clash_action_summary(false, patched).expect("patch");
         assert!(ptext.contains("18 DIRECT-правил"), "got: {ptext}");
-        assert!(ptext.contains("резервная копия"), "got: {ptext}");
+        assert!(ptext.contains("Резервная копия"), "got: {ptext}");
+        assert!(ptext.contains("ничего не скачивалось"), "got: {ptext}");
 
         let patched_no_backup =
             "profile: C:\\p.yaml\nchanged: true\nmanaged_rules: 5\nbackup_created: false\n";
         let ptext2 =
             crate::model::format_clash_action_summary(false, patched_no_backup).expect("patch2");
         assert!(ptext2.contains("5 DIRECT-правил"), "got: {ptext2}");
-        assert!(!ptext2.contains("резервная копия"), "got: {ptext2}");
+        assert!(!ptext2.contains("Резервная копия"), "got: {ptext2}");
 
         assert_eq!(
             crate::model::format_clash_action_summary(false, "changed: maybe\n"),
             None
         );
+    }
+
+    #[test]
+    fn theme_format_bytes_and_nav_tab_sync_and_explorer_guard() {
+        assert_eq!(crate::theme::format_bytes_human(512), "512 Б");
+        assert_eq!(crate::theme::format_bytes_human(2048), "2 КБ");
+        assert_eq!(crate::theme::format_bytes_human(15_244_247), "14.5 МБ");
+
+        let mut state = GuiState::new();
+        assert_eq!(state.active_tab, crate::model::NavTab::Overview);
+        assert!(state.expert_only_active);
+        state.set_tab(crate::model::NavTab::Expert);
+        assert_eq!(state.mode, GuiMode::Expert);
+        state.set_tab(crate::model::NavTab::ClashVerge);
+        assert_eq!(state.mode, GuiMode::Simple);
+
+        assert!(crate::ipc_client::reveal_file_in_explorer(r"\\server\share\a.yaml").is_err());
+        assert!(crate::ipc_client::reveal_file_in_explorer("//server/share/a.yaml").is_err());
+        assert!(crate::ipc_client::reveal_file_in_explorer("relative/a.yaml").is_err());
+        assert!(
+            crate::ipc_client::reveal_file_in_explorer(r"C:\definitely-missing-adpi.yaml").is_err()
+        );
+        assert!(!crate::ipc_client::CalibrateTarget::YouTube
+            .label()
+            .contains("30с"));
     }
 }

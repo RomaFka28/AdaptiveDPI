@@ -9,7 +9,9 @@ use std::time::Instant;
 use eframe::egui;
 use serde_json::Value;
 
-use crate::ipc_client::{pick_yaml_file_dialog, CliAction, CliRunner, ProcessCliRunner};
+use crate::ipc_client::{
+    pick_yaml_file_dialog, reveal_file_in_explorer, CliAction, CliRunner, ProcessCliRunner,
+};
 use crate::model::{
     default_clash_profiles_dir, discover_clash_profiles, format_calibrate_summary,
     format_clash_action_summary, format_clash_status_summary, format_cli_error,
@@ -260,7 +262,7 @@ impl AdaptiveDpiApp {
                             self.state.apply_action_result_with_summary(
                                 "Профиль Clash Verge выбран",
                                 Some(format!(
-                                    "Выбран файл: {path}\nНажмите «Применить (patch)», чтобы добавить DIRECT-правила AdaptiveDPI."
+                                    "Выбран файл: {path}\nНажмите «Добавить правила в файл», чтобы направить сайты AdaptiveDPI в DIRECT."
                                 )),
                                 path,
                             );
@@ -295,7 +297,14 @@ impl AdaptiveDpiApp {
                 }
             }
             UiAction::Refresh => self.start_refresh(),
+            UiAction::SelectTab(tab) => self.state.set_tab(tab),
             UiAction::PickClashProfile => self.start_file_picker(),
+            UiAction::RevealClashProfile => {
+                if let Err(err) = reveal_file_in_explorer(&self.state.clash_profile_path) {
+                    self.state
+                        .apply_action_result("Показать в папке (ошибка)", err);
+                }
+            }
             UiAction::CancelAction => self.cancel_active_action(),
             UiAction::CheckClashVerge => self.start_action(CliAction::ClashStatus),
             UiAction::SetupClashVerge => self.start_action(CliAction::ClashSetup),
@@ -319,34 +328,58 @@ impl eframe::App for AdaptiveDpiApp {
         }
 
         let mut pending = None;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(a) = views::render_header(ui, &mut self.state) {
-                pending = Some(a);
-            }
-            ui.separator();
 
-            egui::ScrollArea::vertical()
-                .id_salt("main_content_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    match self.state.mode {
-                        crate::model::GuiMode::Simple => {
-                            if let Some(a) = views::render_simple_view(ui, &mut self.state) {
-                                pending = Some(a);
+        egui::SidePanel::left("nav_sidebar")
+            .resizable(false)
+            .exact_width(190.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(crate::theme::BG_SIDEBAR)
+                    .stroke(egui::Stroke::new(1.0_f32, crate::theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(12, 12)),
+            )
+            .show(ctx, |ui| {
+                if let Some(a) = views::render_sidebar(ui, &mut self.state) {
+                    pending = Some(a);
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(crate::theme::BG_WINDOW)
+                    .inner_margin(egui::Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                if let Some(a) =
+                    views::render_busy_banner(ui, &self.state, self.cancel_flag.is_some())
+                {
+                    pending = Some(a);
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("main_content_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let tab_action = match self.state.active_tab {
+                            crate::model::NavTab::Overview => {
+                                views::render_overview_tab(ui, &self.state)
                             }
+                            crate::model::NavTab::ClashVerge => {
+                                views::render_clash_tab(ui, &mut self.state)
+                            }
+                            crate::model::NavTab::Calibrate => {
+                                views::render_calibrate_tab(ui, &mut self.state)
+                            }
+                            crate::model::NavTab::Expert => {
+                                views::render_expert_tab(ui, &mut self.state)
+                            }
+                        };
+                        if let Some(a) = tab_action {
+                            pending = Some(a);
                         }
-                        crate::model::GuiMode::Expert => {
-                            views::render_expert_view(ui, &self.state);
-                        }
-                    }
-
-                    if let Some(a) =
-                        views::render_actions_bar(ui, &mut self.state, self.cancel_flag.is_some())
-                    {
-                        pending = Some(a);
-                    }
-                });
-        });
+                    });
+            });
 
         if let Some(action) = pending {
             self.handle_action(ctx, action);
