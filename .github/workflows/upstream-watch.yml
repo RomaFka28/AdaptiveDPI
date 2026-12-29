@@ -1,0 +1,84 @@
+name: Upstream watch (zapret)
+
+on:
+  schedule:
+    # Weekly on Mondays at 06:00 UTC.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run offline unit and mutation tests
+        shell: pwsh
+        run: ./scripts/tests/Test-CheckUpstream.ps1
+
+      - name: Check upstream releases (read-only metadata)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/check-upstream.ps1 `
+            -Repositories @('Flowseal/zapret-discord-youtube', 'bol-van/zapret') `
+            -MaxReleases 5 `
+            -OutputJson upstream-report.json `
+            -OutputMarkdown upstream-report.md
+
+      - name: Open or update summary issue
+        if: always() && hashFiles('upstream-report.md') != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const title = 'Upstream Watch Report: zapret releases';
+            const label = 'upstream-watch';
+            const rawBody = fs.readFileSync('upstream-report.md', 'utf8');
+            const maxLen = 60000;
+            const body = rawBody.length > maxLen
+              ? rawBody.slice(0, maxLen) + '\n\n...(truncated by workflow)\n'
+              : rawBody;
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: label,
+              per_page: 50,
+            });
+
+            const match = existing.data.find((item) => !item.pull_request && item.title === title);
+            if (match) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: match.number,
+                title,
+                body,
+                labels: [label],
+              });
+              core.info(`Updated upstream watch issue #${match.number}.`);
+            } else {
+              const created = await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: [label],
+              });
+              core.info(`Created upstream watch issue #${created.data.number}.`);
+            }
