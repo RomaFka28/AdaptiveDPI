@@ -60,7 +60,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # Explicit regex constant kept standalone for strict validation and testability.
-$script:Sha256DigestRegex = '^sha256:[0-9a-fA-F]{64}$'
+# Use \A...\z so .NET regex does not accept a trailing newline before $.
+$script:Sha256DigestRegex = '\Asha256:[0-9a-fA-F]{64}\z'
 
 function Test-Sha256DigestFormat {
     param([AllowNull()][string]$Digest)
@@ -229,7 +230,13 @@ function Parse-JsonSafely {
         }
     }
     try {
-        $parsed = $RawText | ConvertFrom-Json
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            # PS 7+ unrolls '[]' to $null without -NoEnumerate.
+            $parsed = $RawText | ConvertFrom-Json -NoEnumerate
+        }
+        else {
+            $parsed = $RawText | ConvertFrom-Json
+        }
         if ($null -eq $parsed) {
             return [pscustomobject]@{
                 status = 'empty_response'
@@ -529,6 +536,18 @@ foreach ($repo in $uniqueRepos) {
             $localHashOut = $null
             $note = ''
 
+            $shouldCompareLocal = $false
+            if ($localFileExists) {
+                if ([string]::Equals($aName, $targetAssetName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $shouldCompareLocal = $true
+                    $localFileMatched = $true
+                }
+                elseif ([string]::IsNullOrWhiteSpace($AssetName) -and $assetCount -eq 1 -and $uniqueRepos.Count -eq 1 -and $rawReleases.Count -eq 1) {
+                    $shouldCompareLocal = $true
+                    $localFileMatched = $true
+                }
+            }
+
             if ([string]::IsNullOrEmpty($rawDigest)) {
                 $assetStatus = 'missing_digest'
                 $missingDigestCount++
@@ -544,18 +563,7 @@ foreach ($repo in $uniqueRepos) {
                 Add-Finding -Repository $repo -Tag $tag -Asset $aName -Status $assetStatus -Message $note
             }
             else {
-                $shouldCompareLocal = $false
-                if ($localFileExists) {
-                    if ([string]::Equals($aName, $targetAssetName, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $shouldCompareLocal = $true
-                    }
-                    elseif ([string]::IsNullOrWhiteSpace($AssetName) -and $assetCount -eq 1 -and $uniqueRepos.Count -eq 1 -and $rawReleases.Count -eq 1) {
-                        $shouldCompareLocal = $true
-                    }
-                }
-
                 if ($shouldCompareLocal) {
-                    $localFileMatched = $true
                     $localHashOut = $localFileSha256
                     if (Compare-Sha256Digest -ExpectedDigest $rawDigest -ActualHex $localFileSha256) {
                         $assetStatus = 'verified'

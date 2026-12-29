@@ -153,10 +153,11 @@ function Run-InvalidDigestCheck {
         )
     }
     Write-Utf8File -Path $fixture -Content ($payload | ConvertTo-Json -Depth 5)
-    $res = Invoke-CheckScript -ScriptPath $ScriptPath -FixturePath $fixture -Prefix $Prefix
+    $res = Invoke-CheckScript -ScriptPath $ScriptPath -FixturePath $fixture -Strict -Prefix $Prefix
     Assert-True ($res.json.repositories[0].releases[0].assets[0].status -eq 'invalid_digest') "Expected invalid_digest for '$BadDigest', got '$($res.json.repositories[0].releases[0].assets[0].status)'"
     Assert-True ($res.json.summary.invalid_digest_count -eq 1) "Expected invalid_digest_count=1 for '$BadDigest'"
     Assert-True ($res.json.overall_status -eq 'findings') "Expected overall_status=findings for '$BadDigest'"
+    Assert-True ($res.exit_code -ne 0) "Expected non-zero exit code in -Strict mode for '$BadDigest'"
 }
 
 function Run-MismatchCheck {
@@ -229,6 +230,9 @@ try {
     }
     Run-TestCase 'invalid_digest_trailing_space' {
         Run-InvalidDigestCheck -ScriptPath $targetScript -BadDigest ($validLower + ' ') -Prefix 'inv_space'
+    }
+    Run-TestCase 'invalid_digest_trailing_newline' {
+        Run-InvalidDigestCheck -ScriptPath $targetScript -BadDigest ($validLower + "`n") -Prefix 'inv_newline'
     }
 
     # 4. Missing digest (omitted, null, empty)
@@ -412,14 +416,19 @@ try {
     }
 
     Run-MutationCheck -Name 'mutate_weaken_hex_length' `
-        -Target "^sha256:[0-9a-fA-F]{64}$" `
-        -Replacement "^sha256:[0-9a-fA-F]+$" `
+        -Target "\Asha256:[0-9a-fA-F]{64}\z" `
+        -Replacement "\Asha256:[0-9a-fA-F]+\z" `
         -TestBlock { param($p) Run-InvalidDigestCheck -ScriptPath $p -BadDigest 'sha256:deadbeef' -Prefix 'mut_len' }
 
     Run-MutationCheck -Name 'mutate_optional_sha256_prefix' `
-        -Target "^sha256:[0-9a-fA-F]{64}$" `
-        -Replacement "^(sha256:)?[0-9a-fA-F]{64}$" `
+        -Target "\Asha256:[0-9a-fA-F]{64}\z" `
+        -Replacement "\A(sha256:)?[0-9a-fA-F]{64}\z" `
         -TestBlock { param($p) Run-InvalidDigestCheck -ScriptPath $p -BadDigest ('a' * 64) -Prefix 'mut_prefix' }
+
+    Run-MutationCheck -Name 'mutate_dollar_anchor_trailing_newline' `
+        -Target "\Asha256:[0-9a-fA-F]{64}\z" `
+        -Replacement "^sha256:[0-9a-fA-F]{64}$" `
+        -TestBlock { param($p) Run-InvalidDigestCheck -ScriptPath $p -BadDigest ($validLower + "`n") -Prefix 'mut_newline' }
 
     Run-MutationCheck -Name 'mutate_always_match_hash' `
         -Target "[string]::Equals(`$expectedHex, `$normalizedActual, [System.StringComparison]::Ordinal)" `
