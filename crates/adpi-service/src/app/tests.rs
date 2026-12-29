@@ -415,7 +415,15 @@ fn doctor_preserves_conflict_probe_observation() {
     let app = ServiceApp::new(None);
     for conflicts in [ConflictReport::checked(), ConflictReport::default()] {
         let value = app
-            .doctor_with_probes(DriverCheck::Missing, conflicts.clone(), None, None)
+            .doctor_with_probes(
+                DriverCheck::Missing,
+                conflicts.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .expect("doctor succeeds without a driver");
         let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
         assert_eq!(report.conflicts, conflicts);
@@ -502,6 +510,9 @@ fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
             },
             Some(adpi_win::service_manager::ServiceStartMode::DelayedAuto),
             None,
+            None,
+            None,
+            None,
         )
         .expect("doctor succeeds");
     let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
@@ -516,6 +527,85 @@ fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
         report.fail_open,
         adpi_win::doctor::FailOpenCheck::Ready { .. }
     ));
+    assert_eq!(
+        report.primary_cause,
+        Some(adpi_win::doctor::DoctorCause::Healthy)
+    );
+}
+
+#[test]
+fn doctor_with_probes_propagates_environment_event_log_and_primary_cause() {
+    let app = ServiceApp::new(None);
+    let env = EnvironmentCheck {
+        path_issues: Vec::new(),
+        motw_files: vec!["WinDivert64.sys".to_owned()],
+    };
+    let event_log = EventLogReport {
+        available: true,
+        scm_events: Vec::new(),
+        defender_events: Vec::new(),
+        note: None,
+    };
+    let value = app
+        .doctor_with_probes(
+            DriverCheck::Ready { major: 2, minor: 2 },
+            ConflictReport::checked(),
+            None,
+            Some(ServiceCheck::Running),
+            Some(env.clone()),
+            Some(event_log.clone()),
+            None,
+        )
+        .expect("doctor succeeds");
+    let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
+    assert_eq!(report.environment, Some(env));
+    assert_eq!(report.event_log, Some(event_log));
+    assert_eq!(
+        report.primary_cause,
+        Some(adpi_win::doctor::DoctorCause::MarkOfTheWeb)
+    );
+}
+
+#[test]
+fn doctor_with_probes_propagates_tcp_timestamps_warning_and_cause() {
+    struct HealthyOwner(Arc<dyn DataPathStatus>);
+    impl DataPathOwner for HealthyOwner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            Arc::clone(&self.0)
+        }
+        fn stop(&mut self) {}
+    }
+
+    let temp = TestConfigDir::new("doctor-tcp-timestamps");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+    app.attach_data_path(Box::new(HealthyOwner(Arc::new(ManySkippedRules {
+        rules: Vec::new(),
+    }))))
+    .expect("attach data path");
+    lock(&app.host).start().expect("service starts");
+
+    let ts = adpi_win::doctor::evaluate_tcp_timestamps(
+        &["tls_fake_ts_md5".to_owned()],
+        adpi_win::doctor::Tcp1323RegistryState::Present(0),
+    );
+    let value = app
+        .doctor_with_probes(
+            DriverCheck::Ready { major: 2, minor: 2 },
+            ConflictReport::checked(),
+            Some(adpi_win::service_manager::ServiceStartMode::DelayedAuto),
+            Some(ServiceCheck::Running),
+            None,
+            None,
+            Some(ts.clone()),
+        )
+        .expect("doctor succeeds");
+    let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
+    assert_eq!(report.tcp_timestamps, Some(ts));
+    assert_eq!(
+        report.primary_cause,
+        Some(adpi_win::doctor::DoctorCause::TcpTimestampsDisabled)
+    );
 }
 
 #[test]

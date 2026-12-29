@@ -34,6 +34,12 @@ pub const STRATEGIES_FILE: &str = "strategies.toml";
 /// TCP ports captured in the MVP.
 pub const MVP_TCP_PORTS: [u16; 2] = [80, 443];
 
+/// Optional TCP ports used by Discord.
+pub const DISCORD_OPTIONAL_TCP_PORTS: [u16; 5] = [2053, 2083, 2087, 2096, 8443];
+
+/// All TCP ports permitted in `filter.ports` (MVP defaults plus optional Discord ports).
+pub const ALLOWED_TCP_PORTS: [u16; 7] = [80, 443, 2053, 2083, 2087, 2096, 8443];
+
 /// Service-wide configuration loaded from service.toml.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -249,6 +255,10 @@ pub struct QuicConfig {
     /// is delivered whole.
     #[serde(default)]
     pub fragment_bytes: u32,
+    /// Emit rate-limited synthetic ICMPv4 Port Unreachable when a non-voice
+    /// QUIC/UDP flow goes silent after repeated outbound packets (`udp_silence`).
+    #[serde(default)]
+    pub udp_silence_icmp: bool,
 }
 
 /// Fake QUIC Initial parameters from the opt-in quic section.
@@ -334,6 +344,25 @@ pub struct VoiceConfig {
     pub fake: Option<VoiceFakeConfig>,
 }
 
+/// Payload mode for the voice/RakNet fake burst.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceFakeMode {
+    /// Emit `repeats` decoy QUIC v1 Initial datagrams.
+    #[default]
+    QuicInitial,
+    /// Emit `VOICE_PRE_PAYLOAD` followed by `repeats` pairs of junk datagrams.
+    PreJunk,
+}
+
+impl VoiceFakeMode {
+    /// Returns true when the mode is the default (`quic_initial`).
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::QuicInitial)
+    }
+}
+
 /// Fake burst parameters from the voice section.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -344,6 +373,27 @@ pub struct VoiceFakeConfig {
     /// Number of fake datagrams sent before one real packet, 1..=8.
     #[serde(default = "default_voice_repeats")]
     pub repeats: u32,
+    /// Fake burst payload mode (`quic_initial` or `pre_junk`).
+    #[serde(default, skip_serializing_if = "VoiceFakeMode::is_default")]
+    pub mode: VoiceFakeMode,
+    /// Optional delay in milliseconds after a `pre_junk` burst (0..=50).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub delay_ms: u32,
+}
+
+impl Default for VoiceFakeConfig {
+    fn default() -> Self {
+        Self {
+            ttl: default_voice_ttl(),
+            repeats: default_voice_repeats(),
+            mode: VoiceFakeMode::QuicInitial,
+            delay_ms: 0,
+        }
+    }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Default TTL of a fake voice datagram; zero keeps the captured TTL.
@@ -361,6 +411,9 @@ pub const VOICE_FAKE_MAX_TTL: u32 = 255;
 
 /// Maximum accepted number of fake voice datagrams.
 pub const VOICE_FAKE_MAX_REPEATS: u32 = 8;
+
+/// Maximum accepted delay in milliseconds after a `pre_junk` voice burst.
+pub const VOICE_FAKE_MAX_DELAY_MS: u32 = 50;
 
 /// Opt-in hosts pin for names answered by the provider instead of the site.
 ///
@@ -570,6 +623,12 @@ pub struct LimitsConfig {
     /// upgrade. Validation rejects values above 4096.
     #[serde(default)]
     pub max_data_packets: u32,
+    /// Opt-in automatic pause when a third-party full-tunnel VPN owns the default route.
+    ///
+    /// Defaults to false and is omitted when false so older builds can still
+    /// parse persisted snapshots during rollback.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vpn_auto_pause: bool,
 }
 
 impl Default for LimitsConfig {
@@ -585,6 +644,7 @@ impl Default for LimitsConfig {
             min_dwell_seconds: 60,
             handshake_budget_micros: 5_000,
             max_data_packets: 0,
+            vpn_auto_pause: false,
         }
     }
 }
@@ -818,6 +878,13 @@ pub struct DomainRule {
     pub strategy_candidates: Vec<StrategyId>,
     /// Domain patterns that stay direct even when the rule matches.
     pub exclusions: Vec<String>,
+    /// Optional zone/group name merging matching subdomains into one rule state key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// When true, strategy selection must not downgrade this rule to direct passthrough.
+    /// Fail-open on malformed packets or runtime errors still applies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_direct: bool,
 }
 
 impl DomainRule {
@@ -846,6 +913,10 @@ struct DomainRuleWire {
     strategy_candidates: Vec<StrategyId>,
     #[serde(default)]
     exclusions: Vec<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    no_direct: bool,
 }
 
 impl<'de> Deserialize<'de> for DomainRule {
@@ -868,6 +939,8 @@ impl<'de> Deserialize<'de> for DomainRule {
             action: wire.action,
             strategy_candidates: wire.strategy_candidates,
             exclusions,
+            group: wire.group,
+            no_direct: wire.no_direct,
         })
     }
 }
@@ -1332,6 +1405,32 @@ pub(crate) fn valid_rule_pattern(pattern: &str) -> bool {
         return true;
     }
     domain_pattern_is_safe(&canonical)
+}
+
+/// Returns true for a valid domain rule `group` identifier.
+///
+/// Matches `adpi_model::DomainName::parse` constraints so any accepted group
+/// name converts cleanly to a canonical zone [`DomainName`]: non-empty ASCII
+/// labels (1..=63 bytes) separated by `.`, using only alphanumeric characters
+/// and `-` (no whitespace, underscores, leading/trailing dots or hyphens, or
+/// empty labels), up to 128 bytes total.
+#[must_use]
+pub(crate) fn valid_group_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    if name.starts_with('.') || name.ends_with('.') || name.contains("..") {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 fn domain_pattern_is_safe(canonical: &str) -> bool {

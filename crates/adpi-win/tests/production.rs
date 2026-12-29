@@ -3443,13 +3443,126 @@ fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
         "config/domains.toml: {pattern} must try the ordered split first"
     );
 
+    // Compact T1.4 additions keep the exact same strategy priorities.
+    const COMPACT_YOUTUBE: [&str; 7] = [
+        "youtu.be",
+        "gvt1.com",
+        "*.gvt1.com",
+        "gstatic.com",
+        "*.gstatic.com",
+        "youtube-nocookie.com",
+        "*.youtube-nocookie.com",
+    ];
+    const COMPACT_FAKE_FIRST: [&str; 20] = [
+        "dis.gd",
+        "discordstatus.com",
+        "*.discordstatus.com",
+        "discordactivities.com",
+        "*.discordactivities.com",
+        "betterttv.net",
+        "*.betterttv.net",
+        "frankerfacez.com",
+        "*.frankerfacez.com",
+        "cloudflare-ech.com",
+        "*.cloudflare-ech.com",
+        "encryptedsni.com",
+        "*.encryptedsni.com",
+        "rblx.com",
+        "*.rblx.com",
+        "*.rbxinfra.net",
+        "roblox.net",
+        "*.roblox.net",
+        "roblox.org",
+        "*.roblox.org",
+    ];
+    const RU_EXCLUDES: [&str; 40] = [
+        "gosuslugi.ru",
+        "*.gosuslugi.ru",
+        "nalog.gov.ru",
+        "*.nalog.gov.ru",
+        "mos.ru",
+        "*.mos.ru",
+        "sberbank.ru",
+        "*.sberbank.ru",
+        "tbank.ru",
+        "*.tbank.ru",
+        "tinkoff.ru",
+        "*.tinkoff.ru",
+        "vtb.ru",
+        "*.vtb.ru",
+        "alfabank.ru",
+        "*.alfabank.ru",
+        "gazprombank.ru",
+        "*.gazprombank.ru",
+        "raiffeisen.ru",
+        "*.raiffeisen.ru",
+        "yandex.ru",
+        "*.yandex.ru",
+        "ya.ru",
+        "*.ya.ru",
+        "vk.com",
+        "*.vk.com",
+        "vk.ru",
+        "*.vk.ru",
+        "ozon.ru",
+        "*.ozon.ru",
+        "wildberries.ru",
+        "*.wildberries.ru",
+        "wb.ru",
+        "*.wb.ru",
+        "steampowered.com",
+        "*.steampowered.com",
+        "steamcommunity.com",
+        "*.steamcommunity.com",
+        "steamstatic.com",
+        "*.steamstatic.com",
+    ];
+
+    for pattern in COMPACT_YOUTUBE {
+        let rule = bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        let candidates: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert_eq!(
+            candidates.as_slice(),
+            ["tls_multidisorder", "tls_fake_sni"],
+            "config/domains.toml: {pattern} must start with tls_multidisorder, got {candidates:?}"
+        );
+    }
+
+    for pattern in COMPACT_FAKE_FIRST {
+        let rule = bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        let candidates: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert_eq!(
+            candidates.as_slice(),
+            ["tls_fake_sni", "tls_multidisorder"],
+            "config/domains.toml: {pattern} must start with tls_fake_sni, got {candidates:?}"
+        );
+    }
+
     // The disordered profile must not leak onto an unrelated rule; it stays a
     // fallback for the fake-first sites, so they count as allowed carriers.
     let disorder_patterns: Vec<&str> = YOUTUBE
         .iter()
+        .chain(COMPACT_YOUTUBE.iter())
         .chain(FAKE_X_DISCORD.iter())
         .chain(FAKE_SUBDOMAINS.iter())
         .chain(FAKE_ROBLOX.iter())
+        .chain(COMPACT_FAKE_FIRST.iter())
         .chain(["*.c.youtube.com"].iter())
         .copied()
         .collect();
@@ -3467,28 +3580,56 @@ fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
         }
     }
 
-    // A rule flipped to exclude, or a stray exclusion, silently turns the
-    // bypass off; validation accepts both, so pin them here.
+    // Basic RU services must stay explicit excludes; all other pinned rules
+    // must remain allow rules with no stray per-rule exclusions.
+    let mut allow_count = 0usize;
+    let mut exclude_count = 0usize;
     for rule in &bundle.domains {
-        assert_eq!(
-            rule.action,
-            RuleAction::Allow,
-            "config/domains.toml: {} must stay an allow rule",
-            rule.pattern
-        );
-        assert!(
-            rule.exclusions.is_empty(),
-            "config/domains.toml: {} must not exclude anything, got {:?}",
-            rule.pattern,
-            rule.exclusions
-        );
+        if RU_EXCLUDES.contains(&rule.pattern.as_str()) {
+            assert_eq!(
+                rule.action,
+                RuleAction::Exclude,
+                "config/domains.toml: {} must stay an exclude rule",
+                rule.pattern
+            );
+            assert!(
+                rule.strategy_candidates.is_empty(),
+                "config/domains.toml: exclude rule {} must not carry strategy_candidates, got {:?}",
+                rule.pattern,
+                rule.strategy_candidates
+            );
+            exclude_count += 1;
+        } else {
+            assert_eq!(
+                rule.action,
+                RuleAction::Allow,
+                "config/domains.toml: {} must stay an allow rule",
+                rule.pattern
+            );
+            assert!(
+                rule.exclusions.is_empty(),
+                "config/domains.toml: {} must not exclude anything, got {:?}",
+                rule.pattern,
+                rule.exclusions
+            );
+            allow_count += 1;
+        }
     }
 
-    // The allowlist itself is part of the contract: a new pattern must be
-    // added here together with its expected profile.
+    assert_eq!(
+        allow_count, 63,
+        "config/domains.toml must keep 63 allow rules (36 original + 27 compact additions), got {allow_count}"
+    );
+    assert_eq!(
+        exclude_count, 40,
+        "config/domains.toml must keep 40 basic RU exclude rules, got {exclude_count}"
+    );
+
+    // The rule list itself is part of the contract: a new pattern must be
+    // added here together with its expected action and profile.
     assert_eq!(
         bundle.domains.len(),
-        36,
+        allow_count + exclude_count,
         "config/domains.toml must keep exactly the pinned set of rules, got {}",
         bundle.domains.len()
     );

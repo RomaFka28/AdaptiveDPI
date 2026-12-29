@@ -13,12 +13,17 @@
 pub mod composite;
 pub mod direct;
 pub mod fake_tls;
+pub mod hostfakesplit;
+pub mod ipfrag;
 pub mod mss;
 pub mod plan;
 pub mod quic_fake;
+pub mod seqovl_pattern;
 pub mod split_position;
+pub mod syndata;
 pub mod tcp_split;
 pub mod tls_record_split;
+pub mod udplen;
 pub mod voice_fake;
 pub mod wssize;
 
@@ -29,12 +34,17 @@ use adpi_packet::PacketView;
 
 pub use composite::CompositeProfile;
 pub use fake_tls::{AutoTtl, FakeTlsOptions, FakeTlsProfile};
+pub use hostfakesplit::{HostFakeSplitOptions, HostFakeSplitProfile};
+pub use ipfrag::IpFragProfile;
 pub use plan::{OutPacket, OutPacketKind, TransformPlan};
 pub use quic_fake::QuicFakeProfile;
+pub use seqovl_pattern::SeqOvlPattern;
 pub use split_position::TlsSplitPosition;
+pub use syndata::{SynDataPayload, SynDataProfile};
 pub use tcp_split::TcpSplitProfile;
 pub use tls_record_split::TlsRecordSplitProfile;
-pub use voice_fake::VoiceFakeProfile;
+pub use udplen::UdpLenProfile;
+pub use voice_fake::{VoiceFakeMode, VoiceFakeProfile};
 
 /// Ошибка проверки параметров профиля стратегии.
 ///
@@ -76,6 +86,20 @@ pub enum ProfileError {
     FakeStepHasSplit,
     /// Параметры адаптивного TTL (`auto_ttl`) выходят за допустимые границы.
     InvalidAutoTtl,
+    /// Параметры `hostfakesplit` выходят за допустимые границы.
+    InvalidHostFakeSplit,
+    /// Выбран шаблон `seqovl_pattern != real` при `seqovl == 0`.
+    SeqOvlPatternWithoutSeqOvl,
+    /// Одновременно заданы `tcp_seq_offset` и `seq_offset > 0`.
+    SeqOffsetConflict,
+    /// Недопустимые параметры IPv4-фрагментации (`ipfrag`).
+    InvalidIpFrag,
+    /// Недопустимые параметры UDP-паддинга (`udplen`).
+    InvalidUdpLen,
+    /// Недопустимые параметры `syndata` (`payload_len` или `max_mtu`).
+    InvalidSynData,
+    /// Недопустимая задержка `voice_fake` (`delay_ms`).
+    InvalidVoiceDelay,
 }
 
 impl fmt::Display for ProfileError {
@@ -104,6 +128,15 @@ impl fmt::Display for ProfileError {
                 "the fake step must not carry split parameters; add a split step instead"
             }
             Self::InvalidAutoTtl => "auto_ttl parameters are out of valid bounds",
+            Self::InvalidHostFakeSplit => "hostfakesplit parameters are out of valid bounds",
+            Self::SeqOvlPatternWithoutSeqOvl => {
+                "seqovl_pattern requires seqovl greater than zero when not set to real"
+            }
+            Self::SeqOffsetConflict => "tcp_seq_offset and seq_offset > 0 are mutually exclusive",
+            Self::InvalidIpFrag => "ipfrag requires a valid TCP or UDP split offset",
+            Self::InvalidUdpLen => "udplen increment or max_mtu is out of valid bounds",
+            Self::InvalidSynData => "syndata payload_len or max_mtu is out of valid bounds",
+            Self::InvalidVoiceDelay => "voice fake delay_ms is out of bounds or invalid for mode",
         };
         f.write_str(message)
     }
@@ -134,6 +167,14 @@ pub enum StrategyProfile {
     FakeTls(FakeTlsProfile),
     /// Типизированная композиция шагов `fake` и/или `split`.
     Composite(CompositeProfile),
+    /// Разделение вокруг SNI-хоста с перемежением поддельных сегментов хоста.
+    HostFakeSplit(HostFakeSplitProfile),
+    /// Опциональная IPv4-фрагментация TCP-сегмента или UDP-дейтаграммы.
+    IpFrag(IpFragProfile),
+    /// Опциональный паддинг длины UDP-дейтаграммы.
+    UdpLen(UdpLenProfile),
+    /// Опциональная приманка на чистом клиентском TCP `SYN`.
+    SynData(SynDataProfile),
 }
 
 /// Одна стратегия: стабильный идентификатор и проверенный профиль.
@@ -301,6 +342,12 @@ impl Strategy {
             StrategyProfile::Composite(profile) => {
                 composite::apply_with_context(profile, packet, ctx)
             }
+            StrategyProfile::HostFakeSplit(profile) => {
+                hostfakesplit::apply_with_context(profile, packet, ctx)
+            }
+            StrategyProfile::IpFrag(profile) => profile.apply(packet),
+            StrategyProfile::UdpLen(profile) => profile.apply(packet),
+            StrategyProfile::SynData(profile) => profile.apply(packet),
         };
         match self.window_size {
             Some(window) => wssize::clamp_plan(plan, window),
@@ -321,6 +368,10 @@ impl Strategy {
             StrategyProfile::TcpSplit(_) => vec!["tcp_split"],
             StrategyProfile::FakeTls(_) => vec!["fake"],
             StrategyProfile::Composite(profile) => profile.chain(),
+            StrategyProfile::HostFakeSplit(_) => vec!["hostfakesplit"],
+            StrategyProfile::IpFrag(_) => vec!["ipfrag"],
+            StrategyProfile::UdpLen(_) => vec!["udplen"],
+            StrategyProfile::SynData(_) => vec!["syndata"],
         }
     }
 

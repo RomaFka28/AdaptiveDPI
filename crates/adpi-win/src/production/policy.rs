@@ -9,6 +9,8 @@ use super::{
     TlsRecordSplitProfile, TlsSplitPosition, VoiceFakeProfile, DEFAULT_FLOW_TTL,
     DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
+use adpi_core::decision::UdpSilenceConfig;
+use adpi_core::rules::zone_group_domain;
 use adpi_strategies::AutoTtl;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,6 +68,10 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // the status snapshot.
             quic: quic.clone(),
             drop_injected_rst: service.filter.drop_injected_rst,
+            udp_silence: service
+                .quic
+                .udp_silence_icmp
+                .then(UdpSilenceConfig::default),
             ..PipelineConfig::default()
         },
         selection: selection_policy(service),
@@ -151,6 +157,8 @@ pub(super) fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPa
                     .map_err(|error| profile_error(&params.owner, error))?
             }
             "tls_fake_sni" => build_fake_tls_strategy(&params, config.id.clone())?,
+            "tls_hostfakesplit" => build_hostfakesplit_strategy(&params, config.id.clone())?,
+            "tls_syndata" => build_syndata_strategy(config, &params)?,
             "direct" => Strategy::direct(),
             other => {
                 return Err(policy_error(format!(
@@ -186,6 +194,8 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
 
     let mut fake: Option<FakeTlsProfile> = None;
     let mut split: Option<TlsRecordSplitProfile> = None;
+    let mut hostfakesplit: Option<adpi_strategies::HostFakeSplitProfile> = None;
+    let mut syndata: Option<adpi_strategies::SynDataProfile> = None;
     for (index, step) in steps.iter().enumerate() {
         let params = ParameterSet::step(config, step, index);
         reject_unknown_step_parameters(&params, step.kind.as_str())?;
@@ -194,21 +204,70 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
                 if fake.is_some() {
                     return Err(duplicate_step(&params));
                 }
+                if hostfakesplit.is_some() || syndata.is_some() {
+                    return Err(policy_error(format!(
+                        "{} cannot combine fake with hostfakesplit or syndata",
+                        params.owner
+                    )));
+                }
                 fake = Some(build_fake_step(&params)?);
             }
             "split" => {
                 if split.is_some() {
                     return Err(duplicate_step(&params));
                 }
+                if hostfakesplit.is_some() || syndata.is_some() {
+                    return Err(policy_error(format!(
+                        "{} cannot combine split with hostfakesplit or syndata",
+                        params.owner
+                    )));
+                }
                 split = Some(build_split_step(&params)?);
+            }
+            "hostfakesplit" => {
+                if hostfakesplit.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                if split.is_some() || fake.is_some() || syndata.is_some() {
+                    return Err(policy_error(format!(
+                        "{} cannot combine hostfakesplit with split, fake or syndata steps",
+                        params.owner
+                    )));
+                }
+                hostfakesplit = Some(build_hostfakesplit_step(&params)?);
+            }
+            "syndata" => {
+                if syndata.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                if split.is_some() || fake.is_some() || hostfakesplit.is_some() {
+                    return Err(policy_error(format!(
+                        "{} cannot combine syndata with other steps",
+                        params.owner
+                    )));
+                }
+                syndata = Some(build_syndata_step(config, &params)?);
             }
             other => {
                 return Err(policy_error(format!(
-                    "{} has unknown step kind {other:?}; expected fake or split",
+                    "{} has unknown step kind {other:?}; expected fake, split, hostfakesplit or syndata",
                     params.owner
                 )));
             }
         }
+    }
+
+    if let Some(hfs) = hostfakesplit {
+        return Ok(Strategy::new(
+            config.id.clone(),
+            StrategyProfile::HostFakeSplit(hfs),
+        ));
+    }
+    if let Some(syn) = syndata {
+        return Ok(Strategy::new(
+            config.id.clone(),
+            StrategyProfile::SynData(syn),
+        ));
     }
 
     let profile = CompositeProfile::new(fake, split)
@@ -236,7 +295,7 @@ pub(super) fn reject_unknown_step_parameters(
 ) -> Result<(), DataPathError> {
     let Some(allowed) = adpi_config::strategy_step_parameter_names(kind) else {
         return Err(policy_error(format!(
-            "{} has unknown step kind {kind:?}; expected fake or split",
+            "{} has unknown step kind {kind:?}; expected fake, split or hostfakesplit",
             params.owner
         )));
     };
@@ -281,6 +340,24 @@ pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfil
             params.owner
         ))
     })?;
+    let tcp_ts_offset = optional_signed_integer_parameter(params, "tcp_ts_offset")?.unwrap_or(0);
+    let tcp_ts_offset = i32::try_from(tcp_ts_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter tcp_ts_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let tcp_seq_offset = optional_signed_integer_parameter(params, "tcp_seq_offset")?
+        .map(|value| {
+            i32::try_from(value).map_err(|_| {
+                policy_error(format!(
+                    "{} parameter tcp_seq_offset does not fit 32 bits",
+                    params.owner
+                ))
+            })
+        })
+        .transpose()?;
+    let tcp_flags_unset_ack = optional_boolean_parameter(params, "tcp_flags_unset_ack")?;
     FakeTlsProfile::with_options(FakeTlsOptions {
         sni: host,
         ttl: u8_parameter(params, "ttl")?,
@@ -299,6 +376,9 @@ pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfil
         ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
         badsum: optional_boolean_parameter(params, "badsum")?,
         auto_ttl: auto_ttl_parameter(params)?,
+        tcp_ts_offset,
+        tcp_seq_offset,
+        tcp_flags_unset_ack,
     })
     .map_err(|error| profile_error(&params.owner, error))
 }
@@ -317,13 +397,160 @@ pub(super) fn build_split_step(
     }
     .map_err(|error| profile_error(&params.owner, error))?;
     let randomize = optional_boolean_parameter(params, "randomize_split")?;
+    let seqovl_pattern = seqovl_pattern_parameter(params)?;
     profile
         .with_desync(
             optional_boolean_parameter(params, "disorder")?,
             seqovl_parameter(params)?,
         )
+        .and_then(|profile| profile.with_seqovl_pattern(seqovl_pattern))
         .and_then(|profile| profile.with_randomize(randomize))
         .map_err(|error| profile_error(&params.owner, error))
+}
+
+fn seqovl_pattern_parameter(
+    params: &ParameterSet<'_>,
+) -> Result<adpi_strategies::SeqOvlPattern, DataPathError> {
+    let Some(value) = params.parameters.get("seqovl_pattern") else {
+        return Ok(adpi_strategies::SeqOvlPattern::Real);
+    };
+    let Some(name) = value.as_str() else {
+        return Err(policy_error(format!(
+            "{} parameter seqovl_pattern must be a string",
+            params.owner
+        )));
+    };
+    adpi_strategies::SeqOvlPattern::from_name(name).ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter seqovl_pattern has unknown value {name:?}; expected one of {}",
+            params.owner,
+            adpi_strategies::SeqOvlPattern::NAMES.join(", ")
+        ))
+    })
+}
+
+fn optional_split_position_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Option<TlsSplitPosition>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be a split position string",
+            params.owner
+        )));
+    };
+    TlsSplitPosition::from_name(text).map(Some).ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter {name} has unknown split position {text:?}",
+            params.owner
+        ))
+    })
+}
+
+fn build_hostfakesplit_step(
+    params: &ParameterSet<'_>,
+) -> Result<adpi_strategies::HostFakeSplitProfile, DataPathError> {
+    let altorder = optional_integer_parameter(params, "altorder")?.unwrap_or(0);
+    let altorder = u8::try_from(altorder).map_err(|_| {
+        policy_error(format!(
+            "{} parameter altorder must be 0 or 1",
+            params.owner
+        ))
+    })?;
+    let ack_offset = optional_signed_integer_parameter(params, "ack_offset")?.unwrap_or(0);
+    let ack_offset = i32::try_from(ack_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter ack_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    adpi_strategies::HostFakeSplitProfile::new(adpi_strategies::HostFakeSplitOptions {
+        fake_host: domain_parameter(params, "fake_host")?,
+        ttl: u8_parameter(params, "ttl")?,
+        auto_ttl: auto_ttl_parameter(params)?,
+        midhost: optional_split_position_parameter(params, "midhost")?,
+        disorder_after: optional_boolean_parameter(params, "disorder_after")?,
+        altorder,
+        nofake2: optional_boolean_parameter(params, "nofake2")?,
+        badsum: optional_boolean_parameter(params, "badsum")?,
+        tcp_md5: optional_boolean_parameter(params, "tcp_md5")?,
+        ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
+        ack_offset,
+    })
+    .map_err(|error| profile_error(&params.owner, error))
+}
+
+fn build_hostfakesplit_strategy(
+    params: &ParameterSet<'_>,
+    id: StrategyId,
+) -> Result<Strategy, DataPathError> {
+    let profile = build_hostfakesplit_step(params)?;
+    Ok(Strategy::new(id, StrategyProfile::HostFakeSplit(profile)))
+}
+
+fn build_syndata_step(
+    config: &StrategyConfig,
+    params: &ParameterSet<'_>,
+) -> Result<adpi_strategies::SynDataProfile, DataPathError> {
+    if config.risk != adpi_config::RiskLevel::High {
+        return Err(policy_error(format!(
+            "{} requires risk = \"high\" for syndata",
+            params.owner
+        )));
+    }
+    let fake_host = optional_domain_parameter(params, "fake_host")?;
+    let payload_len = optional_integer_parameter(params, "payload_len")?;
+    let mut profile = match (fake_host, payload_len) {
+        (Some(host), None) => adpi_strategies::SynDataProfile::tls_client_hello(host),
+        (None, Some(len)) => {
+            let len = usize::try_from(len).map_err(|_| {
+                policy_error(format!(
+                    "{} parameter payload_len does not fit platform size",
+                    params.owner
+                ))
+            })?;
+            adpi_strategies::SynDataProfile::zero(len)
+                .map_err(|error| profile_error(&params.owner, error))?
+        }
+        (Some(_), Some(_)) => {
+            return Err(policy_error(format!(
+                "{} sets both fake_host and payload_len; keep exactly one",
+                params.owner
+            )));
+        }
+        (None, None) => {
+            return Err(policy_error(format!(
+                "{} requires either fake_host or payload_len",
+                params.owner
+            )));
+        }
+    };
+    if let Some(max_mtu) = optional_integer_parameter(params, "max_mtu")? {
+        let max_mtu = usize::try_from(max_mtu).map_err(|_| {
+            policy_error(format!(
+                "{} parameter max_mtu does not fit platform size",
+                params.owner
+            ))
+        })?;
+        profile = profile
+            .with_max_mtu(max_mtu)
+            .map_err(|error| profile_error(&params.owner, error))?;
+    }
+    Ok(profile)
+}
+
+fn build_syndata_strategy(
+    config: &StrategyConfig,
+    params: &ParameterSet<'_>,
+) -> Result<Strategy, DataPathError> {
+    let profile = build_syndata_step(config, params)?;
+    Ok(Strategy::new(
+        config.id.clone(),
+        StrategyProfile::SynData(profile),
+    ))
 }
 
 pub(super) fn reject_fake_sni_conflicts(params: &ParameterSet<'_>) -> Result<(), DataPathError> {
@@ -439,6 +666,24 @@ pub(super) fn build_fake_tls_strategy(
             params.owner
         ))
     })?;
+    let tcp_ts_offset = optional_signed_integer_parameter(params, "tcp_ts_offset")?.unwrap_or(0);
+    let tcp_ts_offset = i32::try_from(tcp_ts_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter tcp_ts_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let tcp_seq_offset = optional_signed_integer_parameter(params, "tcp_seq_offset")?
+        .map(|value| {
+            i32::try_from(value).map_err(|_| {
+                policy_error(format!(
+                    "{} parameter tcp_seq_offset does not fit 32 bits",
+                    params.owner
+                ))
+            })
+        })
+        .transpose()?;
+    let tcp_flags_unset_ack = optional_boolean_parameter(params, "tcp_flags_unset_ack")?;
     let seqovl = seqovl_parameter(params)?;
     if seqovl > 0 && split_at == 0 && split_positions.is_empty() {
         return Err(policy_error(format!(
@@ -465,6 +710,9 @@ pub(super) fn build_fake_tls_strategy(
         ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
         badsum: optional_boolean_parameter(params, "badsum")?,
         auto_ttl: auto_ttl_parameter(params)?,
+        tcp_ts_offset,
+        tcp_seq_offset,
+        tcp_flags_unset_ack,
     };
     Strategy::fake_tls_with_options(id, options)
         .map_err(|error| profile_error(&params.owner, error))
@@ -903,7 +1151,13 @@ pub(super) fn build_rule_index(
                 ));
                 continue;
             }
-            index.insert_suffix(apex, enabled, exclusions);
+            index.insert_suffix(apex.clone(), enabled.clone(), exclusions);
+            if let Some(group) = rule.group.as_deref().and_then(zone_group_domain) {
+                index.insert_suffix_group(apex.clone(), group, enabled);
+            }
+            if rule.no_direct {
+                index.mark_no_direct_suffix(apex);
+            }
         } else if rule.pattern.contains('/') {
             if !rule.exclusions.is_empty() {
                 skipped.push(format!(
@@ -928,6 +1182,24 @@ pub(super) fn build_rule_index(
                 continue;
             }
             index.insert_ipv4(cidr, enabled);
+        } else if rule.group.is_some() || rule.no_direct {
+            let Some(domain) = exact_domain(&rule.pattern) else {
+                continue;
+            };
+            if !rule.matches(&domain) {
+                continue;
+            }
+            let mut unused = Vec::new();
+            let enabled = enabled_candidates(rule, strategies, &mut unused);
+            if enabled.is_empty() {
+                continue;
+            }
+            if let Some(group) = rule.group.as_deref().and_then(zone_group_domain) {
+                index.insert_exact_group(domain.clone(), group, enabled);
+            }
+            if rule.no_direct {
+                index.mark_no_direct_exact(domain);
+            }
         }
     }
 
@@ -1004,7 +1276,14 @@ pub(super) fn build_quic_policy(
         service.voice.fake.as_ref().and_then(|config| {
             let ttl = u8::try_from(config.ttl).ok()?;
             let repeats = u8::try_from(config.repeats).ok()?;
-            VoiceFakeProfile::new(ttl, repeats).ok()
+            let mode = match config.mode {
+                adpi_config::VoiceFakeMode::QuicInitial => {
+                    adpi_strategies::VoiceFakeMode::QuicInitial
+                }
+                adpi_config::VoiceFakeMode::PreJunk => adpi_strategies::VoiceFakeMode::PreJunk,
+            };
+            let delay_ms = u16::try_from(config.delay_ms).ok()?;
+            VoiceFakeProfile::with_mode(ttl, repeats, mode, delay_ms).ok()
         })
     } else {
         None
@@ -1240,5 +1519,115 @@ cooldown_seconds = 60
                 "step fake must reject {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn phase2_opt_in_profiles_build_and_syndata_fails_closed_without_high_risk() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let mut bundle = ConfigBundle::load(&dir).expect("load shipped config");
+        for id in [
+            "tls_hostfakesplit",
+            "tls_fake_ts_md5",
+            "tls_seqovl_681",
+            "tls_syndata",
+        ] {
+            let cfg = bundle
+                .strategies
+                .iter_mut()
+                .find(|s| s.id.as_str() == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cfg.enabled = true;
+            let built = build_strategy(cfg).unwrap_or_else(|e| panic!("{id} failed: {e}"));
+            assert_eq!(built.id.as_str(), id);
+        }
+
+        // Fail-closed: syndata with risk != High must fail policy construction.
+        let mut bad_syn = bundle
+            .strategies
+            .iter()
+            .find(|s| s.id.as_str() == "tls_syndata")
+            .expect("tls_syndata")
+            .clone();
+        bad_syn.risk = adpi_config::RiskLevel::Medium;
+        assert!(matches!(
+            build_strategy(&bad_syn),
+            Err(DataPathError::Policy(_))
+        ));
+
+        // build_quic_policy forwards pre_junk mode and delay_ms.
+        bundle.service.filter.udp = true;
+        bundle.service.voice.enabled = true;
+        bundle.service.voice.fake = Some(adpi_config::VoiceFakeConfig {
+            ttl: 3,
+            repeats: 2,
+            mode: adpi_config::VoiceFakeMode::PreJunk,
+            delay_ms: 5,
+        });
+        let quic = build_quic_policy(&bundle.service, &BTreeMap::new(), &RuleIndex::default())
+            .expect("voice policy");
+        let voice = quic.voice.expect("voice profile");
+        assert_eq!(voice.mode(), adpi_strategies::VoiceFakeMode::PreJunk);
+        assert_eq!(voice.delay_ms(), 5);
+        assert_eq!(voice.ttl(), 3);
+        assert_eq!(voice.repeats(), 2);
+    }
+
+    #[test]
+    fn build_rule_index_forwards_group_and_no_direct_and_udp_silence_icmp() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let mut bundle = ConfigBundle::load(&dir).expect("load shipped config");
+        let enabled_id = bundle
+            .strategies
+            .iter()
+            .find(|s| s.enabled)
+            .expect("enabled strategy")
+            .id
+            .clone();
+        assert!(!bundle.service.quic.udp_silence_icmp);
+        let default_policy = build_runtime_policy(&bundle).expect("default policy");
+        assert!(default_policy.pipeline.udp_silence.is_none());
+
+        bundle.service.quic.udp_silence_icmp = true;
+        bundle.domains = vec![
+            DomainRule {
+                pattern: "*.discord.media".to_owned(),
+                action: RuleAction::Allow,
+                strategy_candidates: vec![enabled_id.clone()],
+                exclusions: vec!["excluded.discord.media".to_owned()],
+                group: Some("discord.media".to_owned()),
+                no_direct: true,
+            },
+            DomainRule {
+                pattern: "api.example.com".to_owned(),
+                action: RuleAction::Allow,
+                strategy_candidates: vec![enabled_id],
+                exclusions: Vec::new(),
+                group: Some("example-zone".to_owned()),
+                no_direct: true,
+            },
+        ];
+
+        let policy = build_runtime_policy(&bundle).expect("policy with group/no_direct");
+        assert_eq!(
+            policy.pipeline.udp_silence,
+            Some(UdpSilenceConfig::default())
+        );
+
+        let table = RuleCandidates::new(policy.candidates, policy.rule_index);
+        let voice = DomainName::parse("rtc.discord.media").expect("domain");
+        let group_key = zone_group_domain("discord.media").expect("group");
+        assert_eq!(table.group_for(&voice), Some(&group_key));
+        assert!(table.is_no_direct(&voice));
+        assert!(table.is_rule_key_no_direct(&adpi_core::rules::RuleKey::Domain(group_key)));
+
+        let api = DomainName::parse("api.example.com").expect("domain");
+        let api_group = zone_group_domain("example-zone").expect("group");
+        assert_eq!(table.group_for(&api), Some(&api_group));
+        assert!(table.is_no_direct(&api));
+
+        let excluded = DomainName::parse("excluded.discord.media").expect("domain");
+        assert!(table.candidates_for(&excluded).is_none());
+        assert!(table.group_for(&excluded).is_none());
+        assert!(!table.is_no_direct(&excluded));
     }
 }

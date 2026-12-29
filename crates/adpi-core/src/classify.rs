@@ -167,6 +167,97 @@ impl Default for Classification {
     }
 }
 
+/// RakNet offline message magic bytes (`00 ff ff 00 fe fe fe fe fd fd fd fd 12 34 56 78`).
+const RAKNET_OFFLINE_MAGIC: [u8; 16] = [
+    0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78,
+];
+
+/// STUN magic cookie (`0x2112a442`, RFC 5389 / RFC 8489).
+const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+
+/// Protocol class for raw-IP / high-port UDP datagrams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UdpProtoClass {
+    /// QUIC v1 Initial long-header datagram.
+    Quic,
+    /// STUN control/binding message.
+    Stun,
+    /// Discord voice IP-discovery message (74+ bytes, type `0x0001`, length `0x0046`).
+    DiscordIpDiscovery,
+    /// RakNet offline handshake / unconnected ping.
+    RakNet,
+    /// Unclassified or regular media/data UDP datagram.
+    #[default]
+    Unknown,
+}
+
+impl UdpProtoClass {
+    /// Stable metric/log label for this UDP protocol class.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Quic => "quic",
+            Self::Stun => "stun",
+            Self::DiscordIpDiscovery => "discord_ip_discovery",
+            Self::RakNet => "raknet",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Returns true for discovery/handshake datagrams that announce a voice or
+    /// game UDP flow (`Stun`, `DiscordIpDiscovery`, `RakNet`).
+    #[must_use]
+    pub const fn is_voice_discovery(self) -> bool {
+        matches!(self, Self::Stun | Self::DiscordIpDiscovery | Self::RakNet)
+    }
+
+    /// Returns true for voice-session discovery classes (`Stun`, `DiscordIpDiscovery`).
+    #[must_use]
+    pub const fn is_voice(self) -> bool {
+        matches!(self, Self::Stun | Self::DiscordIpDiscovery)
+    }
+}
+
+/// Classifies a raw-IP UDP payload into a coarse protocol class.
+///
+/// Order matters: Discord IP discovery and STUN are checked before RakNet, and
+/// QUIC v1 Initial requires a full 1200-byte long-header datagram with version 1.
+#[must_use]
+pub fn classify_udp_payload(dst_port: u16, payload: &[u8]) -> UdpProtoClass {
+    if payload.len() >= 74
+        && payload[0] == 0x00
+        && payload[1] == 0x01
+        && payload[2] == 0x00
+        && payload[3] == 0x46
+    {
+        return UdpProtoClass::DiscordIpDiscovery;
+    }
+    if payload.len() >= 20
+        && payload[0] & 0xc0 == 0
+        && payload[1] != 0
+        && payload[4..8] == STUN_MAGIC_COOKIE
+    {
+        return UdpProtoClass::Stun;
+    }
+    if (payload.len() >= 18
+        && matches!(payload[0], 0x05 | 0x07)
+        && payload[1..17] == RAKNET_OFFLINE_MAGIC)
+        || (payload.len() >= 25
+            && matches!(payload[0], 0x01 | 0x02)
+            && payload[9..25] == RAKNET_OFFLINE_MAGIC)
+    {
+        return UdpProtoClass::RakNet;
+    }
+    if dst_port == TLS_PORT
+        && payload.len() >= 1_200
+        && (payload[0] & 0xf0) == 0xc0
+        && payload[1..5] == 0x0000_0001u32.to_be_bytes()
+    {
+        return UdpProtoClass::Quic;
+    }
+    UdpProtoClass::Unknown
+}
+
 /// Классифицирует payload одного TCP-сегмента без пересборки.
 ///
 /// Порт определяет протокол: 443 — TLS, 80 — HTTP. Любой другой порт, обрезанный

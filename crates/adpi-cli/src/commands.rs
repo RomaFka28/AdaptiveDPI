@@ -1,7 +1,7 @@
 //! CLI parser, IPC mapping and safe lifecycle plans.
 
 mod calibrate;
-mod clash;
+pub mod clash;
 mod diagnose;
 pub mod service;
 pub mod update;
@@ -202,6 +202,8 @@ pub enum CliCommand {
     Status,
     /// Диагностика.
     Doctor,
+    /// Компактный отредактированный отчёт doctor для GitHub Issue.
+    DoctorIssue,
     /// Локально проверить конфигурацию.
     ConfigValidate(String),
     /// Сравнить системный DNS и DoH для домена.
@@ -218,6 +220,8 @@ pub enum CliCommand {
         domain: Option<String>,
         /// Режим применения найденной стратегии к `domains.toml`.
         apply_mode: CalibrateApplyMode,
+        /// Разрешить `--apply` для подтверждённых сервисов при частичном проходе (`partial`).
+        allow_partial: bool,
     },
     /// Применить конфигурацию через сервис.
     ConfigApply(String),
@@ -275,6 +279,8 @@ pub enum CliCommand {
     },
     /// Recover a local update interrupted before file changes.
     UpdateRecover,
+    /// Manage AdaptiveDPI DIRECT rules inside a Clash Verge `.yaml` profile.
+    Clash(clash::ClashAction),
     /// Patch a Clash Verge `.yaml` profile with local AdaptiveDPI `DIRECT` rules.
     ClashPatch {
         /// Path to the input Clash Verge `.yaml` file.
@@ -347,6 +353,7 @@ where
         "--help" | "-h" | "help" if rest.is_empty() => CliCommand::Help,
         "status" if rest.is_empty() => CliCommand::Status,
         "doctor" if rest.is_empty() => CliCommand::Doctor,
+        "doctor" if rest.len() == 1 && rest[0] == "--issue" => CliCommand::DoctorIssue,
         "config" if rest.first().map(String::as_str) == Some("validate") && rest.len() == 2 => {
             CliCommand::ConfigValidate(rest[1].clone())
         }
@@ -493,9 +500,14 @@ where
             )))
         }
     };
-    if local && !matches!(command, CliCommand::Doctor) {
+    if local && !matches!(command, CliCommand::Doctor | CliCommand::DoctorIssue) {
         return Err(CliError::Usage(
             "--local is only valid for the doctor command".to_owned(),
+        ));
+    }
+    if json && matches!(command, CliCommand::DoctorIssue) {
+        return Err(CliError::Usage(
+            "--issue cannot be combined with --json".to_owned(),
         ));
     }
     if json
@@ -521,14 +533,30 @@ where
 fn parse_clash(rest: &[String]) -> Result<CliCommand, CliError> {
     let Some((sub, args)) = rest.split_first() else {
         return Err(CliError::Usage(
-            "expected: clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]"
+            "expected: clash status|patch|restore or clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]"
                 .to_owned(),
         ));
     };
+    if sub == "status" || sub == "restore" {
+        return clash::parse_args(rest)
+            .map(CliCommand::Clash)
+            .map_err(CliError::Usage);
+    }
     if sub != "patch" {
         return Err(CliError::Usage(format!(
-            "unknown clash subcommand: {sub} (expected: patch)"
+            "unknown clash subcommand: {sub} (expected: status, patch, or restore)"
         )));
+    }
+    let use_file_patch = args.iter().any(|arg| {
+        matches!(arg.as_str(), "-o" | "--output" | "--domains")
+            || (!arg.starts_with('-')
+                && !args.contains(&"--profile".to_owned())
+                && !args.contains(&"--config-dir".to_owned()))
+    });
+    if !use_file_patch {
+        return clash::parse_args(rest)
+            .map(CliCommand::Clash)
+            .map_err(CliError::Usage);
     }
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
@@ -591,6 +619,7 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
     let mut service: Option<String> = None;
     let mut domain: Option<String> = None;
     let mut apply_mode: Option<CalibrateApplyMode> = None;
+    let mut allow_partial = false;
     let mut index = 0_usize;
 
     while index < rest.len() {
@@ -657,6 +686,13 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
                     index += 1;
                 }
             },
+            "--allow-partial" => {
+                if allow_partial {
+                    return Err(CliError::Usage("duplicate --allow-partial flag".to_owned()));
+                }
+                allow_partial = true;
+                index += 1;
+            }
             other => {
                 return Err(CliError::Usage(format!(
                     "unexpected calibrate argument: {other}"
@@ -675,6 +711,7 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
         service,
         domain,
         apply_mode: apply_mode.unwrap_or(CalibrateApplyMode::DryRun),
+        allow_partial,
     })
 }
 
@@ -923,6 +960,7 @@ pub fn render_help() -> String {
 
   doctor                     reads a DoctorReport from the service
   doctor --local             local probes; cannot verify fail-open or a loaded driver
+  doctor --issue             redacted Markdown doctor summary safe for GitHub Issues
   config validate <dir>      local schema and semantic validation
   config apply <dir>         validate locally, then apply through the installed service
   config apply <dir> --expected-version <n>
@@ -933,7 +971,7 @@ pub fn render_help() -> String {
                              not necessarily a block
   diagnose <domain>          read-only DPI detector (DNS vs DoH, TCP/443, TLS/SNI)
   diagnose --suite           read-only DPI suite across control and key services
-  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply]
+  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply] [--allow-partial]
                              active strategy calibration via SetTestOverride; --apply updates domains.toml,
                              --ask-apply prompts before applying discovered strategies
   clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]
@@ -983,6 +1021,14 @@ Signed releases (GitHub):
   update --recover           recover a local update interrupted before file changes
   update                     install the signed release from GitHub
 
+Clash Verge integration:
+  clash status [--profile <path>]
+                             inspect AdaptiveDPI managed block without printing secrets
+  clash patch [--profile <path>] [--config-dir <path>]
+                             insert or update DIRECT rules at the top of rules:
+  clash restore [--profile <path>] [--from-backup]
+                             remove the managed block or restore .adpi-backup
+
 Output: results go to stdout and errors or config warnings go to stderr.
 Doctor reports stay on stdout for every verdict. JSON errors keep their code:
 {\"status\":\"error\",\"code\":\"...\",\"message\":\"...\"}.
@@ -995,7 +1041,7 @@ impl Cli {
     pub fn to_request(&self) -> Result<Request, CliError> {
         let command = match &self.command {
             CliCommand::Status => Command::Status,
-            CliCommand::Doctor => Command::Doctor,
+            CliCommand::Doctor | CliCommand::DoctorIssue => Command::Doctor,
             CliCommand::ConfigValidate(_)
             | CliCommand::ConfigApply(_)
             | CliCommand::ConfigApplyChecked { .. }
@@ -1033,6 +1079,7 @@ impl Cli {
             | CliCommand::Uninstall
             | CliCommand::Update { .. }
             | CliCommand::UpdateRecover
+            | CliCommand::Clash(_)
             | CliCommand::ClashPatch { .. } => {
                 return Err(CliError::Usage("command has no IPC request".to_owned()))
             }
@@ -1085,6 +1132,10 @@ pub fn run_with_streams_timeout(
                     ),
                 ),
             },
+            CliCommand::DoctorIssue => {
+                let (code, output) = doctor::run_issue(&SystemProbes::discover());
+                RunResult::ok(code, output)
+            }
             _ => RunResult::failed(
                 ExitCode::Usage,
                 error_output(
@@ -1151,6 +1202,9 @@ pub fn run_with_streams_timeout(
         }
     }
 
+    if let CliCommand::Clash(action) = &cli.command {
+        return clash::run(action, cli.json);
+    }
     if let CliCommand::ClashPatch {
         input,
         output,
@@ -1178,6 +1232,7 @@ pub fn run_with_streams_timeout(
         service,
         domain,
         apply_mode,
+        allow_partial,
     } = &cli.command
     {
         if cli.json && *apply_mode == CalibrateApplyMode::Ask {
@@ -1219,7 +1274,14 @@ pub fn run_with_streams_timeout(
             CalibrateApplyMode::Apply => calibrate::ApplyMode::Apply,
             CalibrateApplyMode::Ask => calibrate::ApplyMode::Ask,
         };
-        return calibrate::run(&target, apply_mode, format, transport, budget);
+        return calibrate::run(
+            &target,
+            apply_mode,
+            *allow_partial,
+            format,
+            transport,
+            budget,
+        );
     }
 
     if let CliCommand::ConfigValidate(path)
@@ -1315,6 +1377,20 @@ pub fn run_with_streams_timeout(
 
     if matches!(&cli.command, CliCommand::Doctor) {
         return render_doctor_response(value, cli.json);
+    }
+    if matches!(&cli.command, CliCommand::DoctorIssue) {
+        return match doctor::run_ipc_issue(value) {
+            Ok((code, output)) => RunResult::ok(code, output),
+            Err(error) => {
+                let message = format!(
+                    "service doctor response does not match the DoctorReport schema ({error}); run 'adpi doctor --local --issue' for read-only probes"
+                );
+                RunResult::failed(
+                    ExitCode::Runtime,
+                    error_output(cli.json, "doctor_schema_mismatch", &message),
+                )
+            }
+        };
     }
     RunResult::ok(ExitCode::Ok, render_success(&cli.command, &value, cli.json))
 }

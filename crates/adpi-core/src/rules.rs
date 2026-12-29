@@ -309,6 +309,16 @@ pub struct RuleIndex {
     ipv4_excludes: BTreeSet<(u8, u32)>,
     /// Bitmask of prefix lengths present in `ipv4_excludes` (bits 0..=32).
     ipv4_exclude_prefixes: u64,
+    /// Exact domain -> canonical zone group key.
+    exact_groups: BTreeMap<DomainName, DomainName>,
+    /// Reverse-label suffix key -> canonical zone group key.
+    suffix_groups: BTreeMap<String, DomainName>,
+    /// Canonical zone group key -> compiled strategy candidates.
+    group_candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+    /// Exact domains where selector fallback must not downgrade to direct.
+    no_direct_exact: BTreeSet<DomainName>,
+    /// Reverse-label suffix keys where selector fallback must not downgrade to direct.
+    no_direct_suffixes: BTreeSet<String>,
 }
 
 impl RuleIndex {
@@ -367,6 +377,72 @@ impl RuleIndex {
             self.ipv4_exclude_prefixes |= 1u64 << prefix;
         }
         self.ipv4_excludes.insert((prefix, cidr.network()));
+    }
+
+    /// Assigns an exact domain rule to a shared zone group key.
+    pub fn insert_exact_group(
+        &mut self,
+        domain: DomainName,
+        group_key: DomainName,
+        candidates: Vec<StrategyId>,
+    ) {
+        if self.no_direct_exact.contains(&domain) {
+            self.no_direct_exact.insert(group_key.clone());
+        }
+        self.exact_groups.insert(domain, group_key.clone());
+        if !candidates.is_empty() {
+            self.group_candidates.insert(group_key, candidates);
+        }
+    }
+
+    /// Assigns a wildcard suffix rule (`*.apex`) to a shared zone group key.
+    ///
+    /// Matching strict subdomains resolve to `group_key` via
+    /// [`RuleCandidates::group_for`] / [`RuleCandidates::rule_key_for`], so they
+    /// share selector state, scores, and circuit breakers.
+    pub fn insert_suffix_group(
+        &mut self,
+        apex: DomainName,
+        group_key: DomainName,
+        candidates: Vec<StrategyId>,
+    ) {
+        let key = suffix_key(apex.as_str());
+        if self.no_direct_suffixes.contains(&key) {
+            self.no_direct_exact.insert(group_key.clone());
+        }
+        self.suffix_groups.insert(key, group_key.clone());
+        if !candidates.is_empty() {
+            self.group_candidates.insert(group_key, candidates);
+        }
+    }
+
+    /// Marks an exact domain (or canonical zone group key) as `no_direct`.
+    ///
+    /// Fail-open on malformed packets or runtime errors still applies. If this
+    /// domain belongs to a zone group, the group key is also marked `no_direct`.
+    pub fn mark_no_direct_exact(&mut self, domain: DomainName) {
+        if let Some(group_key) = self.exact_groups.get(&domain).cloned() {
+            self.no_direct_exact.insert(group_key);
+        }
+        self.no_direct_exact.insert(domain);
+    }
+
+    /// Marks strict subdomains of `apex` as `no_direct`.
+    ///
+    /// If `apex` belongs to a zone group, the group key is also marked
+    /// `no_direct` regardless of whether the group name is a subdomain of `apex`.
+    pub fn mark_no_direct_suffix(&mut self, apex: DomainName) {
+        let key = suffix_key(apex.as_str());
+        if let Some(group_key) = self.suffix_groups.get(&key).cloned() {
+            self.no_direct_exact.insert(group_key);
+        }
+        self.no_direct_suffixes.insert(key);
+    }
+
+    /// Returns the number of configured zone group keys.
+    #[must_use]
+    pub fn group_count(&self) -> usize {
+        self.group_candidates.len()
     }
 
     /// Returns the number of wildcard allow rules.
@@ -486,6 +562,10 @@ pub struct RuleCandidates {
     suffix: ArenaTrie<SuffixRule>,
     /// Hot-path trie for the wildcard suffix excludes in `index`.
     suffix_excludes: ArenaTrie<()>,
+    /// Hot-path trie for wildcard zone group assignments in `index`.
+    suffix_groups: ArenaTrie<DomainName>,
+    /// Hot-path trie for wildcard `no_direct` rules in `index`.
+    no_direct_suffixes: ArenaTrie<()>,
 }
 
 impl RuleCandidates {
@@ -503,11 +583,25 @@ impl RuleCandidates {
         );
         let suffix_excludes =
             ArenaTrie::build(index.suffix_excludes.iter().map(|key| (key.as_str(), ())));
+        let suffix_groups = ArenaTrie::build(
+            index
+                .suffix_groups
+                .iter()
+                .map(|(key, group)| (key.as_str(), group.clone())),
+        );
+        let no_direct_suffixes = ArenaTrie::build(
+            index
+                .no_direct_suffixes
+                .iter()
+                .map(|key| (key.as_str(), ())),
+        );
         Self {
             exact,
             index,
             suffix,
             suffix_excludes,
+            suffix_groups,
+            no_direct_suffixes,
         }
     }
 
@@ -546,10 +640,95 @@ impl RuleCandidates {
         if let Some(candidates) = self.exact.get(domain) {
             return (!candidates.is_empty()).then_some(candidates.as_slice());
         }
-        self.suffix
+        if let Some(candidates) = self
+            .suffix
             .lookup(domain)
             .filter(|rule| rule.applies_to(domain))
             .map(|rule| rule.candidates.as_slice())
+        {
+            return Some(candidates);
+        }
+        self.index
+            .group_candidates
+            .get(domain)
+            .filter(|candidates| !candidates.is_empty())
+            .map(Vec::as_slice)
+    }
+
+    /// Returns the shared zone group key for `domain`, if any (and not excluded).
+    #[must_use]
+    pub fn group_for(&self, domain: &DomainName) -> Option<&DomainName> {
+        if self.is_domain_excluded(domain) {
+            return None;
+        }
+        if let Some(group) = self.index.exact_groups.get(domain) {
+            return Some(group);
+        }
+        if self.exact.contains_key(domain) {
+            return None;
+        }
+        if self
+            .suffix
+            .lookup(domain)
+            .is_some_and(|rule| !rule.applies_to(domain))
+        {
+            return None;
+        }
+        self.suffix_groups.lookup(domain)
+    }
+
+    /// Resolves `domain` to its selector state key, folding grouped subdomains
+    /// into their shared zone key (for example `*.discord.media` ->
+    /// `group.discord.media`).
+    #[must_use]
+    pub fn rule_key_for(&self, domain: &DomainName) -> RuleKey {
+        if let Some(group) = self.group_for(domain) {
+            RuleKey::Domain(group.clone())
+        } else {
+            RuleKey::Domain(domain.clone())
+        }
+    }
+
+    /// Returns true when `domain` (or its zone group) forbids downgrading to
+    /// direct passthrough during strategy selection.
+    ///
+    /// Exclude rules always win over `no_direct`.
+    #[must_use]
+    pub fn is_no_direct(&self, domain: &DomainName) -> bool {
+        if self.is_domain_excluded(domain) {
+            return false;
+        }
+        if self.index.no_direct_exact.contains(domain) {
+            return true;
+        }
+        if self.exact.contains_key(domain) {
+            return self
+                .group_for(domain)
+                .is_some_and(|group| self.index.no_direct_exact.contains(group));
+        }
+        if self
+            .suffix
+            .lookup(domain)
+            .is_some_and(|rule| !rule.applies_to(domain))
+        {
+            return false;
+        }
+        if self.no_direct_suffixes.lookup(domain).is_some() {
+            return true;
+        }
+        if let Some(group) = self.group_for(domain) {
+            return self.index.no_direct_exact.contains(group);
+        }
+        false
+    }
+
+    /// Returns true when a [`RuleKey`] forbids downgrading to direct passthrough.
+    #[must_use]
+    pub fn is_rule_key_no_direct(&self, key: &RuleKey) -> bool {
+        match key {
+            RuleKey::Domain(domain) => self.is_no_direct(domain),
+            RuleKey::Ipv4(_) => false,
+        }
     }
 
     /// Returns true when an exact or wildcard exclude removes `domain`.
@@ -601,6 +780,25 @@ impl RuleCandidates {
 impl From<BTreeMap<DomainName, Vec<StrategyId>>> for RuleCandidates {
     fn from(exact: BTreeMap<DomainName, Vec<StrategyId>>) -> Self {
         Self::from_exact(exact)
+    }
+}
+
+/// Builds a canonical zone group [`DomainName`] from an apex or group label
+/// (for example `discord.media` or `*.discord.media` -> `group.discord.media`).
+#[must_use]
+pub fn zone_group_domain(apex_or_group: &str) -> Option<DomainName> {
+    let trimmed = apex_or_group
+        .trim()
+        .strip_prefix("*.")
+        .unwrap_or(apex_or_group.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if normalized.starts_with("group.") {
+        DomainName::parse(&normalized).ok()
+    } else {
+        DomainName::parse(&format!("group.{normalized}")).ok()
     }
 }
 
@@ -1055,5 +1253,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn zone_group_folds_subdomains_into_shared_rule_key_and_tracks_no_direct() {
+        use super::zone_group_domain;
+        let group_key = zone_group_domain("*.discord.media").expect("valid zone group");
+        assert_eq!(group_key.as_str(), "group.discord.media");
+        assert_eq!(
+            zone_group_domain("group.discord.media")
+                .expect("idempotent")
+                .as_str(),
+            "group.discord.media"
+        );
+
+        let mut index = RuleIndex::default();
+        let apex = domain("discord.media");
+        let strats = candidates(&["voice_a", "voice_b"]);
+        index.insert_suffix(apex.clone(), strats.clone(), Vec::new());
+        index.insert_suffix_group(apex.clone(), group_key.clone(), strats.clone());
+        index.mark_no_direct_suffix(apex.clone());
+        index.mark_no_direct_exact(domain("gateway.discord.gg"));
+        index.exclude_exact(domain("excluded.discord.media"));
+
+        let rules = RuleCandidates::new(exact(&[]), index);
+        assert_eq!(rules.index().group_count(), 1);
+
+        let sub1 = domain("c-fra1-01.discord.media");
+        let sub2 = domain("finland2.discord.media");
+        let k1 = rules.rule_key_for(&sub1);
+        let k2 = rules.rule_key_for(&sub2);
+        assert_eq!(k1, RuleKey::Domain(group_key.clone()));
+        assert_eq!(k1, k2);
+        assert_eq!(rules.candidates_for_rule_key(&k1), Some(strats.as_slice()));
+        assert!(rules.is_no_direct(&sub1));
+        assert!(rules.is_rule_key_no_direct(&k1));
+        assert!(rules.is_no_direct(&domain("gateway.discord.gg")));
+        assert!(!rules.is_no_direct(&domain("example.com")));
+
+        // Excluded subdomain keeps its own key, returns no group, and exclude wins over no_direct.
+        let excluded = domain("excluded.discord.media");
+        assert_eq!(rules.group_for(&excluded), None);
+        assert_eq!(
+            rules.rule_key_for(&excluded),
+            RuleKey::Domain(excluded.clone())
+        );
+        assert!(!rules.is_no_direct(&excluded));
+
+        // Arbitrary group key (not a subdomain of the suffix) still inherits no_direct.
+        let arbitrary_group = zone_group_domain("voice").expect("valid group");
+        assert_eq!(arbitrary_group.as_str(), "group.voice");
+        let mut idx2 = RuleIndex::default();
+        let apex2 = domain("media.example");
+        idx2.insert_suffix(apex2.clone(), strats.clone(), Vec::new());
+        idx2.insert_suffix_group(apex2.clone(), arbitrary_group.clone(), strats.clone());
+        idx2.mark_no_direct_suffix(apex2);
+        let rules2 = RuleCandidates::new(exact(&[]), idx2);
+        let sub = domain("eu1.media.example");
+        let gk = rules2.rule_key_for(&sub);
+        assert_eq!(gk, RuleKey::Domain(arbitrary_group));
+        assert!(rules2.is_no_direct(&sub));
+        assert!(rules2.is_rule_key_no_direct(&gk));
+        assert_eq!(rules2.candidates_for_rule_key(&gk), Some(strats.as_slice()));
     }
 }

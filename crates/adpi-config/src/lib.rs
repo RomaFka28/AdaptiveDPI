@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use adpi_model::ConfigVersion;
 
+pub mod clash_verge;
 pub mod migrate;
 pub mod schema;
 pub mod store;
@@ -20,6 +21,12 @@ pub mod validate;
 
 /// Read access to the active configuration version.
 pub use adpi_core::traits::ConfigStore as ConfigVersionProvider;
+
+pub use clash_verge::{
+    collect_direct_rules, inspect_clash_profile, patch_clash_profile, restore_clash_profile,
+    ClashPatchError, ClashPatchOutcome, ClashProfileStatus, ClashRestoreOutcome, CLASH_BLOCK_BEGIN,
+    CLASH_BLOCK_END,
+};
 
 pub use migrate::migrate_service_toml;
 pub use schema::{
@@ -29,10 +36,11 @@ pub use schema::{
     FilterConfig, LearningProvenance, LimitsConfig, QueueConfig, QuicConfig, QuicFakeConfig,
     QuicMode, RiskLevel, RuleAction, ServiceConfig, StartMode, StrategiesFile, StrategyConfig,
     StrategyParameters, StrategyStep, UpdateMode, UpdatePolicy, UpdateSource, VoiceConfig,
-    VoiceFakeConfig, DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS,
-    DOMAINS_FILE, DOMAINS_USER_FILE, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL,
+    VoiceFakeConfig, VoiceFakeMode, ALLOWED_TCP_PORTS, DISCORD_OPTIONAL_TCP_PORTS,
+    DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS, DOMAINS_FILE,
+    DOMAINS_USER_FILE, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL,
     QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES, SCHEMA_VERSION, SERVICE_FILE,
-    STRATEGIES_FILE, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
+    STRATEGIES_FILE, VOICE_FAKE_MAX_DELAY_MS, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
 };
 pub use store::{
     ConfigStore, DirectoryLock, FileConfigStore, ReloadReport, SystemClock, ACTIVE_FILE_NAME,

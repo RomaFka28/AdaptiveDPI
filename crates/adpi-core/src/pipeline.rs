@@ -66,10 +66,11 @@ use adpi_strategies::{
 };
 
 use crate::classify::{
-    classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
+    classify_by_ip_at, classify_udp_payload, segment_outcome, SegmentOutcome, UdpProtoClass,
+    HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
-use crate::decision::MIN_FLOW_TTL;
 pub use crate::decision::{PipelineConfig, PipelineStep};
+use crate::decision::{UdpSilenceConfig, MIN_FLOW_TTL};
 use crate::flow_table::{FlowEntry, FlowTable, FlowTableConfig, FlowUpdate};
 use crate::health::{HealthLedger, TcpObservation};
 use crate::metric_names::{
@@ -83,7 +84,10 @@ use crate::traits::{
     Clock, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics, PacketSink,
     PacketSource,
 };
-use crate::verdicts::{RstOrigin, Verdict, VerdictState, DEFAULT_VERDICT_TTL};
+use crate::verdicts::{
+    GoodputJudge, GoodputOutcome, GoodputTransport, RstOrigin, Verdict, VerdictState,
+    DEFAULT_VERDICT_TTL,
+};
 
 /// Число байтов, достаточных для проверки framing одной TLS-записи.
 const CLIENT_HELLO_PREFIX_LEN: usize = 9;
@@ -776,6 +780,17 @@ impl QuicReassembly {
 /// was followed by a failed original delivery may already have reached the
 /// wire, so it is not evidence that the datagram stayed untouched.
 pub const METRIC_UDP_FAIL_OPEN: &str = "pipeline.udp.fail_open";
+/// Outbound UDP datagrams classified as STUN.
+pub const METRIC_UDP_CLASS_STUN: &str = "pipeline.udp.class.stun";
+/// Outbound UDP datagrams classified as Discord IP discovery.
+pub const METRIC_UDP_CLASS_DISCORD_DISCOVERY: &str = "pipeline.udp.class.discord_ip_discovery";
+/// Outbound UDP datagrams classified as RakNet offline handshake/ping.
+pub const METRIC_UDP_CLASS_RAKNET: &str = "pipeline.udp.class.raknet";
+/// First inbound server reply observed on a classified `udp_voice` flow.
+pub const METRIC_UDP_VOICE_REPLY: &str = "pipeline.udp.voice_reply";
+/// Synthetic inbound ICMPv4 Port Unreachable packets emitted for `udp_silence`.
+pub const METRIC_UDP_SILENCE_ICMP_SENT: &str = "pipeline.udp.silence_icmp_sent";
+
 /// Individual fake datagrams accepted by the sink.
 pub const METRIC_UDP_FAKE_SENT: &str = "pipeline.udp.fake_sent";
 
@@ -1020,6 +1035,16 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     quic_flows: HashMap<QuicFlowKey, QuicReassembly>,
     /// Last instant a full TTL sweep ran on `quic_flows` when at capacity.
     last_quic_full_prune: Option<Duration>,
+    /// Optional rate-limited synthetic ICMP Port Unreachable policy for `udp_silence`.
+    udp_silence: Option<UdpSilenceConfig>,
+    /// Per-flow outbound/inbound activity for `udp_silence` detection.
+    udp_silence_flows: HashMap<FlowKey, UdpSilenceState>,
+    /// Last instant a full TTL sweep ran on `udp_silence_flows` when at capacity.
+    last_udp_silence_prune: Option<Duration>,
+    /// Bounded per-flow goodput judges for TCP streams (`own_collapse`).
+    goodput_flows: HashMap<FlowKey, GoodputEntry>,
+    /// Last instant a full TTL sweep ran on `goodput_flows` when at capacity.
+    last_goodput_prune: Option<Duration>,
     /// Последний фоновый проход timeout-проверки.
     last_handshake_reap: Option<Duration>,
     /// Последний периодический maintenance-проход packet loop.
@@ -1036,6 +1061,28 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     test_transform_panic: bool,
     paused: bool,
     shutdown: bool,
+}
+
+/// Upper bound on tracked TCP flows for `GoodputJudge`.
+const MAX_GOODPUT_FLOWS: usize = 4_096;
+
+/// Per-flow goodput tracker entry with idle timestamp and optional rule key.
+#[derive(Clone, Debug)]
+struct GoodputEntry {
+    judge: GoodputJudge,
+    last_seen: Duration,
+    rule: Option<RuleKey>,
+}
+
+/// Per-flow activity tracker used by rate-limited `udp_silence` detection.
+#[derive(Clone, Copy, Debug)]
+struct UdpSilenceState {
+    first_outbound_at: Duration,
+    last_seen: Duration,
+    last_reply_at: Option<Duration>,
+    outbound_packets: u32,
+    icmp_sent_count: u32,
+    last_icmp_sent_at: Option<Duration>,
 }
 
 /// Sticky-direct решение потока до истечения TTL.
@@ -1066,6 +1113,7 @@ where
         resolver: Resolver,
     ) -> Pipeline<Source, Sink, Time, Counters, Resolver, DirectController> {
         let config = config.sanitized();
+        let udp_silence = config.udp_silence.map(UdpSilenceConfig::sanitized);
         let flows = FlowTable::new(FlowTableConfig::new(config.flow_capacity, config.flow_ttl));
         Pipeline {
             config,
@@ -1092,6 +1140,11 @@ where
             held_deadlines: BinaryHeap::new(),
             quic_flows: HashMap::new(),
             last_quic_full_prune: None,
+            udp_silence,
+            udp_silence_flows: HashMap::new(),
+            last_udp_silence_prune: None,
+            goodput_flows: HashMap::new(),
+            last_goodput_prune: None,
             last_handshake_reap: None,
             last_maintenance_prune: None,
             #[cfg(debug_assertions)]
@@ -1126,6 +1179,21 @@ where
         self
     }
 
+    /// Enables rate-limited synthetic ICMP Port Unreachable on stuck QUIC/UDP flows.
+    #[must_use]
+    pub fn with_udp_silence(mut self, config: UdpSilenceConfig) -> Self {
+        self.udp_silence = Some(config.sanitized());
+        self
+    }
+
+    /// Updates or disables the `udp_silence` synthetic ICMP policy.
+    pub fn set_udp_silence(&mut self, config: Option<UdpSilenceConfig>) {
+        self.udp_silence = config.map(UdpSilenceConfig::sanitized);
+        if self.udp_silence.is_none() {
+            self.udp_silence_flows.clear();
+        }
+    }
+
     /// Заменяет controller политики выбора стратегии.
     pub fn with_controller<NewPolicy: Controller>(
         self,
@@ -1156,6 +1224,11 @@ where
             held_deadlines: self.held_deadlines,
             quic_flows: self.quic_flows,
             last_quic_full_prune: self.last_quic_full_prune,
+            udp_silence: self.udp_silence,
+            udp_silence_flows: self.udp_silence_flows,
+            last_udp_silence_prune: self.last_udp_silence_prune,
+            goodput_flows: self.goodput_flows,
+            last_goodput_prune: self.last_goodput_prune,
             last_handshake_reap: self.last_handshake_reap,
             last_maintenance_prune: self.last_maintenance_prune,
             #[cfg(debug_assertions)]
@@ -1221,6 +1294,10 @@ where
                 config.strategies.push(Arc::clone(old));
                 retained.insert(old.id.clone());
             }
+        }
+        self.udp_silence = config.udp_silence.map(UdpSilenceConfig::sanitized);
+        if self.udp_silence.is_none() {
+            self.udp_silence_flows.clear();
         }
         self.config = config;
         self.retained_strategies = retained;
@@ -1399,6 +1476,12 @@ where
         self.last_quic_full_prune = Some(now);
         self.quic_flows
             .retain(|_, flow| now.saturating_sub(flow.last_seen) < QUIC_FLOW_TTL);
+        self.udp_silence_flows
+            .retain(|_, state| now.saturating_sub(state.last_seen) < QUIC_FLOW_TTL);
+        self.last_udp_silence_prune = Some(now);
+        self.goodput_flows
+            .retain(|_, entry| now.saturating_sub(entry.last_seen) < self.config.flow_ttl);
+        self.last_goodput_prune = Some(now);
         self.direct_flows.retain(|_, sticky| sticky.until > now);
         let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
         let _ = catch_unwind(AssertUnwindSafe(|| self.verdicts.prune(now)));
@@ -1615,6 +1698,7 @@ where
         // B1: переход состояния сначала выталкивает удержанные пакеты в FIFO.
         self.flush_held_flow(flow);
         self.take_segmented(flow);
+        self.goodput_flows.remove(flow);
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.complete_flow(flow)));
     }
 
@@ -2046,12 +2130,17 @@ where
         let first = held.payload.get(..expected)?;
         let (boundaries, disorder, seqovl, fakes) = match &strategy.profile {
             StrategyProfile::TcpSplit(profile) => (vec![profile.split_at()], false, 0, Vec::new()),
-            StrategyProfile::TlsRecordSplit(profile) => (
-                profile.boundaries(first)?,
-                profile.disorder(),
-                profile.seqovl(),
-                Vec::new(),
-            ),
+            StrategyProfile::TlsRecordSplit(profile) => {
+                if profile.seqovl_pattern() != adpi_strategies::SeqOvlPattern::Real {
+                    return None;
+                }
+                (
+                    profile.boundaries(first)?,
+                    profile.disorder(),
+                    profile.seqovl(),
+                    Vec::new(),
+                )
+            }
             StrategyProfile::FakeTls(profile) => {
                 let fakes = held_fake_packets(strategy, held, state.origin, expected, ctx)?;
                 let split = profile.real_split_profile();
@@ -2059,6 +2148,12 @@ where
                 (boundaries, disorder, seqovl, fakes)
             }
             StrategyProfile::Composite(profile) => {
+                if profile
+                    .split()
+                    .is_some_and(|s| s.seqovl_pattern() != adpi_strategies::SeqOvlPattern::Real)
+                {
+                    return None;
+                }
                 let fakes = if profile.fake().is_some() {
                     held_fake_packets(strategy, held, state.origin, expected, ctx)?
                 } else {
@@ -2067,7 +2162,13 @@ where
                 let (boundaries, disorder, seqovl) = held_split_parameters(profile.split(), first);
                 (boundaries, disorder, seqovl, fakes)
             }
-            StrategyProfile::Direct => return None,
+            StrategyProfile::Direct
+            | StrategyProfile::HostFakeSplit(_)
+            | StrategyProfile::IpFrag(_)
+            | StrategyProfile::UdpLen(_)
+            | StrategyProfile::SynData(_) => {
+                return None;
+            }
         };
         let (plan, tail_bytes) = held_release_plan(
             state.origin,
@@ -2443,8 +2544,34 @@ where
         // `fragment_bytes` replaces it with two IPv4 fragments.
         if let Some(datagram) = view.udp() {
             if packet.addr.direction == PacketDirection::Outbound {
-                if let Some(config) = self.config.quic.as_ref() {
-                    if datagram.header.dst_port == QUIC_PORT {
+                let flow_key = view.flow_key();
+                let proto_class = classify_udp_payload(datagram.header.dst_port, datagram.payload);
+                match proto_class {
+                    UdpProtoClass::Stun => {
+                        self.increment(METRIC_UDP_CLASS_STUN, 1);
+                    }
+                    UdpProtoClass::DiscordIpDiscovery => {
+                        self.increment(METRIC_UDP_CLASS_DISCORD_DISCOVERY, 1);
+                    }
+                    UdpProtoClass::RakNet => {
+                        self.increment(METRIC_UDP_CLASS_RAKNET, 1);
+                    }
+                    UdpProtoClass::Quic | UdpProtoClass::Unknown => {}
+                }
+                if proto_class.is_voice_discovery() {
+                    if let Some(entry) = self.flows.get_or_create(flow_key, started) {
+                        entry.observe_udp_proto_class(proto_class);
+                    }
+                }
+                if datagram.header.dst_port == QUIC_PORT {
+                    let is_voice_flow = self
+                        .flows
+                        .lookup(&flow_key, started)
+                        .is_some_and(FlowEntry::is_udp_voice);
+                    if !is_voice_flow {
+                        self.maybe_send_udp_silence_icmp(&packet, flow_key, started);
+                    }
+                    if let Some(config) = self.config.quic.as_ref() {
                         let outcome = Self::quic_outcome(
                             config,
                             &mut self.quic_flows,
@@ -2455,17 +2582,35 @@ where
                         );
                         return self.process_quic(packet, outcome);
                     }
+                }
+                if let Some(config) = self.config.quic.as_ref() {
                     // Discord voice branch: fakes are separate impostor
                     // datagrams and the captured packet is forwarded unchanged.
                     if let Some(profile) = config.voice {
-                        // Only discovery/STUN announcements are decoyed; media
-                        // keeps the direct path and is not a fail-open case.
+                        // Only discovery/STUN/RakNet announcements are decoyed;
+                        // media keeps the direct path and is not a fail-open case.
                         if voice_fake::is_voice_port(datagram.header.dst_port)
-                            && voice_fake::is_discovery_payload(datagram.payload)
+                            && (proto_class.is_voice_discovery()
+                                || voice_fake::is_discovery_payload(datagram.payload))
                         {
                             let fakes = voice_fake::fake_datagrams(&view, profile);
-                            return self.process_voice(packet, fakes);
+                            return self.process_voice(packet, fakes, profile.delay_ms());
                         }
+                    }
+                }
+            } else if packet.addr.direction == PacketDirection::Inbound {
+                let flow_key = view.flow_key().reversed();
+                if let Some(entry) = self.flows.entry_mut(&flow_key, started) {
+                    if entry.observe_udp_server_reply() {
+                        self.increment(METRIC_UDP_VOICE_REPLY, 1);
+                    }
+                }
+                if datagram.header.src_port == QUIC_PORT {
+                    if let Some(state) = self.udp_silence_flows.get_mut(&flow_key) {
+                        state.last_seen = started;
+                        state.last_reply_at = Some(started);
+                        state.outbound_packets = 0;
+                        state.first_outbound_at = started;
                     }
                 }
             }
@@ -2509,6 +2654,19 @@ where
                 .lookup(&flow, started)
                 .is_some_and(|entry| entry.has_payload());
             let is_override = self.is_override_flow(&flow);
+            let http_redirect = !is_override
+                && tcp.header.src_port == HTTP_PORT
+                && payload_bytes > 0
+                && adpi_packet::http::parse_http_redirect(payload)
+                    .ok()
+                    .is_some_and(|redirect| {
+                        let flow_rule = self.verdicts.rule_for(&flow);
+                        let flow_host = match flow_rule.as_ref() {
+                            Some(RuleKey::Domain(domain)) => Some(domain.as_str()),
+                            _ => None,
+                        };
+                        is_dpi_redirect_location(redirect.location, flow_host)
+                    });
             if self.config.drop_injected_rst
                 && !is_override
                 && relevant_port
@@ -2649,6 +2807,10 @@ where
                             classified,
                         );
                         self.count_verdict(&flow, verdict, started);
+                        if http_redirect {
+                            self.count_verdict(&flow, Some(Verdict::DpiRedirect), started);
+                        }
+                        self.record_goodput_server(flow, payload_bytes as u64, started);
                     } else if payload_bytes > 0 && flow.dst_port == TLS_PORT {
                         // IPv6 has no TLS traffic identity: it is a reason.
                         self.traffic.on_loss(TrafficAttribution::Ipv6);
@@ -2730,6 +2892,9 @@ where
                     self.traffic.on_flow_reused(key);
                 }
             }
+        }
+        if !is_override && matches!(key.dst_ip, IpAddr::V4(_)) && !payload.is_empty() {
+            self.record_goodput_client(key, payload.len() as u64, started);
         }
         if !is_override && key.dst_port == TLS_PORT && matches!(key.dst_ip, IpAddr::V4(_)) {
             // TLS 1.3 шифрует всё после ServerHello, поэтому Finished тоже
@@ -2846,6 +3011,66 @@ where
             if tcp.header.is_syn() {
                 entry.observe_syn(tcp.header.seq);
                 entry.observe_client_mss(view.tcp_mss());
+            }
+        }
+
+        // Opt-in syndata path on pure client SYN: strictly fail-open and read-only
+        // with respect to selector state and FlowTable classification.
+        if self.config.strategies.has_syndata()
+            && tcp.header.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_FIN | TCP_FLAG_RST)
+                == TCP_FLAG_SYN
+            && payload.is_empty()
+        {
+            let cached_domain = self.clock_wall_ms().and_then(|now_ms| {
+                classify_by_ip_at(&self.resolver, IpAddr::V4(view.ipv4().dst), now_ms)
+                    .domain()
+                    .cloned()
+            });
+            let peeked = catch_unwind(AssertUnwindSafe(|| {
+                self.controller
+                    .peek_strategy(cached_domain.as_ref(), view.ipv4().dst, started)
+            }));
+            if let Ok(Some(strategy_id)) = peeked {
+                if let Some(strategy) = self.config.strategy(&strategy_id).cloned() {
+                    if matches!(strategy.profile, StrategyProfile::SynData(_)) {
+                        let mss = view.tcp_mss().map_or(DEFAULT_MSS, usize::from);
+                        let plan = catch_unwind(AssertUnwindSafe(|| strategy.apply(&view)))
+                            .ok()
+                            .and_then(|plan| {
+                                if plan.is_fail_open() {
+                                    None
+                                } else {
+                                    limit_plan(plan, mss)
+                                }
+                            });
+                        if let Some(plan) = plan {
+                            if let Some(first) = plan.outputs.first() {
+                                let address = output_address(first);
+                                match self.deliver_parts(&first.bytes, &address) {
+                                    Ok(()) => {
+                                        self.increment_id(CounterId::Injected, 1);
+                                        if let Some(domain) = cached_domain.as_ref() {
+                                            self.record_decision(
+                                                &key,
+                                                domain,
+                                                Some(&strategy_id),
+                                                "syndata",
+                                            );
+                                        }
+                                        return Ok(PipelineStep::Injected(plan));
+                                    }
+                                    Err(DeliveryError::Failed(_)) => {
+                                        self.increment_id(CounterId::SinkErrors, 1);
+                                        return self.forward(packet);
+                                    }
+                                    Err(DeliveryError::Panicked) => {
+                                        return self.forward(packet);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -3394,6 +3619,91 @@ where
     /// is still delivered exactly once and the fake burst is abandoned, unless
     /// a fragment already reached the sink, in which case the original is not
     /// retried and the partial delivery is reported.
+    /// Emits a rate-limited local synthetic ICMPv4 Port Unreachable when a
+    /// non-voice QUIC/UDP flow hits `udp_silence`. Always fails open if the
+    /// packet cannot be built or delivered.
+    fn maybe_send_udp_silence_icmp(
+        &mut self,
+        packet: &PacketRecord,
+        flow_key: FlowKey,
+        now: Duration,
+    ) {
+        let Some(cfg) = self.udp_silence else {
+            return;
+        };
+        if self.udp_silence_flows.len() >= MAX_QUIC_FLOWS
+            && !self.udp_silence_flows.contains_key(&flow_key)
+        {
+            let prune_due = self
+                .last_udp_silence_prune
+                .is_none_or(|last| now.saturating_sub(last) >= QUIC_FULL_PRUNE_INTERVAL);
+            if prune_due {
+                self.last_udp_silence_prune = Some(now);
+                self.udp_silence_flows
+                    .retain(|_, state| now.saturating_sub(state.last_seen) < QUIC_FLOW_TTL);
+            }
+            if self.udp_silence_flows.len() >= MAX_QUIC_FLOWS {
+                return;
+            }
+        }
+        let state = self
+            .udp_silence_flows
+            .entry(flow_key)
+            .or_insert(UdpSilenceState {
+                first_outbound_at: now,
+                last_seen: now,
+                last_reply_at: None,
+                outbound_packets: 0,
+                icmp_sent_count: 0,
+                last_icmp_sent_at: None,
+            });
+        if now.saturating_sub(state.last_seen) >= QUIC_FLOW_TTL {
+            *state = UdpSilenceState {
+                first_outbound_at: now,
+                last_seen: now,
+                last_reply_at: None,
+                outbound_packets: 0,
+                icmp_sent_count: 0,
+                last_icmp_sent_at: None,
+            };
+        }
+        state.last_seen = now;
+        state.outbound_packets = state.outbound_packets.saturating_add(1);
+
+        let silent_since = state.last_reply_at.unwrap_or(state.first_outbound_at);
+        let silent_for = now.saturating_sub(silent_since);
+        let cooldown_elapsed = state
+            .last_icmp_sent_at
+            .is_none_or(|last| now.saturating_sub(last) >= cfg.cooldown);
+        if silent_for < cfg.threshold
+            || state.outbound_packets < cfg.min_outbound_packets
+            || state.icmp_sent_count >= cfg.max_icmp_per_flow
+            || !cooldown_elapsed
+        {
+            return;
+        }
+        let Some(icmp_bytes) = build_icmp_port_unreachable(&packet.bytes) else {
+            return;
+        };
+        let icmp_addr = PacketAddr::new(PacketDirection::Inbound)
+            .with_if_idx(packet.addr.if_idx)
+            .with_sub_if_idx(packet.addr.sub_if_idx)
+            .with_impostor(true);
+        match self.deliver_parts(&icmp_bytes, &icmp_addr) {
+            Ok(()) => {
+                if let Some(state) = self.udp_silence_flows.get_mut(&flow_key) {
+                    state.icmp_sent_count = state.icmp_sent_count.saturating_add(1);
+                    state.last_icmp_sent_at = Some(now);
+                }
+                self.increment(METRIC_UDP_SILENCE_ICMP_SENT, 1);
+            }
+            Err(DeliveryError::Failed(_)) | Err(DeliveryError::Panicked) => {
+                // Fail-open: never drop the original datagram when ICMP fails.
+                self.increment_id(CounterId::SinkErrors, 1);
+            }
+        }
+    }
+
     fn process_quic(
         &mut self,
         packet: PacketRecord,
@@ -3544,6 +3854,7 @@ where
         &mut self,
         packet: PacketRecord,
         fakes: Vec<OutPacket>,
+        delay_ms: u16,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         self.increment_id(CounterId::UdpCaptured, 1);
         if fakes.is_empty() {
@@ -3552,6 +3863,10 @@ where
         }
         if !matches!(self.deliver_udp_fakes(&fakes), UdpFakeDelivery::All) {
             return self.forward(packet);
+        }
+        if delay_ms > 0 {
+            let clamped = delay_ms.min(voice_fake::VoiceFakeProfile::MAX_DELAY_MS);
+            std::thread::sleep(Duration::from_millis(u64::from(clamped)));
         }
         self.forward(packet)
     }
@@ -4066,8 +4381,8 @@ where
     /// Публикует вердикт P2 в его счётчик `detect.*` и уведомляет controller.
     ///
     /// Уведомление получает только стратегический негатив: TlsFailing,
-    /// InjectedReset и Throttled. Healthy бан не создаёт, а Intercepted —
-    /// свойство IP, которое стратегию не банит.
+    /// InjectedReset, Throttled и DpiRedirect. Healthy бан не создаёт,
+    /// а Intercepted — свойство IP, которое стратегию не банит.
     fn count_verdict(&mut self, flow: &FlowKey, verdict: Option<Verdict>, now: Duration) {
         let Some(verdict) = verdict else {
             return;
@@ -4078,10 +4393,14 @@ where
             Verdict::InjectedReset => self.increment("detect.injected_reset", 1),
             Verdict::Throttled => self.increment("detect.throttled", 1),
             Verdict::Intercepted => self.increment("detect.intercepted", 1),
+            Verdict::DpiRedirect => self.increment("detect.dpi_redirect", 1),
         }
         if matches!(
             verdict,
-            Verdict::TlsFailing | Verdict::InjectedReset | Verdict::Throttled
+            Verdict::TlsFailing
+                | Verdict::InjectedReset
+                | Verdict::Throttled
+                | Verdict::DpiRedirect
         ) {
             self.note_verdict_ban(flow, verdict, now);
         }
@@ -4114,6 +4433,67 @@ where
             self.controller
                 .note_verdict_ban(&ban.rule, ban.ip, &ban.strategy, kind, until);
         }));
+    }
+
+    fn goodput_entry_mut(&mut self, flow: FlowKey, now: Duration) -> Option<&mut GoodputEntry> {
+        let capacity = self.config.flow_capacity.min(MAX_GOODPUT_FLOWS);
+        if capacity == 0 {
+            return None;
+        }
+        if !self.goodput_flows.contains_key(&flow) && self.goodput_flows.len() >= capacity {
+            let should_prune = self
+                .last_goodput_prune
+                .is_none_or(|last| now.saturating_sub(last) >= self.config.flow_ttl);
+            if should_prune {
+                self.last_goodput_prune = Some(now);
+                let ttl = self.config.flow_ttl;
+                self.goodput_flows
+                    .retain(|_, entry| now.saturating_sub(entry.last_seen) < ttl);
+            }
+            if self.goodput_flows.len() >= capacity {
+                return None;
+            }
+        }
+        let entry = self
+            .goodput_flows
+            .entry(flow)
+            .or_insert_with(|| GoodputEntry {
+                judge: GoodputJudge::new(GoodputTransport::Tcp, now),
+                last_seen: now,
+                rule: None,
+            });
+        entry.last_seen = now;
+        if entry.rule.is_none() {
+            entry.rule = self.verdicts.rule_for(&flow);
+        }
+        Some(entry)
+    }
+
+    fn record_goodput_client(&mut self, flow: FlowKey, bytes: u64, now: Duration) {
+        if let Some(entry) = self.goodput_entry_mut(flow, now) {
+            entry.judge.add_bytes(0, bytes);
+        }
+    }
+
+    fn record_goodput_server(&mut self, flow: FlowKey, bytes: u64, now: Duration) {
+        let Some(entry) = self.goodput_entry_mut(flow, now) else {
+            return;
+        };
+        entry.judge.add_bytes(bytes, 0);
+        let outcome = entry.judge.evaluate(now, None);
+        if let GoodputOutcome::OwnCollapse { current_bps, .. } = outcome {
+            let rule = entry.rule.clone();
+            if let Some(rule) = rule.or_else(|| self.verdicts.rule_for(&flow)) {
+                let auto_switch = catch_unwind(AssertUnwindSafe(|| self.controller.auto_switch()))
+                    .unwrap_or(false);
+                if auto_switch {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        self.controller
+                            .handle_goodput_collapse(&rule, current_bps, now)
+                    }));
+                }
+            }
+        }
     }
 
     /// Проводит FIN/RST клиента через вердикты P2.
@@ -4401,6 +4781,263 @@ impl Controller for DirectController {
     }
 }
 
+/// Returns `true` when an HTTP 302/307 `Location` is a cross-host redirect
+/// relative to `flow_host` or targets a host matching a known ISP block-page
+/// marker. Relative paths and same-host redirects always return `false`.
+/// Never allocates or panics.
+fn is_dpi_redirect_location(location: &str, flow_host: Option<&str>) -> bool {
+    const STUB_MARKERS: &[&str] = &[
+        "block",
+        "stub",
+        "forbidden",
+        "rkn",
+        "eais",
+        "restrict",
+        "lawfilter",
+        "warning",
+        "deny",
+    ];
+    let Some(redirect_host) = extract_redirect_host(location) else {
+        return false;
+    };
+    if let Some(expected) = flow_host {
+        if let Some(apex) = expected.strip_prefix("group.") {
+            if redirect_host.eq_ignore_ascii_case(apex)
+                || (redirect_host.len() > apex.len()
+                    && redirect_host.as_bytes()[redirect_host.len() - apex.len() - 1] == b'.'
+                    && redirect_host[redirect_host.len() - apex.len()..].eq_ignore_ascii_case(apex))
+            {
+                return false;
+            }
+            return STUB_MARKERS
+                .iter()
+                .any(|marker| contains_ascii_ignore_case(redirect_host, marker));
+        }
+        return !redirect_host.eq_ignore_ascii_case(expected);
+    }
+    STUB_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ignore_case(redirect_host, marker))
+}
+
+fn extract_redirect_host(location: &str) -> Option<&str> {
+    let rest = if location.len() >= 7 && location[..7].eq_ignore_ascii_case("http://") {
+        &location[7..]
+    } else if location.len() >= 8 && location[..8].eq_ignore_ascii_case("https://") {
+        &location[8..]
+    } else {
+        location.strip_prefix("//")?
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        &after_bracket[..end]
+    } else {
+        let host_part = authority.rsplit('@').next().unwrap_or(authority);
+        host_part.split(':').next().unwrap_or(host_part)
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[cfg(test)]
+mod p3_wire_tests {
+    use super::*;
+    use crate::resolver::InMemoryResolver;
+    use crate::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+    use adpi_model::{DomainName, PacketAddr, Protocol};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct TrackingController {
+        auto_switch: bool,
+        collapses: Arc<Mutex<Vec<(RuleKey, u64)>>>,
+    }
+
+    impl Controller for TrackingController {
+        fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+            Decision::Direct
+        }
+
+        fn observe(&self, _event: &AuditEvent) {}
+
+        fn is_override_flow(&self, _flow: &FlowKey) -> bool {
+            false
+        }
+
+        fn auto_switch(&self) -> bool {
+            self.auto_switch
+        }
+
+        fn handle_goodput_collapse(
+            &mut self,
+            rule: &RuleKey,
+            current_bps: u64,
+            _now: Duration,
+        ) -> Option<StrategyId> {
+            self.collapses
+                .lock()
+                .expect("collapses lock")
+                .push((rule.clone(), current_bps));
+            None
+        }
+    }
+
+    fn inbound_http_packet(client_port: u16, payload: &[u8]) -> PacketRecord {
+        let packet =
+            super::tests::generate::tcp_packet(HTTP_PORT, 10, TCP_FLAG_ACK | TCP_FLAG_PSH, payload);
+        let mut bytes = packet.bytes().to_vec();
+        bytes[20..22].copy_from_slice(&HTTP_PORT.to_be_bytes());
+        bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
+        let source = bytes[12..16].to_vec();
+        let destination = bytes[16..20].to_vec();
+        bytes[12..16].copy_from_slice(&destination);
+        bytes[16..20].copy_from_slice(&source);
+        fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+        PacketRecord::new(bytes, PacketAddr::inbound())
+    }
+
+    #[test]
+    fn http_redirect_location_checks_cross_host_and_stub_markers() {
+        assert!(is_dpi_redirect_location(
+            "http://block.isp.local/deny",
+            None
+        ));
+        assert!(is_dpi_redirect_location("//block.isp.local/deny", None));
+        assert!(is_dpi_redirect_location(
+            "https://other.example/path",
+            Some("target.example")
+        ));
+        assert!(is_dpi_redirect_location(
+            "//other.example/path",
+            Some("target.example")
+        ));
+        assert!(!is_dpi_redirect_location(
+            "https://target.example/warning",
+            Some("target.example")
+        ));
+        assert!(!is_dpi_redirect_location(
+            "https://rtc.discord.media/warning",
+            Some("group.discord.media")
+        ));
+        assert!(!is_dpi_redirect_location(
+            "https://other.example/path",
+            Some("group.discord.media")
+        ));
+        assert!(is_dpi_redirect_location(
+            "http://block.isp.local/deny",
+            Some("group.discord.media")
+        ));
+        assert!(!is_dpi_redirect_location(
+            "/login?next=/block",
+            Some("target.example")
+        ));
+        assert!(!is_dpi_redirect_location("/login?next=/block", None));
+    }
+
+    #[test]
+    fn inbound_http_302_and_307_increment_dpi_redirect_counter() {
+        let r302 = inbound_http_packet(
+            51_000,
+            b"HTTP/1.1 302 Found\r\nLocation: http://block.isp.local/\r\n\r\n",
+        );
+        let r307 = inbound_http_packet(
+            51_001,
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://stub.isp/warn\r\n\r\n",
+        );
+        let ok = inbound_http_packet(51_002, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(vec![r302, r307, ok]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::default(),
+        );
+        assert!(matches!(
+            pipeline.run_next(),
+            Ok(PipelineStep::Forwarded(_))
+        ));
+        assert!(matches!(
+            pipeline.run_next(),
+            Ok(PipelineStep::Forwarded(_))
+        ));
+        assert!(matches!(
+            pipeline.run_next(),
+            Ok(PipelineStep::Forwarded(_))
+        ));
+        assert_eq!(metrics.counter("detect.dpi_redirect"), 2);
+    }
+
+    #[test]
+    fn goodput_collapse_calls_controller_only_when_auto_switch_enabled() {
+        for auto_switch in [false, true] {
+            let flow = FlowKey::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+                52_000,
+                443,
+                Protocol::Tcp,
+            );
+            let rule = RuleKey::domain(DomainName::parse("video.example").expect("domain"));
+            let collapses = Arc::new(Mutex::new(Vec::new()));
+            let controller = TrackingController {
+                auto_switch,
+                collapses: Arc::clone(&collapses),
+            };
+            let mut pipeline = Pipeline::new(
+                PipelineConfig::default(),
+                FakePacketSource::new(Vec::new()),
+                FakePacketSink::new(),
+                FakeClock::new(),
+                FakeMetrics::new(),
+                InMemoryResolver::default(),
+            )
+            .with_controller(controller);
+            pipeline.goodput_flows.insert(
+                flow,
+                GoodputEntry {
+                    judge: GoodputJudge::new(GoodputTransport::Tcp, Duration::ZERO),
+                    last_seen: Duration::ZERO,
+                    rule: Some(rule.clone()),
+                },
+            );
+            // Window 1: strong peak (> 600 KB/s over 3s window).
+            pipeline.record_goodput_client(flow, 1_000, Duration::from_secs(1));
+            pipeline.record_goodput_server(flow, 2_000_000, Duration::from_secs(3));
+            // Window 2: collapse (< 25% of peak and < 100 KB/s) with client active.
+            pipeline.record_goodput_client(flow, 1_000, Duration::from_secs(4));
+            pipeline.record_goodput_server(flow, 5_000, Duration::from_secs(6));
+
+            let recorded = collapses.lock().expect("collapses lock");
+            if auto_switch {
+                assert_eq!(recorded.len(), 1);
+                assert_eq!(recorded[0].0, rule);
+            } else {
+                assert!(recorded.is_empty());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -4606,6 +5243,9 @@ mod t2_auto_ttl_and_wssize_tests {
                 min: 2,
                 max: 16,
             }),
+            tcp_ts_offset: 0,
+            tcp_seq_offset: None,
+            tcp_flags_unset_ack: false,
         }
     }
 
@@ -4761,6 +5401,94 @@ mod t2_auto_ttl_and_wssize_tests {
                 other => panic!("expected Rewritten delivery, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn held_release_fails_open_when_seqovl_pattern_is_not_real() {
+        use adpi_strategies::{
+            CompositeProfile, SeqOvlPattern, TlsRecordSplitProfile, TlsSplitPosition,
+        };
+
+        let port = 42_203_u16;
+        let flow = FlowKey::new(
+            IpAddr::V4(Ipv4Addr::from(generate::CLIENT_IP)),
+            IpAddr::V4(Ipv4Addr::from(generate::SERVER_IP)),
+            port,
+            TLS_PORT,
+            Protocol::Tcp,
+        );
+        let full_hello = with_source_port(
+            generate::tls_client_hello(generate::ALLOWED_HOST, 100),
+            port,
+        );
+        let payload = {
+            let parsed = PacketView::parse(full_hello.bytes(), &full_hello.addr).expect("parses");
+            parsed.tcp_payload().expect("tcp payload").to_vec()
+        };
+        let expected_len = payload.len();
+
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+        let held = HeldClientHello {
+            segments: vec![HeldSegment {
+                packet: full_hello,
+                seq: 100,
+                flags: 0x18,
+                offset: 0,
+                len: expected_len,
+            }],
+            payload: payload.clone(),
+            started: Duration::from_secs(0),
+        };
+        pipeline.segmented_client_hellos.insert(
+            flow,
+            SegmentedClientHello {
+                origin: 100,
+                flow_first_seen: Duration::from_secs(0),
+                next_seq: 100 + u32::try_from(expected_len).expect("fits u32"),
+                prefix: payload,
+                expected_len: Some(expected_len),
+                total_len: expected_len,
+                fragments: 2,
+                invalid: false,
+                last_seen: Duration::from_secs(0),
+                held: Some(held),
+            },
+        );
+
+        let pattern_split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::SNI])
+            .expect("valid positions")
+            .with_desync(false, 480)
+            .expect("valid desync")
+            .with_seqovl_pattern(SeqOvlPattern::Google)
+            .expect("valid pattern");
+        let flat = Strategy::new(
+            StrategyId::new("tls_split_pat"),
+            StrategyProfile::TlsRecordSplit(pattern_split.clone()),
+        );
+        assert!(
+            pipeline.held_release_plan(&flow, &flat, 1460).is_none(),
+            "flat TlsRecordSplit with non-Real seqovl_pattern must fail open on held release"
+        );
+
+        let composite = Strategy::new(
+            StrategyId::new("comp_pat"),
+            StrategyProfile::Composite(
+                CompositeProfile::new(None, Some(pattern_split)).expect("valid composite"),
+            ),
+        );
+        assert!(
+            pipeline
+                .held_release_plan(&flow, &composite, 1460)
+                .is_none(),
+            "Composite with non-Real seqovl_pattern must fail open on held release"
+        );
     }
 }
 

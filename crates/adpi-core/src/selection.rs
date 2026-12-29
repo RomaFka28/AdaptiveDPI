@@ -53,7 +53,7 @@
 //! `Decision::Probe` действительно эмитится. Актуальными остаются только
 //! задокументированное отклонение M8 (серия отказов вместо буквального окна).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,7 +75,10 @@ use crate::learned::{
     LearnedApplyReport, LearnedSeed, RankObservation, RankSnapshot, LEARNED_CLOCK_SKEW,
 };
 use crate::scoring::{AttemptOutcome, MIN_SCORE_SAMPLES};
-use crate::verdicts::{Verdict, DEFAULT_VERDICT_WINDOW};
+use crate::verdicts::{DpiRedirect, Verdict, DEFAULT_VERDICT_WINDOW, DPI_REDIRECT_LABEL};
+
+/// Число разных достижимых хостов, после которого накладывается план-широкий штраф.
+pub const PLAN_WIDE_HOST_THRESHOLD: usize = 2;
 
 /// Порог устойчивого преимущества по умолчанию.
 ///
@@ -900,6 +903,8 @@ pub struct Selector {
     /// Хранится, чтобы решения и исходы проверяли наступление cooldown/probe
     /// window O(1), а не обходили все домены на каждом событии.
     next_status_event: Option<Duration>,
+    /// План-широкие отказы стратегий по разным достижимым хостам.
+    plan_wide_failures: BTreeMap<StrategyId, BTreeSet<RuleKey>>,
 }
 
 impl Selector {
@@ -931,6 +936,7 @@ impl Selector {
             metrics,
             status_generation: 1,
             next_status_event: None,
+            plan_wide_failures: BTreeMap::new(),
         }
     }
 
@@ -1536,6 +1542,26 @@ impl Selector {
         decision
     }
 
+    /// Возвращает активную не-карантинную стратегию для ключа без изменения состояния.
+    #[must_use]
+    pub fn peek_active_strategy(
+        &self,
+        key: &RuleKey,
+        candidates: &[StrategyId],
+        now: Duration,
+    ) -> Option<StrategyId> {
+        let state = self.domains.get(key);
+        let is_quarantined = |id: &StrategyId| {
+            state.is_some_and(|s| s.quarantined(now).iter().any(|(q, _)| q == id))
+        };
+        if let Some(current) = state.and_then(DomainState::current) {
+            if candidates.contains(current) && !is_quarantined(current) {
+                return Some(current.clone());
+            }
+        }
+        candidates.iter().find(|id| !is_quarantined(id)).cloned()
+    }
+
     /// Решение без публикации метрики: публичный decide считает дельту один раз.
     fn decide_flow(
         &mut self,
@@ -1601,6 +1627,12 @@ impl Selector {
             std::net::IpAddr::V4(ip) => self.ip_blocked(ip, now),
             std::net::IpAddr::V6(_) => false,
         };
+        let unpenalized: Vec<StrategyId> = candidates
+            .iter()
+            .filter(|strategy| !self.is_plan_wide_penalized(strategy))
+            .cloned()
+            .collect();
+        let has_penalty_override = !unpenalized.is_empty() && unpenalized.len() < candidates.len();
         let (decision, domain_probe) = {
             let state = self.ensure_key(key.clone(), candidates, now);
             let ip = match flow.dst_ip {
@@ -1608,10 +1640,42 @@ impl Selector {
                 std::net::IpAddr::V6(_) => None,
             };
             state.set_last_ip(ip);
-            let decision = if adaptive {
+            let raw_decision = if adaptive {
                 state.choose_decision(candidates, &policy, now)
             } else {
                 state.stable_decision(candidates, &policy, ip, ip_blocked, now)
+            };
+            // Если текущее решение попало в стратегию под план-широким штрафом,
+            // переключаем выбор на не-оштрафованного Closed-кандидата без
+            // урезания `state.candidates` и без утечки выданной пробы.
+            let decision = if has_penalty_override {
+                let chosen_penalized = match &raw_decision {
+                    Decision::Apply(strategy) | Decision::Probe(strategy) => {
+                        !unpenalized.contains(strategy)
+                    }
+                    Decision::Direct | Decision::Quarantine(_) => false,
+                };
+                if chosen_penalized {
+                    if let Some(alt) = unpenalized.iter().find(|candidate| {
+                        !state.strategy_blocked(candidate, now)
+                            && state
+                                .breaker(candidate)
+                                .is_none_or(|breaker| breaker.state() == CircuitBreaker::Closed)
+                    }) {
+                        if let Decision::Probe(penalized) = &raw_decision {
+                            if let Some(ownership) = state.probe_ownership(penalized) {
+                                state.cancel_probe(penalized, ownership);
+                            }
+                        }
+                        Decision::Apply(alt.clone())
+                    } else {
+                        raw_decision
+                    }
+                } else {
+                    raw_decision
+                }
+            } else {
+                raw_decision
             };
             // Shadow-измерение идёт после настоящего решения и не меняет его:
             // would-switch описывает только failover из-за вердикта/breaker'а.
@@ -1981,6 +2045,136 @@ impl Selector {
         }
     }
 
+    /// Обрабатывает DPI-редирект HTTP `302`/`307`, баня стратегию на адресе `(rule, ip)`.
+    ///
+    /// Обновляется только существующий домен, аналогично [`Self::note_verdict_ban`].
+    pub fn note_dpi_redirect(
+        &mut self,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        redirect: &DpiRedirect,
+        until: Duration,
+        now: Duration,
+    ) {
+        let before_status = self.status_marker(rule, self.last_now);
+        self.last_now = self.last_now.max(now);
+        let policy = self.policy;
+        let ip_blocked = self.ip_blocked(ip, now);
+        let Some(state) = self.domains.get_mut(rule) else {
+            return;
+        };
+        state.note_verdict_ban(ip, strategy, redirect.label(), until, now);
+        state.refresh_would_switch(&policy, Some(ip), ip_blocked, now);
+        state.touch(now);
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if due || self.status_changed(rule, &before_status) {
+            self.bump_status_generation();
+        }
+    }
+
+    /// Регистрирует отказ стратегии на достижимом хосте и проверяет план-широкий штраф.
+    ///
+    /// Если IP заблокирован (`tcp_failing` или `intercepted`), отказ игнорируется.
+    /// Возвращает `true`, когда набралось не менее [`PLAN_WIDE_HOST_THRESHOLD`]
+    /// разных достижимых хостов.
+    pub fn note_reachable_host_failure(
+        &mut self,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        now: Duration,
+    ) -> bool {
+        self.last_now = self.last_now.max(now);
+        if self.ip_blocked(ip, now) {
+            return self.is_plan_wide_penalized(strategy);
+        }
+        let hosts = self.plan_wide_failures.entry(strategy.clone()).or_default();
+        hosts.insert(rule.clone());
+        hosts.len() >= PLAN_WIDE_HOST_THRESHOLD
+    }
+
+    /// Возвращает `true`, если на стратегию наложен план-широкий штраф.
+    #[must_use]
+    pub fn is_plan_wide_penalized(&self, strategy: &StrategyId) -> bool {
+        self.plan_wide_failures
+            .get(strategy)
+            .is_some_and(|hosts| hosts.len() >= PLAN_WIDE_HOST_THRESHOLD)
+    }
+
+    /// Снимает план-широкий штраф стратегии.
+    pub fn clear_plan_wide_penalty(&mut self, strategy: &StrategyId) {
+        self.plan_wide_failures.remove(strategy);
+    }
+
+    /// Пытается выполнить `auto_upgrade` для домена; строго требует `auto_switch == true`.
+    pub fn try_auto_upgrade(
+        &mut self,
+        rule: &RuleKey,
+        auto_switch: bool,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        if !auto_switch {
+            return None;
+        }
+        let before_status = self.status_marker(rule, self.last_now);
+        self.last_now = self.last_now.max(now);
+        let policy = self.policy;
+        let last_ip = self.domains.get(rule).and_then(DomainState::last_ip);
+        let ip_blocked = last_ip.is_some_and(|ip| self.ip_blocked(ip, now));
+        let upgraded = {
+            let state = self.domains.get_mut(rule)?;
+            let candidates = state.candidates().to_vec();
+            let upgraded = state.maybe_auto_upgrade(&candidates, auto_switch, now);
+            if upgraded.is_some() {
+                state.refresh_would_switch(&policy, last_ip, ip_blocked, now);
+            }
+            upgraded
+        };
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if upgraded.is_some() || due || self.status_changed(rule, &before_status) {
+            self.bump_status_generation();
+        }
+        upgraded
+    }
+
+    /// Обрабатывает `own_collapse` goodput для домена, обновляя `would_switch` и статус.
+    pub fn handle_goodput_collapse(
+        &mut self,
+        rule: &RuleKey,
+        current_bps: u64,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        let before_status = self.status_marker(rule, self.last_now);
+        self.last_now = self.last_now.max(now);
+        let policy = self.policy;
+        let last_ip = self.domains.get(rule).and_then(DomainState::last_ip);
+        let ip_blocked = last_ip.is_some_and(|ip| self.ip_blocked(ip, now));
+        let switched = {
+            let state = self.domains.get_mut(rule)?;
+            let candidates = state.candidates().to_vec();
+            let switched = state.handle_goodput_collapse(&candidates, current_bps, now);
+            if switched.is_some() {
+                state.refresh_would_switch(&policy, last_ip, ip_blocked, now);
+            }
+            switched
+        };
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if switched.is_some() || due || self.status_changed(rule, &before_status) {
+            self.bump_status_generation();
+        }
+        switched
+    }
+
     fn record_failure_internal(
         &mut self,
         key: &RuleKey,
@@ -2021,6 +2215,7 @@ const fn verdict_label(verdict: Verdict) -> &'static str {
         Verdict::InjectedReset => "injected_reset",
         Verdict::Throttled => "throttled",
         Verdict::Intercepted => "intercepted",
+        Verdict::DpiRedirect => DPI_REDIRECT_LABEL,
     }
 }
 
@@ -2181,6 +2376,58 @@ impl SelectorController {
             override_flows: Mutex::new(HashMap::new()),
             runtime,
         }
+    }
+
+    /// Обрабатывает DPI-редирект HTTP `302`/`307` через контроллер.
+    pub fn note_dpi_redirect(
+        &mut self,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        redirect: &DpiRedirect,
+        until: Duration,
+        now: Duration,
+    ) {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_dpi_redirect(rule, ip, strategy, redirect, until, now);
+        self.publish_selection_status(false);
+    }
+
+    /// Пытается выполнить `auto_upgrade` для домена; строго учитывает `runtime.auto_switch()`.
+    pub fn try_auto_upgrade(&mut self, rule: &RuleKey, now: Duration) -> Option<StrategyId> {
+        let auto_switch = self.runtime.auto_switch();
+        if !auto_switch {
+            return None;
+        }
+        let upgraded = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_auto_upgrade(rule, auto_switch, now);
+        if upgraded.is_some() {
+            self.publish_selection_status(false);
+        }
+        upgraded
+    }
+
+    /// Обрабатывает `own_collapse` goodput для домена через контроллер.
+    pub fn handle_goodput_collapse(
+        &mut self,
+        rule: &RuleKey,
+        current_bps: u64,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        let switched = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handle_goodput_collapse(rule, current_bps, now);
+        if switched.is_some() {
+            self.publish_selection_status(false);
+        }
+        switched
     }
 
     /// Заменяет карту кандидатов после config apply и снимает старые pins.
@@ -2480,19 +2727,38 @@ impl SelectorController {
                 flows.remove(flow);
             }
         }
-        let key = RuleKey::domain(domain.clone());
-        let candidates = self
-            .candidates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let empty = Vec::new();
-        let candidates = candidates.candidates_for_rule_key(&key).unwrap_or(&empty);
+        let (key, candidates, no_direct) = {
+            let table = self
+                .candidates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(list) = table.candidates_for(domain) else {
+                return Decision::Direct;
+            };
+            let key = table.rule_key_for(domain);
+            let no_direct = table.is_no_direct(domain) || table.is_rule_key_no_direct(&key);
+            (key, list.to_vec(), no_direct)
+        };
         let adaptive = self.runtime.auto_switch();
-        let decision = self
-            .selector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .decide_key_adaptive(flow, &key, candidates, now, adaptive);
+        let decision = {
+            let mut selector = self
+                .selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let decision = selector.decide_key_adaptive(flow, &key, &candidates, now, adaptive);
+            if matches!(decision, Decision::Direct) && no_direct && !candidates.is_empty() {
+                if let Some(strategy) = selector
+                    .peek_active_strategy(&key, &candidates, now)
+                    .or_else(|| candidates.first().cloned())
+                {
+                    Decision::Apply(strategy)
+                } else {
+                    decision
+                }
+            } else {
+                decision
+            }
+        };
         self.publish_selection_status(false);
         decision
     }
@@ -2577,6 +2843,43 @@ impl Controller for SelectorController {
         let decision = SelectorController::decide_ip(self, flow, ip, now);
         self.maybe_publish_rank(now);
         decision
+    }
+
+    fn peek_strategy(
+        &self,
+        domain: Option<&DomainName>,
+        ip: Ipv4Addr,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        if let Some(domain) = domain {
+            if let Some(override_decision) = self.runtime.active_override_for(domain, now) {
+                return match override_decision {
+                    Decision::Apply(id) | Decision::Probe(id) => Some(id),
+                    Decision::Direct | Decision::Quarantine(_) => None,
+                };
+            }
+            let key = RuleKey::domain(domain.clone());
+            let candidates = self
+                .candidates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let list = candidates.candidates_for_rule_key(&key)?;
+            return self
+                .selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .peek_active_strategy(&key, list, now);
+        }
+        let candidates = self
+            .candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = candidates.candidates_for_ip(ip)?;
+        let key = RuleKey::ipv4(ip);
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peek_active_strategy(&key, list, now)
     }
 
     fn passive_timeout_active(&self) -> bool {
@@ -2836,6 +3139,19 @@ impl Controller for SelectorController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .note_verdict_ban(rule, ip, strategy, kind, until, now);
         self.publish_selection_status(false);
+    }
+
+    fn auto_switch(&self) -> bool {
+        self.runtime.auto_switch()
+    }
+
+    fn handle_goodput_collapse(
+        &mut self,
+        rule: &RuleKey,
+        current_bps: u64,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        SelectorController::handle_goodput_collapse(self, rule, current_bps, now)
     }
 }
 
@@ -3805,5 +4121,156 @@ mod tests {
             "oldest override flow must be evicted when capacity is reached"
         );
         assert!(controller.is_override_flow(&extra_flow));
+    }
+
+    #[test]
+    fn peek_active_strategy_and_peek_strategy_are_read_only_and_honor_precedence() {
+        use crate::{AttemptOutcome, DomainState, RuleCandidates, RuleIndex};
+
+        let domain = DomainName::parse("example.com").expect("valid domain");
+        let missing_domain = DomainName::parse("no-candidates.example").expect("valid domain");
+        let ip = Ipv4Addr::new(198, 51, 100, 42);
+        let s1 = StrategyId::new("s1");
+        let s2 = StrategyId::new("s2");
+        let s_ip = StrategyId::new("s_ip");
+        let s_override = StrategyId::new("s_override");
+
+        let mut domain_candidates = BTreeMap::new();
+        domain_candidates.insert(domain.clone(), vec![s1.clone(), s2.clone()]);
+        let mut index = RuleIndex::default();
+        index.insert_ipv4(
+            adpi_model::Ipv4Cidr::parse("198.51.100.42/32").expect("valid cidr"),
+            vec![s_ip.clone()],
+        );
+        let rule_candidates = RuleCandidates::new(domain_candidates.clone(), index);
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        let controller = SelectorController::with_runtime(
+            SelectionPolicy::default(),
+            domain_candidates,
+            Arc::clone(&runtime),
+        );
+        *controller.candidates.lock().expect("candidates lock") = rule_candidates;
+
+        let now = Duration::from_secs(100);
+        let before_gen = controller
+            .selector
+            .lock()
+            .expect("selector lock")
+            .status_generation();
+        let before_last_now = *controller.last_now.lock().expect("last_now lock");
+        let before_override_flows = controller
+            .override_flows
+            .lock()
+            .expect("override_flows lock")
+            .len();
+
+        // 1. Default domain peek picks first candidate.
+        assert_eq!(
+            Controller::peek_strategy(&controller, Some(&domain), ip, now),
+            Some(s1.clone())
+        );
+
+        // 2. Some(domain) with no domain candidates must NOT fall through to IP.
+        assert_eq!(
+            Controller::peek_strategy(&controller, Some(&missing_domain), ip, now),
+            None
+        );
+
+        // 3. None domain falls back to IP candidates.
+        assert_eq!(
+            Controller::peek_strategy(&controller, None, ip, now),
+            Some(s_ip.clone())
+        );
+
+        // 4. Direct override on Some(domain) returns None and must NOT fall through to IP.
+        runtime.set_test_override(domain.clone(), None, Duration::from_secs(60));
+        assert_eq!(
+            Controller::peek_strategy(&controller, Some(&domain), ip, now),
+            None
+        );
+
+        // 5. Apply override on Some(domain) wins over domain candidates.
+        runtime.set_test_override(
+            domain.clone(),
+            Some(s_override.clone()),
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            Controller::peek_strategy(&controller, Some(&domain), ip, now),
+            Some(s_override)
+        );
+        runtime.clear_test_override();
+
+        // 6. Quarantine skipping in Selector::peek_active_strategy (and via peek_strategy).
+        let key = RuleKey::domain(domain.clone());
+        let list = vec![s1.clone(), s2.clone()];
+        {
+            let mut sel = controller.selector.lock().expect("selector lock");
+            let policy = sel.policy;
+            let failures = policy.breaker.failures;
+            {
+                let entry = sel
+                    .domains
+                    .entry(key.clone())
+                    .or_insert_with(|| DomainState::new(key.clone(), &list, policy, now));
+                // Trigger breaker quarantine on s1.
+                for _ in 0..failures {
+                    let _ =
+                        entry.observe(&s1, AttemptOutcome::Failure, Duration::from_millis(10), now);
+                }
+            }
+            assert_eq!(
+                sel.peek_active_strategy(&key, &list, now),
+                Some(s2.clone()),
+                "quarantined current strategy must be skipped"
+            );
+            {
+                let entry = sel.domains.get_mut(&key).expect("entry exists");
+                for _ in 0..failures {
+                    let _ =
+                        entry.observe(&s2, AttemptOutcome::Failure, Duration::from_millis(10), now);
+                }
+            }
+            assert_eq!(
+                sel.peek_active_strategy(&key, &list, now),
+                None,
+                "all quarantined returns None"
+            );
+        }
+        assert_eq!(
+            Controller::peek_strategy(&controller, Some(&domain), ip, now),
+            None
+        );
+
+        // 7. Read-only guarantees: last_now, override_flows, status_generation untouched.
+        assert_eq!(
+            *controller.last_now.lock().expect("last_now lock"),
+            before_last_now
+        );
+        assert_eq!(
+            controller
+                .override_flows
+                .lock()
+                .expect("override_flows lock")
+                .len(),
+            before_override_flows
+        );
+        assert_eq!(
+            controller
+                .selector
+                .lock()
+                .expect("selector lock")
+                .status_generation(),
+            before_gen
+        );
+    }
+
+    #[test]
+    fn verdict_label_maps_dpi_redirect() {
+        assert_eq!(
+            super::verdict_label(Verdict::DpiRedirect),
+            super::DPI_REDIRECT_LABEL
+        );
     }
 }

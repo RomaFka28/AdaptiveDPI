@@ -316,6 +316,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         service: None,
         domain: None,
         apply_mode: dry_mode,
+        allow_partial: false,
     } = default_cmd.command
     else {
         panic!(
@@ -341,6 +342,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         service: Some(ref svc),
         domain: None,
         apply_mode: apply_only,
+        allow_partial: false,
     } = service_apply_json.command
     else {
         panic!(
@@ -358,6 +360,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         service: None,
         domain: None,
         apply_mode: ask_mode,
+        allow_partial: false,
     } = ask_cmd.command
     else {
         panic!("unexpected ask calibrate command: {:?}", ask_cmd.command);
@@ -373,6 +376,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         service: None,
         domain: Some(ref host),
         apply_mode: domain_mode,
+        allow_partial: false,
     } = domain_cmd.command
     else {
         panic!(
@@ -382,6 +386,18 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
     };
     assert_eq!(host, "example.com");
     assert_eq!(domain_mode, dry_mode);
+
+    let partial_cmd =
+        parse(["adpi", "calibrate", "--apply", "--allow-partial"]).expect("allow-partial parses");
+    assert!(matches!(
+        partial_cmd.command,
+        CliCommand::Calibrate {
+            service: None,
+            domain: None,
+            apply_mode,
+            allow_partial: true,
+        } if apply_mode == apply_only
+    ));
 
     for bad in [
         vec![
@@ -414,6 +430,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
             "b.com",
         ],
         vec!["adpi", "calibrate", "--apply", "--apply"],
+        vec!["adpi", "calibrate", "--allow-partial", "--allow-partial"],
         vec!["adpi", "calibrate", "--ask-apply", "--ask-apply"],
         vec!["adpi", "calibrate", "--apply", "--ask-apply"],
         vec!["adpi", "calibrate", "--ask-apply", "--apply"],
@@ -454,4 +471,113 @@ fn autostart_commands_accept_json_and_have_no_ipc_request() {
     }
     assert!(adpi_cli::parse(["adpi", "autostart"]).is_err());
     assert!(adpi_cli::parse(["adpi", "autostart", "status", "extra"]).is_err());
+}
+
+#[test]
+fn doctor_issue_flag_and_redaction_work() {
+    let remote = parse(["adpi", "doctor", "--issue"]).unwrap();
+    assert_eq!(remote.command, CliCommand::DoctorIssue);
+    assert!(!remote.local);
+    assert!(remote.to_request().is_ok());
+
+    let local = parse(["adpi", "doctor", "--local", "--issue"]).unwrap();
+    assert_eq!(local.command, CliCommand::DoctorIssue);
+    assert!(local.local);
+
+    assert!(parse(["adpi", "doctor", "--issue", "extra"]).is_err());
+    let issue_json = parse(["adpi", "doctor", "--issue", "--json"]).unwrap_err();
+    assert!(
+        issue_json
+            .to_string()
+            .contains("--issue cannot be combined with --json"),
+        "{issue_json}"
+    );
+
+    let redacted = adpi_cli::doctor::redact_user_paths(
+        r"paths C:\Users\Alice\AdaptiveDPI, D:\Users\Carol\test, E:/Users/Dave/x and /home/bob/test",
+    );
+    assert!(!redacted.contains("Alice"), "{redacted}");
+    assert!(!redacted.contains("Carol"), "{redacted}");
+    assert!(!redacted.contains("Dave"), "{redacted}");
+    assert!(!redacted.contains("bob"), "{redacted}");
+    assert!(redacted.contains("%USERPROFILE%"), "{redacted}");
+    assert!(redacted.contains('~'), "{redacted}");
+
+    let report_json = r#"{
+        "service": { "state": "stopped" },
+        "driver": { "state": "ready", "major": 2, "minor": 2 },
+        "config": { "state": "valid" },
+        "conflicts": {
+            "checked": true,
+            "zapret_service": null,
+            "standalone_winws": null,
+            "windivert_service": null
+        },
+        "fail_open": { "state": "ready", "queue_capacity": 4096 },
+        "environment": {
+            "path_issues": [{ "kind": "one_drive" }],
+            "motw_files": ["WinDivert64.sys"]
+        },
+        "event_log": {
+            "available": true,
+            "scm_events": [
+                {
+                    "event_id": 7000,
+                    "system_time": "2026-12-27T01:02:03.999Z",
+                    "service_name": "AdaptiveDPI",
+                    "raw_code": "1058",
+                    "decoded_error": {
+                        "code": 1058,
+                        "name": "ERROR_SERVICE_DISABLED",
+                        "explanation": "disabled"
+                    }
+                }
+            ],
+            "defender_events": [
+                {
+                    "event_id": 1116,
+                    "system_time": "2026-12-27T01:02:04.888Z",
+                    "threat_name": "SecretThreatName",
+                    "matched_path": "C:\\Users\\Alice\\AdaptiveDPI\\WinDivert64.sys"
+                }
+            ]
+        },
+        "selection": {
+            "auto_switch": true,
+            "domains": [
+                {
+                    "domain": "secret.example.test",
+                    "active_strategy": "strat-a",
+                    "last_switch_reason": "timeout",
+                    "switches": 2
+                }
+            ]
+        }
+    }"#;
+    let parsed = adpi_cli::doctor::parse_json(report_json).unwrap();
+    let issue_md = adpi_cli::doctor::render_issue_report(&parsed);
+    assert!(
+        issue_md.contains("## AdaptiveDPI Doctor Report"),
+        "{issue_md}"
+    );
+    assert!(issue_md.contains("verdict: failed"), "{issue_md}");
+    assert!(
+        issue_md.contains("motw_files: WinDivert64.sys"),
+        "{issue_md}"
+    );
+    assert!(
+        issue_md.contains("path_issues: path_in_onedrive"),
+        "{issue_md}"
+    );
+    assert!(
+        issue_md.contains("scm_events: 7000(ERROR_SERVICE_DISABLED)"),
+        "{issue_md}"
+    );
+    assert!(issue_md.contains("defender_events: 1116"), "{issue_md}");
+    assert!(!issue_md.contains("SecretThreatName"), "{issue_md}");
+    assert!(!issue_md.contains("Alice"), "{issue_md}");
+    assert!(!issue_md.contains("2026-12-27T01:02:03.999Z"), "{issue_md}");
+    assert!(!issue_md.contains("2026-12-27T01:02:04.888Z"), "{issue_md}");
+    assert!(!issue_md.contains("secret.example.test"), "{issue_md}");
+    assert!(issue_md.contains("tracked_domains=1"), "{issue_md}");
 }

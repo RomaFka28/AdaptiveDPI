@@ -427,6 +427,28 @@ fn service_doctor_response_parses_through_the_cli_contract() {
 }
 
 #[test]
+fn service_doctor_response_includes_primary_cause_and_renders_issue_report() {
+    let app = adpi_service::ServiceApp::new(None);
+    app.service_start().expect("service starts");
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        request_id: 10,
+        command: Command::Doctor,
+    };
+
+    let response = adpi_service::dispatch(&app, &request);
+    let value = response.result.expect("doctor succeeds");
+    assert!(
+        value.get("primary_cause").is_some_and(|v| !v.is_null()),
+        "IPC doctor JSON must include primary_cause: {value}"
+    );
+    let report = from_ipc_value(value).expect("service returns a report");
+    assert_eq!(report.primary_cause, Some(report.classify_cause()));
+    let issue = adpi_cli::doctor::render_issue_report(&report);
+    assert!(issue.contains("primary_cause:"), "{issue}");
+}
+
+#[test]
 fn cli_run_renders_text_and_json_with_matching_exit_codes() {
     let probes = healthy().with_config(ConfigCheck::Invalid {
         problems: vec![ConfigProblem::UnsafeTransport],
@@ -441,4 +463,26 @@ fn cli_run_renders_text_and_json_with_matching_exit_codes() {
     assert_eq!(json_code, ExitCode::Runtime);
     let decoded = parse_json(&json).unwrap();
     assert_eq!(decoded.config.status(), CheckStatus::Error);
+}
+
+#[test]
+fn doctor_renders_tcp_timestamps_in_text_issue_report_and_json() {
+    let mut report = healthy_report();
+    report.tcp_timestamps = Some(adpi_win::doctor::evaluate_tcp_timestamps(
+        &["tls_fake_ts_md5".to_owned()],
+        adpi_win::doctor::Tcp1323RegistryState::Present(0),
+    ));
+    let text = render_text(&report);
+    assert!(text.contains("tcp-timestamps: warning"), "{text}");
+    assert!(text.contains("tcp-timestamps hint:"), "{text}");
+
+    let issue = adpi_cli::doctor::render_issue_report(&report);
+    assert!(
+        issue.contains("tcp_timestamps: status=warning enabled=false readable=true value=0"),
+        "{issue}"
+    );
+
+    let json = render_json(&report).expect("json");
+    let decoded = parse_json(&json).expect("round-trip");
+    assert_eq!(decoded.tcp_timestamps, report.tcp_timestamps);
 }
