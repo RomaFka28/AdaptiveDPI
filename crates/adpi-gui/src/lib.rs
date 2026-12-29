@@ -1,0 +1,499 @@
+//! Native desktop GUI crate for AdaptiveDPI built on `egui`/`eframe` and `adpi-ipc`.
+//!
+//! All domain models, IPC protocol mapping, Verdict Board classification,
+//! strategy Ladder sorting, tray state abstraction, and secret redaction live in
+//! pure headless modules so they can be verified without a window or GPU.
+
+pub mod app;
+pub mod ipc_client;
+pub mod model;
+pub mod redact;
+pub mod state;
+pub mod tray;
+pub mod views;
+
+pub use app::AdaptiveDpiApp;
+pub use model::{
+    GuiMode, LadderEntry, PillStatus, SelectionEntry, ServiceSnapshot, StatusPill, VerdictEntry,
+    VerdictKind,
+};
+pub use redact::{format_issue_report, redact_secrets};
+pub use state::GuiState;
+pub use tray::{NoopTrayController, TrayController, TrayMenuAction, TrayState, TrayStatusKind};
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use adpi_ipc::proto::{Command, Response};
+    use adpi_ipc::{encode_frame, MemoryTransport};
+    use serde_json::json;
+
+    use crate::ipc_client::{
+        fetch_selection, fetch_status, CliAction, IpcClient, IpcClientError, TransportIpcClient,
+    };
+    use crate::model::{classify_verdict, GuiMode, PillStatus, SelectionEntry, VerdictKind};
+    use crate::redact::{format_issue_report, redact_secrets};
+    use crate::state::GuiState;
+    use crate::tray::{NoopTrayController, TrayController, TrayStatusKind};
+
+    fn response_frame(request_id: u64, ok: bool, data: Option<serde_json::Value>) -> Vec<u8> {
+        let resp = if ok {
+            Response::success(request_id, data.unwrap_or(serde_json::Value::Null))
+        } else {
+            Response::error(request_id, "service_fault", "boom")
+        };
+        encode_frame(resp.to_json().expect("serialize response").as_bytes()).expect("encode frame")
+    }
+
+    #[test]
+    fn ipc_client_maps_status_and_selection_responses() {
+        let (client_transport, mut server_transport) = MemoryTransport::pair();
+        server_transport
+            .send(response_frame(
+                1,
+                true,
+                Some(json!({
+                    "service": "AdaptiveDPI",
+                    "version": "1.1.4",
+                    "state": "running",
+                    "paused": false,
+                    "pipeline": "active",
+                    "windivert": "open",
+                    "dns_pin": {
+                        "enabled": true,
+                        "mode": "hosts",
+                        "last": { "pinned": 4, "failed": 0 }
+                    },
+                    "selection": {
+                        "auto_switch": true,
+                        "domains": [
+                            {
+                                "domain": "youtube.com",
+                                "active_strategy": "fake_split",
+                                "last_switch_reason": "healthy",
+                                "switches": 1
+                            }
+                        ]
+                    }
+                })),
+            ))
+            .expect("enqueue status response");
+
+        server_transport
+            .send(response_frame(
+                2,
+                true,
+                Some(json!({
+                    "total": 2,
+                    "returned": 2,
+                    "offset": 0,
+                    "entries": [
+                        {
+                            "domain": "youtube.com",
+                            "active_strategy": "fake_split",
+                            "last_switch_reason": "ok",
+                            "switches": 1,
+                            "traffic": {
+                                "server_bytes_after_hello": 4096,
+                                "client_bytes_after_hello": 512,
+                                "attribution": "exact"
+                            }
+                        },
+                        {
+                            "domain": "discord.com",
+                            "active_strategy": "disorder",
+                            "last_switch_reason": "timeout",
+                            "switches": 3,
+                            "traffic": {
+                                "server_bytes_after_hello": 0,
+                                "client_bytes_after_hello": 256,
+                                "attribution": "exact"
+                            }
+                        }
+                    ]
+                })),
+            ))
+            .expect("enqueue selection response");
+
+        let mut client =
+            TransportIpcClient::new(client_transport).with_timeout(Duration::from_millis(200));
+        let status_resp = fetch_status(&mut client).expect("status response");
+        let sel_resp = fetch_selection(&mut client, 0, 64).expect("selection response");
+
+        let mut state = GuiState::new();
+        state.apply_status_response(&status_resp);
+        state.apply_selection_response(&sel_resp);
+
+        assert!(state.service_available);
+        assert_eq!(state.primary_button_label(), "Пауза");
+        assert_eq!(state.primary_action(), CliAction::Pause);
+        assert_eq!(state.tray.status, TrayStatusKind::Active);
+
+        let pills = state.status_pills();
+        assert_eq!(pills[0].label, "Pipeline");
+        assert_eq!(pills[0].status, PillStatus::Healthy);
+        assert_eq!(pills[1].label, "Voice/Game");
+        assert_eq!(pills[2].label, "DNS Pin");
+        assert_eq!(pills[2].status, PillStatus::Healthy);
+        assert_eq!(pills[3].label, "Clash Verge");
+
+        assert_eq!(state.verdicts.len(), 2);
+        assert_eq!(state.verdicts[0].domain, "discord.com");
+        assert_eq!(state.verdicts[0].kind, VerdictKind::Error);
+        assert_eq!(state.verdicts[1].domain, "youtube.com");
+        assert_eq!(state.verdicts[1].kind, VerdictKind::Valid);
+    }
+
+    #[test]
+    fn toggle_simple_and_expert_modes() {
+        let mut state = GuiState::new();
+        assert_eq!(state.mode, GuiMode::Simple);
+        state.toggle_mode();
+        assert_eq!(state.mode, GuiMode::Expert);
+        state.set_mode(GuiMode::Simple);
+        assert_eq!(state.mode, GuiMode::Simple);
+    }
+
+    #[test]
+    fn verdict_board_classifies_all_four_kinds() {
+        let valid = SelectionEntry {
+            domain: "a.example".to_owned(),
+            active_strategy: Some("s1".to_owned()),
+            server_bytes_after_hello: Some(1200),
+            ..SelectionEntry::default()
+        };
+        let testing = SelectionEntry {
+            domain: "b.example".to_owned(),
+            active_strategy: None,
+            last_switch_reason: Some("probe".to_owned()),
+            ..SelectionEntry::default()
+        };
+        let error = SelectionEntry {
+            domain: "c.example".to_owned(),
+            active_strategy: Some("s2".to_owned()),
+            last_switch_reason: Some("tls_timeout".to_owned()),
+            ..SelectionEntry::default()
+        };
+        let breaker = SelectionEntry {
+            domain: "d.example".to_owned(),
+            active_strategy: Some("s3".to_owned()),
+            last_switch_reason: Some("breaker_cooldown".to_owned()),
+            ..SelectionEntry::default()
+        };
+
+        assert_eq!(classify_verdict(&valid), VerdictKind::Valid);
+        assert_eq!(classify_verdict(&testing), VerdictKind::Testing);
+        assert_eq!(classify_verdict(&error), VerdictKind::Error);
+        assert_eq!(classify_verdict(&breaker), VerdictKind::BreakerOpen);
+    }
+
+    #[test]
+    fn ladder_sorts_by_score_then_goodput() {
+        let mut state = GuiState::new();
+        state.apply_selection_json(&json!({
+            "entries": [
+                {
+                    "domain": "slow.example",
+                    "active_strategy": "strat_low",
+                    "verdict": "valid",
+                    "score": 80,
+                    "traffic": { "server_bytes_after_hello": 10000 }
+                },
+                {
+                    "domain": "fast-a.example",
+                    "active_strategy": "strat_tie_small",
+                    "verdict": "valid",
+                    "score": 120,
+                    "traffic": { "server_bytes_after_hello": 2048 }
+                },
+                {
+                    "domain": "fast-b.example",
+                    "active_strategy": "strat_tie_big",
+                    "verdict": "valid",
+                    "score": 120,
+                    "traffic": { "server_bytes_after_hello": 8192 }
+                },
+                {
+                    "domain": "broken.example",
+                    "active_strategy": "strat_broken",
+                    "verdict": "breaker_open",
+                    "score": -20,
+                    "traffic": { "server_bytes_after_hello": 0 }
+                }
+            ]
+        }));
+
+        let names: Vec<&str> = state.ladder.iter().map(|e| e.strategy.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "strat_tie_big",
+                "strat_tie_small",
+                "strat_low",
+                "strat_broken"
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_report_redacts_secrets_and_proxy_credentials() {
+        let raw = "proxy=http://alice:hunter2@127.0.0.1:7890/api\n\
+                   Authorization: Bearer sk_live_abc123\n\
+                   token=my_secret_token_999\n\
+                   {\"password\":\"s3cr3t!\",\"api_key\":\"key-xyz\"}\n\
+                   domain=youtube.com strategy=fake_split";
+        let redacted = redact_secrets(raw);
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("alice:"));
+        assert!(!redacted.contains("sk_live_abc123"));
+        assert!(!redacted.contains("my_secret_token_999"));
+        assert!(!redacted.contains("s3cr3t!"));
+        assert!(!redacted.contains("key-xyz"));
+        assert!(redacted.contains("127.0.0.1:7890"));
+        assert!(redacted.contains("domain=youtube.com strategy=fake_split"));
+
+        let mut state = GuiState::new();
+        state.apply_action_result("Диагностика", raw);
+        let report = format_issue_report(&state);
+        assert!(!report.contains("hunter2"));
+        assert!(!report.contains("sk_live_abc123"));
+        assert!(!report.contains("my_secret_token_999"));
+        assert!(report.contains("[REDACTED]"));
+        assert!(report.contains("AdaptiveDPI GUI Report"));
+    }
+
+    #[test]
+    fn handles_unavailable_service_and_tray_sync() {
+        let (client_transport, mut server_transport) = MemoryTransport::pair();
+        server_transport.close();
+
+        let mut client =
+            TransportIpcClient::new(client_transport).with_timeout(Duration::from_millis(50));
+        let err = client
+            .request(Command::Status)
+            .expect_err("closed pipe must fail");
+        assert!(matches!(err, IpcClientError::Unavailable(_)));
+
+        let mut state = GuiState::new();
+        state.mark_unavailable(err.to_string());
+        assert!(!state.service_available);
+        assert_eq!(state.primary_button_label(), "Старт");
+        assert_eq!(state.primary_action(), CliAction::Resume);
+        assert_eq!(state.status_pills()[0].status, PillStatus::Offline);
+        assert_eq!(state.tray.status, TrayStatusKind::Offline);
+
+        let mut tray = NoopTrayController::new();
+        tray.update(&state.tray);
+        assert_eq!(tray.last_state(), Some(&state.tray));
+        assert_eq!(tray.poll_action(), None);
+    }
+
+    #[test]
+    fn cli_action_args_match_real_adpi_cli_contract() {
+        assert_eq!(CliAction::Status.args(), &["status", "--json"]);
+        assert_eq!(
+            CliAction::ListSelection.args(),
+            &["domains", "list", "--selection", "--json"]
+        );
+        assert_eq!(CliAction::Pause.args(), &["pause", "--json"]);
+        assert_eq!(CliAction::Resume.args(), &["resume", "--json"]);
+        assert_eq!(
+            CliAction::ClashStatus.args(),
+            &["clash", "status", "--json"]
+        );
+        assert_eq!(CliAction::ClashSetup.args(), &["clash", "patch"]);
+        assert_eq!(
+            CliAction::Diagnose.args(),
+            &["diagnose", "--suite", "--json"]
+        );
+        assert_eq!(
+            CliAction::Calibrate.args(),
+            &["calibrate", "--service", "all", "--json"]
+        );
+        assert_eq!(CliAction::DoctorIssue.args(), &["doctor", "--issue"]);
+    }
+
+    #[test]
+    fn pipeline_pill_maps_real_service_states() {
+        for (pipeline, expected) in [
+            ("attached", PillStatus::Healthy),
+            ("not_attached", PillStatus::Warning),
+            ("control_only", PillStatus::Warning),
+            ("closing", PillStatus::Warning),
+        ] {
+            let mut state = GuiState::new();
+            state.apply_status_json(&json!({
+                "service": "AdaptiveDPI",
+                "state": "running",
+                "paused": false,
+                "pipeline": pipeline
+            }));
+            let pill = &state.status_pills()[0];
+            assert_eq!(pill.value, pipeline);
+            assert_eq!(pill.status, expected, "pipeline={pipeline}");
+        }
+    }
+
+    #[test]
+    fn verdict_distinguishes_breaker_recovery_from_quarantined() {
+        let recovered = SelectionEntry {
+            domain: "recovered.example".to_owned(),
+            active_strategy: Some("fake_split".to_owned()),
+            last_switch_reason: Some("breaker_recovery".to_owned()),
+            quarantined: false,
+            last_probe_outcome: Some("ok".to_owned()),
+            ..SelectionEntry::default()
+        };
+        assert_eq!(classify_verdict(&recovered), VerdictKind::Valid);
+
+        let quarantined = SelectionEntry {
+            domain: "quarantined.example".to_owned(),
+            active_strategy: Some("disorder".to_owned()),
+            last_switch_reason: Some("breaker_failover".to_owned()),
+            quarantined: true,
+            ..SelectionEntry::default()
+        };
+        assert_eq!(classify_verdict(&quarantined), VerdictKind::BreakerOpen);
+
+        let mut state = GuiState::new();
+        state.apply_selection_json(&json!({
+            "entries": [
+                {
+                    "domain": "q.example",
+                    "active_strategy": "s1",
+                    "last_switch_reason": "breaker_recovery",
+                    "quarantined": [{ "strategy": "s1", "remaining_seconds": 30 }]
+                }
+            ]
+        }));
+        assert_eq!(state.verdicts[0].kind, VerdictKind::BreakerOpen);
+    }
+
+    #[test]
+    fn redact_handles_auth_headers_multiple_bearers_unicode_and_quotes() {
+        let input = "\u{00A0}Authorization: Basic dXNlcjpwYXNzMTIz\n\
+                     \u{2003}Proxy-Authorization: Token tok_abc_111\n\
+                     first Bearer secret_one second bearer secret_two\n\
+                     {\"api-key\":\"esc\\\"aped_secret\",\"pwd\":\"unclosed_end\n\
+                     x-api-key=header_key_999 cookie=sid=xyz123; private-key=pemdata";
+        let out = redact_secrets(input);
+        for leak in [
+            "dXNlcjpwYXNzMTIz",
+            "tok_abc_111",
+            "secret_one",
+            "secret_two",
+            "esc\\\"aped_secret",
+            "unclosed_end",
+            "header_key_999",
+            "xyz123",
+            "pemdata",
+        ] {
+            assert!(!out.contains(leak), "leaked secret `{leak}` in: {out}");
+        }
+        assert!(out.contains("[REDACTED]"));
+
+        // Long Cyrillic string must not panic.
+        let long = format!("токен={} {}", "Ж".repeat(4096), "token=long_secret_val");
+        let long_out = redact_secrets(&long);
+        assert!(!long_out.contains("long_secret_val"));
+    }
+
+    #[test]
+    fn ipc_client_reports_malformed_json_mismatch_and_service_error() {
+        // Malformed JSON
+        let (ct, mut st) = MemoryTransport::pair();
+        st.send(encode_frame(b"{not-json").expect("frame"))
+            .expect("send");
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(100));
+        assert!(matches!(
+            client.request(Command::Status),
+            Err(IpcClientError::Protocol(_))
+        ));
+
+        // RequestIdMismatch
+        let (ct, mut st) = MemoryTransport::pair();
+        st.send(response_frame(99, true, Some(json!({}))))
+            .expect("send");
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(100));
+        assert!(matches!(
+            client.request(Command::Status),
+            Err(IpcClientError::RequestIdMismatch {
+                expected: 1,
+                actual: 99
+            })
+        ));
+
+        // ServiceError
+        let (ct, mut st) = MemoryTransport::pair();
+        st.send(response_frame(1, false, None)).expect("send");
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(100));
+        assert!(matches!(
+            client.request(Command::Status),
+            Err(IpcClientError::ServiceError { .. })
+        ));
+    }
+
+    #[test]
+    fn app_refreshes_state_via_mock_cli_runner() {
+        use std::sync::Arc;
+
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+
+        struct MockRunner;
+        impl CliRunner for MockRunner {
+            fn run(&self, action: CliAction) -> Result<CliOutput, String> {
+                let body = match action {
+                    CliAction::Status => json!({
+                        "service": "AdaptiveDPI",
+                        "version": "1.1.4",
+                        "state": "running",
+                        "paused": false,
+                        "pipeline": "attached"
+                    })
+                    .to_string(),
+                    CliAction::ListSelection => json!({
+                        "entries": [{
+                            "domain": "youtube.com",
+                            "active_strategy": "fake_split",
+                            "last_switch_reason": "breaker_recovery",
+                            "last_probe_outcome": "ok",
+                            "traffic": { "server_bytes_after_hello": 4096 }
+                        }]
+                    })
+                    .to_string(),
+                    CliAction::ClashStatus => json!({
+                        "detected": true,
+                        "patched": true,
+                        "status": "ok"
+                    })
+                    .to_string(),
+                    _ => "{}".to_owned(),
+                };
+                Ok(CliOutput {
+                    success: true,
+                    stdout: body,
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(MockRunner));
+        app.start_refresh();
+        for _ in 0..50 {
+            app.drain_events();
+            if !app.state().busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(!app.state().busy);
+        assert!(app.state().service_available);
+        assert_eq!(app.state().status_pills()[0].status, PillStatus::Healthy);
+        assert_eq!(app.state().status_pills()[3].status, PillStatus::Healthy);
+        assert_eq!(app.state().verdicts.len(), 1);
+        assert_eq!(app.state().verdicts[0].kind, VerdictKind::Valid);
+    }
+}
