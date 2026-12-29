@@ -123,6 +123,7 @@ struct MockIpc {
     events: Vec<String>,
     active_override: Option<String>,
     fail_set_override: bool,
+    fail_end: bool,
     apply_error: Option<CliFailure>,
     apply_outcomes: VecDeque<Result<Value, CliFailure>>,
     apply_actions: VecDeque<MockApplyAction>,
@@ -150,6 +151,7 @@ impl MockIpc {
             events: Vec::new(),
             active_override: None,
             fail_set_override: false,
+            fail_end: false,
             apply_error: None,
             apply_outcomes: VecDeque::new(),
             apply_actions: VecDeque::new(),
@@ -168,6 +170,13 @@ impl CalibrateIpc for MockIpc {
         Ok(())
     }
     fn end_calibration(&mut self) -> Result<(), CliFailure> {
+        if self.fail_end {
+            return Err(CliFailure::new(
+                ExitCode::Runtime,
+                "end_failed",
+                "lease still held",
+            ));
+        }
         Ok(())
     }
     fn status(&mut self) -> Result<Value, CliFailure> {
@@ -452,6 +461,13 @@ fn direct_baseline_2_of_2_marks_accessible_without_strategy_enumeration() {
     assert_eq!(result.code, ExitCode::Ok);
     let doc: Value = serde_json::from_str(&result.stdout).expect("valid json");
     assert_eq!(doc["targets"][0]["direct_accessible"], true);
+    assert_eq!(doc["targets"][0]["application_status"], "not_checked");
+    assert_eq!(doc["targets"][0]["application_checks"], 0);
+    assert_eq!(
+        doc["targets"][0].get("application_success_rate"),
+        Some(&Value::Null)
+    );
+    assert_eq!(doc["targets"][0]["application_verified"], false);
     assert_eq!(doc["targets"][0]["winner"], "direct");
     assert_eq!(doc["targets"][0]["trials"].as_array().unwrap().len(), 0);
     assert_eq!(doc["apply"]["requested"], true);
@@ -997,7 +1013,11 @@ fn transport_ipc_sends_override_and_config_apply_wire_commands() {
 fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
     use std::io::Cursor;
 
-    for answer in ["y\n", "Да\n"] {
+    for (answer, mode, fail_end) in [
+        ("y\n", ApplyMode::Ask, false),
+        ("Да\n", ApplyMode::AskSetup, false),
+        ("y\n", ApplyMode::AskSetup, true),
+    ] {
         let dir = temp_config_dir("ask-confirm");
         let domains_original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\", \"tls_fake_sni\"]\n";
         fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
@@ -1048,11 +1068,12 @@ fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
             reached_cap: false,
         }]);
 
+        ipc.fail_end = fail_end;
         let mut reader = Cursor::new(answer.as_bytes());
         let mut writer = Vec::new();
         let result = run_with_interactive_deps(
             &CalibrateTarget::Service(CalibrateService::YouTube),
-            ApplyMode::Ask,
+            mode,
             OutputFormat::Text,
             Some(&dir),
             &mut ipc,
@@ -1061,8 +1082,22 @@ fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
             &mut writer,
         );
 
+        if fail_end {
+            assert_eq!(ipc.apply_calls, 1);
+            assert_eq!(result.code, ExitCode::Runtime);
+            assert!(result.stdout.is_empty());
+            assert!(result.stderr.contains("lease still held"));
+            fs::remove_dir_all(&dir).unwrap();
+            continue;
+        }
         assert_eq!(result.code, ExitCode::Ok);
-        assert!(result.stdout.is_empty(), "{}", result.stdout);
+        if mode == ApplyMode::AskSetup {
+            let summary: Value = serde_json::from_str(&result.stdout).unwrap();
+            assert_eq!(summary["saved"], true);
+            assert_eq!(summary["state"], "active");
+        } else {
+            assert!(result.stdout.is_empty(), "{}", result.stdout);
+        }
         assert!(result.stderr.is_empty(), "{}", result.stderr);
         assert_eq!(ipc.apply_calls, 1);
 
@@ -1091,7 +1126,7 @@ fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
         );
         assert!(out.contains("Применить найденные стратегии? [y/N]: "));
         assert!(out.contains("Обновлены правила: youtube.com"));
-        assert!(out.contains("правила доменов обновлены и применены через ConfigCommand::Apply"));
+        assert!(out.contains("правила доменов сохранены и действуют"));
 
         let updated_domains = fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap();
         assert!(updated_domains.contains("[\"tls_fake_sni\", \"tls_multidisorder\"]"));
@@ -1859,6 +1894,90 @@ fn apply_rollback_keeps_patch_when_another_apply_persists_it() {
 }
 
 #[test]
+fn apply_outcome_distinguishes_pipeline_from_full_activation() {
+    for (response, state, effective, restart, message) in [
+        (json!({"applied":true}), "active", true, false, "действуют"),
+        (
+            json!({"applied":true,"restart_required":false,"state":"active"}),
+            "active",
+            true,
+            false,
+            "действуют",
+        ),
+        (
+            json!({"applied":false,"restart_required":false,"state":"pending"}),
+            "pending",
+            false,
+            false,
+            "ожидается",
+        ),
+        (
+            json!({"applied":false,"restart_required":false,"state":"failed"}),
+            "failed",
+            false,
+            false,
+            "ошибка",
+        ),
+        (
+            json!({"applied":true,"restart_required":true,"state":"requires_restart","new_version":3}),
+            "requires_restart",
+            false,
+            true,
+            "перезапуск",
+        ),
+        (
+            json!({"applied":false,"restart_required":true}),
+            "requires_restart",
+            false,
+            true,
+            "перезапуск",
+        ),
+        (
+            json!({"applied":true,"state":"requires_restart"}),
+            "requires_restart",
+            false,
+            true,
+            "перезапуск",
+        ),
+        (
+            json!({"applied":true,"state":"pending"}),
+            "pending",
+            false,
+            false,
+            "ожидается",
+        ),
+        (
+            json!({"applied":false,"state":"active"}),
+            "pending",
+            false,
+            false,
+            "ожидается",
+        ),
+        (
+            json!({"applied":true,"restart_required":true,"state":"active"}),
+            "requires_restart",
+            false,
+            true,
+            "перезапуск",
+        ),
+    ] {
+        let summary = ApplySummary::from_response(&response);
+        let doc = report::apply_json(&summary);
+        assert_eq!(doc["applied"], response["applied"]);
+        assert_eq!(doc["saved"], true);
+        assert_eq!(doc["effective"], effective);
+        assert_eq!(doc["restart_required"], restart);
+        assert_eq!(doc["state"], state);
+        assert_eq!(doc["new_version"], response["new_version"]);
+        let mut text = String::new();
+        append_apply_summary(&mut text, &summary);
+        assert!(text.contains("сохранены"), "{text}");
+        assert!(text.contains(message), "{text}");
+        assert_eq!(text.contains("действуют"), effective, "{text}");
+    }
+}
+
+#[test]
 fn apply_reports_applied_false_when_service_returns_applied_false() {
     let dir = temp_config_dir("applied-false");
     let original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
@@ -1907,6 +2026,13 @@ fn apply_reports_applied_false_when_service_returns_applied_false() {
     let rendered = render_report(&report, OutputFormat::Text);
     assert!(!rendered.contains("domains.toml не изменён"), "{rendered}");
     assert!(rendered.contains("правила доменов сохранены"), "{rendered}");
+    assert!(rendered.contains("Прикладные проверки: 1/1"), "{rendered}");
+    let doc: Value = serde_json::from_str(&render_report(&report, OutputFormat::Json)).unwrap();
+    assert_eq!(doc["targets"][0]["application_status"], "checked");
+    assert_eq!(doc["targets"][0]["application_success_rate"], 1.0);
+    assert_eq!(doc["apply"]["saved"], true);
+    assert_eq!(doc["apply"]["effective"], false);
+    assert_eq!(doc["apply"]["state"], "pending");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2223,6 +2349,10 @@ fn stage2_rejects_mid_body_rst_and_selects_second_candidate() {
     assert_eq!(target["stage2_schannel_inconclusive"], false);
     assert_eq!(target["trials"][0]["stage2"]["status"], "fail");
     assert_eq!(target["trials"][1]["stage2"]["status"], "pass");
+    assert_eq!(target["application_successes"], 1);
+    assert_eq!(target["application_checks"], 2);
+    assert_eq!(target["application_success_rate"], 0.5);
+    assert_eq!(target["application_verified"], true);
     assert_eq!(
         prober.stage2_calls,
         vec![
@@ -2326,6 +2456,8 @@ fn stage2_rejects_mid_body_timeout_when_content_length_absent_and_drops_all() {
     assert_eq!(target["stage2_schannel_inconclusive"], false);
     assert_eq!(target["trials"][0]["stage2"]["status"], "fail");
     assert_eq!(target["trials"][1]["stage2"]["status"], "fail");
+    assert_eq!(target["application_status"], "checked");
+    assert_eq!(target["application_success_rate"], 0.0);
 }
 
 #[test]
@@ -2357,6 +2489,8 @@ fn stage2_fail_open_on_schannel_pre_body_error_preserves_winner_and_warns() {
     assert_eq!(target["stage2_schannel_inconclusive"], true);
     assert_eq!(target["trials"][0]["stage2"]["status"], "inconclusive");
     assert_eq!(target["trials"][1]["stage2"]["status"], "inconclusive");
+    assert_eq!(target["application_status"], "not_checked");
+    assert_eq!(target["application_checks"], 0);
 
     // Verify text report also includes explicit warning token.
     let mut ipc_text = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
@@ -2616,6 +2750,8 @@ fn stage2_treats_redirects_short_errors_and_empty_bodies_as_inconclusive() {
     assert_eq!(target["winner"], "tls_fake_sni");
     assert_eq!(target["trials"][0]["stage2"]["status"], "inconclusive");
     assert_eq!(target["trials"][1]["stage2"]["status"], "pass");
+    assert_eq!(target["application_checks"], 1);
+    assert_eq!(target["application_success_rate"], 1.0);
 }
 
 #[test]

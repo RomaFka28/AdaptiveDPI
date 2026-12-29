@@ -1134,6 +1134,10 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
         self.inner.complete_flow(flow);
     }
 
+    fn network_changed(&mut self) {
+        self.inner.network_changed();
+    }
+
     fn is_override_flow(&self, flow: &FlowKey) -> bool {
         self.inner.is_override_flow(flow)
     }

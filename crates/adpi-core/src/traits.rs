@@ -258,6 +258,9 @@ pub trait Controller {
     /// Завершает pin потока после handshake.
     fn complete_flow(&mut self, _flow: &FlowKey) {}
 
+    /// Начинает новое поколение сетевых наблюдений после стабилизации интерфейса.
+    fn network_changed(&mut self) {}
+
     /// Возвращает true, если поток сейчас обслуживается под тестовым override.
     ///
     /// Используется pipeline для изоляции калибровочных соединений от

@@ -25,7 +25,8 @@ use adpi_win::installer_windows::{
     ScriptWindivertVerifier, WindivertInstallOptions, WindivertInstaller, WindivertPackageVerifier,
     WindivertSelfTest, INSTALL_ROOT_SDDL, WINDIVERT_INSTALL_ROOT_FILE_NAMES, WINDIVERT_RECORD_FILE,
 };
-use adpi_win::service_manager_windows::WindowsScm;
+use adpi_win::service_manager::ServiceStartMode;
+use adpi_win::service_manager_windows::{service_autostart, WindowsScm};
 use adpi_win::{Scm, ServiceControlError, ServiceState};
 
 use crate::payload::{embedded_payload, extract_and_verify_in, TempPayload};
@@ -78,6 +79,32 @@ pub fn run_install() -> Result<(), SetupFailure> {
     }
 }
 
+fn registered_start_mode() -> Result<ServiceStartMode, SetupFailure> {
+    service_autostart(None).map_err(|error| {
+        SetupFailure::plain(format!(
+            "Не удалось прочитать тип запуска службы в SCM: {error}"
+        ))
+    })
+}
+
+fn start_and_check_mode(
+    previous: Option<ServiceStartMode>,
+    start: impl FnOnce() -> Result<(), SetupFailure>,
+    read_mode: impl FnOnce() -> Result<ServiceStartMode, SetupFailure>,
+) -> Result<(), SetupFailure> {
+    start()?;
+    let expected = previous.unwrap_or(ServiceStartMode::Demand);
+    let actual = read_mode()?;
+    if actual != expected {
+        return Err(SetupFailure::plain(format!(
+            "Тип запуска службы в SCM после запуска: ожидался {}, получен {}.",
+            expected.label(),
+            actual.label()
+        )));
+    }
+    Ok(())
+}
+
 fn fresh_install(
     payload: &TempPayload,
     running_exe: &Path,
@@ -111,7 +138,7 @@ fn fresh_install(
     copy_package(payload.dir(), service_dir).map_err(after_install_error)?;
     let setup_exe = stage_setup_copy(running_exe, install_root).map_err(after_install_error)?;
     let cli = service_dir.join(CLI_EXE);
-    run_cli(&cli, &["start"])?;
+    start_and_check_mode(None, || run_cli(&cli, &["start"]), registered_start_mode)?;
     let attached = wait_for_pipeline(&cli)?;
     register_front_end(&setup_exe)?;
     print_summary(attached);
@@ -169,6 +196,7 @@ fn reinstall(
             "Служба находится в состоянии {previous_state}; переустановка невозможна."
         )));
     }
+    let previous_mode = registered_start_mode()?;
     let mut transaction = ReinstallBackup::prepare(
         payload.dir(),
         install_root,
@@ -202,7 +230,11 @@ fn reinstall(
         // documents are filled in.
         fill_missing_configs(payload.dir(), data_root, &mut transaction.created_configs)?;
         let cli = service_dir.join(CLI_EXE);
-        run_cli(&cli, &["start"])?;
+        start_and_check_mode(
+            Some(previous_mode),
+            || run_cli(&cli, &["start"]),
+            registered_start_mode,
+        )?;
         let attached = wait_for_pipeline(&cli)?;
         if !attached {
             return Err(SetupFailure::plain(
@@ -1056,6 +1088,8 @@ fn print_summary(attached: bool) {
 
 #[cfg(test)]
 mod tests {
+    use adpi_win::service_manager::ServiceStartMode::{DelayedAuto, Demand};
+    use std::cell::Cell;
     use std::fs;
     use std::path::PathBuf;
 
@@ -1065,6 +1099,47 @@ mod tests {
         stage_setup_copy, stage_setup_copy_with, CONFIG_FILES, STAGING_DIR,
     };
     use crate::{SetupFailure, CLI_EXE, SETUP_EXE};
+
+    #[test]
+    fn fresh_install_checks_demand_after_start() {
+        super::start_and_check_mode(None, || Ok(()), || Ok(Demand))
+            .expect("fresh install starts on demand");
+        let started = Cell::new(false);
+        let result = super::start_and_check_mode(
+            None,
+            || {
+                started.set(true);
+                Ok(())
+            },
+            || {
+                assert!(started.get());
+                Ok(DelayedAuto)
+            },
+        );
+        let error = result.expect_err("fresh install must require demand start");
+        assert!(error.to_string().contains("demand"));
+        assert!(error.to_string().contains("delayed_auto"));
+    }
+
+    #[test]
+    fn reinstall_checks_both_autostart_choices_after_start() {
+        for (previous, changed) in [(DelayedAuto, Demand), (Demand, DelayedAuto)] {
+            super::start_and_check_mode(Some(previous), || Ok(()), || Ok(previous))
+                .expect("start preserved the registered mode");
+            let result = super::start_and_check_mode(Some(previous), || Ok(()), || Ok(changed));
+            result.expect_err("start changed the owner's choice");
+        }
+    }
+
+    #[test]
+    fn start_requires_a_successful_scm_readback() {
+        let result = super::start_and_check_mode(
+            Some(DelayedAuto),
+            || Ok(()),
+            || Err(SetupFailure::plain("SCM unavailable")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "SCM unavailable");
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir =

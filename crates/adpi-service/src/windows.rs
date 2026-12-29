@@ -41,11 +41,47 @@ use adpi_win::production::{self, DataPathConfig};
 use adpi_win::service::{self, ControlHandle, Lifecycle, SERVICE_NAME};
 
 use crate::app::{dispatch_payload_for, Authority, DataPathOwner, MaintenanceControl, ServiceApp};
-use crate::learned::{fingerprint_for_directory, LearnedWriter};
+use crate::learned::{fingerprint_for_directory, LearnedWriter, WriterEvent, WriterExit};
 use crate::owner::{resolve_validated_owner_sid, OWNER_SID_ENV};
 
 /// Result of the data-path startup hook: owner plus the policy snapshot version.
 type DataPathStart = Result<Option<(Box<dyn DataPathOwner>, Option<u64>)>, String>;
+
+struct RuntimePath {
+    path: production::DataPath,
+    config: Option<DataPathConfig>,
+    metrics: adpi_win::metrics::LocalMetrics,
+    control: ControlHandle,
+}
+
+impl DataPathOwner for RuntimePath {
+    fn status(&self) -> Arc<dyn crate::app::DataPathStatus> {
+        Arc::new(self.path.control())
+    }
+
+    fn stop(&mut self) {
+        self.path.stop();
+    }
+
+    fn worker_finished(&self) -> Option<bool> {
+        Some(self.path.worker_finished())
+    }
+
+    fn restart(&mut self, cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
+        let config = self
+            .config
+            .take()
+            .ok_or("data path recovery already attempted")?;
+        let restarted = self
+            .path
+            .restart_after_failure(config, self.metrics.clone(), cancelled)
+            .map_err(|error| error.to_string())?;
+        if restarted {
+            self.control.watch_network(&self.path.control());
+        }
+        Ok(restarted)
+    }
+}
 
 /// Set once the service body returns any failure.
 static SERVICE_FAILED: AtomicFlag = AtomicFlag::new(false);
@@ -152,10 +188,12 @@ struct WindowsLifecycle {
     pin_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// Handle of the learned-state writer thread, joined after the data path
     /// stops so its final flush sees the last rank snapshot.
-    learned_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    learned_thread: Arc<Mutex<Option<JoinHandle<WriterExit>>>>,
     event_log: Option<Box<dyn EventLogSink>>,
     /// Set after a successful start, so a later failure is a runtime failure.
     started: Arc<AtomicFlag>,
+    cancelled: Arc<AtomicFlag>,
+    worker_grace_used: AtomicFlag,
 }
 
 impl WindowsLifecycle {
@@ -186,6 +224,8 @@ impl WindowsLifecycle {
             learned_thread: Arc::new(Mutex::new(None)),
             event_log,
             started: Arc::new(AtomicFlag::new(false)),
+            cancelled: Arc::new(AtomicFlag::new(false)),
+            worker_grace_used: AtomicFlag::new(false),
         }
     }
 
@@ -196,37 +236,74 @@ impl WindowsLifecycle {
     /// write. Only then is the block removed, so no retry can put it back
     /// after a stop.
     fn stop_dns_pin(&self, app: &Arc<ServiceApp>) {
-        app.shutdown_signal().request();
-        let handle = self
-            .pin_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        // No pin pass ran in this lifecycle, so nothing was written and the
-        // real hosts file must not be touched (unit tests rely on this).
-        let Some(handle) = handle else {
-            return;
-        };
-        let _ = handle.join();
-        clear_dns_pin(app);
+        stop_dns_pin(&self.pin_thread, app);
     }
 
-    /// Stops the learned-state writer and waits for its final flush.
-    ///
-    /// Called after the data path is closed and joined: the last rank snapshot
-    /// is then final, and the writer persists it before releasing the lock.
     fn stop_learned(&self, app: &Arc<ServiceApp>) {
-        app.shutdown_signal().request();
-        let handle = self
-            .learned_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
+        stop_learned(&self.learned_thread, app);
+    }
+}
+
+fn stop_dns_pin(pin_thread: &Mutex<Option<JoinHandle<()>>>, app: &Arc<ServiceApp>) {
+    app.shutdown_signal().request();
+    let handle = pin_thread
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    // No pin pass ran in this lifecycle, so nothing was written and the
+    // real hosts file must not be touched (unit tests rely on this).
+    let Some(handle) = handle else {
+        return;
+    };
+    let _ = handle.join();
+    clear_dns_pin(app);
+}
+
+/// Stops the learned-state writer and waits for its final flush.
+///
+/// Called after the data path is closed and joined: the last rank snapshot
+/// is then final, and the writer persists it before releasing the lock.
+fn stop_learned(learned_thread: &Mutex<Option<JoinHandle<WriterExit>>>, app: &Arc<ServiceApp>) {
+    app.shutdown_signal().request();
+    let handle = learned_thread
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(handle) = handle {
+        join_learned(handle);
+    }
+}
+
+fn join_learned(handle: JoinHandle<WriterExit>) {
+    let message = match handle.join() {
+        Ok(WriterExit::Flushed) => return,
+        Ok(WriterExit::OwnershipLost) => "learned state: ownership lost, writer stopped",
+        Ok(WriterExit::FlushFailed) => "learned state: final write failed",
+        Err(_) => "learned state: writer panicked",
+    };
+    learned_event(EventLevel::Warning, message);
+}
+
+fn report_writer_event(event: WriterEvent) {
+    match event {
+        WriterEvent::WriteFailed => {
+            learned_event(EventLevel::Warning, "learned state: write failed, retrying")
+        }
+        WriterEvent::Recovered => {
+            learned_event(EventLevel::Information, "learned state: writes resumed")
         }
     }
+}
 
+fn learned_event(level: EventLevel, message: &'static str) {
+    // The lifecycle's event log handle belongs to the SCM thread. Open the
+    // same source on the writer or cleanup thread only on state changes.
+    if let Ok(mut log) = WindowsEventLog::open() {
+        let _ = log.write(level, SERVICE_ERROR_EVENT_ID, message);
+    }
+}
+
+impl WindowsLifecycle {
     fn event(&mut self, level: EventLevel, event_id: u32, message: &str) {
         if let Some(log) = self.event_log.as_mut() {
             let _ = log.write(level, event_id, message);
@@ -246,16 +323,11 @@ impl WindowsLifecycle {
             .ok_or_else(|| "service is not started".to_owned())
     }
 
-    fn stop_server(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop.request();
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+    fn check_startup(&self) -> Result<(), String> {
+        check_startup(&self.cancelled)
     }
 
-    fn start_inner(&mut self) -> Result<(), String> {
+    fn start_inner(&mut self, completed: &mut dyn FnMut()) -> Result<(), String> {
         let process_sid = current_user_sid().map_err(|error| format!("process SID: {error}"))?;
         let explicit = std::env::var(OWNER_SID_ENV).ok();
         let program_data = std::env::var_os("ProgramData").map(PathBuf::from);
@@ -294,6 +366,8 @@ impl WindowsLifecycle {
         let bundle = (*config_store.current()).clone();
         let bundle_version = crate::app::config_version(config_store.as_ref());
         let install_root = Self::data_path_install_root()?;
+        completed();
+        self.check_startup()?;
 
         let endpoint =
             LocalEndpoint::new(owner_sid).map_err(|error| format!("owner SID: {error}"))?;
@@ -324,10 +398,13 @@ impl WindowsLifecycle {
         let pin_app = Arc::clone(&app);
         let pin_thread = Arc::clone(&self.pin_thread);
         let learned_thread = Arc::clone(&self.learned_thread);
+        let cancelled = Arc::clone(&self.cancelled);
         self.start_bound_with_data_path(
             app,
             server,
-            Some(Arc::new(ControlMaintenance { handle: control })),
+            Some(Arc::new(ControlMaintenance {
+                handle: control.clone(),
+            })),
             move || {
                 let config = DataPathConfig {
                     config: bundle,
@@ -335,11 +412,18 @@ impl WindowsLifecycle {
                     log_dir,
                     learned: learned_seed,
                 };
-                let path = production::start(config, metrics)
+                let path = production::start(config.clone(), metrics.clone())
                     .map_err(|error| format!("data path: {error}"))?;
+                control.watch_network(&path.control());
+                check_startup(&cancelled)?;
                 if let Some(writer) = learned_writer {
                     let runtime = path.control().selection_runtime();
-                    match LearnedWriter::spawn(writer, runtime, pin_app.shutdown_signal()) {
+                    match LearnedWriter::spawn_reporting(
+                        writer,
+                        runtime,
+                        pin_app.shutdown_signal(),
+                        report_writer_event,
+                    ) {
                         Ok(handle) => {
                             *learned_thread
                                 .lock()
@@ -350,15 +434,22 @@ impl WindowsLifecycle {
                         }
                     }
                 }
+                check_startup(&cancelled)?;
                 if let Some(handle) = spawn_dns_pin(&pin_app, &dns_pin) {
                     *pin_thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
                 }
                 Ok(Some((
-                    Box::new(path) as Box<dyn DataPathOwner>,
+                    Box::new(RuntimePath {
+                        path,
+                        config: Some(config),
+                        metrics,
+                        control,
+                    }) as Box<dyn DataPathOwner>,
                     Some(bundle_version),
                 )))
             },
             serve_request,
+            completed,
         )
     }
 
@@ -394,7 +485,7 @@ impl WindowsLifecycle {
     where
         H: Fn(&Arc<ServiceApp>, &[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
     {
-        self.start_bound_with_data_path(app, server, maintenance, || Ok(None), handler)
+        self.start_bound_with_data_path(app, server, maintenance, || Ok(None), handler, &mut || {})
     }
 
     /// Как [`WindowsLifecycle::start_bound`], но сначала запускает data path.
@@ -411,6 +502,7 @@ impl WindowsLifecycle {
         maintenance: Option<Arc<dyn MaintenanceControl>>,
         start_data_path: D,
         handler: H,
+        completed: &mut dyn FnMut(),
     ) -> Result<(), String>
     where
         H: Fn(&Arc<ServiceApp>, &[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
@@ -422,6 +514,7 @@ impl WindowsLifecycle {
         // A failure here drops `server` without an IPC thread, so the pipe is
         // closed and the host never leaves Stopped. The caller reports the
         // error and the SCM sees a failed start, not a Running service.
+        self.check_startup()?;
         let started = match start_data_path() {
             Ok(started) => started,
             Err(error) => {
@@ -443,7 +536,15 @@ impl WindowsLifecycle {
         // host must be Running before the transport can accept a client.
         // Starting IPC first leaves ServiceHost in Stopped while SCM allows
         // pause/resume, and both transitions fail.
-        if let Err(error) = app.service_start() {
+        let startup = self
+            .check_startup()
+            .and_then(|()| app.service_start().map_err(|e| e.to_string()))
+            .and_then(|()| {
+                completed();
+                self.check_startup()
+            });
+        if let Err(error) = startup {
+            app.shutdown_signal().request();
             let cleanup = app.service_stop();
             self.stop_dns_pin(&app);
             self.stop_learned(&app);
@@ -483,11 +584,6 @@ impl WindowsLifecycle {
                 self.stop = Some(stop);
                 self.thread = Some(thread);
                 self.app = Some(app);
-                self.event(
-                    EventLevel::Information,
-                    SERVICE_STARTED_EVENT_ID,
-                    "service started",
-                );
                 Ok(())
             }
             Err(error) => {
@@ -596,55 +692,205 @@ fn clear_dns_pin(app: &Arc<ServiceApp>) {
     }
 }
 
+// Startup may finish after the SCM thread has already timed out. In that case
+// the undelivered resources still belong to the worker and must be cancelled.
+#[derive(Default)]
+struct StartedService {
+    app: Option<Arc<ServiceApp>>,
+    stop: Option<PipeStopHandle>,
+    thread: Option<JoinHandle<()>>,
+    pin_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    learned_thread: Arc<Mutex<Option<JoinHandle<WriterExit>>>>,
+}
+
+impl Drop for StartedService {
+    fn drop(&mut self) {
+        if let Some(app) = self.app.take() {
+            app.shutdown_signal().request();
+            if let Some(stop) = self.stop.take() {
+                stop.request();
+            }
+            let _ = app.service_stop();
+            stop_dns_pin(&self.pin_thread, &app);
+            stop_learned(&self.learned_thread, &app);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+// A synchronous packet owner or pipe handler may block. The SCM thread
+// waits only for completed steps, with a fresh budget after each step.
+fn supervise_transition<T: Send + 'static>(
+    timeout: std::time::Duration,
+    completed: &mut dyn FnMut(),
+    work: impl FnOnce(&mut dyn FnMut()) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::Builder::new()
+        .name("adpi-transition".into())
+        .spawn(move || {
+            let result = work(&mut || {
+                let _ = sender.send(None);
+            });
+            let _ = sender.send(Some(result));
+        })
+        .map_err(|error| error.to_string())?;
+    loop {
+        match receiver.recv_timeout(timeout) {
+            Ok(None) => completed(),
+            Ok(Some(result)) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("service worker panicked".to_owned())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err("service transition timed out".to_owned())
+            }
+        }
+    }
+}
+
+fn check_startup(cancelled: &AtomicFlag) -> Result<(), String> {
+    if cancelled.load(AtomicOrdering::Acquire) {
+        return Err("service startup cancelled".to_owned());
+    }
+    Ok(())
+}
+
+fn supervise_startup<T: Send + 'static>(
+    timeout: std::time::Duration,
+    completed: &mut dyn FnMut(),
+    work: impl FnOnce(&mut dyn FnMut(), Arc<AtomicFlag>) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let cancelled = Arc::new(AtomicFlag::new(false));
+    let worker_flag = Arc::clone(&cancelled);
+    let result = supervise_transition(timeout, completed, move |done| work(done, worker_flag));
+    if result.is_err() {
+        cancelled.store(true, AtomicOrdering::Release);
+    }
+    result
+}
+
 impl Lifecycle for WindowsLifecycle {
     fn start(&mut self) -> Result<(), String> {
-        match self.start_inner() {
-            Ok(()) => Ok(()),
-            Err(message) => self.fail(format!("service start failed: {message}")),
-        }
+        self.start_with_progress(&mut || {})
+    }
+
+    fn start_with_progress(&mut self, completed: &mut dyn FnMut()) -> Result<(), String> {
+        let control = Arc::clone(&self.control);
+        let pin = Arc::clone(&self.pin_thread);
+        let learned = Arc::clone(&self.learned_thread);
+        let startup = supervise_startup(
+            service::TRANSITION_TIMEOUT,
+            completed,
+            move |done, cancelled| {
+                let mut worker = WindowsLifecycle::with_event_log(control, None);
+                worker.cancelled = cancelled;
+                worker.pin_thread = pin;
+                worker.learned_thread = learned;
+                worker.start_inner(done)?;
+                Ok(StartedService {
+                    app: worker.app,
+                    stop: worker.stop,
+                    thread: worker.thread,
+                    pin_thread: worker.pin_thread,
+                    learned_thread: worker.learned_thread,
+                })
+            },
+        );
+        let mut resources = match startup {
+            Ok(resources) => resources,
+            Err(message) => return self.fail(format!("service start failed: {message}")),
+        };
+        self.app = resources.app.take();
+        self.stop = resources.stop.take();
+        self.thread = resources.thread.take();
+        Ok(())
     }
 
     fn running(&mut self) {
         self.started.store(true, AtomicOrdering::SeqCst);
+        self.event(
+            EventLevel::Information,
+            SERVICE_STARTED_EVENT_ID,
+            "service started",
+        );
     }
 
     fn stop(&mut self) -> Result<(), String> {
-        let app = self.app()?;
-        // Close/join the packet thread before stopping IPC: a pause/resume
-        // handler can be waiting on this loop while the loop would otherwise
-        // wait for the IPC join.
-        let data_path_error = app.close_data_path();
-        self.stop_server();
-        let stop_result = app.service_stop();
-        self.stop_dns_pin(&app);
-        self.stop_learned(&app);
-        if let Some(message) = data_path_error {
-            return Err(message);
-        }
-        stop_result.map_err(|error| error.to_string())?;
-        self.event(
-            EventLevel::Information,
-            SERVICE_STOPPED_EVENT_ID,
-            "service stopped",
-        );
-        Ok(())
+        self.stop_with_progress(false, &mut || {})
     }
 
     fn shutdown(&mut self) -> Result<(), String> {
+        self.stop_with_progress(true, &mut || {})
+    }
+
+    fn stop_with_progress(
+        &mut self,
+        shutdown: bool,
+        completed: &mut dyn FnMut(),
+    ) -> Result<(), String> {
         let app = self.app()?;
-        let data_path_error = app.close_data_path();
-        self.stop_server();
-        let shutdown_result = app.service_shutdown();
-        self.stop_dns_pin(&app);
-        self.stop_learned(&app);
-        if let Some(message) = data_path_error {
-            return Err(message);
+        let stop = self.stop.clone();
+        let server = self.thread.take();
+        let pin = self
+            .pin_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let learned = self
+            .learned_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let signal = app.shutdown_signal();
+        let result = supervise_transition(service::TRANSITION_TIMEOUT, completed, move |done| {
+            let data_path_error = app.close_data_path();
+            done();
+            if let Some(stop) = stop {
+                stop.request();
+            }
+            if let Some(thread) = server {
+                let _ = thread.join();
+                done();
+            }
+            let result = if shutdown {
+                app.service_shutdown()
+            } else {
+                app.service_stop()
+            };
+            app.shutdown_signal().request();
+            if let Some(thread) = pin {
+                let _ = thread.join();
+                clear_dns_pin(&app);
+                done();
+            }
+            if let Some(thread) = learned {
+                join_learned(thread);
+                done();
+            }
+            if let Some(message) = data_path_error {
+                return Err(message);
+            }
+            result.map_err(|error| error.to_string())
+        });
+        if let Err(error) = result {
+            if let Some(stop) = self.stop.take() {
+                stop.request();
+            }
+            signal.request();
+            return self.fail(error);
         }
-        shutdown_result.map_err(|error| error.to_string())?;
+        self.stop = None;
         self.event(
             EventLevel::Information,
             SERVICE_STOPPED_EVENT_ID,
-            "service shutdown",
+            if shutdown {
+                "service shutdown"
+            } else {
+                "service stopped"
+            },
         );
         Ok(())
     }
@@ -673,16 +919,44 @@ impl Lifecycle for WindowsLifecycle {
         Ok(())
     }
 
+    fn check_worker(&mut self, stopping: &dyn Fn() -> bool) {
+        if let Some(app) = &self.app {
+            match app.recover_data_path(stopping) {
+                Ok(true) => app.record("data path restarted after worker exit"),
+                Ok(false) => {}
+                Err(reason) => {
+                    let message = format!("data path recovery failed: {reason}");
+                    app.record(&message);
+                    self.event(EventLevel::Error, SERVICE_ERROR_EVENT_ID, &message);
+                }
+            }
+        }
+    }
+
+    fn check_network(&mut self, _reason: service::NetworkEvent) {
+        // Check the local adapter only, even when it has received no packets.
+        if let Some(app) = &self.app {
+            if app.data_path_failed() && !app.worker_can_recover() {
+                app.shutdown_signal().request();
+            }
+        }
+    }
+
     fn shutdown_requested(&self) -> bool {
-        self.app
-            .as_ref()
-            .is_some_and(|app| app.shutdown_requested() || app.data_path_failed())
+        self.app.as_ref().is_some_and(|app| {
+            // A close may be published just before thread exit, or between
+            // poll_worker and this check. Allow at most one more SCM tick.
+            app.shutdown_requested()
+                || (app.data_path_failed()
+                    && (!app.worker_can_recover()
+                        || self.worker_grace_used.swap(true, AtomicOrdering::SeqCst)))
+        })
     }
 
     fn terminal_stop_code(&self) -> Option<u32> {
         self.app
             .as_ref()
-            .filter(|app| app.data_path_failed())
+            .filter(|app| self.thread.is_none() || app.data_path_failed())
             .map(|_| 1)
     }
 }
@@ -787,6 +1061,11 @@ mod tests {
         lifecycle
             .start_bound(Arc::clone(&app), server, None, handler)
             .expect("startup succeeds");
+        assert!(events
+            .records()
+            .iter()
+            .all(|record| record.event_id != SERVICE_STARTED_EVENT_ID));
+        lifecycle.running();
 
         let status = App::status(app.as_ref()).expect("status succeeds");
         assert_eq!(
@@ -966,6 +1245,70 @@ mod tests {
     }
 
     #[test]
+    fn late_startup_rolls_back_before_ipc_after_timeout() {
+        let sid = current_user_sid().unwrap();
+        let endpoint = LocalEndpoint::new(sid.clone()).unwrap();
+        let name = unique_name(&sid);
+        let server =
+            PipeServer::bind_with_name(&name, endpoint.acl(), DEFAULT_MAX_INSTANCES).unwrap();
+        let app = Arc::new(ServiceApp::new(Some(name)));
+        let worker_app = app.clone();
+        let (release, barrier) = std::sync::mpsc::channel();
+        let (sent, received) = std::sync::mpsc::channel();
+        let result = supervise_startup(
+            Duration::from_millis(100),
+            &mut || {},
+            move |done, cancelled| {
+                let mut worker = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+                worker.cancelled = cancelled;
+                let result = worker.start_bound_with_data_path(
+                    worker_app,
+                    server,
+                    None,
+                    || Ok(None),
+                    serve_request,
+                    &mut || {
+                        done();
+                        barrier.recv_timeout(Duration::from_secs(3)).unwrap();
+                    },
+                );
+                sent.send((result.is_err(), worker.thread.is_none()))
+                    .unwrap();
+                Ok(())
+            },
+        );
+        release.send(()).unwrap();
+        assert_eq!(result.unwrap_err(), "service transition timed out");
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (true, true)
+        );
+        assert!(app.shutdown_requested());
+        assert_eq!(
+            App::status(app.as_ref()).unwrap()["state"],
+            serde_json::json!("stopped")
+        );
+    }
+
+    #[test]
+    fn stalled_worker_gets_no_periodic_progress_and_releases_the_waiter() {
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let mut steps = 0;
+        let result = supervise_transition(
+            Duration::from_millis(100),
+            &mut || steps += 1,
+            move |done| {
+                done();
+                let _ = stalled.recv();
+                Ok(())
+            },
+        );
+        drop(release);
+        assert_eq!(steps, 1);
+        assert_eq!(result.unwrap_err(), "service transition timed out");
+    }
+
+    #[test]
     fn stop_closes_the_data_path_before_joining_ipc() {
         let sid = current_user_sid().expect("current user SID");
         let endpoint = LocalEndpoint::new(sid.clone()).expect("valid endpoint");
@@ -980,7 +1323,11 @@ mod tests {
             .start_bound(app.clone(), server, None, serve_request)
             .expect("startup succeeds");
 
-        lifecycle.stop().expect("service stops");
+        let mut steps = 0;
+        lifecycle
+            .stop_with_progress(false, &mut || steps += 1)
+            .expect("service stops");
+        assert_eq!(steps, 2, "data path and IPC thread both finished");
 
         let tail = App::log_tail(app.as_ref(), 100).expect("log is readable");
         let lines: Vec<&str> = tail["lines"]
@@ -1026,9 +1373,18 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner) = Some(state);
             Ok(None)
         };
+        let mut steps = 0;
         lifecycle
-            .start_bound_with_data_path(app.clone(), server, None, start, serve_request)
+            .start_bound_with_data_path(
+                app.clone(),
+                server,
+                None,
+                start,
+                serve_request,
+                &mut || steps += 1,
+            )
             .expect("startup succeeds");
+        assert_eq!(steps, 1);
 
         assert_eq!(
             observed
@@ -1058,7 +1414,7 @@ mod tests {
 
         let start = || -> DataPathStart { Err("fake data path start failure".to_owned()) };
         let error = lifecycle
-            .start_bound_with_data_path(app.clone(), server, None, start, serve_request)
+            .start_bound_with_data_path(app.clone(), server, None, start, serve_request, &mut || {})
             .expect_err("a data path start failure must fail the service start");
         assert!(
             error.contains("fake data path start failure"),
@@ -1479,6 +1835,53 @@ mod tests {
     }
 
     #[test]
+    fn worker_exit_between_polls_gets_one_tick_to_finish_before_shutdown() {
+        struct ExitingOwner {
+            finished: Arc<AtomicBool>,
+            failed: Arc<AtomicBool>,
+        }
+        impl DataPathOwner for ExitingOwner {
+            fn status(&self) -> Arc<dyn DataPathStatus> {
+                if self.failed.load(Ordering::SeqCst) {
+                    Arc::new(AlreadyClosedStatus)
+                } else {
+                    Arc::new(LiveStatus)
+                }
+            }
+            fn worker_finished(&self) -> Option<bool> {
+                Some(self.finished.load(Ordering::SeqCst))
+            }
+            fn restart(&mut self, cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
+                assert!(!cancelled());
+                self.failed.store(false, Ordering::SeqCst);
+                self.finished.store(false, Ordering::SeqCst);
+                Ok(true)
+            }
+            fn stop(&mut self) {}
+        }
+        for exits in [false, true] {
+            let finished = Arc::new(AtomicBool::new(false));
+            let failed = Arc::new(AtomicBool::new(true));
+            let app = Arc::new(ServiceApp::new(None));
+            app.attach_owned_data_path(Box::new(ExitingOwner {
+                finished: finished.clone(),
+                failed: failed.clone(),
+            }))
+            .unwrap();
+            let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+            lifecycle.app = Some(app.clone());
+            lifecycle.check_worker(&|| false);
+            assert!(!lifecycle.shutdown_requested());
+            assert!(failed.load(Ordering::SeqCst));
+            finished.store(exits, Ordering::SeqCst);
+            lifecycle.check_worker(&|| false);
+            assert_eq!(lifecycle.shutdown_requested(), !exits);
+            assert_eq!(app.data_path_failed(), !exits);
+            assert_eq!(failed.load(Ordering::SeqCst), !exits);
+        }
+    }
+
+    #[test]
     fn an_already_closed_first_outcome_is_a_fatal_self_close() {
         let (lifecycle, app, status) = lifecycle_with_already_closed();
         assert!(app.data_path_failed());
@@ -1523,6 +1926,7 @@ mod tests {
     /// A normal close is in progress: open is false, but no outcome yet.
     #[derive(Debug)]
     struct ClosingStatus {
+        open_checks: std::sync::atomic::AtomicUsize,
         open: AtomicBool,
         closing: AtomicBool,
         outcome: Mutex<Option<CloseOutcome>>,
@@ -1534,6 +1938,7 @@ mod tests {
         }
 
         fn is_open(&self) -> bool {
+            self.open_checks.fetch_add(1, Ordering::SeqCst);
             self.open.load(Ordering::SeqCst)
         }
 
@@ -1586,6 +1991,7 @@ mod tests {
 
     fn lifecycle_with_closing_status() -> (WindowsLifecycle, Arc<ServiceApp>, Arc<ClosingStatus>) {
         let status = Arc::new(ClosingStatus {
+            open_checks: std::sync::atomic::AtomicUsize::new(0),
             open: AtomicBool::new(true),
             closing: AtomicBool::new(false),
             outcome: Mutex::new(None),
@@ -1687,6 +2093,10 @@ mod tests {
     }
 
     impl Lifecycle for FatalLoopLifecycle {
+        fn check_network(&mut self, reason: service::NetworkEvent) {
+            self.inner.check_network(reason);
+        }
+
         fn start(&mut self) -> Result<(), String> {
             Ok(())
         }
@@ -1714,6 +2124,32 @@ mod tests {
         fn terminal_stop_code(&self) -> Option<u32> {
             self.inner.terminal_stop_code()
         }
+    }
+
+    #[test]
+    fn burst_of_network_events_runs_one_check() {
+        let (inner, app, status) = lifecycle_with_closing_status();
+        let mut driver =
+            LifecycleDriver::new(RecordingReporter::default(), FatalLoopLifecycle { inner });
+        driver.begin().unwrap();
+        status.open_checks.store(0, Ordering::SeqCst);
+        let events = service::NetworkEvents::default();
+        let start = std::time::Instant::now();
+        for i in 0..20 {
+            let now = start + Duration::from_millis(50 * i);
+            events.signal(service::NetworkEvent::NetworkChanged, now);
+            driver.poll_network(&events, now);
+        }
+        driver.poll_network(&events, start + Duration::from_millis(2949));
+        assert_eq!(status.open_checks.load(Ordering::SeqCst), 0);
+        driver.poll_network(&events, start + Duration::from_millis(2950));
+        assert_eq!(status.open_checks.load(Ordering::SeqCst), 1);
+        driver.poll_network(&events, start + Duration::from_secs(12));
+        assert_eq!(status.open_checks.load(Ordering::SeqCst), 1);
+        assert!(status.is_open());
+        assert_eq!(status.close_outcome(), None);
+        assert!(!app.shutdown_requested());
+        assert_eq!(driver.state(), RuntimeState::Running);
     }
 
     /// One serve_with_control iteration: a shutdown request is handled as

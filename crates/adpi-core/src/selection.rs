@@ -1069,6 +1069,15 @@ impl Selector {
         self.next_status_event = self.compute_next_status_event();
     }
 
+    fn network_changed(&mut self) {
+        self.domains.clear();
+        self.pins.clear();
+        self.ip_states.clear();
+        self.last_ip_prune = None;
+        self.global = Breaker::new(self.policy.global_breaker);
+        self.bump_status_generation();
+    }
+
     /// Возвращает маркер status-полей домена, не копируя остаток cooldown.
     fn status_marker(&self, key: &RuleKey, now: Duration) -> Option<StatusMarker> {
         let state = self.domains.get(key)?;
@@ -2583,6 +2592,16 @@ impl Controller for SelectorController {
 
     fn observe(&self, _event: &AuditEvent) {}
 
+    fn network_changed(&mut self) {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .network_changed();
+        // Ручные настройки и кандидаты живут отдельно от сетевых наблюдений.
+        // Публикуем пустой ранг сразу, до очередного периода записи.
+        self.publish_selection_status(true);
+    }
+
     fn publish_traffic(&self, traffic: &crate::traffic::TrafficLedger) {
         // Presentation-only one-way projection: nothing here touches the
         // selector state, candidates or budget.
@@ -3469,6 +3488,64 @@ mod tests {
         assert_eq!(
             controller.decide_at(&f7, Some(&allowed), Duration::from_secs(5)),
             Decision::Apply(primary)
+        );
+    }
+
+    #[test]
+    fn network_change_drops_rank_and_retains_manual_choice_with_the_same_rules() {
+        let domain = DomainName::parse("example.com").unwrap();
+        let first = StrategyId::new("first");
+        let second = StrategyId::new("second");
+        let allowed = vec![first.clone(), second.clone()];
+        let candidates = BTreeMap::from([(domain.clone(), allowed.clone())]);
+        let runtime = Arc::new(SelectionRuntime::new());
+        runtime.set_auto_switch(true);
+        let mut controller = SelectorController::with_runtime(
+            SelectionPolicy::default(),
+            candidates,
+            Arc::clone(&runtime),
+        );
+        let flow = shadow_flow(42_000);
+        let now = Duration::from_secs(1);
+        assert_eq!(
+            controller.decide_at(&flow, Some(&domain), now),
+            Decision::Apply(first.clone())
+        );
+        controller.record_outcome(
+            &flow,
+            &domain,
+            &first,
+            HandshakeOutcome::Success,
+            Duration::ZERO,
+            now,
+        );
+        controller.publish_rank();
+        assert_eq!(runtime.rank_snapshot().entries.len(), 1);
+        runtime.set_test_override(
+            domain.clone(),
+            Some(second.clone()),
+            Duration::from_secs(30),
+        );
+        controller.network_changed();
+        assert!(runtime.rank_snapshot().entries.is_empty());
+        assert!(controller.pinned_strategy(&flow).is_none());
+        assert!(controller.domain_state(&domain).is_none());
+        assert!(runtime.auto_switch());
+        assert_eq!(
+            controller.decide_at(&shadow_flow(42_001), Some(&domain), now),
+            Decision::Apply(second)
+        );
+        runtime.clear_test_override();
+        assert_eq!(
+            controller.decide_at(&shadow_flow(42_002), Some(&domain), now),
+            Decision::Apply(first)
+        );
+        assert_eq!(
+            controller
+                .domain_state(&domain)
+                .expect("domain")
+                .candidates(),
+            allowed
         );
     }
 

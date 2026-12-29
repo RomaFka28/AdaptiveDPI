@@ -734,6 +734,37 @@ fn without_the_opt_in_a_silent_handshake_stays_pending() {
 }
 
 #[test]
+fn network_change_releases_observations_without_a_late_success_or_timeout() {
+    let clock = FakeClock::new();
+    let ttl = Duration::from_secs(10);
+    let (mut pipeline, metrics, log) = build(
+        &clock,
+        [
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+            inbound_server_hello(),
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+        ],
+        vec![tls_split()],
+        ttl,
+    );
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    pipeline.cancel_pending_observations();
+    assert_eq!(log.borrow().completes, 1);
+    pipeline.run_next().expect("late ServerHello");
+    assert!(outcomes(&log).is_empty());
+
+    pipeline.run_next().expect("new SYN");
+    pipeline.run_next().expect("new ClientHello");
+    clock.advance(ttl);
+    pipeline.prune_pending_handshakes();
+    assert_eq!(outcomes(&log), vec![HandshakeOutcome::Timeout]);
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+}
+
+#[test]
 fn timeout_needs_the_full_pin_ttl_and_is_counted_once() {
     let clock = FakeClock::new();
     let ttl = Duration::from_millis(10);
@@ -1049,6 +1080,45 @@ fn split_outputs_are_not_treated_as_client_hello_retransmissions() {
     assert_eq!(outcomes(&log), vec![HandshakeOutcome::Success]);
     assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 0);
     assert_eq!(metrics.counter(METRIC_INJECTED), 1);
+}
+
+#[test]
+fn local_send_error_on_held_tail_releases_observation_even_after_retry() {
+    let clock = FakeClock::new();
+    let ttl = Duration::from_secs(10);
+    let payload = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let segments = generate::tcp_segments(&payload, generate::HTTPS_PORT, 1, payload.len() / 2);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b"");
+    let strategy = tcp_tail_split(payload.len() - 5);
+    let log = Rc::new(RefCell::new(ObservationLog::default()));
+    let controller = ObserverController::new(Rc::clone(&log), &strategy.id);
+    let mut pipeline = Pipeline::new(
+        config(vec![strategy], ttl),
+        FakePacketSource::new(std::iter::once(syn).chain(segments.iter().cloned())),
+        FakePacketSink::failing_after(2),
+        clock.clone(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+    pipeline.run_next().expect("SYN");
+    for _ in &segments {
+        assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    }
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert!(pipeline.run_next().is_err());
+    assert_eq!(log.borrow().completes, 1);
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    clock.advance(ttl);
+    pipeline.prune_pending_handshakes();
+    assert!(outcomes(&log).is_empty());
+    assert_eq!(log.borrow().completes, 1);
 }
 
 #[test]

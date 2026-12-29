@@ -34,7 +34,7 @@ use adpi_win::doctor::{
 };
 use adpi_win::metrics::LocalMetrics;
 #[cfg(windows)]
-use adpi_win::production::{DataPath, DataPathControl};
+use adpi_win::production::DataPathControl;
 use adpi_win::{CloseOutcome, PolicySnapshot, RuleCounts};
 use serde_json::{json, Value};
 
@@ -433,21 +433,20 @@ fn domain_selection_view(
 /// освобождает загруженный модуль. Сервис хранит владельца рядом с control,
 /// поэтому stop не может сообщить Stopped, пока поток не joined.
 pub trait DataPathOwner: Send {
+    /// Для восстанавливаемого канала сообщает о выходе потока независимо от трафика.
+    fn worker_finished(&self) -> Option<bool> {
+        None
+    }
+
+    /// Заменяет завершённый канал после подтверждённого освобождения ресурсов.
+    fn restart(&mut self, _cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
+        Err("data path recovery unavailable".into())
+    }
+
     /// Возвращает разделяемый контрольный порт того же data path.
     fn status(&self) -> Arc<dyn DataPathStatus>;
     /// Закрывает handle и присоединяет packet thread.
     fn stop(&mut self);
-}
-
-#[cfg(windows)]
-impl<L: Send + 'static> DataPathOwner for DataPath<L> {
-    fn status(&self) -> Arc<dyn DataPathStatus> {
-        Arc::new(DataPath::control(self))
-    }
-
-    fn stop(&mut self) {
-        DataPath::stop(self);
-    }
 }
 
 /// Порт команд сервиса.
@@ -1082,6 +1081,8 @@ pub struct ServiceApp {
     config_publication_failure: Mutex<Option<(u64, String)>>,
     /// Sticky terminal failure; reattach/start must never clear it.
     terminal_fatal: AtomicBool,
+    #[cfg(any(windows, test))]
+    recovery_attempted: AtomicBool,
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
     domains: Mutex<BTreeSet<String>>,
     config_store: Option<Arc<FileConfigStore>>,
@@ -1325,6 +1326,8 @@ impl ServiceApp {
             config_apply: Mutex::new(()),
             config_publication_failure: Mutex::new(None),
             terminal_fatal: AtomicBool::new(false),
+            #[cfg(any(windows, test))]
+            recovery_attempted: AtomicBool::new(false),
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
             config_store: None,
@@ -1655,6 +1658,77 @@ impl ServiceApp {
         self.config_store
             .as_ref()
             .map(|store| config_version(store.as_ref()))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn recover_data_path(&self, stopping: &dyn Fn() -> bool) -> Result<bool, String> {
+        let cancelled = || stopping() || self.shutdown_requested();
+        // Avoid waiting on config publication during an ordinary SCM tick.
+        if cancelled()
+            || !lock(&self.data_path)
+                .as_ref()
+                .and_then(|path| path.owner.as_ref()?.worker_finished())
+                .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let mut session = lock(&self.calibration_session);
+        let mut guard = lock(&self.data_path);
+        let Some(attached) = guard.as_mut() else {
+            return Ok(false);
+        };
+        let Some(owner) = attached.owner.as_mut() else {
+            return Ok(false);
+        };
+        if cancelled()
+            || attached.fatal
+            || self.terminal_fatal.load(Ordering::SeqCst)
+            || owner.worker_finished() != Some(true)
+        {
+            return Ok(false);
+        }
+        self.invalidate_calibration(&mut session);
+        attached.status.clear_test_override();
+        let result = if self.recovery_attempted.swap(true, Ordering::SeqCst) {
+            Err("data path worker exited again after recovery".to_owned())
+        } else {
+            owner.restart(&cancelled)
+        };
+        match result {
+            Ok(true) => {
+                attached.status = owner.status();
+                attached
+                    .status
+                    .set_policy_snapshot_version(attached.snapshot_version);
+                Ok(true)
+            }
+            Ok(false) if cancelled() => Ok(false),
+            other => {
+                attached.fatal = true;
+                self.terminal_fatal.store(true, Ordering::SeqCst);
+                Err(other
+                    .err()
+                    .unwrap_or_else(|| "worker exited without confirmed failure".into()))
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn worker_can_recover(&self) -> bool {
+        !self.terminal_fatal.load(Ordering::SeqCst)
+            && !self.recovery_attempted.load(Ordering::SeqCst)
+            && lock(&self.data_path).as_ref().is_some_and(|path| {
+                !path.fatal
+                    && !path
+                        .status
+                        .close_outcome()
+                        .is_some_and(CloseOutcome::is_failed)
+                    && path
+                        .owner
+                        .as_ref()
+                        .and_then(|owner| owner.worker_finished())
+                        .is_some()
+            })
     }
 
     /// Возвращает true, когда прикреплённый data path необратимо деградировал.
@@ -2607,7 +2681,15 @@ impl App for ServiceApp {
     }
 
     fn status(&self) -> AppResult {
-        Ok(self.status_json())
+        // Apply holds this gate while publishing and can re-enter status.
+        // On contention or poison, deny automatic restart without blocking IPC.
+        let mut status = self.status_json();
+        let calibration_active = match self.calibration_session.try_lock() {
+            Ok(session) => session.as_ref().is_some_and(|s| Instant::now() < s.expires),
+            Err(_) => true,
+        };
+        status["calibration_active"] = json!(calibration_active);
+        Ok(status)
     }
 
     fn doctor(&self) -> AppResult {

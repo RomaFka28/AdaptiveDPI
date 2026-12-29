@@ -3087,3 +3087,207 @@ fn strategy_counters_survive_an_adaptive_switch() {
     assert_eq!(unused.success_ppm, None);
     assert_eq!(unused.ttfb_micros, None);
 }
+
+// One row per ten seconds. Only the chosen column is observable by each selector.
+#[derive(Clone, Copy)]
+enum Handshake {
+    Fast,
+    Slow,
+    Failed,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Replay {
+    successes: usize,
+    direct: usize,
+    switches: u64,
+    // First successful handshake after the first observed failure, in ticks.
+    recovery: Option<usize>,
+}
+
+fn replay(rows: &[[Handshake; 2]], passive: bool, adaptive: bool) -> Replay {
+    let policy = SelectionPolicy {
+        passive_failover: passive,
+        ..SelectionPolicy::default()
+    };
+    let name = domain("matrix.example");
+    let candidates = [strategy("first"), strategy("second")];
+    let mut selector = SelectorController::new(
+        policy,
+        BTreeMap::from([(name.clone(), candidates.to_vec())]),
+    );
+    selector.set_auto_switch(adaptive);
+    let mut result = Replay::default();
+    let mut first_failure = None;
+    let mut observations = [0_u64; 2];
+
+    for (tick, row) in rows.iter().enumerate() {
+        let now = Duration::from_secs(tick as u64 * 10);
+        let key = flow(1000 + tick as u16);
+        let decision = selector.decide_at(&key, Some(&name), now);
+        let state = selector.domain_state(&name).unwrap();
+        let current = state.current().cloned();
+        if !adaptive && !passive {
+            assert_eq!(current.as_ref(), Some(&candidates[0]));
+        }
+        let remaining = state.switch_budget().remaining(now);
+        let shadow: Option<adpi_core::WouldSwitch> =
+            state.would_switch(&candidates, &policy, None, false, now);
+        assert_eq!(shadow, state.would_switch);
+        assert_eq!(state.current(), current.as_ref());
+        assert_eq!(state.switch_budget().remaining(now), remaining);
+        if !adaptive && !passive {
+            assert!(shadow.is_none());
+        }
+
+        let chosen = match decision {
+            Decision::Apply(id) | Decision::Probe(id) => id,
+            Decision::Direct | Decision::Quarantine(_) => {
+                result.direct += 1;
+                continue;
+            }
+        };
+        let index = candidates.iter().position(|id| id == &chosen).unwrap();
+        observations[index] += 1;
+        let ownership = selector.flow_probe_ownership(&key);
+        let (outcome, latency) = match row[index] {
+            Handshake::Failed => {
+                first_failure.get_or_insert(tick);
+                (adpi_core::HandshakeOutcome::Reset, millis(100))
+            }
+            success => {
+                let latency = if matches!(success, Handshake::Slow) {
+                    millis(40)
+                } else {
+                    millis(1)
+                };
+                result.successes += 1;
+                if let Some(start) = first_failure {
+                    result.recovery.get_or_insert(tick - start);
+                }
+                (adpi_core::HandshakeOutcome::Success, latency)
+            }
+        };
+        selector.record_outcome_with_probe(
+            &key,
+            &name,
+            &chosen,
+            outcome,
+            latency,
+            now + latency,
+            ownership,
+        );
+        // The next passive decision will already have performed failover.
+        // Inspect the prediction while the first candidate is still current.
+        if passive
+            && !adaptive
+            && now >= policy.min_dwell
+            && first_failure.is_some_and(|start| tick == start + 2)
+        {
+            let at = now + latency;
+            let state = selector.domain_state(&name).unwrap();
+            let prediction = state
+                .would_switch(&candidates, &policy, None, false, at)
+                .expect("three consecutive failures predict passive failover");
+            assert_eq!(prediction.candidate, candidates[1]);
+            assert_eq!(prediction.budget_remaining, remaining);
+            assert_eq!(state.current(), Some(&candidates[0]));
+            assert_eq!(state.switch_budget().remaining(at), remaining);
+        }
+        selector.complete_flow(&key);
+    }
+
+    let state = selector.domain_state(&name).unwrap();
+    result.switches = state.switches();
+    for (id, count) in candidates.iter().zip(observations) {
+        let score = state.score(id).unwrap();
+        // Passive feedback updates only breakers. Fixed mode has both gates off.
+        let count = if adaptive { count } else { 0 };
+        assert_eq!(score.attempts(), count);
+        assert_eq!(
+            score.is_eligible(policy.min_samples),
+            count >= policy.min_samples
+        );
+        if count == 0 {
+            assert_eq!(score.score(), 0.0);
+        }
+    }
+    result
+}
+
+#[test]
+fn compare_selection_modes_on_identical_handshake_timelines() {
+    use Handshake::{Failed, Fast, Slow};
+
+    let stable = [[Fast, Slow]; 36];
+    let mut outage = stable;
+    outage[8..11].fill([Failed, Failed]);
+    let mut early_failure = [[Fast, Fast]; 12];
+    early_failure[..3].fill([Failed, Fast]);
+    let mut primary_fails = [[Fast, Fast]; 42];
+    primary_fails[32..].fill([Failed, Fast]);
+    let mut changed = [[Slow, Fast]; 42];
+    changed[32..].fill([Fast, Failed]);
+
+    // Direct counts use the same denominator as successes, including quarantine.
+    // Order: fixed (both gates off), passive failover, active selection.
+    // The active selector promotes the fast second candidate at tick 31.
+    // When that candidate fails at tick 32, the return costs three handshakes.
+    let steady = |n| (n, 0, 0, None);
+    for (scenario, rows, expected) in [
+        ("stable", &stable[..], [steady(36); 3]),
+        (
+            "brief outage",
+            &outage[..],
+            [
+                (33, 0, 0, Some(3)),
+                (33, 0, 1, Some(3)),
+                (33, 0, 1, Some(3)),
+            ],
+        ),
+        (
+            "slow success",
+            &[[Slow, Fast]; 36][..],
+            [steady(36), steady(36), (36, 0, 1, None)],
+        ),
+        ("few samples", &[[Slow, Fast]; 7][..], [steady(7); 3]),
+        (
+            "early failure",
+            &early_failure[..],
+            [(9, 0, 0, Some(3)), (9, 0, 1, Some(3)), (9, 0, 1, Some(3))],
+        ),
+        (
+            "primary fails",
+            &primary_fails[..],
+            [(32, 0, 0, None), (39, 0, 1, Some(3)), (41, 0, 1, Some(1))],
+        ),
+        (
+            "best changes",
+            &changed[..],
+            [steady(42), steady(42), (39, 0, 2, Some(3))],
+        ),
+        ("tie", &[[Fast, Fast]; 36][..], [steady(36); 3]),
+        (
+            "all fail",
+            &[[Failed, Failed]; 10][..],
+            [(0, 0, 0, None), (0, 4, 1, None), (0, 3, 0, None)],
+        ),
+    ] {
+        for ((passive, adaptive), (successes, direct, switches, recovery)) in
+            [(false, false), (true, false), (true, true)]
+                .into_iter()
+                .zip(expected)
+        {
+            assert_eq!(
+                replay(rows, passive, adaptive),
+                Replay {
+                    successes,
+                    direct,
+                    switches,
+                    recovery
+                },
+                "{scenario}, passive={passive}, adaptive={adaptive}"
+            );
+        }
+    }
+}
