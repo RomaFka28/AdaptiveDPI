@@ -351,21 +351,19 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             );
 
             if !stack_button {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    ui.vertical(|ui| {
-                        ui.add_space(16.0_f32);
-                        if accent_button(
-                            ui,
-                            !state.busy,
-                            state.primary_button_label(),
-                            btn_color,
-                            vec2(178.0_f32, 42.0_f32),
-                        )
-                        .clicked()
-                        {
-                            action = Some(UiAction::PrimaryToggle);
-                        }
-                    });
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    ui.add_space(16.0_f32);
+                    if accent_button(
+                        ui,
+                        !state.busy,
+                        state.primary_button_label(),
+                        btn_color,
+                        vec2(178.0_f32, 42.0_f32),
+                    )
+                    .clicked()
+                    {
+                        action = Some(UiAction::PrimaryToggle);
+                    }
                 });
             }
         });
@@ -460,21 +458,19 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
                     );
                 },
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                ui.vertical(|ui| {
-                    ui.add_space(2.0_f32);
-                    if accent_button(
-                        ui,
-                        !state.busy,
-                        "Проверить сайты",
-                        theme::ACCENT_BLUE,
-                        vec2(154.0_f32, 36.0_f32),
-                    )
-                    .clicked()
-                    {
-                        action = Some(UiAction::Diagnose);
-                    }
-                });
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.add_space(2.0_f32);
+                if accent_button(
+                    ui,
+                    !state.busy,
+                    "Проверить сайты",
+                    theme::ACCENT_BLUE,
+                    vec2(154.0_f32, 36.0_f32),
+                )
+                .clicked()
+                {
+                    action = Some(UiAction::Diagnose);
+                }
             });
         });
 
@@ -680,14 +676,11 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
                         );
                     },
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    ui.vertical(|ui| {
-                        ui.add_space(2.0_f32);
-                        if secondary_button(ui, !state.busy, "Выбрать файл...").clicked()
-                        {
-                            action = Some(UiAction::PickClashProfile);
-                        }
-                    });
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    ui.add_space(2.0_f32);
+                    if secondary_button(ui, !state.busy, "Выбрать файл...").clicked() {
+                        action = Some(UiAction::PickClashProfile);
+                    }
                 });
             });
         });

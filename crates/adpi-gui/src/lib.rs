@@ -883,6 +883,24 @@ mod tests {
                         hero_title_min_y =
                             Some(hero_title_min_y.map_or(raw.min.y, |prev| prev.min(raw.min.y)));
                     }
+                    if tab == crate::model::NavTab::Overview
+                        && matches!(t.galley.text(), "Приостановить защиту" | "Проверить сайты")
+                    {
+                        assert!(
+                            raw.max.x > w - 70.0_f32 && raw.max.x <= w,
+                            "right-aligned button drifted left on Overview: {} {:?}",
+                            t.galley.text(),
+                            raw
+                        );
+                    }
+                    if tab == crate::model::NavTab::ClashVerge
+                        && t.galley.text() == "Выбрать файл..."
+                    {
+                        assert!(
+                            raw.max.x > w - 80.0_f32 && raw.max.x <= w,
+                            "right-aligned picker button drifted left on ClashVerge: {raw:?}"
+                        );
+                    }
                 }
             }
             assert!(found_title_badge, "titlebar badge not rendered on {tab:?}");
