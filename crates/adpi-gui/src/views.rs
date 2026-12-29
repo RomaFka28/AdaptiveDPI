@@ -12,8 +12,12 @@ pub enum UiAction {
     PrimaryToggle,
     /// Refresh status, selection, and Clash Verge status.
     Refresh,
+    /// «Статус Clash Verge»
+    CheckClashVerge,
     /// «Настроить с Clash Verge»
     SetupClashVerge,
+    /// «Откатить Clash Verge»
+    RestoreClashVerge,
     /// «Диагностика»
     Diagnose,
     /// «Калибровка»
@@ -68,14 +72,28 @@ pub fn render_header(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
     action
 }
 
-/// Renders the Simple mode view: one main button and four status pills.
-pub fn render_simple_view(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
+/// Renders the Simple mode view: one main button, status pills, and Clash profile selector.
+pub fn render_simple_view(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
     let mut action = None;
 
     ui.add_space(8.0);
     ui.vertical_centered(|ui| {
-        let button_text = RichText::new(state.primary_button_label()).size(22.0);
-        let button = egui::Button::new(button_text).min_size(egui::vec2(220.0, 56.0));
+        let headline_color = if !state.service_available || state.snapshot.fatal.is_some() {
+            Color32::from_rgb(218, 54, 51)
+        } else if state.snapshot.paused {
+            Color32::from_rgb(210, 153, 34)
+        } else {
+            Color32::from_rgb(46, 160, 67)
+        };
+        ui.label(
+            RichText::new(state.service_status_headline())
+                .color(headline_color)
+                .strong(),
+        );
+        ui.add_space(4.0);
+
+        let button_text = RichText::new(state.primary_button_label()).size(20.0);
+        let button = egui::Button::new(button_text).min_size(egui::vec2(260.0, 52.0));
         if ui.add_enabled(!state.busy, button).clicked() {
             action = Some(UiAction::PrimaryToggle);
         }
@@ -86,7 +104,7 @@ pub fn render_simple_view(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
         }
     });
 
-    ui.add_space(16.0);
+    ui.add_space(12.0);
     let pills = state.status_pills();
     ui.columns(2, |columns| {
         render_pill(&mut columns[0], &pills[0]);
@@ -96,6 +114,35 @@ pub fn render_simple_view(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
         render_pill(&mut columns[1], &pills[1]);
         columns[1].add_space(8.0);
         render_pill(&mut columns[1], &pills[3]);
+    });
+
+    ui.add_space(12.0);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.label(RichText::new("Профиль Clash Verge (.yaml)").strong());
+        if !state.detected_clash_profiles.is_empty() {
+            egui::ComboBox::from_id_salt("clash_profile_combo")
+                .width(ui.available_width() - 8.0)
+                .selected_text(if state.clash_profile_path.is_empty() {
+                    "Автопоиск"
+                } else {
+                    state.clash_profile_path.as_str()
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.clash_profile_path, String::new(), "Автопоиск");
+                    for candidate in &state.detected_clash_profiles {
+                        ui.selectable_value(
+                            &mut state.clash_profile_path,
+                            candidate.clone(),
+                            candidate,
+                        );
+                    }
+                });
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut state.clash_profile_path)
+                .desired_width(f32::INFINITY)
+                .hint_text("Пусто — автопоиск, или вставьте путь к profile.yaml"),
+        );
     });
 
     action
@@ -124,31 +171,35 @@ pub fn render_expert_view(ui: &mut Ui, state: &GuiState) {
     if state.verdicts.is_empty() {
         ui.label(RichText::new("Нет данных о доменах (служба недоступна или список пуст).").weak());
     } else {
-        egui::Grid::new("verdict_board_grid")
-            .striped(true)
-            .spacing([14.0, 4.0])
+        egui::ScrollArea::horizontal()
+            .id_salt("verdict_board_hscroll")
             .show(ui, |ui| {
-                ui.label(RichText::new("Domain").strong());
-                ui.label(RichText::new("Verdict").strong());
-                ui.label(RichText::new("Strategy").strong());
-                ui.label(RichText::new("Switches").strong());
-                ui.label(RichText::new("Goodput").strong());
-                ui.label(RichText::new("Reason").strong());
-                ui.end_row();
+                egui::Grid::new("verdict_board_grid")
+                    .striped(true)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Domain").strong());
+                        ui.label(RichText::new("Verdict").strong());
+                        ui.label(RichText::new("Strategy").strong());
+                        ui.label(RichText::new("Switches").strong());
+                        ui.label(RichText::new("Goodput").strong());
+                        ui.label(RichText::new("Reason").strong());
+                        ui.end_row();
 
-                for row in &state.verdicts {
-                    ui.label(&row.domain);
-                    ui.colored_label(verdict_color(row.kind), row.kind.tag());
-                    ui.label(&row.active_strategy);
-                    ui.label(row.switches.to_string());
-                    let traffic = match row.server_bytes_after_hello {
-                        Some(bytes) => format!("{bytes} B"),
-                        None => "n/a".to_owned(),
-                    };
-                    ui.label(traffic);
-                    ui.label(&row.last_switch_reason);
-                    ui.end_row();
-                }
+                        for row in &state.verdicts {
+                            ui.label(&row.domain);
+                            ui.colored_label(verdict_color(row.kind), row.kind.tag());
+                            ui.label(&row.active_strategy);
+                            ui.label(row.switches.to_string());
+                            let traffic = match row.server_bytes_after_hello {
+                                Some(bytes) => format!("{bytes} B"),
+                                None => "n/a".to_owned(),
+                            };
+                            ui.label(traffic);
+                            ui.label(&row.last_switch_reason);
+                            ui.end_row();
+                        }
+                    });
             });
     }
 
@@ -157,39 +208,65 @@ pub fn render_expert_view(ui: &mut Ui, state: &GuiState) {
     if state.ladder.is_empty() {
         ui.label(RichText::new("Лестница стратегий пока пуста.").weak());
     } else {
-        egui::Grid::new("ladder_grid")
-            .striped(true)
-            .spacing([14.0, 4.0])
+        egui::ScrollArea::horizontal()
+            .id_salt("ladder_hscroll")
             .show(ui, |ui| {
-                ui.label(RichText::new("Strategy").strong());
-                ui.label(RichText::new("Score").strong());
-                ui.label(RichText::new("Goodput").strong());
-                ui.label(RichText::new("Domains").strong());
-                ui.label(RichText::new("State").strong());
-                ui.end_row();
+                egui::Grid::new("ladder_grid")
+                    .striped(true)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Strategy").strong());
+                        ui.label(RichText::new("Score").strong());
+                        ui.label(RichText::new("Goodput").strong());
+                        ui.label(RichText::new("Domains").strong());
+                        ui.label(RichText::new("State").strong());
+                        ui.end_row();
 
-                for entry in &state.ladder {
-                    ui.label(&entry.strategy);
-                    ui.label(entry.score.to_string());
-                    ui.label(format!("{} B", entry.goodput_bytes));
-                    ui.label(entry.domains_count.to_string());
-                    ui.label(entry.state_label);
-                    ui.end_row();
-                }
+                        for entry in &state.ladder {
+                            ui.label(&entry.strategy);
+                            ui.label(entry.score.to_string());
+                            ui.label(format!("{} B", entry.goodput_bytes));
+                            ui.label(entry.domains_count.to_string());
+                            ui.label(entry.state_label);
+                            ui.end_row();
+                        }
+                    });
             });
     }
 }
 
-/// Renders the shared bottom action bar and last action output preview.
+/// Renders the shared bottom action bar, busy spinner, and last action output preview.
 pub fn render_actions_bar(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
     let mut action = None;
     ui.separator();
+
+    if state.busy {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let what = state.active_action.as_deref().unwrap_or("Операция");
+            ui.label(RichText::new(format!("Выполняется: {what}...")).strong());
+        });
+        ui.add_space(4.0);
+    }
+
     ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!state.busy, egui::Button::new("Проверить Clash"))
+            .clicked()
+        {
+            action = Some(UiAction::CheckClashVerge);
+        }
         if ui
             .add_enabled(!state.busy, egui::Button::new("Настроить с Clash Verge"))
             .clicked()
         {
             action = Some(UiAction::SetupClashVerge);
+        }
+        if ui
+            .add_enabled(!state.busy, egui::Button::new("Откатить Clash"))
+            .clicked()
+        {
+            action = Some(UiAction::RestoreClashVerge);
         }
         if ui
             .add_enabled(!state.busy, egui::Button::new("Диагностика"))
@@ -217,11 +294,24 @@ pub fn render_actions_bar(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
             if let Some(label) = &state.last_action_label {
                 ui.label(RichText::new(label).small().strong());
             }
-            egui::ScrollArea::vertical()
-                .max_height(120.0)
-                .show(ui, |ui| {
-                    ui.monospace(output);
+            if let Some(summary) = &state.last_action_summary {
+                ui.label(summary);
+                ui.collapsing("Показать сырой вывод (JSON)", |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("raw_action_output_scroll")
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            ui.monospace(output);
+                        });
                 });
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("action_output_scroll")
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        ui.monospace(output);
+                    });
+            }
         }
     }
 

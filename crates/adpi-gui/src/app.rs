@@ -8,6 +8,7 @@ use eframe::egui;
 use serde_json::Value;
 
 use crate::ipc_client::{CliAction, CliRunner, ProcessCliRunner};
+use crate::model::{discover_clash_profiles, format_calibrate_summary, format_diagnose_summary};
 use crate::redact::format_issue_report;
 use crate::state::GuiState;
 use crate::tray::{NoopTrayController, TrayController};
@@ -35,10 +36,13 @@ pub struct AdaptiveDpiApp {
 
 impl AdaptiveDpiApp {
     /// Creates the live GUI application using `ProcessCliRunner` and `NoopTrayController`.
+    /// Leaves `clash_profile_path` empty so `adpi-cli` auto-discovers the active `current:` profile.
     #[must_use]
     pub fn new_live() -> Self {
+        let mut state = GuiState::new();
+        state.detected_clash_profiles = discover_clash_profiles();
         let mut app = Self {
-            state: GuiState::new(),
+            state,
             runner: Arc::new(ProcessCliRunner::discover()),
             tray: Box::new(NoopTrayController::new()),
             rx: None,
@@ -70,14 +74,16 @@ impl AdaptiveDpiApp {
             return;
         }
         self.state.busy = true;
+        self.state.active_action = Some("Обновление статуса".to_owned());
         let runner = Arc::clone(&self.runner);
+        let profile = optional_profile(&self.state.clash_profile_path);
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
         thread::spawn(move || {
-            let status = run_json(runner.as_ref(), CliAction::Status);
-            let selection = run_json(runner.as_ref(), CliAction::ListSelection).ok();
-            let clash = run_json(runner.as_ref(), CliAction::ClashStatus).ok();
+            let status = run_json(runner.as_ref(), CliAction::Status, None);
+            let selection = run_json(runner.as_ref(), CliAction::ListSelection, None).ok();
+            let clash = run_json(runner.as_ref(), CliAction::ClashStatus, profile.as_deref()).ok();
             let _ = tx.send(WorkerEvent::Refreshed {
                 status,
                 selection,
@@ -91,12 +97,14 @@ impl AdaptiveDpiApp {
             return;
         }
         self.state.busy = true;
+        self.state.active_action = Some(action.label().to_owned());
         let runner = Arc::clone(&self.runner);
+        let profile = optional_profile(&self.state.clash_profile_path);
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
         thread::spawn(move || {
-            let result = match runner.run(action) {
+            let result = match runner.run_with_profile(action, profile.as_deref()) {
                 Ok(output) if output.success => {
                     let body = if output.stdout.trim().is_empty() {
                         "OK".to_owned()
@@ -133,6 +141,7 @@ impl AdaptiveDpiApp {
                     clash,
                 }) => {
                     self.state.busy = false;
+                    self.state.active_action = None;
                     keep = None;
                     match status {
                         Ok(val) => self.state.apply_status_json(&val),
@@ -148,9 +157,26 @@ impl AdaptiveDpiApp {
                 }
                 Ok(WorkerEvent::ActionDone { action, result }) => {
                     self.state.busy = false;
+                    self.state.active_action = None;
                     keep = None;
                     match result {
-                        Ok(out) => self.state.apply_action_result(action.label(), out),
+                        Ok(out) => {
+                            if action == CliAction::ClashStatus {
+                                if let Ok(val) = serde_json::from_str::<Value>(&out) {
+                                    self.state.apply_clash_status_json(&val);
+                                }
+                            }
+                            let summary = match action {
+                                CliAction::Diagnose => format_diagnose_summary(&out),
+                                CliAction::Calibrate => format_calibrate_summary(&out),
+                                _ => None,
+                            };
+                            self.state.apply_action_result_with_summary(
+                                action.label(),
+                                summary,
+                                out,
+                            );
+                        }
                         Err(err) => self
                             .state
                             .apply_action_result(format!("{} (ошибка)", action.label()), err),
@@ -158,7 +184,10 @@ impl AdaptiveDpiApp {
                     self.tray.update(&self.state.tray);
                     if matches!(
                         action,
-                        CliAction::Pause | CliAction::Resume | CliAction::ClashSetup
+                        CliAction::Pause
+                            | CliAction::Resume
+                            | CliAction::ClashSetup
+                            | CliAction::ClashRestore
                     ) {
                         self.start_refresh();
                     }
@@ -166,6 +195,7 @@ impl AdaptiveDpiApp {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.state.busy = false;
+                    self.state.active_action = None;
                     keep = None;
                 }
             }
@@ -177,9 +207,17 @@ impl AdaptiveDpiApp {
 
     fn handle_action(&mut self, ctx: &egui::Context, action: UiAction) {
         match action {
-            UiAction::PrimaryToggle => self.start_action(self.state.primary_action()),
+            UiAction::PrimaryToggle => {
+                if self.state.service_available {
+                    self.start_action(self.state.primary_action());
+                } else {
+                    self.start_refresh();
+                }
+            }
             UiAction::Refresh => self.start_refresh(),
+            UiAction::CheckClashVerge => self.start_action(CliAction::ClashStatus),
             UiAction::SetupClashVerge => self.start_action(CliAction::ClashSetup),
+            UiAction::RestoreClashVerge => self.start_action(CliAction::ClashRestore),
             UiAction::Diagnose => self.start_action(CliAction::Diagnose),
             UiAction::Calibrate => self.start_action(CliAction::Calibrate),
             UiAction::CopyIssueReport => {
@@ -205,20 +243,25 @@ impl eframe::App for AdaptiveDpiApp {
             }
             ui.separator();
 
-            match self.state.mode {
-                crate::model::GuiMode::Simple => {
-                    if let Some(a) = views::render_simple_view(ui, &self.state) {
+            egui::ScrollArea::vertical()
+                .id_salt("main_content_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    match self.state.mode {
+                        crate::model::GuiMode::Simple => {
+                            if let Some(a) = views::render_simple_view(ui, &mut self.state) {
+                                pending = Some(a);
+                            }
+                        }
+                        crate::model::GuiMode::Expert => {
+                            views::render_expert_view(ui, &self.state);
+                        }
+                    }
+
+                    if let Some(a) = views::render_actions_bar(ui, &self.state) {
                         pending = Some(a);
                     }
-                }
-                crate::model::GuiMode::Expert => {
-                    views::render_expert_view(ui, &self.state);
-                }
-            }
-
-            if let Some(a) = views::render_actions_bar(ui, &self.state) {
-                pending = Some(a);
-            }
+                });
         });
 
         if let Some(action) = pending {
@@ -227,8 +270,17 @@ impl eframe::App for AdaptiveDpiApp {
     }
 }
 
-fn run_json(runner: &dyn CliRunner, action: CliAction) -> Result<Value, String> {
-    let output = runner.run(action)?;
+fn optional_profile(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn run_json(
+    runner: &dyn CliRunner,
+    action: CliAction,
+    profile: Option<&str>,
+) -> Result<Value, String> {
+    let output = runner.run_with_profile(action, profile)?;
     if !output.success {
         let msg = if output.stderr.trim().is_empty() {
             output.stdout

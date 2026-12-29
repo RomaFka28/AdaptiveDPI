@@ -33,8 +33,16 @@ pub struct GuiState {
     pub ladder: Vec<LadderEntry>,
     /// Human-readable label of the most recent user action.
     pub last_action_label: Option<String>,
+    /// Short user-friendly summary of the most recent action output (redacted).
+    pub last_action_summary: Option<String>,
     /// Output text from the most recent user action (redacted).
     pub last_action_output: Option<String>,
+    /// Label of the currently running background operation (shown with a spinner).
+    pub active_action: Option<String>,
+    /// Optional user-selected Clash Verge `.yaml` profile path.
+    pub clash_profile_path: String,
+    /// Discovered local Clash Verge `.yaml` profile candidates.
+    pub detected_clash_profiles: Vec<String>,
     /// True after "Скопировать отчёт для Issue" writes to clipboard.
     pub issue_report_copied: bool,
     /// True while a background command is in flight.
@@ -55,7 +63,11 @@ impl Default for GuiState {
             verdicts: Vec::new(),
             ladder: Vec::new(),
             last_action_label: None,
+            last_action_summary: None,
             last_action_output: None,
+            active_action: None,
+            clash_profile_path: String::new(),
+            detected_clash_profiles: Vec::new(),
             issue_report_copied: false,
             busy: false,
             tray: TrayState::default(),
@@ -88,15 +100,29 @@ impl GuiState {
         build_pills(&self.snapshot, &self.clash, self.service_available)
     }
 
+    /// Returns a clear status headline for the Simple mode screen.
+    #[must_use]
+    pub const fn service_status_headline(&self) -> &'static str {
+        if !self.service_available {
+            "Служба недоступна"
+        } else if self.snapshot.fatal.is_some() {
+            "Ошибка pipeline"
+        } else if self.snapshot.paused {
+            "Служба на паузе"
+        } else {
+            "Защита активна"
+        }
+    }
+
     /// Returns the label for the single primary button in Simple mode.
     #[must_use]
     pub const fn primary_button_label(&self) -> &'static str {
         if !self.service_available {
-            "Старт"
+            "Проверить службу"
         } else if self.snapshot.paused {
-            "Возобновить"
+            "Возобновить защиту"
         } else {
-            "Пауза"
+            "Приостановить защиту"
         }
     }
 
@@ -153,7 +179,18 @@ impl GuiState {
 
     /// Records the redacted result of a user-initiated action.
     pub fn apply_action_result(&mut self, label: impl Into<String>, output: impl Into<String>) {
+        self.apply_action_result_with_summary(label, None, output);
+    }
+
+    /// Records the redacted result and optional user-friendly summary of a user-initiated action.
+    pub fn apply_action_result_with_summary(
+        &mut self,
+        label: impl Into<String>,
+        summary: Option<String>,
+        output: impl Into<String>,
+    ) {
         self.last_action_label = Some(label.into());
+        self.last_action_summary = summary.map(|s| redact_secrets(&s));
         self.last_action_output = Some(redact_secrets(&output.into()));
         self.issue_report_copied = false;
     }

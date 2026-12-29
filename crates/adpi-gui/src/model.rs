@@ -753,3 +753,175 @@ pub fn build_ladder(verdicts: &[VerdictEntry]) -> Vec<LadderEntry> {
 
     ladder
 }
+
+/// Discovers local Clash Verge `.yaml` profile files in standard user directories.
+/// Excludes index/helper files (`profiles.yaml`, `Merge.yaml`, `Script.yaml`) and skips symlinks.
+#[must_use]
+pub fn discover_clash_profiles() -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = std::path::PathBuf::from(appdata);
+        dirs.push(
+            base.join("io.github.clash-verge-rev.clash-verge-rev")
+                .join("profiles"),
+        );
+        dirs.push(base.join("clash-verge").join("profiles"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        dirs.push(
+            std::path::PathBuf::from(home)
+                .join(".config")
+                .join("clash-verge")
+                .join("profiles"),
+        );
+    }
+    discover_clash_profiles_in(&dirs)
+}
+
+/// Scans the given directories for candidate Clash Verge profile files (testable helper).
+#[must_use]
+pub fn discover_clash_profiles_in(dirs: &[std::path::PathBuf]) -> Vec<String> {
+    let mut found = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = file_name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "profiles.yaml" | "profiles.yml" | "merge.yaml" | "merge.yml" | "script.yaml"
+            ) {
+                continue;
+            }
+            let is_yaml = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+            if !is_yaml {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_file() {
+                found.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Formats `adpi-cli diagnose --suite --json` into a readable Russian summary for users.
+#[must_use]
+pub fn format_diagnose_summary(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let entries = value.get("entries")?.as_array()?;
+
+    let mut lines = Vec::new();
+    if let Some(summary) = value.get("summary") {
+        let headline = summary
+            .get("headline")
+            .and_then(Value::as_str)
+            .unwrap_or("Проверка завершена");
+        let ok = summary.get("ok").and_then(Value::as_u64).unwrap_or(0);
+        let total = summary
+            .get("total")
+            .and_then(Value::as_u64)
+            .unwrap_or(entries.len() as u64);
+        let blocked = summary.get("blocked").and_then(Value::as_u64).unwrap_or(0);
+        lines.push(format!(
+            "Итог: {headline} ({ok}/{total} OK, заблокировано: {blocked})"
+        ));
+    }
+
+    for entry in entries {
+        let domain = entry.get("domain").and_then(Value::as_str).unwrap_or("?");
+        let verdict = entry.get("verdict").and_then(Value::as_str).unwrap_or("?");
+        let strategy = entry
+            .get("strategy")
+            .and_then(Value::as_str)
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
+        let tcp_ms = entry
+            .get("tcp")
+            .and_then(|t| t.get("latency_ms"))
+            .and_then(Value::as_u64);
+        let tls_ms = entry
+            .get("tls")
+            .and_then(|t| t.get("latency_ms"))
+            .and_then(Value::as_u64);
+        let latency = match (tcp_ms, tls_ms) {
+            (Some(tcp), Some(tls)) => format!(" (TCP {tcp} ms, TLS {tls} ms)"),
+            (Some(tcp), None) => format!(" (TCP {tcp} ms)"),
+            (None, Some(tls)) => format!(" (TLS {tls} ms)"),
+            (None, None) => String::new(),
+        };
+        let status_label = match verdict {
+            "ok" => "OK",
+            "blocked" => "БЛОКИРОВКА",
+            "inconclusive" => "НЕОПРЕДЕЛЕНО",
+            other => other,
+        };
+        lines.push(format!("• {domain} — {status_label}{strategy}{latency}"));
+    }
+
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Formats `adpi-cli calibrate --service all --json` into a readable Russian summary for users.
+#[must_use]
+pub fn format_calibrate_summary(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let targets = value.get("targets")?.as_array()?;
+
+    let mut lines = Vec::new();
+    if let Some(tally) = value.get("tally").and_then(Value::as_str) {
+        if !tally.trim().is_empty() {
+            lines.push(format!("Сводка: {tally}"));
+        }
+    }
+    if let Some(apply) = value.get("apply") {
+        let saved = apply.get("saved").and_then(Value::as_bool).unwrap_or(false);
+        let mode_note = if saved {
+            "изменения сохранены"
+        } else {
+            "пробный прогон (без записи в domains.toml)"
+        };
+        lines.push(format!("Режим: {mode_note}"));
+    }
+
+    for target in targets {
+        let service = target
+            .get("service")
+            .and_then(Value::as_str)
+            .or_else(|| target.get("domain").and_then(Value::as_str))
+            .unwrap_or("?");
+        let winner = target.get("winner").and_then(Value::as_str);
+        let median = target.get("winner_median_ms").and_then(Value::as_u64);
+        let completeness = target
+            .get("completeness")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let result = match (winner, median) {
+            (Some(w), Some(ms)) => format!("кандидат `{w}` ({ms} ms)"),
+            (Some(w), None) => format!("кандидат `{w}`"),
+            (None, _) => {
+                if completeness.is_empty() {
+                    "изменений не требуется / нет победителя".to_owned()
+                } else {
+                    format!("нет победителя ({completeness})")
+                }
+            }
+        };
+        lines.push(format!("• {service}: {result}"));
+    }
+
+    Some(lines.join("\n"))
+}

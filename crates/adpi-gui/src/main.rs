@@ -9,8 +9,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AdaptiveDPI")
-            .with_inner_size([760.0, 560.0])
-            .with_min_inner_size([520.0, 420.0]),
+            .with_inner_size([920.0, 680.0])
+            .with_min_inner_size([700.0, 520.0]),
         ..eframe::NativeOptions::default()
     };
 
