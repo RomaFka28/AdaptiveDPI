@@ -393,7 +393,7 @@ fn smooth_radial_glow_shape(
     peak_alpha: u8,
     segments: usize,
 ) -> Shape {
-    if max_radius <= 1.0_f32 || peak_alpha == 0 {
+    if !max_radius.is_finite() || max_radius <= 1.0_f32 || peak_alpha == 0 {
         return Shape::Noop;
     }
     let segs = segments.max(12);
@@ -456,6 +456,8 @@ fn smooth_radial_glow_shape(
 }
 
 /// Paints a smooth GPU-interpolated radial ambient glow orb without concentric rings.
+///
+/// `rings` is treated as angular mesh segments (minimum 16) for smooth radial interpolation.
 pub fn paint_soft_radial_orb(
     painter: &egui::Painter,
     center: Pos2,
@@ -756,31 +758,42 @@ pub fn card_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(18))
 }
 
-/// Renders a luminous frosted glass status badge pill with a glowing dot.
+/// Renders a luminous frosted glass status badge pill with a glowing dot on the left.
+///
+/// Paints directly using `allocate_exact_size` so dot/text order and pill width stay
+/// invariant inside both left-to-right and right-to-left containers.
 pub fn status_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     let bg = with_alpha(color, 36);
     let border = with_alpha(color, 118);
     let text_color = lerp_color(color, Color32::WHITE, 0.35_f32);
-    egui::Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(99))
-        .inner_margin(egui::Margin::symmetric(11, 5))
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                let (rect, _) = ui.allocate_exact_size(vec2(8.0_f32, 8.0_f32), Sense::hover());
-                ui.painter()
-                    .circle_filled(rect.center(), 4.5_f32, with_alpha(color, 65));
-                ui.painter().circle_filled(rect.center(), 2.8_f32, color);
-                ui.label(
-                    egui::RichText::new(text)
-                        .color(text_color)
-                        .size(12.0_f32)
-                        .strong(),
-                );
-            });
-        });
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(12.0_f32),
+        text_color,
+    );
+    let pad_x = 11.0_f32;
+    let dot_slot = 8.0_f32;
+    let gap = 6.0_f32;
+    let desired = vec2(
+        pad_x * 2.0_f32 + dot_slot + gap + galley.size().x,
+        (galley.size().y + 10.0_f32).max(24.0_f32),
+    );
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let cr = CornerRadius::same(99);
+        ui.painter().rect_filled(rect, cr, bg);
+        ui.painter()
+            .rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+        let dot_center = pos2(rect.left() + pad_x + dot_slot * 0.5_f32, rect.center().y);
+        ui.painter()
+            .circle_filled(dot_center, 4.5_f32, with_alpha(color, 65));
+        ui.painter().circle_filled(dot_center, 2.8_f32, color);
+        let text_pos = pos2(
+            dot_center.x + dot_slot * 0.5_f32 + gap,
+            rect.center().y - galley.size().y * 0.5_f32,
+        );
+        ui.painter().galley(text_pos, galley, text_color);
+    }
 }
 
 fn lighter_top(fill: Color32) -> Color32 {

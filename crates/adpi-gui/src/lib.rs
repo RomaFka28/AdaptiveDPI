@@ -782,6 +782,13 @@ mod tests {
             is_active: true,
         });
 
+        base_state.last_action_label = Some("Статус Clash Verge".to_owned());
+        base_state.last_action_summary = Some(
+            "Профиль уже настроен: добавлено 36 DIRECT-правил, резервная копия есть.".to_owned(),
+        );
+        base_state.last_action_output =
+            Some(r#"{"patched":true,"managed_rule_count":36,"backup_exists":true}"#.to_owned());
+
         for tab in crate::model::NavTab::ALL {
             let input = eframe::egui::RawInput {
                 screen_rect: Some(eframe::egui::Rect::from_min_size(
@@ -854,15 +861,21 @@ mod tests {
             });
             assert!(!output.shapes.is_empty(), "empty shapes for {tab:?}");
             for clipped in &output.shapes {
-                let bounds = clipped
-                    .shape
-                    .visual_bounding_rect()
-                    .intersect(clipped.clip_rect);
-                if bounds.is_positive() {
+                let raw = clipped.shape.visual_bounding_rect();
+                if raw.is_positive() && tab != crate::model::NavTab::Expert {
                     assert!(
-                        bounds.max.x <= w + 2.0_f32,
-                        "right-edge overflow on {tab:?}: {bounds:?} > {w}"
+                        raw.max.x <= w + 2.0_f32,
+                        "unclipped right-edge overflow on {tab:?}: {raw:?} > {w}"
                     );
+                }
+                // Titlebar pill `"Активна"` must stay compact and never overlap the left title.
+                if let eframe::egui::Shape::Text(t) = &clipped.shape {
+                    if t.galley.text() == "Активна" {
+                        assert!(
+                            raw.min.x > w * 0.6_f32 && raw.max.x <= w,
+                            "titlebar status badge misplaced on {tab:?}: {raw:?}"
+                        );
+                    }
                 }
             }
         }

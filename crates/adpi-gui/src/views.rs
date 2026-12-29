@@ -528,7 +528,6 @@ fn render_simple_card(
 ) -> egui::Response {
     let color = pill_color(status);
     let inner = glass_card(ui, |ui| {
-        ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0_f32;
             let (icon_rect, _) = ui.allocate_exact_size(vec2(34.0_f32, 34.0_f32), Sense::hover());
@@ -814,14 +813,20 @@ fn render_step_row(ui: &mut Ui, num: &str, text: &str) {
             Color32::WHITE,
         );
         let text_w = (ui.available_width() - 4.0_f32).max(120.0_f32);
-        ui.add_sized(
+        ui.allocate_ui_with_layout(
             vec2(text_w, 0.0_f32),
-            egui::Label::new(
-                RichText::new(text)
-                    .size(13.0_f32)
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .wrap(),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(text_w);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text)
+                            .size(13.0_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            },
         );
     });
 }
