@@ -19,6 +19,11 @@ fn write_stream(mut stream: impl Write, text: &str) {
 
 fn main() -> ExitCode {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Setup probes the installed CLI before reserving stdout for calibration results.
+    if raw.len() == 2 && raw[1] == "--setup-capabilities" {
+        write_stream(std::io::stdout(), "calibration-result-v1\n");
+        return ExitCode::SUCCESS;
+    }
     // Usage errors happen before a Cli exists, so the requested output mode is
     // read here to keep the JSON error contract true for bad arguments too.
     let json_requested = raw.iter().any(|arg| arg == "--json");

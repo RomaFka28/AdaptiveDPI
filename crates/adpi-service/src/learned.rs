@@ -56,6 +56,26 @@ pub struct LearnedWriter {
     lock: LearnedLock,
 }
 
+/// Смена состояния периодической записи без содержимого снимка или пути.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterEvent {
+    /// Первая ошибка в серии.
+    WriteFailed,
+    /// Первая успешная запись после ошибки.
+    Recovered,
+}
+
+/// Причина завершения потока сохранения оценок.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterExit {
+    /// Последний снимок сохранён.
+    Flushed,
+    /// Владение потеряно, дальнейшие записи запрещены.
+    OwnershipLost,
+    /// Не удалось сохранить последний снимок.
+    FlushFailed,
+}
+
 impl LearnedWriter {
     /// Открывает писатель: берёт lock и читает существующее состояние.
     ///
@@ -111,6 +131,11 @@ impl LearnedWriter {
         self.lock.refresh()
     }
 
+    fn is_due(&self, now: Duration) -> bool {
+        self.last_write
+            .is_none_or(|last| now.saturating_sub(last) >= self.interval)
+    }
+
     /// Сохраняет снимок, если с прошлой записи прошёл интервал debounce.
     ///
     /// Возвращает true только когда файл действительно перезаписан.
@@ -119,10 +144,7 @@ impl LearnedWriter {
     ///
     /// Возвращает ошибку ввода-вывода атомарной записи.
     pub fn tick(&mut self, snapshot: &RankSnapshot, now: Duration) -> io::Result<bool> {
-        if self
-            .last_write
-            .is_some_and(|last| now.saturating_sub(last) < self.interval)
-        {
+        if !self.is_due(now) {
             return Ok(false);
         }
         self.write(snapshot)?;
@@ -162,24 +184,75 @@ impl LearnedWriter {
     ///
     /// Ошибки записи не останавливают службу: ранг не участвует в пакетных
     /// решениях, а следующий тик повторит попытку.
-    pub fn run(mut self, runtime: Arc<SelectionRuntime>, shutdown: ShutdownSignal) {
+    pub fn run(self, runtime: Arc<SelectionRuntime>, shutdown: ShutdownSignal) -> WriterExit {
+        self.run_with(&runtime, || shutdown.wait_timeout(WRITER_TICK), |_| {})
+    }
+
+    fn run_with(
+        self,
+        runtime: &SelectionRuntime,
+        wait: impl FnMut() -> bool,
+        report: impl FnMut(WriterEvent),
+    ) -> WriterExit {
         let origin = Instant::now();
+        self.run_loop(
+            wait,
+            || origin.elapsed(),
+            || runtime.rank_snapshot(),
+            report,
+        )
+    }
+
+    fn run_loop(
+        mut self,
+        mut wait: impl FnMut() -> bool,
+        elapsed: impl Fn() -> Duration,
+        mut snapshot: impl FnMut() -> RankSnapshot,
+        mut report: impl FnMut(WriterEvent),
+    ) -> WriterExit {
         let mut tracker = HeartbeatTracker::default();
+        let mut failed = false;
         loop {
-            let stopping = shutdown.wait_timeout(WRITER_TICK);
+            let stopping = wait();
             // Владение подтверждается до проверки остановки. Потерянный lock
             // означает, что файл мог забрать другой инстанс: писать поверх
             // него нельзя даже на финальном flush. Временный сбой терпится
             // ограниченно: постоянный отказ ФС — тоже потеря владения.
-            if !tracker.observe(self.heartbeat()) {
-                break;
+            let heartbeat = self.heartbeat();
+            if !tracker.observe(heartbeat) {
+                return WriterExit::OwnershipLost;
             }
-            let snapshot = runtime.rank_snapshot();
+            if heartbeat == Heartbeat::Retry {
+                if stopping {
+                    return WriterExit::OwnershipLost;
+                }
+                continue;
+            }
+            let now = elapsed();
+            if !stopping && !self.is_due(now) {
+                continue;
+            }
+            let snapshot = snapshot();
             if stopping {
-                let _ = self.flush(&snapshot);
-                break;
+                if self.flush(&snapshot).is_err() {
+                    return WriterExit::FlushFailed;
+                }
+                if failed {
+                    report(WriterEvent::Recovered);
+                }
+                return WriterExit::Flushed;
             }
-            let _ = self.tick(&snapshot, origin.elapsed());
+            match self.tick(&snapshot, now) {
+                Err(_) if !failed => {
+                    failed = true;
+                    report(WriterEvent::WriteFailed);
+                }
+                Ok(true) if failed => {
+                    failed = false;
+                    report(WriterEvent::Recovered);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -192,10 +265,19 @@ impl LearnedWriter {
         writer: Self,
         runtime: Arc<SelectionRuntime>,
         shutdown: ShutdownSignal,
-    ) -> io::Result<JoinHandle<()>> {
+    ) -> io::Result<JoinHandle<WriterExit>> {
+        Self::spawn_reporting(writer, runtime, shutdown, |_| {})
+    }
+
+    pub(crate) fn spawn_reporting(
+        writer: Self,
+        runtime: Arc<SelectionRuntime>,
+        shutdown: ShutdownSignal,
+        report: impl FnMut(WriterEvent) + Send + 'static,
+    ) -> io::Result<JoinHandle<WriterExit>> {
         thread::Builder::new()
             .name("adpi-learned-state".to_owned())
-            .spawn(move || writer.run(runtime, shutdown))
+            .spawn(move || writer.run_with(&runtime, || shutdown.wait_timeout(WRITER_TICK), report))
     }
 }
 
@@ -539,7 +621,9 @@ fn wall_clock_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Heartbeat, LearnedWriter, LEARNED_LOCK_FILE, LEARNED_STATE_FILE};
+    use super::{
+        Heartbeat, LearnedWriter, WriterEvent, WriterExit, LEARNED_LOCK_FILE, LEARNED_STATE_FILE,
+    };
     use adpi_core::learned::{
         LearnedState, RankObservation, RankSnapshot, LEARNED_STATE_VERSION, PROFILE_VERSION,
     };
@@ -601,6 +685,36 @@ mod tests {
         let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open despite corrupt state");
         assert!(writer.state().is_none());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshots_are_requested_only_when_due_or_stopping() {
+        let dir = temp_dir("due");
+        let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open");
+        let path = writer.path();
+        let runtime = SelectionRuntime::new();
+        let now = std::cell::Cell::new(0);
+        let mut requests = Vec::new();
+        let mut ticks = (0_u32..=45).step_by(5).chain([89]);
+        let exit = writer.run_loop(
+            || {
+                let seconds = ticks.next().expect("stop at 89");
+                now.set(seconds);
+                runtime.publish_rank(snapshot(vec![observation("a", seconds + 1, 0, 0)], 0));
+                seconds == 89
+            },
+            || Duration::from_secs(u64::from(now.get())),
+            || {
+                requests.push(now.get());
+                runtime.rank_snapshot()
+            },
+            |_| panic!("unexpected event"),
+        );
+        assert_eq!(exit, WriterExit::Flushed);
+        assert_eq!(requests, [0, 45, 89]);
+        let saved = LearnedState::from_json(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved.entries[0].attempts, 90);
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[test]
@@ -804,6 +918,162 @@ mod tests {
     }
 
     #[test]
+    fn write_failures_warn_once_and_the_next_success_reports_recovery() {
+        let dir = temp_dir("retry");
+        let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open");
+        let path = writer.path();
+        fs::create_dir(&path).expect("block atomic rename");
+        let runtime = SelectionRuntime::new();
+        let tick = std::cell::Cell::new(0);
+        let mut events = Vec::new();
+        let exit = std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::sync_channel(0);
+            let (ack, done) = std::sync::mpsc::sync_channel(0);
+            let worker_runtime = &runtime;
+            scope.spawn(move || {
+                for attempts in receive {
+                    worker_runtime
+                        .publish_rank(snapshot(vec![observation("b", attempts, 0, 500)], 1_000));
+                    ack.send(()).expect("acknowledge snapshot");
+                }
+            });
+            writer.run_with(
+                &runtime,
+                || {
+                    tick.set(tick.get() + 1);
+                    if tick.get() == 21 {
+                        fs::remove_dir(&path).expect("unblock rename");
+                    }
+                    if tick.get() == 22 {
+                        let state = LearnedState::from_json(
+                            &fs::read_to_string(&path)
+                                .expect("the previous tick must have retried"),
+                        )
+                        .expect("valid state");
+                        assert_eq!(state.entries[0].attempts, 21);
+                        return true;
+                    }
+                    send.send(tick.get()).expect("submit observation");
+                    done.recv_timeout(Duration::from_secs(5))
+                        .expect("worker still processes observations");
+                    assert_eq!(runtime.rank_snapshot().entries[0].attempts, tick.get());
+                    false
+                },
+                |event| events.push((tick.get(), event)),
+            )
+        });
+        assert_eq!(exit, WriterExit::Flushed);
+        assert_eq!(
+            events,
+            [(1, WriterEvent::WriteFailed), (21, WriterEvent::Recovered)]
+        );
+        assert_eq!(runtime.rank_snapshot().entries.len(), 1);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn final_flush_failure_is_distinct_from_lost_ownership() {
+        let dir = temp_dir("flush-error");
+        let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open");
+        fs::create_dir(writer.path()).expect("block atomic rename");
+        assert_eq!(
+            writer.run_with(
+                &SelectionRuntime::new(),
+                || true,
+                |_| panic!("unexpected event")
+            ),
+            WriterExit::FlushFailed
+        );
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    fn check_inaccessible_lock(stopping: bool) {
+        let dir = temp_dir("inaccessible-lock");
+        let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open");
+        let path = writer.path();
+        let lock = dir.join(LEARNED_LOCK_FILE);
+        fs::remove_file(&lock).expect("remove original lock");
+        let other = LearnedWriter::open(&dir, FINGERPRINT).expect("new owner");
+        #[cfg(windows)]
+        let exclusive = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&lock)
+                .expect("hold foreign lock exclusively")
+        };
+        #[cfg(not(windows))]
+        {
+            fs::rename(&lock, dir.join("other-lock")).expect("move foreign lock");
+            fs::create_dir(&lock).expect("deny writable open");
+        }
+        fs::write(&path, "other state").expect("foreign state");
+        assert_eq!(writer.heartbeat(), Heartbeat::Retry);
+        let mut steps = 0;
+        let exit = writer.run_with(
+            &SelectionRuntime::new(),
+            || {
+                steps += 1;
+                stopping
+            },
+            |_| panic!("unexpected write event"),
+        );
+        assert_eq!(fs::read_to_string(path).expect("state"), "other state");
+        assert_eq!(exit, WriterExit::OwnershipLost);
+        assert_eq!(
+            steps,
+            if stopping {
+                1
+            } else {
+                super::HEARTBEAT_RETRY_LIMIT
+            }
+        );
+        #[cfg(windows)]
+        drop(exclusive);
+        #[cfg(not(windows))]
+        {
+            fs::remove_dir(&lock).expect("remove blocker");
+            fs::rename(dir.join("other-lock"), &lock).expect("restore foreign lock");
+        }
+        assert_eq!(other.heartbeat(), Heartbeat::Owned);
+        drop(other);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn inaccessible_foreign_lock_prevents_ticks() {
+        check_inaccessible_lock(false);
+    }
+
+    #[test]
+    fn inaccessible_foreign_lock_prevents_flush() {
+        check_inaccessible_lock(true);
+    }
+
+    #[test]
+    fn lost_ownership_prevents_the_final_flush() {
+        let dir = temp_dir("lost-flush");
+        let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open");
+        let path = writer.path();
+        fs::remove_file(dir.join(LEARNED_LOCK_FILE)).expect("remove lock");
+        let other = LearnedWriter::open(&dir, FINGERPRINT).expect("another owner");
+        fs::write(&path, "other state").expect("write foreign state");
+        assert_eq!(
+            writer.run_with(
+                &SelectionRuntime::new(),
+                || true,
+                |_| panic!("unexpected event")
+            ),
+            WriterExit::OwnershipLost
+        );
+        assert_eq!(fs::read_to_string(path).expect("state"), "other state");
+        assert_eq!(other.heartbeat(), Heartbeat::Owned);
+        drop(other);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
     fn stopping_the_writer_flushes_the_last_snapshot() {
         let dir = temp_dir("stop-flush");
         let runtime = Arc::new(SelectionRuntime::new());
@@ -813,7 +1083,7 @@ mod tests {
         let handle = LearnedWriter::spawn(writer, Arc::clone(&runtime), shutdown.clone())
             .expect("spawn writer");
         shutdown.request();
-        handle.join().expect("writer joins");
+        assert_eq!(handle.join().expect("writer joins"), WriterExit::Flushed);
         let state = LearnedState::from_json(
             &fs::read_to_string(dir.join(LEARNED_STATE_FILE)).expect("flushed file"),
         )

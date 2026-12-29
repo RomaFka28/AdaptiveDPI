@@ -5500,6 +5500,69 @@ fn tls13_preconnect_does_not_earn_healthy_or_client_payload() {
 }
 
 #[test]
+fn network_change_discards_application_evidence_before_a_late_fin() {
+    let metrics = FakeMetrics::new();
+    let client = 46_100;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            outbound_on(
+                generate::HTTPS_PORT,
+                client,
+                12,
+                0x18,
+                &tls_record(0x17, 700),
+            ),
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 100), 59),
+            outbound_on(generate::HTTPS_PORT, client, 13, 0x11, &[]),
+        ],
+        FakeClock::new(),
+        metrics.clone(),
+    );
+    for _ in 0..6 {
+        pipeline.run_next().expect("packet before network change");
+    }
+    assert_eq!(metrics.counter("detect.client_payload"), 1);
+    assert_eq!(metrics.counter("detect.healthy"), 0);
+    pipeline.cancel_pending_observations();
+    pipeline.run_next().expect("late FIN");
+    assert_eq!(metrics.counter("detect.healthy"), 0);
+}
+
+#[test]
+fn network_change_detaches_endpoint_before_a_late_reset() {
+    let client = 46_100;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x04, &[], 31),
+        ],
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    for _ in 0..3 {
+        pipeline.run_next().expect("packet before network change");
+    }
+    let rule = RuleKey::domain(DomainName::parse(generate::ALLOWED_HOST).expect("valid domain"));
+    let ip = Ipv4Addr::from(generate::SERVER_IP);
+    let before = pipeline
+        .health()
+        .endpoint(&rule, ip)
+        .expect("classified endpoint")
+        .clone();
+    pipeline.cancel_pending_observations();
+    pipeline.run_next().expect("late RST");
+    assert_eq!(pipeline.health().endpoint(&rule, ip), Some(&before));
+}
+
+#[test]
 fn tls13_request_earns_client_payload_and_healthy() {
     let clock = FakeClock::new();
     let metrics = FakeMetrics::new();

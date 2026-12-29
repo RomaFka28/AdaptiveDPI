@@ -1,0 +1,6 @@
+2026-12-26T01:57:42.178223+00:00 baseline
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T01:57:42.198815+00:00 sha256 17c5816c833a6fd20a557f83f65a458b7bfe2a0394a50c56231113d3f4a4144d
+2026-12-26T01:57:42.602762+00:00 exit 0 {"event":"loopback_complete","upstream_bytes":65537,"downstream_bytes":65537,"verified_bytes":65537,"eof":true}
+process reaped; lsof exit 1 output bytes 0 stderr bytes 0
+2026-12-26T01:57:42.654296+00:00 changed [] seconds 0.476

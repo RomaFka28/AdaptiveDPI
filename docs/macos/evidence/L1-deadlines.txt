@@ -1,0 +1,6 @@
+2026-12-26T02:26:03.004305+00:00 sha256 ce5ff83bdb57d7d3c7d73f05ad8df1532c49633b09c949ccce8c41b7cc263ce3
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T02:26:03.031037+00:00 exit 0
+process reaped, no TCP sockets for PID
+2026-12-26T02:26:03.058254+00:00 changed [] seconds 0.054
+{"downstream_bytes": 65537, "eof": true, "event": "loopback_complete", "generation": 2, "upstream_bytes": 65537, "verified_bytes": 65537}

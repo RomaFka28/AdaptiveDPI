@@ -1,0 +1,41 @@
+2026-12-26T02:20:48.267427+00:00 sha256 2a538840dcf397a39c470e85acddf19b800e3d1cffbd12b8c7dcaf831dc15c20
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T02:20:48.294012+00:00 exit 1
+process reaped, no TCP sockets for PID
+2026-12-26T02:20:48.323726+00:00 changed [] seconds 0.056
+FAIL L1 failed
+
+2026-12-26T02:21:25.510046+00:00 sha256 2a538840dcf397a39c470e85acddf19b800e3d1cffbd12b8c7dcaf831dc15c20
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T02:21:25.537631+00:00 exit 1
+process reaped, no TCP sockets for PID
+2026-12-26T02:21:25.565810+00:00 changed [] seconds 0.056
+FAIL L1 failed: connectionFailed
+
+2026-12-26T02:22:02.741927+00:00 sha256 d24ac7f990bc3a2e3f676fa6247caed58421a4f7b3e10f754e91a96e1649c878
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T02:22:02.768741+00:00 exit 1
+process reaped, no TCP sockets for PID
+2026-12-26T02:22:02.796920+00:00 changed [] seconds 0.055
+FAIL L1 failed: connectionFailed echo errno=50
+
+2026-12-26T02:23:03.002670+00:00 sha256 e1b7f8d2108a53b3ee1859420547ade2a393a333330144a6a13a7856a07091ff
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T02:23:03.031243+00:00 exit 1
+process reaped, no TCP sockets for PID
+2026-12-26T02:23:03.061982+00:00 changed [] seconds 0.059
+FAIL L1 failed: connectionFailed outbound errno=50
+
+2026-12-26T02:23:33.660324+00:00 sha256 2c7b1487262394df90bfd63e3176afaad4b4dc28c74e173cb163d5a9cab63a14
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T02:23:33.687282+00:00 exit 1
+process reaped, no TCP sockets for PID
+2026-12-26T02:23:33.719806+00:00 changed [] seconds 0.059
+FAIL L1 failed: connectionFailed outbound errno=50
+
+2026-12-26T02:24:11.702853+00:00 sha256 ce5ff83bdb57d7d3c7d73f05ad8df1532c49633b09c949ccce8c41b7cc263ce3
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T02:24:11.728414+00:00 exit 0
+process reaped, no TCP sockets for PID
+2026-12-26T02:24:11.756366+00:00 changed [] seconds 0.054
+{"downstream_bytes": 65537, "eof": true, "event": "loopback_complete", "generation": 2, "upstream_bytes": 65537, "verified_bytes": 65537}

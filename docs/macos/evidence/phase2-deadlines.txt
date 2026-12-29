@@ -1,0 +1,9 @@
+sh macos/test-integration.sh --l1
+Ran 6 tests in 0.004s
+Ran 3 tests in 0.042s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Executed 16 tests, with 0 failures (0 unexpected) in 0.017 (0.018) seconds
+{"event":"policy_checked","abi":1,"generation":2,"decision":"direct","network_tested":false}
+test bridge::tests::lease_retains_timeouts_across_reload_and_store_shutdown ... ok
+Test Case '-[FlowLabTests.AccountingTests testHalfCloseCannotMaskTruncation]' passed (0.000 seconds).
+Test Case '-[FlowLabTests.DeadlineTests testLostPathIsTerminalForOldFlowOnly]' passed (0.000 seconds).

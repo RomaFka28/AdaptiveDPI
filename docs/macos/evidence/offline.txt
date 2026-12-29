@@ -1,0 +1,14 @@
+test policy::tests::excluded_exact_allow_does_not_override_suffix ... ok
+test policy::tests::fail_open ... ok
+test policy::tests::exclude_ignores_candidates ... ok
+test policy::tests::invalid_allow_keeps_last_generation ... ok
+test policy::tests::transactional ... ok
+test policy::tests::concurrent_snapshots_never_mix_documents ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+{"decision":"direct","reason":"unsupported"}
+Test Case '-[FlowLabTests.TransferTests testReadTransitions]' passed (0.001 seconds).
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+target/xc-debug-host.log:** BUILD SUCCEEDED **
+target/xc-workspace-release.log:** BUILD SUCCEEDED **
+target/mac-xcode/Build/Products/Debug/FlowLab:   Mach-O 64-bit executable arm64
+target/mac-xcode/Build/Products/Release/FlowLab: Mach-O 64-bit executable arm64

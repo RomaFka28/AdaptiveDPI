@@ -1,0 +1,24 @@
+flowchart LR
+  APP["Трафик приложения<br/>IPv4: TCP 80/443,<br/>UDP 19294-19344 и 49152-65535"] --> WD["WinDivert 2.2.2<br/>захват исходящих пакетов"]
+  WD --> CLS{"Классификация"}
+  CLS -->|"TCP 80/443"| HOST["SNI из TLS ClientHello<br/>или Host из HTTP"]
+  CLS -->|"UDP [voice]"| VOICE["voice-контур: fake перед<br/>discovery/STUN/RakNet-хендшейком<br/>медиа и сам пакет не меняются"]
+  HOST --> RULE{"Правило в domains.toml /<br/>domains.user.toml?"}
+  RULE -->|"нет или exclude"| DIRECT["direct: вернуть пакет без изменений"]
+  RULE -->|"allow"| SELECT["Селектор стратегий<br/>strategy_candidates[0]<br/>пассивный failover или auto_switch"]
+  SELECT --> PLAN["План преобразования<br/>tls_fake_sni, tls_multidisorder,<br/>tls_split, http_host_split<br/>и составные профили strategies.toml"]
+  PLAN --> INJECT["WinDivert reinject"]
+  PLAN -->|"ошибка разбора или преобразования"| FAILOPEN["fail-open:<br/>исходный пакет напрямую"]
+  FAILOPEN --> INJECT
+  DIRECT --> INJECT
+  VOICE --> INJECT
+
+  CFG["service.toml · domains.toml<br/>domains.user.toml · strategies.toml"] --> APPLY["adpi-cli config apply"]
+  APPLY --> IPC["Локальный IPC<br/>named pipe + ACL"]
+  IPC --> SVC["Служба AdaptiveDPI<br/>SCM: demand start"]
+  SVC --> WD
+  SVC -->|"[dns_pin]"| DNS["DoH-сверка и verify сертификата"]
+  DNS -->|"запись пинов"| HOSTS["hosts-файл Windows"]
+
+  DIAG["doctor · diagnose --suite"] -->|"read-only"| SVC
+  CAL["calibrate"] -->|"SetTestOverride:<br/>нужны администратор и служба"| SVC

@@ -104,6 +104,11 @@ impl StrategyScore {
 
     /// Учитывает одну попытку и её задержку.
     pub fn record(&mut self, outcome: AttemptOutcome, latency: Duration, now: Duration) {
+        // После перезапуска совместимость сети неизвестна. Первое локальное
+        // наблюдение начинает свою выборку, не освежая сохранённые счётчики.
+        if self.evidence_wall_ms.is_some() {
+            *self = Self::new();
+        }
         self.attempts = self.attempts.saturating_add(1);
 
         if outcome.is_success() {
@@ -232,10 +237,19 @@ impl StrategyScore {
         (self.wilson_lower_bound() * self.ewma_success - self.latency_penalty()).max(0.0)
     }
 
+    /// Число попыток в этой сети без сохранённого ранга предыдущего запуска.
+    pub(crate) const fn live_attempts(&self) -> u64 {
+        if self.evidence_wall_ms.is_some() {
+            0
+        } else {
+            self.attempts
+        }
+    }
+
     /// Возвращает true, когда наблюдений достаточно для участия в выборе.
     #[must_use]
     pub const fn is_eligible(&self, min_samples: u64) -> bool {
-        self.attempts >= min_samples
+        self.evidence_wall_ms.is_none() && self.attempts >= min_samples
     }
 
     /// Заполняет оценку сохранёнными счётчиками ранга.
@@ -281,5 +295,23 @@ impl StrategyScore {
 impl Default for StrategyScore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StrategyScore;
+    use std::time::Duration;
+
+    #[test]
+    fn active_selection_requires_min_samples_from_live_observations() {
+        let mut score = StrategyScore::new();
+        for attempts in 1..=3 {
+            score.record_success(Duration::ZERO, Duration::ZERO);
+            assert_eq!(score.is_eligible(2), attempts >= 2);
+        }
+
+        score.seed(3, 3, Duration::ZERO, Duration::ZERO, Some(1));
+        assert!(!score.is_eligible(2));
     }
 }

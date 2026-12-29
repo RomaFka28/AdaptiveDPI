@@ -1,0 +1,6 @@
+test policy::tests::generation_counts_only_committed_reloads ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Test Case '-[FlowLabTests.PolicyTests testDecisionGenerationSurvivesRejectedReload]' passed (0.001 seconds).
+{"event":"policy_checked","abi":1,"generation":2,"decision":"direct","network_tested":false}
+	 Executed 9 tests, with 0 failures (0 unexpected) in 0.021 (0.022) seconds
+8ef19cd69dad55dc35815ad4d25a663d06c6c5eb09d1904b95f7f3c45404d99f  macos/.build/rust/libadpi_macos.a

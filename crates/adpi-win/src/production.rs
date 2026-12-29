@@ -49,8 +49,9 @@
 //! The first close that reports [CloseOutcome::AlreadyClosed] without a prior
 //! outcome means the adapter closed the handle outside DataPathState (for
 //! example its watchdog did). That is a sticky self-close: [DataPathControl::is_self_closed]
-//! is true and [DataPathControl::is_failed] reports fatal, so the service must
-//! terminate instead of reporting a normal stop. A normal close exposes
+//! and [DataPathControl::is_failed] both report the failed component. The
+//! service may attempt recovery once after a confirmed native release and
+//! packet-thread exit via [DataPath::restart_after_failure]. A normal close exposes
 //! [DataPathControl::is_closing] while `is_open` is already false but the
 //! outcome is not recorded yet; status must not call that window fatal.
 //!
@@ -110,6 +111,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::service::{ObservationAction, ObservationInterrupt};
 use adpi_config::{
     quic_capture_enabled, voice_capture_enabled, ConfigBundle, DomainRule, QuicMode, RuleAction,
     ServiceConfig, StrategyConfig, StrategyStep, SystemClock,
@@ -458,6 +460,7 @@ impl RecoverableSourceError for DivertError {
             | Self::Version { .. }
             | Self::Param { .. }
             | Self::Send { .. }
+            | Self::CloseFailed
             | Self::Closed => false,
         }
     }
@@ -506,9 +509,9 @@ pub trait DataPathFactory {
     ///
     /// # Errors
     ///
-    /// Returns [DataPathError::Adapter] when the handle cannot be opened or
-    /// configured. The loader stays owned by the caller and is dropped after
-    /// this error.
+    /// Returns [DataPathError::Adapter] when opening or configuration fails
+    /// cleanly. If rollback cannot release a native handle, return
+    /// [DataPathError::CloseFailed] so the caller keeps the loader resident.
     ///
     /// Calling it without an unsafe block must not compile:
     ///
@@ -578,6 +581,7 @@ pub trait DataPathFactory {
 /// Shared state between [DataPath] and the packet thread.
 #[derive(Debug)]
 struct DataPathState {
+    observation_interrupt: Arc<ObservationInterrupt>,
     handle: Arc<dyn AdapterHandle>,
     metrics: LocalMetrics,
     paused: AtomicBool,
@@ -588,6 +592,8 @@ struct DataPathState {
     closing: AtomicBool,
     /// The adapter closed the handle outside DataPathState (AlreadyClosed first).
     self_closed: AtomicBool,
+    closed_by_worker: AtomicBool,
+    paused_at_exit: AtomicBool,
     /// Serializes running/paused/stopping transitions.
     transition: Mutex<()>,
     /// Serializes the actual close call without blocking outcome readers.
@@ -599,6 +605,7 @@ struct DataPathState {
 impl DataPathState {
     fn new(handle: Arc<dyn AdapterHandle>, metrics: LocalMetrics) -> Self {
         Self {
+            observation_interrupt: Arc::new(ObservationInterrupt::default()),
             handle,
             metrics,
             paused: AtomicBool::new(false),
@@ -606,6 +613,8 @@ impl DataPathState {
             fatal: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             self_closed: AtomicBool::new(false),
+            closed_by_worker: AtomicBool::new(false),
+            paused_at_exit: AtomicBool::new(false),
             transition: Mutex::new(()),
             close_gate: Mutex::new(()),
             outcome: Mutex::new(None),
@@ -668,6 +677,11 @@ impl DataPathState {
     /// Atomically enters the stopping state and clears maintenance mode.
     fn mark_stopping(&self) {
         let _gate = self.transition_gate();
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        self.paused_at_exit
+            .store(self.is_paused(), Ordering::SeqCst);
         self.stopping.store(true, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
     }
@@ -683,6 +697,14 @@ impl DataPathState {
     /// released from the first, real answer. Any thread may be the first
     /// closer, including the packet loop on a source error.
     fn close(&self) -> CloseOutcome {
+        self.close_inner(false)
+    }
+
+    fn close_from_worker(&self) -> CloseOutcome {
+        self.close_inner(true)
+    }
+
+    fn close_inner(&self, from_worker: bool) -> CloseOutcome {
         let _gate = self
             .close_gate
             .lock()
@@ -705,6 +727,8 @@ impl DataPathState {
         if self_closed {
             self.self_closed.store(true, Ordering::SeqCst);
         }
+        // Keep self-close distinct from a panic: both fail this control, but
+        // a watchdog release can permit a new component after joining.
         // The adapter may have failed a close earlier (for example from the
         // sink watchdog) and only report AlreadyClosed now. The sticky flag
         // wins: AlreadyClosed must never hide a real failure.
@@ -712,9 +736,7 @@ impl DataPathState {
         if failed {
             self.mark_fatal();
         }
-        if self_closed {
-            self.mark_fatal();
-        }
+        self.closed_by_worker.store(from_worker, Ordering::SeqCst);
         let recorded = if failed { CloseOutcome::Failed } else { closed };
         *self
             .outcome
@@ -752,6 +774,9 @@ impl DataPathState {
 /// atomically.
 #[derive(Debug)]
 struct LivePolicy {
+    // The desired policy may have been published just before recv woke for
+    // shutdown. Only the packet thread can attest to the installed snapshot.
+    installed: RuntimePolicy,
     /// Latest desired snapshot published by the control plane.
     version: Option<u64>,
     policy: RuntimePolicy,
@@ -802,6 +827,7 @@ impl LivePolicyState {
         let rule_counts = policy.rule_counts();
         Self {
             inner: Mutex::new(LivePolicy {
+                installed: policy.clone(),
                 version: None,
                 policy,
                 generation: 1,
@@ -822,6 +848,19 @@ impl LivePolicyState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn for_restart(&self) -> Self {
+        let live = self.lock();
+        let mut next = Self::new(live.installed.clone());
+        next.selection = Arc::clone(&self.selection);
+        {
+            let mut initial = next.lock();
+            initial.version = live.active_version;
+            initial.active_version = live.active_version;
+            initial.initial_version_recorded = true;
+        }
+        next
     }
 
     /// Returns the desired policy generation and a cloned snapshot.
@@ -880,6 +919,10 @@ pub struct DataPathControl {
 }
 
 impl DataPathControl {
+    pub(crate) fn observation_interrupt(&self) -> Arc<ObservationInterrupt> {
+        Arc::clone(&self.state.observation_interrupt)
+    }
+
     /// Puts the packet pipeline into maintenance direct mode.
     ///
     /// # Errors
@@ -1356,6 +1399,7 @@ pub struct DataPath<L = LoadedWinDivert> {
     control: DataPathControl,
     handle: Option<L>,
     thread: Option<JoinHandle<()>>,
+    service: ServiceConfig,
 }
 
 impl<L> fmt::Debug for DataPath<L> {
@@ -1369,6 +1413,68 @@ impl<L> fmt::Debug for DataPath<L> {
 }
 
 impl<L> DataPath<L> {
+    /// An idle blocking receive is healthy. Only a terminated worker qualifies.
+    #[must_use]
+    pub fn worker_finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    fn can_restart(&self) -> bool {
+        let state = &self.control.state;
+        self.worker_finished()
+            && state.closed_by_worker.load(Ordering::SeqCst)
+            && !state.fatal.load(Ordering::SeqCst)
+            && matches!(
+                state.close_outcome(),
+                Some(CloseOutcome::Closed | CloseOutcome::AlreadyClosed)
+            )
+            && !state.handle.close_failed_sticky()
+            && !state.handle.is_open()
+    }
+
+    /// Reopen once after the old packet worker released its adapter.
+    ///
+    /// # Errors
+    /// A panic, uncertain release or failed startup requires service recovery.
+    pub fn restart_after_failure_with_factory<F>(
+        &mut self,
+        factory: &F,
+        mut config: DataPathConfig,
+        metrics: LocalMetrics,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, DataPathError>
+    where
+        F: DataPathFactory<Loader = L>,
+        <F::Source as PacketSource>::Error: RecoverableSourceError,
+    {
+        if stop() || !self.worker_finished() {
+            return Ok(false);
+        }
+        let eligible = self.can_restart();
+        self.stop();
+        if !eligible || self.control.state.fatal.load(Ordering::SeqCst) {
+            return Err(DataPathError::CloseFailed);
+        }
+        if stop() {
+            return Ok(false);
+        }
+        config.config.service = self.service.clone();
+        let mut replacement =
+            match start_component(factory, config, metrics, Some((&self.control, stop))) {
+                Err(DataPathError::Stopped) => return Ok(false),
+                result => result?,
+            };
+        if stop() {
+            replacement.stop();
+            if replacement.is_failed() {
+                return Err(DataPathError::CloseFailed);
+            }
+            return Ok(false);
+        }
+        *self = replacement;
+        Ok(true)
+    }
+
     /// Returns a clone of the shared control surface.
     #[must_use]
     pub fn control(&self) -> DataPathControl {
@@ -1495,6 +1601,21 @@ impl<L> Drop for DataPath<L> {
     }
 }
 
+impl DataPath {
+    /// Attempts one recovery after a confirmed worker exit.
+    ///
+    /// # Errors
+    /// Propagates an unsafe shutdown or a failed replacement startup.
+    pub fn restart_after_failure(
+        &mut self,
+        config: DataPathConfig,
+        metrics: LocalMetrics,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, DataPathError> {
+        self.restart_after_failure_with_factory(&WindowsDataPathFactory, config, metrics, stop)
+    }
+}
+
 /// Starts the production WinDivert data path from the official install root.
 ///
 /// # Errors
@@ -1531,33 +1652,69 @@ where
     F: DataPathFactory,
     <F::Source as PacketSource>::Error: RecoverableSourceError,
 {
+    start_component(factory, config, metrics, None)
+}
+
+fn start_component<F>(
+    factory: &F,
+    config: DataPathConfig,
+    metrics: LocalMetrics,
+    recovery: Option<(&DataPathControl, &dyn Fn() -> bool)>,
+) -> Result<DataPath<F::Loader>, DataPathError>
+where
+    F: DataPathFactory,
+    <F::Source as PacketSource>::Error: RecoverableSourceError,
+{
     let loader = factory.load(&config.install_root)?;
+    if recovery.is_some_and(|(_, stop)| stop()) {
+        return Err(DataPathError::Stopped);
+    }
     // SAFETY: the loader is moved into DataPath (or leaked on a fatal
     // rollback) and stays alive for the whole adapter lifetime; the adapter is
     // closed before DataPath releases the loader.
-    let opened = unsafe { factory.open(&loader, &config, &metrics) }?;
+    let opened = match unsafe { factory.open(&loader, &config, &metrics) } {
+        Ok(opened) => opened,
+        Err(
+            error @ (DataPathError::CloseFailed | DataPathError::Adapter(DivertError::CloseFailed)),
+        ) => {
+            return Err(release_after_rollback(loader, CloseOutcome::Failed, error));
+        }
+        Err(error) => return Err(error),
+    };
     // The state exists before the policy so every startup rollback uses the
     // same sticky close path as stop.
-    let state = Arc::new(DataPathState::new(
-        Arc::clone(&opened.handle),
-        metrics.clone(),
-    ));
-    let policy = match build_runtime_policy(&config.config) {
-        Ok(policy) => policy,
+    let mut state = DataPathState::new(Arc::clone(&opened.handle), metrics.clone());
+    let live = match recovery {
+        Some((_, stop)) if stop() => Err(DataPathError::Stopped),
+        Some((previous, _)) => {
+            state.paused.store(
+                previous.state.paused_at_exit.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+            state.observation_interrupt = Arc::clone(&previous.state.observation_interrupt);
+            Ok(previous.policy.for_restart())
+        }
+        None => build_runtime_policy(&config.config).map(LivePolicyState::new),
+    };
+    let state = Arc::new(state);
+    let live = match live {
+        Ok(live) => Arc::new(live),
         Err(error) => {
             let outcome = state.close();
             drop(opened);
             return Err(release_after_rollback(loader, outcome, error));
         }
     };
-    let live = Arc::new(LivePolicyState::new(policy));
     // The writer is built inside the packet thread below: WindowsEventLog and
     // SelectorController are not Send, and neither outlives the thread anyway.
     let log_dir = config.log_dir.clone();
     let learned = config.learned.clone();
     // The cache is shared, but empty at startup: the packet thread only reads
     // it and the control plane only publishes explicit observations.
-    let resolver = SharedDnsCache::new(DEFAULT_TTL_MS);
+    let resolver = recovery.map_or_else(
+        || SharedDnsCache::new(DEFAULT_TTL_MS),
+        |(previous, _)| previous.resolver.clone(),
+    );
     let control = DataPathControl {
         state: Arc::clone(&state),
         policy: Arc::clone(&live),
@@ -1593,6 +1750,7 @@ where
                     live.policy.clone(),
                 )
             };
+            job_live.lock().installed = policy.clone();
             let rules = policy.rule_candidates();
             let clock = SystemClock::new();
             let mut controller = SelectorController::with_metrics_and_runtime_rules(
@@ -1660,6 +1818,7 @@ where
             control,
             handle: Some(loader),
             thread: Some(thread),
+            service: config.config.service,
         }),
         Err(error) => {
             let outcome = shutdown.close();
@@ -1693,6 +1852,21 @@ fn release_after_rollback<L>(
     error
 }
 
+fn handle_network_signal<
+    Source: PacketSource,
+    Sink: PacketSink,
+    Policy: adpi_core::traits::Controller,
+>(
+    state: &DataPathState,
+    pipeline: &mut Pipeline<Source, Sink, SystemClock, LocalMetrics, SharedDnsCache, Policy>,
+) {
+    match state.observation_interrupt.take() {
+        Some(ObservationAction::NewNetwork) => pipeline.network_changed(),
+        Some(ObservationAction::CancelPending) => pipeline.cancel_pending_observations(),
+        None => {}
+    }
+}
+
 /// Body of the packet thread.
 fn run_packet_loop<Source, Sink, E>(
     pipeline: &mut Pipeline<
@@ -1722,6 +1896,7 @@ fn run_packet_loop<Source, Sink, E>(
             // Periodic maintenance on a bounded cadence: expired handshakes
             // and abandoned reassemblies are accounted independently of the
             // per-packet work, and a panic here is a fatal loop panic.
+            handle_network_signal(state, pipeline);
             pipeline.prune_pending_handshakes_if_due(HANDSHAKE_PRUNE_INTERVAL);
             if state.is_paused() {
                 pipeline.pause();
@@ -1730,7 +1905,12 @@ fn run_packet_loop<Source, Sink, E>(
             }
             // The swap is installed after recv and before classification, so
             // even a packet that wakes a blocked recv uses the new snapshot.
-            pipeline.run_next_with(|pipeline| apply_pending_policy(pipeline, live))
+            pipeline.run_next_with(|pipeline| {
+                // A sleep or network change may have happened during recv.
+                // Discard the old context before classifying its first reply.
+                handle_network_signal(state, pipeline);
+                apply_pending_policy(pipeline, live)
+            })
         }));
         match step {
             Ok(Ok(PipelineStep::Shutdown)) => break,
@@ -1781,7 +1961,8 @@ fn run_packet_loop<Source, Sink, E>(
     // The service's learned-state writer flushes after joining this thread:
     // publish the final rank even when the last decisions changed no status.
     pipeline.controller_mut().inner_mut().publish_rank();
-    let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
+    let closed =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close_from_worker()));
     if closed.is_err() {
         state.mark_fatal();
     }
@@ -1822,6 +2003,7 @@ fn apply_pending_policy<Source, Sink, E>(
         return;
     };
     let rules = policy.rule_candidates();
+    live.lock().installed = policy.clone();
     pipeline.replace_config(policy.pipeline);
     pipeline
         .controller_mut()
@@ -1925,20 +2107,29 @@ mod test_override_tests {
     #[derive(Debug)]
     struct OpenTestHandle {
         open: AtomicBool,
+        close_barrier: Option<Arc<std::sync::Barrier>>,
     }
 
     impl OpenTestHandle {
         fn open() -> Self {
             Self {
                 open: AtomicBool::new(true),
+                close_barrier: None,
             }
         }
     }
 
     impl AdapterHandle for OpenTestHandle {
         fn close(&self) -> CloseOutcome {
-            self.open.store(false, Ordering::SeqCst);
-            CloseOutcome::Closed
+            if let Some(barrier) = &self.close_barrier {
+                barrier.wait();
+                barrier.wait();
+            }
+            if self.open.swap(false, Ordering::SeqCst) {
+                CloseOutcome::Closed
+            } else {
+                CloseOutcome::AlreadyClosed
+            }
         }
 
         fn is_open(&self) -> bool {
@@ -1973,6 +2164,252 @@ mod test_override_tests {
             resolver: SharedDnsCache::default(),
         };
         (control, live)
+    }
+
+    #[test]
+    fn recovery_keeps_pause_and_resume_accepted_during_worker_close() {
+        for paused in [true, false] {
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let handle = OpenTestHandle {
+                close_barrier: Some(Arc::clone(&barrier)),
+                ..OpenTestHandle::open()
+            };
+            let state = Arc::new(DataPathState::new(Arc::new(handle), LocalMetrics::new()));
+            if !paused {
+                state.pause().unwrap();
+            }
+            let worker = Arc::clone(&state);
+            let thread = std::thread::spawn(move || {
+                worker.close_from_worker();
+                worker.mark_stopping();
+            });
+            barrier.wait();
+            let result = if paused {
+                state.pause()
+            } else {
+                state.resume()
+            };
+            barrier.wait();
+            thread.join().unwrap();
+            result.unwrap();
+            state.mark_stopping();
+            assert_eq!(state.paused_at_exit.load(Ordering::SeqCst), paused);
+        }
+    }
+
+    #[test]
+    fn recovery_requires_a_finished_worker_and_confirmed_release() {
+        let (control, _) = control_with_policy(policy_with_strategy("active"));
+        let mut path = DataPath {
+            control,
+            handle: Some(()),
+            thread: Some(std::thread::spawn(std::thread::park)),
+            service: ServiceConfig::default(),
+        };
+        assert!(!path.worker_finished());
+        path.thread.as_ref().unwrap().thread().unpark();
+        while !path.worker_finished() {
+            std::thread::yield_now();
+        }
+        assert!(!path.can_restart());
+        path.control.state.close_from_worker();
+        assert!(path.can_restart());
+        path.control.state.mark_fatal();
+        assert!(!path.can_restart());
+        path.stop();
+        assert!(!path.worker_finished());
+    }
+
+    #[test]
+    fn recovery_reopens_once_after_watchdog_and_honours_stop() {
+        struct TestLoader(Arc<AtomicBool>);
+        impl Drop for TestLoader {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl DataPathLoader for TestLoader {
+            unsafe fn binding(&self) -> crate::divert::WinDivertBinding {
+                unreachable!("no native driver")
+            }
+        }
+
+        struct EndOfCapture;
+        impl PacketSource for EndOfCapture {
+            type Error = DivertError;
+
+            fn recv(&mut self) -> Result<Option<adpi_model::PacketRecord>, Self::Error> {
+                Ok(None)
+            }
+        }
+
+        #[derive(Default)]
+        struct TestFactory {
+            opens: AtomicUsize,
+            loader_dropped: Arc<AtomicBool>,
+            fail_close: bool,
+        }
+        impl DataPathFactory for TestFactory {
+            type Loader = TestLoader;
+            type Source = EndOfCapture;
+            type Sink = adpi_core::testing::FakePacketSink;
+
+            fn load(&self, _: &Path) -> Result<TestLoader, DataPathError> {
+                Ok(TestLoader(Arc::clone(&self.loader_dropped)))
+            }
+
+            fn audit_event_log(&self) -> bool {
+                false
+            }
+
+            unsafe fn open(
+                &self,
+                _: &TestLoader,
+                config: &DataPathConfig,
+                _: &LocalMetrics,
+            ) -> Result<OpenedAdapter<Self::Source, Self::Sink>, DataPathError> {
+                assert_eq!(
+                    capture_filter(config),
+                    crate::filter::build_filter(&ServiceConfig::default())
+                );
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                if self.fail_close {
+                    return Err(DataPathError::Adapter(DivertError::CloseFailed));
+                }
+                Ok(OpenedAdapter {
+                    source: EndOfCapture,
+                    sink: Self::Sink::new(),
+                    handle: Arc::new(OpenTestHandle::open()),
+                })
+            }
+        }
+
+        let factory = TestFactory::default();
+        let (control, live) = control_with_policy(policy_with_strategy("active"));
+        control.set_policy_snapshot_version(Some(7));
+        control.pause().unwrap();
+        let worker = Arc::clone(&control.state);
+        let mut path = DataPath {
+            control: control.clone(),
+            handle: Some(TestLoader(Arc::new(AtomicBool::new(false)))),
+            thread: Some(std::thread::spawn(move || {
+                assert_eq!(worker.handle.close(), CloseOutcome::Closed);
+                assert_eq!(worker.close_from_worker(), CloseOutcome::AlreadyClosed);
+                worker.mark_stopping();
+            })),
+            service: ServiceConfig::default(),
+        };
+        while !path.worker_finished() {
+            std::thread::yield_now();
+        }
+        let mut config = DataPathConfig {
+            config: ConfigBundle::from_toml_strs("version = 1", "version = 1", "version = 1")
+                .unwrap(),
+            install_root: PathBuf::new(),
+            log_dir: std::env::temp_dir(),
+            learned: None,
+        };
+        let failing = TestFactory {
+            fail_close: true,
+            ..TestFactory::default()
+        };
+        assert!(matches!(
+            start_with_factory(&failing, config.clone(), LocalMetrics::new()),
+            Err(DataPathError::CloseFailed)
+        ));
+        assert!(!failing.loader_dropped.load(Ordering::SeqCst));
+
+        let interrupted = TestFactory::default();
+        let cancelled = || interrupted.opens.load(Ordering::SeqCst) != 0;
+        assert!(matches!(
+            start_component(
+                &interrupted,
+                config.clone(),
+                LocalMetrics::new(),
+                Some((&control, &cancelled))
+            ),
+            Err(DataPathError::Stopped)
+        ));
+        assert!(interrupted.loader_dropped.load(Ordering::SeqCst));
+        config.config.service.filter.narrow_inbound = true;
+        let mut restart = |stop: bool| {
+            path.restart_after_failure_with_factory(
+                &factory,
+                config.clone(),
+                LocalMetrics::new(),
+                &|| stop,
+            )
+            .unwrap()
+        };
+        assert!(!restart(true));
+        assert_eq!(factory.opens.load(Ordering::SeqCst), 0);
+        assert!(restart(false));
+        assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
+        assert!(path.is_paused());
+        assert!(Arc::ptr_eq(
+            &live.selection,
+            &path.control.selection_runtime()
+        ));
+        assert!(Arc::ptr_eq(
+            &control.state.observation_interrupt,
+            &path.control.state.observation_interrupt
+        ));
+        assert_eq!(path.control.policy_snapshot().version, Some(7));
+        assert!(path
+            .policy()
+            .pipeline
+            .strategies
+            .get(&StrategyId::new("active"))
+            .is_some());
+        path.stop();
+    }
+
+    #[test]
+    fn recovery_preserves_the_installed_policy_while_a_newer_one_is_pending() {
+        let (control, live) = control_with_policy(policy_with_strategy("active"));
+        control.set_policy_snapshot_version(Some(7));
+        {
+            let mut desired = live.lock();
+            desired.generation += 1;
+            desired.policy = policy_with_strategy("pending");
+            desired.version = Some(8);
+        }
+        let restored = live.for_restart();
+        let installed = restored.lock();
+        assert_eq!(installed.version, Some(7));
+        assert!(installed
+            .policy
+            .pipeline
+            .strategies
+            .get(&StrategyId::new("active"))
+            .is_some());
+        assert!(Arc::ptr_eq(&live.selection, &restored.selection));
+    }
+
+    #[test]
+    fn a_network_signal_is_consumed_once_by_the_packet_loop() {
+        let (control, _) = control_with_policy(policy_with_strategy("tls_split"));
+        let signal = control.observation_interrupt();
+        use crate::service::NetworkEvent;
+        let events = crate::service::NetworkEvents::default();
+        events.watch(signal);
+        let now = Instant::now();
+        assert_eq!(control.state.observation_interrupt.take(), None);
+        events.signal(NetworkEvent::NetworkChanged, now);
+        assert_eq!(
+            control.state.observation_interrupt.take(),
+            Some(ObservationAction::CancelPending)
+        );
+        assert_eq!(
+            events.take_due(now + Duration::from_secs(2)),
+            Some(NetworkEvent::NetworkChanged)
+        );
+        assert_eq!(
+            control.state.observation_interrupt.take(),
+            Some(ObservationAction::NewNetwork)
+        );
+        assert_eq!(control.state.observation_interrupt.take(), None);
+        assert!(control.is_open());
     }
 
     #[test]
@@ -2045,6 +2482,7 @@ mod test_override_tests {
             control: stop_control.clone(),
             handle: None,
             thread: None,
+            service: ServiceConfig::default(),
         };
         datapath.stop();
         assert_eq!(

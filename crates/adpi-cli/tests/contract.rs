@@ -401,6 +401,24 @@ fn library_rejects_local_for_non_doctor_commands() {
 }
 
 #[test]
+fn setup_capabilities_reports_only_the_supported_calibration_contract() {
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_adpi-cli"))
+            .args(args)
+            .output()
+            .expect("run adpi-cli")
+    };
+    let output = run(&["--setup-capabilities"]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"calibration-result-v1\n");
+    assert!(output.stderr.is_empty());
+    assert!(!run(&["--setup-capabilities", "extra"]).status.success());
+    let help = run(&["--help"]);
+    assert!(help.status.success());
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("--setup-capabilities"));
+}
+
+#[test]
 fn local_doctor_json_is_stdout_only_and_has_a_single_trailing_newline() {
     let exe = env!("CARGO_BIN_EXE_adpi-cli");
     let output = std::process::Command::new(exe)

@@ -1,0 +1,7 @@
+sh macos/test-integration.sh --l1-recovery
+2026-12-26T02:36:44.218221+00:00 sha256 bc8ace5eb8d1e726f1f3526e32b5ee7787506ac0ce51792c69aeffcb43058f53
+baseline collected ['interfaces', 'route', 'proxy', 'dns', 'extensions']
+2026-12-26T02:36:44.250123+00:00 exit 0
+process reaped, no TCP sockets for PID
+2026-12-26T02:36:44.278684+00:00 changed [] seconds 0.06
+{"active_flows": 0, "downstream_bytes": 65537, "eof": true, "event": "loopback_recovered", "generation": 3, "interrupted_bytes": 16384, "loss": "simulated", "peak_flows": 1, "released_generation": 2, "upstream_bytes": 65537, "verified_bytes": 65537}

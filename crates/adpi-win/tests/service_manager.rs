@@ -196,6 +196,20 @@ fn start_timeout_returns_actual_state() {
 }
 
 #[test]
+fn automatic_restart_waits_for_confirmed_stop_after_acceptance() {
+    for state in [ServiceState::Stopped, ServiceState::StopPending] {
+        let scm = FakeScm::starting_at(ServiceState::Running).stopping_to(state);
+        let result = ServiceControl::new(&scm).stop_running_for_restart(Duration::ZERO);
+        let expected = match state {
+            ServiceState::Stopped => Ok(ServiceState::Stopped),
+            _ => Err(ServiceControlError::StopTimeout(state)),
+        };
+        assert_eq!(result, expected);
+        assert_eq!(scm.calls(), vec!["is_elevated", "query", "stop", "query"]);
+    }
+}
+
+#[test]
 fn stop_reaches_stopped() {
     let scm = FakeScm::starting_at(ServiceState::Running).stopping_to(ServiceState::Stopped);
     let control = ServiceControl::new(&scm);

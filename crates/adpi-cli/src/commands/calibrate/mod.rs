@@ -201,6 +201,14 @@ pub(crate) enum ApplyMode {
     Apply,
     /// Показать отчёт и запросить подтверждение пользователя перед применением.
     Ask,
+    /// Подтверждение на консоли, машинный результат для установщика в stdout.
+    AskSetup,
+}
+
+impl ApplyMode {
+    fn interactive(self) -> bool {
+        matches!(self, Self::Ask | Self::AskSetup)
+    }
 }
 
 /// Порт IPC-взаимодействия со службой AdaptiveDPI.
@@ -462,22 +470,6 @@ pub(crate) fn run(
     let mut ipc = TransportIpc::new(transport, budget);
     let mut prober = SystemProber;
     let data_root = default_data_root();
-    if apply_mode == ApplyMode::Ask {
-        let stdin = std::io::stdin();
-        let mut reader = stdin.lock();
-        let mut writer = std::io::stdout();
-        return run_with_interactive_deps_opts(
-            target,
-            apply_mode,
-            allow_partial,
-            format,
-            data_root.as_deref(),
-            &mut ipc,
-            &mut prober,
-            &mut reader,
-            &mut writer,
-        );
-    }
     run_with_deps_opts(
         target,
         apply_mode,
@@ -520,10 +512,24 @@ pub(crate) fn run_with_deps_opts(
     ipc: &mut dyn CalibrateIpc,
     prober: &mut dyn CalibrateProber,
 ) -> RunResult {
-    if apply_mode == ApplyMode::Ask {
+    if apply_mode.interactive() {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
-        let mut writer = std::io::stdout();
+        // Setup читает stdout после завершения процесса и освобождения аренды.
+        let setup_result = std::env::var_os("ADPI_SETUP_CALIBRATION_RESULT").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        let writer: &mut dyn Write = if setup_result {
+            &mut stderr
+        } else {
+            &mut stdout
+        };
+        let apply_mode = if setup_result {
+            ApplyMode::AskSetup
+        } else {
+            apply_mode
+        };
         return run_with_interactive_deps_opts(
             target,
             apply_mode,
@@ -533,7 +539,7 @@ pub(crate) fn run_with_deps_opts(
             ipc,
             prober,
             &mut reader,
-            &mut writer,
+            writer,
         );
     }
     let mut empty = std::io::empty();
@@ -627,7 +633,7 @@ fn run_with_session(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
 ) -> RunResult {
-    if apply_mode == ApplyMode::Ask && format == OutputFormat::Json {
+    if apply_mode.interactive() && format == OutputFormat::Json {
         return RunResult::failed(
             ExitCode::Usage,
             super::error_output(true, "usage", "--ask-apply cannot be combined with --json"),
@@ -718,20 +724,12 @@ fn run_with_session(
         }
     }
 
-    if apply_mode == ApplyMode::Ask {
+    if apply_mode.interactive() {
         let preview_report = CalibrationReport {
             control,
             enabled_strategies: candidate_strategies,
             targets: target_results,
-            apply: ApplySummary {
-                requested: false,
-                applied: false,
-                config_dir: None,
-                updated_patterns: Vec::new(),
-                added_patterns: Vec::new(),
-                notes: Vec::new(),
-                error: None,
-            },
+            apply: ApplySummary::default(),
         };
         let rendered = render_report(&preview_report, OutputFormat::Text);
         if let Err(error) = write_and_flush(writer, &rendered) {
@@ -773,7 +771,7 @@ fn run_with_session(
                     super::error_output(false, "interactive_io_failed", &error.to_string()),
                 );
             }
-            return RunResult::ok(ExitCode::Ok, String::new());
+            return interactive_success(&preview_report.apply, apply_mode);
         }
         if let Err(error) = write_and_flush(writer, "Применить найденные стратегии? [y/N]: ")
         {
@@ -797,7 +795,7 @@ fn run_with_session(
                     super::error_output(false, "interactive_io_failed", &error.to_string()),
                 );
             }
-            return RunResult::ok(ExitCode::Ok, String::new());
+            return interactive_success(&preview_report.apply, apply_mode);
         }
 
         let apply = apply_calibration_results(
@@ -816,26 +814,18 @@ fn run_with_session(
                 super::error_output(false, "interactive_io_failed", &error.to_string()),
             );
         }
-        if let Some(err) = apply.error {
+        if let Some(err) = &apply.error {
             return RunResult {
                 code: ExitCode::Runtime,
                 stdout: String::new(),
-                stderr: super::error_output(false, "apply_failed", &err),
+                stderr: super::error_output(false, "apply_failed", err),
             };
         }
-        return RunResult::ok(ExitCode::Ok, String::new());
+        return interactive_success(&apply, apply_mode);
     }
 
     let apply = match apply_mode {
-        ApplyMode::DryRun => ApplySummary {
-            requested: false,
-            applied: false,
-            config_dir: None,
-            updated_patterns: Vec::new(),
-            added_patterns: Vec::new(),
-            notes: Vec::new(),
-            error: None,
-        },
+        ApplyMode::DryRun => ApplySummary::default(),
         ApplyMode::Apply => apply_calibration_results(
             target,
             &target_results,
@@ -844,7 +834,7 @@ fn run_with_session(
             baseline_store_version,
             allow_partial,
         ),
-        ApplyMode::Ask => unreachable!("ApplyMode::Ask handled above"),
+        ApplyMode::Ask | ApplyMode::AskSetup => unreachable!("ApplyMode::Ask handled above"),
     };
 
     let apply_error = apply.error.clone();
@@ -865,6 +855,15 @@ fn run_with_session(
     }
 
     RunResult::ok(ExitCode::Ok, rendered)
+}
+
+fn interactive_success(apply: &ApplySummary, mode: ApplyMode) -> RunResult {
+    let stdout = if mode == ApplyMode::AskSetup {
+        report::apply_json(apply).to_string()
+    } else {
+        String::new()
+    };
+    RunResult::ok(ExitCode::Ok, stdout)
 }
 
 fn write_and_flush(writer: &mut dyn Write, text: &str) -> std::io::Result<()> {

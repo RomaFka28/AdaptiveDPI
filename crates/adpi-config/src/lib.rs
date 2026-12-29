@@ -30,17 +30,17 @@ pub use clash_verge::{
 
 pub use migrate::migrate_service_toml;
 pub use schema::{
-    canonical_domain_pattern, canonical_rule_pattern, parse_user_domains, quic_capture_enabled,
-    read_user_domains, validate_local_config_path, voice_capture_enabled, BreakerConfig,
-    ConfigBundle, DnsPinConfig, DomainRule, DomainsFile, FilterConfig, LearningProvenance,
-    LimitsConfig, QueueConfig, QuicConfig, QuicFakeConfig, QuicMode, RiskLevel, RuleAction,
-    ServiceConfig, StartMode, StrategiesFile, StrategyConfig, StrategyParameters, StrategyStep,
-    UpdateMode, UpdatePolicy, UpdateSource, VoiceConfig, VoiceFakeConfig, VoiceFakeMode,
-    ALLOWED_TCP_PORTS, DISCORD_OPTIONAL_TCP_PORTS, DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS,
-    DNS_PIN_MIN_REFRESH_SECONDS, DOMAINS_FILE, DOMAINS_USER_FILE, MVP_TCP_PORTS,
-    QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES,
-    SCHEMA_VERSION, SERVICE_FILE, STRATEGIES_FILE, VOICE_FAKE_MAX_DELAY_MS, VOICE_FAKE_MAX_REPEATS,
-    VOICE_FAKE_MAX_TTL,
+    canonical_domain_pattern, canonical_rule_pattern, load_domains_file, parse_domains_file,
+    parse_user_domains, quic_capture_enabled, read_user_domains, validate_local_config_path,
+    voice_capture_enabled, BreakerConfig, ConfigBundle, DnsPinConfig, DomainRule, DomainsFile,
+    FilterConfig, LearningProvenance, LimitsConfig, QueueConfig, QuicConfig, QuicFakeConfig,
+    QuicMode, RiskLevel, RuleAction, ServiceConfig, StartMode, StrategiesFile, StrategyConfig,
+    StrategyParameters, StrategyStep, UpdateMode, UpdatePolicy, UpdateSource, VoiceConfig,
+    VoiceFakeConfig, VoiceFakeMode, ALLOWED_TCP_PORTS, DISCORD_OPTIONAL_TCP_PORTS,
+    DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS, DOMAINS_FILE,
+    DOMAINS_USER_FILE, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL,
+    QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES, SCHEMA_VERSION, SERVICE_FILE,
+    STRATEGIES_FILE, VOICE_FAKE_MAX_DELAY_MS, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
 };
 pub use store::{
     ConfigStore, DirectoryLock, FileConfigStore, ReloadReport, SystemClock, ACTIVE_FILE_NAME,

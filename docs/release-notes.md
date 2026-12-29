@@ -1,4 +1,24 @@
-# Release notes — 1.1.3
+# Release notes — 1.1.4
+
+## 1.1.4 (2026-12-26)
+
+- **Единый релиз Windows и macOS:** тег `v1.1.4` содержит Windows-ассеты (`AdaptiveDPI-Setup.exe`, `checksums.txt`, `adpi-cli.exe`, `adpi-service.exe`, `domains.toml`, `service.toml`, `strategies.toml`, `verify-windivert-package.ps1`, `release.json`, `release-blocked.txt`) и macOS-ассеты (`AdaptiveDPI-macOS-arm64.zip`, `AdaptiveDPI-macOS-SHA256SUMS.txt`). Для Windows контрольные суммы — в `checksums.txt`; файла `SHA256SUMS.txt` в Windows-ассетах нет.
+- **macOS (Apple Silicon, macOS 14.0+):** нативное SwiftUI + Menu Bar приложение `AdaptiveDPI.app` на Rust-крейтах Tier 0 (`adpi-macos`) и Tier 1 (`adpi-macos-packet`); установщик в одну строку `macos/scripts/install.sh`, проверяющий `AdaptiveDPI-macOS-SHA256SUMS.txt`, снимающий карантин (`xattr -cr`) и сохраняющий настройки в `~/Library/Application Support/AdaptiveDPI`; режимы «Самостоятельно» (системный прокси `127.0.0.1:10808` + Tier 1 `10810`) и «С Clash Verge» (локальный авто-патчер `.yaml`). Сборка не подписана; `NETransparentProxyProvider`, `.systemextension`, `.dmg` и нотаризация заблокированы без Apple Developer Program Team.
+- **Встроенная диагностика macOS:** `DiagnosticsService.swift` в матрице сервисов показывает YouTube как direct/passthrough (QUIC/UDP не модифицируется), Discord Web/TLS — direct и голосовой UDP — не поддерживается, Roblox Web/API — direct и игровой UDP — не поддерживается, GitHub — direct. Экспериментальные live-прогоны Tier 1 (`--proxy-fake`, passive BPF `voice_fake`) описаны в [docs/macos/STATUS.md](macos/STATUS.md) как журнал прототипа.
+- **Clash Verge:** `adpi-cli clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]` — локальный идемпотентный патчер, добавляющий `DIRECT`-правила для доменов AdaptiveDPI в начало `rules:`.
+- **Надёжность релиза и сборки:** инструментарий lifecycle/doctor/observation workflow; синхронизация `DisplayVersion` после успешного обновления службы; MSRV поднят до Rust 1.89; исправлена загрузка macOS-ассетов в CI (`--repo`).
+- **Известные ограничения выпуска:** в ассетах присутствует `release-blocked.txt` с незакрытыми гейтами (placeholder-подпись attestation в `release.json`, ручная подпись `scripts/release-sign.ps1`, clean-machine admin/live driver, loopback/soak) — встроенный updater может отклонить неподписанный `release.json` v1.1.4; установка выполняется через `AdaptiveDPI-Setup.exe`.
+- **Совместимость:** `SCHEMA_VERSION = 1`, `PROTOCOL_VERSION = 2` не менялись.
+
+### English summary
+
+- **Unified Windows and macOS v1.1.4 release:** Windows assets (`AdaptiveDPI-Setup.exe`, `checksums.txt`, CLI/service binaries, configs, verifier, `release.json`, `release-blocked.txt`) and macOS assets (`AdaptiveDPI-macOS-arm64.zip`, `AdaptiveDPI-macOS-SHA256SUMS.txt`). There is no Windows `SHA256SUMS.txt`; use `checksums.txt`.
+- **macOS (Apple Silicon, macOS 14.0+):** native SwiftUI/Menu Bar app on Rust Tier 0 (`adpi-macos`) and Tier 1 (`adpi-macos-packet`) crates; one-line `macos/scripts/install.sh` verifying `AdaptiveDPI-macOS-SHA256SUMS.txt`, clearing quarantine and preserving settings in `~/Library/Application Support/AdaptiveDPI`; Standalone local proxy (`127.0.0.1:10808` → Tier 1 `10810`) and Clash Verge YAML patcher modes. Unsigned build; `NETransparentProxyProvider`, `.systemextension`, `.dmg` and notarization remain blocked without an Apple Developer Program Team.
+- **Built-in macOS diagnostics:** `DiagnosticsService.swift` reports YouTube direct/passthrough (QUIC/UDP not modified), Discord Web/TLS direct with voice UDP unsupported, Roblox Web/API direct with game UDP unsupported, and GitHub direct. Experimental Tier 1 live runs are kept in [docs/macos/STATUS.md](macos/STATUS.md) as prototype evidence.
+- **Clash Verge:** `adpi-cli clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]` idempotently inserts `DIRECT` rules for AdaptiveDPI domains at the top of `rules:`.
+- **Release reliability and build:** lifecycle/doctor/observation tooling, service `DisplayVersion` sync after updates, MSRV raised to Rust 1.89, macOS CI asset upload fix.
+- **Known release limits:** the assets include `release-blocked.txt` listing open gates (placeholder attestation signature in `release.json`, manual signing via `scripts/release-sign.ps1`, clean-machine admin/live driver, loopback/soak); the built-in updater may reject the unsigned `release.json` for v1.1.4 — use `AdaptiveDPI-Setup.exe`.
+- **Compatibility:** `SCHEMA_VERSION = 1`, `PROTOCOL_VERSION = 2` unchanged.
 
 ## 1.1.3 (2026-12-22)
 

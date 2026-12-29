@@ -1272,6 +1272,47 @@ fn outcome_driven_switch_respects_dwell_and_never_flaps() {
 }
 
 #[test]
+fn sleep_releases_pin_without_charging_the_candidate_for_a_late_reply() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let clock = SharedClock::new();
+    let mut controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["split"]));
+    controller.set_auto_switch(true);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b"");
+    let hello = generate::tls_client_hello(generate::ALLOWED_HOST, 1);
+    let flow = flow_of(&hello);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![tls_split_strategy()].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, hello, inbound_server_hello(generate::CLIENT_PORT)]),
+        FakePacketSink::new(),
+        clock.clone(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    let strategy = StrategyId::new("split");
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow),
+        Some(strategy.clone())
+    );
+    clock.advance_ms(130_000);
+    pipeline.cancel_pending_observations();
+    assert!(pipeline.controller().pinned_strategy(&flow).is_none());
+    pipeline.prune_pending_handshakes();
+    pipeline.run_next().unwrap();
+    let state = pipeline.controller().domain_state(&domain).unwrap();
+    assert_eq!(state.score(&strategy).unwrap().attempts(), 0);
+}
+
+#[test]
 fn pipeline_success_outcome_reaches_the_selector() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let clock = FakeClock::new();
@@ -1287,7 +1328,12 @@ fn pipeline_success_outcome_reaches_the_selector() {
             strategies: vec![tls_split_strategy()].into(),
             ..PipelineConfig::default()
         },
-        FakePacketSource::new([syn, hello, server.clone()]),
+        FakePacketSource::new([
+            syn,
+            hello,
+            server.clone(),
+            inbound_rst(generate::CLIENT_PORT),
+        ]),
         FakePacketSink::new(),
         clock,
         FakeMetrics::new(),
@@ -1308,6 +1354,7 @@ fn pipeline_success_outcome_reaches_the_selector() {
         PipelineStep::Forwarded(server)
     );
 
+    pipeline.run_next().expect("late reset after ServerHello");
     let state = pipeline.controller().domain_state(&domain).unwrap();
     let score = state.score(&StrategyId::new("split")).unwrap();
     assert_eq!(score.attempts(), 1);

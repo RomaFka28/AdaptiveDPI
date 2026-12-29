@@ -616,8 +616,16 @@ impl HealthLedger {
         self.endpoints.is_empty()
     }
 
-    /// Удаляет записи старше своих TTL.
-    pub fn prune(&mut self, now: Duration) {
+    /// Отвязывает старые потоки от узлов, сохраняя уже принятые байты.
+    pub(crate) fn cancel_pending_observations(&mut self, now: Option<Duration>) {
+        if let Some(now) = now {
+            self.flush_pending_bytes(now);
+        }
+        self.hints.clear();
+        self.classified.clear();
+    }
+
+    fn flush_pending_bytes(&mut self, now: Duration) {
         // Сначала переносим байты, накопленные в живых подсказках: иначе prune
         // терял бы счётчик объёма ответа для потоков без редких событий.
         let ready: Vec<(FlowKey, (RuleKey, Ipv4Addr), u64, u64)> = self
@@ -644,6 +652,11 @@ impl HealthLedger {
             health.bytes_after_hello = health.bytes_after_hello.saturating_add(bytes);
             health.packets_after_hello = health.packets_after_hello.saturating_add(packets);
         }
+    }
+
+    /// Удаляет записи старше своих TTL.
+    pub fn prune(&mut self, now: Duration) {
+        self.flush_pending_bytes(now);
         let tcp_ttl = self.tcp_ttl;
         self.tcp
             .retain(|_, phase| now.saturating_sub(phase.last_seen) < tcp_ttl);

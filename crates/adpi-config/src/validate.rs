@@ -131,7 +131,7 @@ pub fn validate_bundle(bundle: &ConfigBundle) -> Result<Vec<ConfigWarning>, Vali
     let mut issues = Vec::new();
     let mut warnings = Vec::new();
 
-    validate_service(bundle, &mut issues);
+    validate_service(bundle, &mut issues, &mut warnings);
     validate_strategies(&bundle.strategies, &mut issues, &mut warnings);
     validate_domains(&bundle.domains, &bundle.strategies, &mut issues);
 
@@ -142,7 +142,11 @@ pub fn validate_bundle(bundle: &ConfigBundle) -> Result<Vec<ConfigWarning>, Vali
     }
 }
 
-fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
+fn validate_service(
+    bundle: &ConfigBundle,
+    issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
     let service = &bundle.service;
 
     if service.version != SCHEMA_VERSION {
@@ -230,6 +234,15 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
                 queue.batch_size, queue.capacity
             ),
         );
+    } else if queue.batch_size > queue.effective_batch_size() {
+        warnings.push(ConfigWarning::new(
+            "queue.batch_size_clamped",
+            format!(
+                "service.queue.batch_size requests {} packets, WinDivert will receive at most {} per batch",
+                queue.batch_size,
+                queue.effective_batch_size()
+            ),
+        ));
     }
     if !(1..=20_000).contains(&queue.max_wait_micros) {
         push_threshold(

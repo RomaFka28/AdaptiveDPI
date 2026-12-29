@@ -821,6 +821,65 @@ fn dropped_handler_that_emits_fails_the_gate() {
 }
 
 #[test]
+fn partial_delivery_only_falls_back_after_synthetic_output() {
+    struct TwoWrites {
+        synthetic: bool,
+    }
+
+    impl ReplayHandler for TwoWrites {
+        fn handle(
+            &mut self,
+            packet: &PacketRecord,
+            context: &mut ReplayContext<'_>,
+        ) -> ReplayDisposition {
+            let mut first = packet.clone();
+            first.bytes_mut()[0] ^= 0xff;
+            first.addr = packet.addr.with_impostor(self.synthetic);
+            context.inject(&first).unwrap();
+            let _ = context.inject(packet);
+            ReplayDisposition::Injected
+        }
+    }
+
+    let inputs: Vec<_> = (1..=3)
+        .map(|seq| generate::http_get(generate::ALLOWED_HOST, seq))
+        .collect();
+    let scenario = ReplayScenario::new(inputs.clone());
+    for synthetic in [false, true] {
+        let mut source = FakePacketSource::new(inputs.clone());
+        let mut sink = FakePacketSink::failing_after(3);
+        let report = run_replay_with_source_and_sink(
+            &scenario,
+            &mut TwoWrites { synthetic },
+            &mut source,
+            &mut sink,
+        );
+        let mut expected = Vec::new();
+        for packet in &inputs {
+            let mut first = packet.clone();
+            first.bytes_mut()[0] ^= 0xff;
+            first.addr = packet.addr.with_impostor(synthetic);
+            expected.extend([first, packet.clone()]);
+        }
+        // The fourth write is the original of the second capture.
+        if !synthetic {
+            expected.remove(3);
+        }
+        assert_eq!(report.processed, 3);
+        assert_eq!(report.source_violations, 0);
+        assert_eq!(report.sink_errors, 1);
+        assert_eq!(report.fail_open, usize::from(synthetic));
+        assert_eq!(report.forwarded, usize::from(synthetic));
+        assert_eq!(report.injected, 5);
+        assert_eq!(report.egress_violations, 0);
+        assert_eq!(report.emitted, expected.len());
+        assert_eq!(report.emitted_packets, expected);
+        assert_eq!(sink.sent(), expected);
+        assert!(!report.expectations_met(&scenario));
+    }
+}
+
+#[test]
 fn sink_failure_is_reported_and_fail_opens_the_original() {
     let original = generate::http_get(generate::ALLOWED_HOST, 66);
     let scenario = ReplayScenario::new(vec![original.clone()]);

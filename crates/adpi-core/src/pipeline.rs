@@ -437,6 +437,7 @@ struct PendingHandshake {
     retransmits: u8,
     /// Владение пробами, зафиксированное при создании handshake.
     probe_ownership: FlowProbeOwnership,
+    network_generation: u64,
 }
 
 impl PendingHandshake {
@@ -447,6 +448,7 @@ impl PendingHandshake {
         observes: bool,
         client_hello: Option<ClientHelloId>,
         probe_ownership: FlowProbeOwnership,
+        network_generation: u64,
     ) -> Self {
         Self {
             first_seen: now,
@@ -457,6 +459,7 @@ impl PendingHandshake {
             client_hello,
             retransmits: 0,
             probe_ownership,
+            network_generation,
         }
     }
 
@@ -893,6 +896,7 @@ enum PendingDelivery {
     /// куском: они не заменяют реальные байты и не занимают отдельный шаг
     /// FIFO.
     Rewritten {
+        flow: FlowKey,
         output: OutPacket,
         original: PacketRecord,
         index: usize,
@@ -984,6 +988,7 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     last_late_events: u64,
     direct_flows: HashMap<FlowKey, DirectFlow>,
     pending_handshakes: HashMap<FlowKey, PendingHandshake>,
+    network_generation: u64,
     /// Exact strategy profile captured for each active flow pin.
     ///
     /// A same-id strategy reconfiguration must not change the transform of a
@@ -1077,6 +1082,7 @@ where
             last_late_events: 0,
             direct_flows: HashMap::new(),
             pending_handshakes: HashMap::new(),
+            network_generation: 0,
             pinned_strategies: HashMap::new(),
             retained_strategies: HashSet::new(),
             segmented_client_hellos: HashMap::new(),
@@ -1140,6 +1146,7 @@ where
             last_late_events: self.last_late_events,
             direct_flows: self.direct_flows,
             pending_handshakes: self.pending_handshakes,
+            network_generation: self.network_generation,
             pinned_strategies: self.pinned_strategies,
             retained_strategies: self.retained_strategies,
             segmented_client_hellos: self.segmented_client_hellos,
@@ -1507,6 +1514,10 @@ where
         outcome: HandshakeOutcome,
         now: Duration,
     ) {
+        // Запоздалый исход не должен даже снять новый pin того же FlowKey.
+        if pending.network_generation != self.network_generation {
+            return;
+        }
         let latency = now.saturating_sub(pending.first_seen);
         if outcome.is_success() {
             self.increment(HANDSHAKE_SUCCESS_METRIC, 1);
@@ -1970,11 +1981,12 @@ where
     /// Подделки fake-профиля прикрепляются к первому куску и уходят перед ним:
     /// порядок совпадает с обычным `inject` (fake, затем outputs), а
     /// per-packet FIFO сохраняет учёт выпущенных сегментов.
-    fn enqueue_release(&mut self, plan: TransformPlan) -> PipelineStep {
+    fn enqueue_release(&mut self, flow: FlowKey, plan: TransformPlan) -> PipelineStep {
         let original = plan.original.clone();
         let mut fakes = plan.fake_packets;
         for (index, output) in plan.outputs.into_iter().enumerate() {
             self.pending_delivery.push_back(PendingDelivery::Rewritten {
+                flow,
                 output,
                 original: original.clone(),
                 index,
@@ -2161,6 +2173,34 @@ where
         }
     }
 
+    /// Снимает незавершённые наблюдения при смене сети или пробуждении.
+    /// Старые ответы и истечение срока больше не влияют на оценки стратегий.
+    pub fn cancel_pending_observations(&mut self) {
+        // После ServerHello handshake уже завершён, но FIN ещё может дать Healthy.
+        self.verdicts.cancel_pending_observations();
+        self.health.cancel_pending_observations(self.clock_now());
+        self.traffic.flush();
+        let flows: Vec<_> = self
+            .pending_handshakes
+            .iter()
+            .filter_map(|(flow, pending)| pending.observes.then_some(*flow))
+            .collect();
+        for flow in flows {
+            self.complete_handshake(&flow);
+            self.flows.remove(&flow);
+        }
+    }
+
+    /// Начинает новое поколение после сгруппированного изменения интерфейсов.
+    /// Номер существует только в памяти и не идентифицирует сеть между запусками.
+    pub fn network_changed(&mut self) {
+        self.network_generation = self.network_generation.wrapping_add(1);
+        self.cancel_pending_observations();
+        self.health = HealthLedger::new();
+        self.verdicts = VerdictState::new();
+        self.controller.network_changed();
+    }
+
     /// Завершает handshake потока и снимает pin.
     pub fn complete_handshake(&mut self, flow: &FlowKey) {
         self.complete_flow(flow);
@@ -2321,6 +2361,7 @@ where
                 Ok(Some(PipelineStep::Forwarded(packet)))
             }
             PendingDelivery::Rewritten {
+                flow,
                 output,
                 original,
                 index,
@@ -2335,6 +2376,7 @@ where
                         // поэтому отказ decoy не отменяет реальный сегмент.
                         self.pending_delivery
                             .push_front(PendingDelivery::Rewritten {
+                                flow,
                                 output,
                                 original,
                                 index,
@@ -2354,8 +2396,14 @@ where
                 let packet = packet_from_output(&output);
                 if let Err(error) = self.deliver(&packet) {
                     self.increment_id(CounterId::SinkErrors, 1);
+                    // Повторная доставка сохраняет FIFO, но локальный сбой
+                    // прерывает наблюдение до возможного сетевого тайм-аута.
+                    if self.pending_handshakes.contains_key(&flow) {
+                        self.complete_handshake(&flow);
+                    }
                     self.pending_delivery
                         .push_front(PendingDelivery::Rewritten {
+                            flow,
                             output,
                             original,
                             index,
@@ -3368,11 +3416,12 @@ where
                 key.dst_port == TLS_PORT && !is_override,
                 client_hello,
                 probe_ownership,
+                self.network_generation,
             ),
         );
         let held_release = held_complete;
         let result = if held_release {
-            Ok(self.enqueue_release(plan))
+            Ok(self.enqueue_release(key, plan))
         } else {
             self.inject(plan)
         };

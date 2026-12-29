@@ -1,0 +1,15 @@
+test policy::tests::excluded_exact_allow_does_not_override_suffix ... ok
+test policy::tests::exclude_ignores_candidates ... ok
+test policy::tests::fail_open ... ok
+test policy::tests::invalid_allow_keeps_last_generation ... ok
+test policy::tests::transactional ... ok
+test policy::tests::user_override_is_canonical_and_atomic ... ok
+test files::tests::rejects_unsafe_inputs ... ok
+test policy::tests::concurrent_snapshots_never_mix_documents ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Test Case '-[FlowLabTests.AccountingTests testClientEOFMayPrecedeFinalWriteCallback]' passed (0.000 seconds).
+Test Case '-[FlowLabTests.AccountingTests testEmptyFinalWrite]' passed (0.000 seconds).
+Test Case '-[FlowLabTests.AccountingTests testInvalidWritesCannotComplete]' passed (0.000 seconds).
+Test Case '-[FlowLabTests.TransferTests testReadTransitions]' passed (0.000 seconds).
+Build complete! (0.88s)
+17c5816c833a6fd20a557f83f65a458b7bfe2a0394a50c56231113d3f4a4144d  target/mac-swift/release/FlowLab

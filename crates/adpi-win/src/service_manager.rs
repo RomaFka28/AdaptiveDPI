@@ -287,6 +287,28 @@ impl<'a> ServiceControl<'a> {
 }
 
 impl ServiceControl<'_> {
+    /// Останавливает работающую службу для автоматического перезапуска.
+    /// Успех требует принятия нашей команды SCM и подтверждения остановки.
+    /// В отличие от обычного `stop`, чужая остановка не разрешает запуск.
+    pub fn stop_running_for_restart(
+        &self,
+        timeout: Duration,
+    ) -> Result<ServiceState, ServiceControlError> {
+        self.ensure_elevated()?;
+        let started = Instant::now();
+        match self.query_state()? {
+            ServiceState::Running => {
+                self.scm.stop()?;
+                self.wait_for_stopped(started, timeout)
+            }
+            ServiceState::NotInstalled => Err(ServiceControlError::NotFound),
+            actual => Err(ServiceControlError::InvalidState {
+                expected: ServiceState::Running,
+                actual,
+            }),
+        }
+    }
+
     fn ensure_elevated(&self) -> Result<(), ServiceControlError> {
         if self.scm.is_elevated()? {
             Ok(())

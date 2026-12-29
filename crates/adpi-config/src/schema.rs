@@ -524,17 +524,31 @@ pub struct QueueConfig {
     /// passes to WinDivert to `WINDIVERT_PARAM_QUEUE_LENGTH` (32..=16384), so a
     /// larger configured capacity only raises the adapter's in-flight bound.
     pub capacity: u32,
-    /// Maximum number of packets processed per batch.
+    /// Requested packets per WinDivert receive call, capped at 64 by the adapter.
     pub batch_size: u32,
-    /// Maximum time a packet may wait before the flow falls back to direct.
+    /// Legacy setting (1..=20000). Positive values set no timer or fallback deadline.
     pub max_wait_micros: u64,
+}
+
+impl QueueConfig {
+    /// Maximum number of address slots per WinDivert receive call.
+    pub const MAX_BATCH_SIZE: u32 = 64;
+
+    /// Receive slots for the Windows adapter, including unvalidated input.
+    #[must_use]
+    pub fn effective_batch_size(&self) -> u32 {
+        if self.max_wait_micros == 0 {
+            return 1;
+        }
+        self.batch_size.clamp(1, Self::MAX_BATCH_SIZE)
+    }
 }
 
 impl Default for QueueConfig {
     fn default() -> Self {
         Self {
             capacity: 4096,
-            batch_size: 64,
+            batch_size: Self::MAX_BATCH_SIZE,
             max_wait_micros: 2_000,
         }
     }
@@ -1139,6 +1153,38 @@ impl ConfigBundle {
     }
 }
 
+/// Parses and checks a standalone `domains.toml` document.
+pub fn parse_domains_file(raw: &str) -> ConfigResult<DomainsFile> {
+    check_document_version(DOMAINS_FILE, raw)?;
+    let document: DomainsFile =
+        toml::from_str(raw).map_err(|error| ConfigError::parse(DOMAINS_FILE, error, raw))?;
+    crate::validate::validate_unique_patterns(&document.rules).map_err(ConfigError::Validation)?;
+    Ok(document)
+}
+
+/// Loads and validates a `domains.toml` file from a local path.
+pub fn load_domains_file(path: &Path) -> ConfigResult<DomainsFile> {
+    validate_local_config_path(path)?;
+    let meta = std::fs::metadata(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("configuration file exceeds {MAX_CONFIG_FILE_BYTES} bytes"),
+            ),
+        });
+    }
+    let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    parse_domains_file(&raw)
+}
+
 /// Reads the optional user source with the same checks as required documents.
 pub fn read_user_domains(directory: &Path) -> ConfigResult<Option<String>> {
     match read_document(directory, DOMAINS_USER_FILE) {
@@ -1448,7 +1494,9 @@ mod tests {
 
     #[test]
     fn load_checks_and_merges_optional_user_rules() {
-        let dir = std::env::temp_dir().join(format!("adpi-user-domains-{}", std::process::id()));
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("adpi-user-domains-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for name in [SERVICE_FILE, DOMAINS_FILE, STRATEGIES_FILE] {
             std::fs::write(dir.join(name), SERVICE).unwrap();
@@ -1537,7 +1585,9 @@ catalog = "strict"
         let err = super::read_document(unc, DOMAINS_FILE).expect_err("UNC must be rejected");
         assert!(matches!(err, ConfigError::Io { .. }), "{err}");
 
-        let dir = std::env::temp_dir().join(format!("adpi-schema-cap-{}", std::process::id()));
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("adpi-schema-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create dir");
         let oversized = vec![b'#'; (super::MAX_CONFIG_FILE_BYTES as usize) + 1];

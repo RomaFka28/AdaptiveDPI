@@ -158,6 +158,43 @@ fn valid_v1_config_parses_and_validates() {
 }
 
 #[test]
+fn legacy_queue_settings_preserve_values_and_warn_only_for_clamped_batches() {
+    for batch_size in [1, 64, 65] {
+        for wait in [0, 1, 2000, 20_000] {
+            let service = SERVICE
+                .replace("capacity = 1024", "capacity = 4096")
+                .replace("batch_size = 32", &format!("batch_size = {batch_size}"))
+                .replace(
+                    "max_wait_micros = 2000",
+                    &format!("max_wait_micros = {wait}"),
+                );
+            let bundle = ConfigBundle::from_toml_strs(&service, DOMAINS, STRATEGIES).unwrap();
+            let queue = &bundle.service.queue;
+            assert_eq!(queue.capacity, 4096);
+            assert_eq!(queue.batch_size, batch_size);
+            assert_eq!(queue.max_wait_micros, wait);
+            if wait == 0 {
+                let err = validate_bundle(&bundle).unwrap_err();
+                assert!(err
+                    .issues()
+                    .iter()
+                    .any(|issue| issue.field() == "service.queue.max_wait_micros"));
+                continue;
+            }
+            let warnings = validate_bundle(&bundle).unwrap();
+            if batch_size == 65 {
+                assert_eq!(warnings.len(), 1);
+                assert_eq!(warnings[0].code, "queue.batch_size_clamped");
+                assert!(warnings[0].message.contains("65"));
+                assert!(warnings[0].message.contains("64"));
+            } else {
+                assert!(warnings.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn default_service_config_is_safe() {
     let parsed = valid_bundle();
     let service = adpi_config::ServiceConfig::default();

@@ -5,6 +5,13 @@
 //! Регистрация службы выполняется установщиком в demand start; этот модуль
 //! никогда не создаёт, не запускает и не удаляет службы.
 
+#[allow(unsafe_code)]
+mod network;
+
+use network::Subscription;
+pub use network::{NetworkEvent, NetworkEvents};
+pub(crate) use network::{ObservationAction, ObservationInterrupt};
+
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -12,8 +19,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceStartType, ServiceState,
-    ServiceStatus, ServiceType,
+    PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceStartType,
+    ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{
     self, ServiceControlHandlerResult, ServiceStatusHandle,
@@ -31,6 +38,8 @@ pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Slice in which a control wait re-checks the stopping flag.
 const CONTROL_POLL: Duration = Duration::from_millis(100);
+/// Maximum interval between completed service transition steps.
+pub const TRANSITION_TIMEOUT: Duration = Duration::from_millis(DEFAULT_WAIT_HINT_MS as u64);
 const DEFAULT_WAIT_HINT_MS: u32 = 5_000;
 
 /// Сколько IPC-команда ждёт ответа сервисного control-loop.
@@ -120,7 +129,7 @@ impl ControlsAccepted {
     fn to_scm(self) -> ServiceControlAccept {
         let mut accepted = ServiceControlAccept::empty();
         if self.stop {
-            accepted |= ServiceControlAccept::STOP;
+            accepted |= ServiceControlAccept::STOP | ServiceControlAccept::POWER_EVENT;
         }
         if self.shutdown {
             accepted |= ServiceControlAccept::SHUTDOWN;
@@ -213,6 +222,24 @@ pub trait StatusReporter {
 
 /// Порт к сервисной логике. `ServiceHost` реализует его на Windows.
 pub trait Lifecycle {
+    /// Report completed startup steps while the service is pending.
+    fn start_with_progress(&mut self, _completed: &mut dyn FnMut()) -> Result<(), String> {
+        self.start()
+    }
+
+    /// Report completed teardown steps for both Stop and Shutdown.
+    fn stop_with_progress(
+        &mut self,
+        shutdown: bool,
+        _completed: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        if shutdown {
+            self.shutdown()
+        } else {
+            self.stop()
+        }
+    }
+
     /// Запускает сервис; повторный запуск должен быть no-op.
     fn start(&mut self) -> Result<(), String>;
     /// Останавливает сервис.
@@ -229,6 +256,10 @@ pub trait Lifecycle {
     /// простого возврата `start`: ошибка публикации статуса остаётся
     /// startup-сбоем, а не runtime-сбоем.
     fn running(&mut self) {}
+    /// Проверяет рабочий канал в сервисном цикле после стабилизации сети.
+    fn check_network(&mut self, _reason: NetworkEvent) {}
+    /// Проверяет завершение рабочего потока и учитывает Stop во время закрытия.
+    fn check_worker(&mut self, _stopping: &dyn Fn() -> bool) {}
     /// Возвращает true, если IPC запросил остановку.
     fn shutdown_requested(&self) -> bool {
         false
@@ -274,10 +305,54 @@ impl fmt::Display for ServiceRunError {
 impl std::error::Error for ServiceRunError {}
 
 /// Детерминированный драйвер lifecycle поверх fake или SCM reporter.
+struct TransitionProgress<'a> {
+    reporter: &'a mut dyn StatusReporter,
+    status: RuntimeStatus,
+    deadline: Instant,
+    error: Option<ServiceRunError>,
+}
+
+impl<'a> TransitionProgress<'a> {
+    fn new(reporter: &'a mut dyn StatusReporter, state: RuntimeState, now: Instant) -> Self {
+        Self {
+            reporter,
+            status: RuntimeStatus::pending(state),
+            deadline: now + TRANSITION_TIMEOUT,
+            error: None,
+        }
+    }
+
+    fn check(&mut self, now: Instant) {
+        if self.error.is_none() && now >= self.deadline {
+            self.error = Some(ServiceRunError::Lifecycle(format!(
+                "{:?} timed out",
+                self.status.state
+            )));
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        self.check(now);
+        if self.error.is_some() {
+            return;
+        }
+        self.status.checkpoint += 1;
+        self.deadline = now + Duration::from_millis(self.status.wait_hint_ms.into());
+        self.error = self
+            .reporter
+            .report(self.status)
+            .err()
+            .map(ServiceRunError::Status);
+    }
+}
+
+/// Coordinates lifecycle transitions and publishes status to SCM.
 pub struct LifecycleDriver<R: StatusReporter, L: Lifecycle> {
     reporter: R,
     lifecycle: L,
     state: RuntimeState,
+    terminal_request: Option<Arc<Mutex<Option<ControlEvent>>>>,
+    stopping: Option<Arc<AtomicBool>>,
 }
 
 impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
@@ -288,6 +363,8 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             reporter,
             lifecycle,
             state: RuntimeState::Stopped,
+            terminal_request: None,
+            stopping: None,
         }
     }
 
@@ -315,27 +392,85 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
         self.lifecycle.shutdown_requested()
     }
 
+    /// Остановка, принятая до или во время проверки, имеет приоритет.
+    pub fn poll_worker(&mut self) {
+        let stopping = || {
+            self.terminal_request.as_ref().is_some_and(|request| {
+                request
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some()
+            })
+        };
+        if matches!(self.state, RuntimeState::Running | RuntimeState::Paused) && !stopping() {
+            self.lifecycle.check_worker(&stopping);
+        }
+    }
+
+    /// Выполняет отложенную проверку в том же потоке, что и переходы SCM.
+    pub fn poll_network(&mut self, events: &NetworkEvents, now: Instant) {
+        if self.state != RuntimeState::Running {
+            return;
+        }
+        let terminal = self
+            .terminal_request
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
+        if terminal.as_deref().copied().flatten().is_some() {
+            return;
+        }
+        let reason = events.take_due(now);
+        drop(terminal);
+        if let Some(reason) = reason {
+            self.lifecycle.check_network(reason);
+        }
+    }
+
     /// Выполняет startup. Повторный вызов для Running/Paused является no-op.
     pub fn begin(&mut self) -> Result<(), ServiceRunError> {
         if matches!(self.state, RuntimeState::Running | RuntimeState::Paused) {
             return Ok(());
         }
         self.report(RuntimeStatus::pending(RuntimeState::StartPending))?;
-        if let Err(message) = self.lifecycle.start() {
+        let mut progress = TransitionProgress::new(
+            &mut self.reporter,
+            RuntimeState::StartPending,
+            Instant::now(),
+        );
+        if let Err(message) = self
+            .lifecycle
+            .start_with_progress(&mut || progress.advance(Instant::now()))
+        {
+            self.signal_stopping();
             self.state = RuntimeState::Stopped;
             let _ = self.report(RuntimeStatus::stopped(1));
             return Err(ServiceRunError::Lifecycle(message));
         }
-        self.state = RuntimeState::Running;
-        if let Err(error) = self.report(RuntimeStatus::running()) {
+        progress.check(Instant::now());
+        let request = self.terminal_request.clone();
+        let terminal = request
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
+        if let (Some(event), None) = (terminal.as_deref().copied().flatten(), &progress.error) {
+            drop(terminal);
+            self.state = RuntimeState::StartPending;
+            return self.stop_lifecycle(event == ControlEvent::Shutdown);
+        }
+        if let Err(error) = progress
+            .error
+            .map_or_else(|| self.report(RuntimeStatus::running()), Err)
+        {
             // Lifecycle::start already started the data path and IPC. Clean up
             // before returning the original status error; the Stopped report is
             // best-effort and must not replace the cause.
+            drop(terminal);
             self.state = RuntimeState::Stopped;
+            self.signal_stopping();
             let _ = self.lifecycle.stop();
             let _ = self.report(RuntimeStatus::stopped(1));
             return Err(error);
         }
+        self.state = RuntimeState::Running;
         self.lifecycle.running();
         Ok(())
     }
@@ -357,17 +492,7 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
         if self.state == RuntimeState::Stopped {
             return Ok(());
         }
-        if let Err(message) = self.lifecycle.stop() {
-            if let Some(code) = self.lifecycle.terminal_stop_code() {
-                self.state = RuntimeState::Stopped;
-                self.report(RuntimeStatus::stopped(code))?;
-                return Err(ServiceRunError::Lifecycle(message));
-            }
-            let _ = self.report_current();
-            return Err(ServiceRunError::Lifecycle(message));
-        }
-        self.state = RuntimeState::Stopped;
-        self.report(RuntimeStatus::stopped(0))
+        self.stop_lifecycle(false)
     }
 
     fn report(&mut self, status: RuntimeStatus) -> Result<(), ServiceRunError> {
@@ -376,9 +501,21 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             .map_err(ServiceRunError::Status)
     }
 
+    fn report_running(&mut self) -> Result<(), ServiceRunError> {
+        let request = self.terminal_request.clone();
+        let terminal = request
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
+        if terminal.as_deref().copied().flatten().is_some() {
+            return Ok(());
+        }
+        self.state = RuntimeState::Running;
+        self.report(RuntimeStatus::running())
+    }
+
     fn report_current(&mut self) -> Result<(), ServiceRunError> {
         let status = match self.state {
-            RuntimeState::Running => RuntimeStatus::running(),
+            RuntimeState::Running => return self.report_running(),
             RuntimeState::Paused => RuntimeStatus::paused(),
             RuntimeState::Stopped => RuntimeStatus::stopped(0),
             pending => RuntimeStatus::pending(pending),
@@ -386,19 +523,42 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
         self.report(status)
     }
 
+    fn signal_stopping(&self) {
+        if let Some(stopping) = &self.stopping {
+            stopping.store(true, Ordering::Release);
+        }
+    }
+
     fn stop_lifecycle(&mut self, shutdown: bool) -> Result<(), ServiceRunError> {
         if self.state == RuntimeState::Stopped {
             return Ok(());
         }
+        self.signal_stopping();
         let previous = self.state;
-        self.report(RuntimeStatus::pending(RuntimeState::StopPending))?;
-        let result = if shutdown {
-            self.lifecycle.shutdown()
-        } else {
-            self.lifecycle.stop()
-        };
+        let report_error = self
+            .report(RuntimeStatus::pending(RuntimeState::StopPending))
+            .err();
+        let mut progress = TransitionProgress::new(
+            &mut self.reporter,
+            RuntimeState::StopPending,
+            Instant::now(),
+        );
+        progress.error = report_error;
+        let result = self
+            .lifecycle
+            .stop_with_progress(shutdown, &mut || progress.advance(Instant::now()));
+        progress.check(Instant::now());
+        if let Some(error) = progress.error {
+            self.state = RuntimeState::Stopped;
+            self.report(RuntimeStatus::stopped(1))?;
+            return Err(error);
+        }
         if let Err(message) = result {
-            if let Some(code) = self.lifecycle.terminal_stop_code() {
+            let code = self
+                .lifecycle
+                .terminal_stop_code()
+                .or_else(|| (previous == RuntimeState::StartPending).then_some(1));
+            if let Some(code) = code {
                 self.state = RuntimeState::Stopped;
                 self.report(RuntimeStatus::stopped(code))?;
                 return Err(ServiceRunError::Lifecycle(message));
@@ -433,8 +593,7 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             let _ = self.report_current();
             return Err(ServiceRunError::Lifecycle(message));
         }
-        self.state = RuntimeState::Running;
-        self.report(RuntimeStatus::running())
+        self.report_running()
     }
 }
 
@@ -546,7 +705,9 @@ enum ServiceMessage {
 /// отвечает вызывающему.
 #[derive(Clone, Debug)]
 pub struct ControlHandle {
+    network: Arc<NetworkEvents>,
     sender: mpsc::Sender<ServiceMessage>,
+    terminal_request: Arc<Mutex<Option<ControlEvent>>>,
     /// Set by the service loop for a terminal SCM or IPC event.
     ///
     /// The loop then handles the stop, which joins the IPC threads; a thread
@@ -557,14 +718,28 @@ pub struct ControlHandle {
 }
 
 impl ControlHandle {
+    /// Подключает отмену незавершённых наблюдений к сигналам рабочего канала.
+    pub fn watch_network(&self, path: &crate::production::DataPathControl) {
+        self.network.watch(path.observation_interrupt());
+    }
+
     /// Применяет событие через сервисный цикл и ждёт подтверждения.
     pub fn apply(&self, event: ControlEvent) -> Result<(), ServiceRunError> {
         let (reply, receiver) = mpsc::channel();
+        let mut terminal = event.is_terminal().then(|| {
+            self.terminal_request
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
         self.sender
             .send(ServiceMessage::Ipc(ControlRequest { event, reply }))
             .map_err(|_| {
                 ServiceRunError::Control("service control loop is not running".to_owned())
             })?;
+        if let Some(request) = terminal.as_mut() {
+            request.get_or_insert(event);
+        }
+        drop(terminal);
         let deadline = Instant::now() + CONTROL_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -700,15 +875,38 @@ where
 {
     let (sender, receiver) = mpsc::channel();
     let stopping = Arc::new(AtomicBool::new(false));
+    let terminal_request = Arc::new(Mutex::new(None));
+    let network = Arc::new(NetworkEvents::default());
+    let _subscription =
+        Subscription::register(Arc::clone(&network)).map_err(ServiceRunError::Control)?;
     let handler = {
+        let network = Arc::clone(&network);
         let sender = sender.clone();
+        let request = Arc::clone(&terminal_request);
         move |control: ServiceControl| -> ServiceControlHandlerResult {
+            if let ServiceControl::PowerEvent(power) = control {
+                if matches!(
+                    power,
+                    PowerEventParam::ResumeAutomatic
+                        | PowerEventParam::ResumeSuspend
+                        | PowerEventParam::ResumeCritical
+                ) {
+                    network.signal(NetworkEvent::ResumeFromSleep, Instant::now());
+                }
+                return ServiceControlHandlerResult::NoError;
+            }
             let event = ControlEvent::from_scm(&control);
             let result = if event == ControlEvent::Unsupported {
                 ServiceControlHandlerResult::NotImplemented
             } else {
                 ServiceControlHandlerResult::NoError
             };
+            if event.is_terminal() {
+                request
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(event);
+            }
             let _ = sender.send(ServiceMessage::Scm(event));
             result
         }
@@ -717,17 +915,35 @@ where
     let status_handle = service_control_handler::register(service_name, handler)
         .map_err(|error| ServiceRunError::Control(error.to_string()))?;
     let mut driver = LifecycleDriver::new(ScmReporter::new(status_handle), lifecycle);
+    driver.terminal_request = Some(Arc::clone(&terminal_request));
+    driver.stopping = Some(Arc::clone(&stopping));
     on_control(ControlHandle {
+        network: Arc::clone(&network),
         sender,
+        terminal_request,
         stopping: Arc::clone(&stopping),
     });
     driver.begin()?;
+    if driver.state() == RuntimeState::Stopped {
+        for message in receiver.try_iter() {
+            if let ServiceMessage::Ipc(request) = message {
+                let result = if request.event.is_terminal() {
+                    Ok(())
+                } else {
+                    Err(ServiceRunError::Control("service is stopping".to_owned()))
+                };
+                let _ = request.reply.send(result);
+            }
+        }
+        return Ok(());
+    }
 
     let mut outcome = Ok(());
     loop {
         // An IPC shutdown request or an SCM stop can arrive while the loop is
         // processing another message; check every iteration, not only on
         // receive timeout.
+        driver.poll_worker();
         if driver.shutdown_requested() {
             stopping.store(true, Ordering::Release);
             if let Err(error) = driver.handle(ControlEvent::Shutdown) {
@@ -735,6 +951,7 @@ where
             }
             break;
         }
+        driver.poll_network(&network, Instant::now());
         match receiver.recv_timeout(STATUS_POLL_INTERVAL) {
             Ok(message) => {
                 // A terminal event (SCM stop or an IPC shutdown) runs a
@@ -808,9 +1025,29 @@ mod tests {
     struct RecordingLifecycle {
         calls: Vec<&'static str>,
         fail_stop: bool,
+        stop_at_start: Option<Arc<Mutex<Option<ControlEvent>>>>,
+        pause_barrier: Option<Arc<std::sync::Barrier>>,
+        waiting: Option<std::thread::JoinHandle<Result<(), ServiceRunError>>>,
     }
 
     impl Lifecycle for RecordingLifecycle {
+        fn check_worker(&mut self, stopping: &dyn Fn() -> bool) {
+            assert!(!stopping());
+            self.calls.push("worker");
+        }
+        fn check_network(&mut self, _reason: NetworkEvent) {
+            self.calls.push("check");
+        }
+
+        fn start_with_progress(&mut self, completed: &mut dyn FnMut()) -> Result<(), String> {
+            self.start()?;
+            if let Some(request) = &self.stop_at_start {
+                *request.lock().unwrap() = Some(ControlEvent::Stop);
+                completed();
+            }
+            Ok(())
+        }
+
         fn start(&mut self) -> Result<(), String> {
             self.calls.push("start");
             Ok(())
@@ -818,6 +1055,12 @@ mod tests {
 
         fn stop(&mut self) -> Result<(), String> {
             self.calls.push("stop");
+            if let Some(waiting) = self.waiting.take() {
+                let result = waiting.join().unwrap();
+                assert!(
+                    matches!(result, Err(ServiceRunError::Control(message)) if message == "service is stopping")
+                );
+            }
             if self.fail_stop {
                 Err("stop failed".to_owned())
             } else {
@@ -832,6 +1075,11 @@ mod tests {
 
         fn pause(&mut self) -> Result<(), String> {
             self.calls.push("pause");
+            if let Some(barrier) = &self.pause_barrier {
+                barrier.wait();
+                barrier.wait();
+                return Err("pause failed".to_owned());
+            }
             Ok(())
         }
 
@@ -848,11 +1096,193 @@ mod tests {
     }
 
     #[test]
+    fn worker_check_needs_no_network_event_and_yields_to_stop() {
+        let mut driver =
+            LifecycleDriver::new(RecordingReporter::default(), RecordingLifecycle::default());
+        driver.begin().unwrap();
+        driver.poll_worker();
+        driver.handle(ControlEvent::Pause).unwrap();
+        driver.poll_worker();
+        driver.terminal_request = Some(Arc::new(Mutex::new(Some(ControlEvent::Stop))));
+        driver.poll_worker();
+        assert_eq!(
+            driver.lifecycle().calls,
+            ["start", "worker", "pause", "worker"]
+        );
+    }
+
+    #[test]
+    fn burst_of_network_events_runs_one_check() {
+        let mut driver = driver(RecordingLifecycle::default());
+        driver.begin().unwrap();
+        let events = NetworkEvents::default();
+        let start = Instant::now();
+        assert!(ControlsAccepted::SERVICE_WRAPPER
+            .to_scm()
+            .contains(ServiceControlAccept::POWER_EVENT));
+        for i in 0..20 {
+            let now = start + Duration::from_millis(50 * i);
+            events.signal(NetworkEvent::NetworkChanged, now);
+            driver.poll_network(&events, now);
+        }
+        driver.poll_network(&events, start + Duration::from_millis(2949));
+        assert_eq!(driver.lifecycle().calls, ["start"]);
+        driver.poll_network(&events, start + Duration::from_millis(2950));
+        assert_eq!(driver.lifecycle().calls, ["start", "check"]);
+        driver.poll_network(&events, start + Duration::from_secs(10));
+        assert_eq!(driver.lifecycle().calls, ["start", "check"]);
+    }
+
+    #[test]
+    fn pause_defers_a_check_and_stop_discards_it() {
+        let mut driver = driver(RecordingLifecycle::default());
+        driver.begin().unwrap();
+        let events = NetworkEvents::default();
+        let start = Instant::now();
+        let due = start + Duration::from_secs(2);
+        events.signal(NetworkEvent::ResumeFromSleep, start);
+        driver.handle(ControlEvent::Pause).unwrap();
+        driver.poll_network(&events, due);
+        assert_eq!(driver.lifecycle().calls, ["start", "pause"]);
+        driver.handle(ControlEvent::Continue).unwrap();
+        driver.poll_network(&events, due);
+        assert_eq!(
+            driver.lifecycle().calls,
+            ["start", "pause", "resume", "check"]
+        );
+        events.signal(NetworkEvent::NetworkChanged, due);
+        driver.terminal_request = Some(Arc::new(Mutex::new(Some(ControlEvent::Stop))));
+        driver.poll_network(&events, due + Duration::from_secs(2));
+        driver.handle(ControlEvent::Stop).unwrap();
+        driver.poll_network(&events, due + Duration::from_secs(3));
+        assert_eq!(
+            driver.lifecycle().calls,
+            ["start", "pause", "resume", "check", "stop"]
+        );
+    }
+
+    #[test]
+    fn pause_failure_and_interrogate_cannot_republish_running_after_stop() {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut driver = driver(RecordingLifecycle {
+            pause_barrier: Some(barrier.clone()),
+            ..Default::default()
+        });
+        let gate = Arc::new(Mutex::new(None));
+        driver.terminal_request = Some(gate.clone());
+        driver.begin().unwrap();
+        let worker = std::thread::spawn(move || {
+            barrier.wait();
+            *gate.lock().unwrap() = Some(ControlEvent::Stop);
+            barrier.wait();
+        });
+        assert!(driver.handle(ControlEvent::Pause).is_err());
+        worker.join().unwrap();
+        driver.handle(ControlEvent::Interrogate).unwrap();
+        driver.handle(ControlEvent::Stop).unwrap();
+        assert_eq!(
+            driver
+                .reporter()
+                .statuses
+                .iter()
+                .filter(|s| s.state == RuntimeState::Running)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn startup_stop_releases_ipc_before_joining_the_server() {
+        let (sender, receiver) = mpsc::channel();
+        let gate = Arc::new(Mutex::new(None));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let handle = ControlHandle {
+            network: Arc::default(),
+            sender,
+            terminal_request: gate.clone(),
+            stopping: stopping.clone(),
+        };
+        let waiting = std::thread::spawn(move || handle.pause());
+        let _request = receiver.recv().unwrap();
+        let mut driver = driver(RecordingLifecycle {
+            stop_at_start: Some(gate.clone()),
+            waiting: Some(waiting),
+            ..Default::default()
+        });
+        driver.terminal_request = Some(gate);
+        driver.stopping = Some(stopping);
+        driver.begin().unwrap();
+        assert_eq!(driver.state(), RuntimeState::Stopped);
+    }
+
+    #[test]
+    fn stop_accepted_during_start_skips_running_and_stops_once() {
+        let request = Arc::new(Mutex::new(None));
+        let mut driver = driver(RecordingLifecycle {
+            stop_at_start: Some(request.clone()),
+            ..Default::default()
+        });
+        driver.terminal_request = Some(request);
+        driver.begin().unwrap();
+        driver.finish().unwrap();
+        assert_eq!(driver.lifecycle().calls, ["start", "stop"]);
+        let statuses = &driver.reporter().statuses;
+        assert_eq!(
+            statuses.iter().map(|s| s.state).collect::<Vec<_>>(),
+            [
+                RuntimeState::StartPending,
+                RuntimeState::StartPending,
+                RuntimeState::StopPending,
+                RuntimeState::Stopped,
+            ]
+        );
+        assert_eq!(statuses[1].checkpoint, 2);
+    }
+
+    #[test]
+    fn stop_progress_is_reset_and_terminal_failure_is_unique() {
+        let mut driver = driver(RecordingLifecycle {
+            fail_stop: true,
+            ..Default::default()
+        });
+        driver.terminal_request = Some(Arc::new(Mutex::new(Some(ControlEvent::Stop))));
+        assert!(driver.begin().is_err());
+        driver.finish().unwrap();
+        let statuses = &driver.reporter().statuses;
+        assert_eq!(statuses.len(), 3);
+        assert_eq!(statuses[1].state, RuntimeState::StopPending);
+        assert_eq!(statuses[1].checkpoint, 1);
+        assert_eq!(statuses[2], RuntimeStatus::stopped(1));
+    }
+
+    #[test]
+    fn progress_renews_the_hint_only_for_completed_steps() {
+        let mut reporter = RecordingReporter::default();
+        let start = Instant::now();
+        let mut progress =
+            TransitionProgress::new(&mut reporter, RuntimeState::StartPending, start);
+        progress.advance(start + Duration::from_secs(3));
+        progress.advance(start + Duration::from_secs(6));
+        progress.advance(start + Duration::from_secs(12));
+        assert!(progress.error.is_some());
+        assert_eq!(
+            reporter
+                .statuses
+                .iter()
+                .map(|s| s.checkpoint)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+    }
+
+    #[test]
     fn a_control_wait_ends_when_the_service_is_stopping() {
         let (sender, receiver) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let handle = ControlHandle {
+            network: Arc::default(),
             sender,
+            terminal_request: Arc::new(Mutex::new(None)),
             stopping: Arc::clone(&stopping),
         };
         let worker = std::thread::spawn(move || handle.pause());
@@ -877,7 +1307,9 @@ mod tests {
     fn control_handle_pause_reaches_the_driver_and_reporter() {
         let (sender, receiver) = mpsc::channel();
         let handle = ControlHandle {
+            network: Arc::default(),
             sender,
+            terminal_request: Arc::new(Mutex::new(None)),
             stopping: Arc::new(AtomicBool::new(false)),
         };
         let mut driver = driver(RecordingLifecycle::default());
