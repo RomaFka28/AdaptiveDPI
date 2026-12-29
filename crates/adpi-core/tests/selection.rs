@@ -3558,6 +3558,38 @@ fn t32_selector_applies_plan_wide_penalty_and_handles_collapse_and_upgrade() {
         2,
         "plan-wide penalty must not shrink state.candidates"
     );
+    // В ветке stable (adaptive = false) штраф также применяется без урезания списка.
+    let mut f_stable = flow(41_002);
+    f_stable.dst_ip = std::net::IpAddr::V4(ip1);
+    assert_eq!(
+        selector.decide_adaptive(&f_stable, &d1, &[s1.clone(), s2.clone()], secs(4), false),
+        adpi_model::Decision::Apply(s2.clone())
+    );
+    assert_eq!(selector.rule_state(&r1).unwrap().candidates().len(), 2);
+
+    // Если альтернатива находится в HalfOpen, override не должен обходить single-flight через Apply.
+    let short_policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        min_samples: 0,
+        breaker: adpi_core::breaker::BreakerConfig {
+            failures: 1,
+            cooldown: secs(10),
+            ..adpi_core::breaker::BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut sel_ho = Selector::new(short_policy);
+    let _ = sel_ho.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(1));
+    sel_ho.record_failure(&d1, &s2, millis(5), secs(1));
+    assert!(!sel_ho.note_reachable_host_failure(&r1, ip1, &s1, secs(2)));
+    assert!(sel_ho.note_reachable_host_failure(&r2, ip2, &s1, secs(2)));
+    // После cooldown s2 переходит в HalfOpen; override не должен возвращать Apply(s2).
+    let mut f_ho = flow(41_003);
+    f_ho.dst_ip = std::net::IpAddr::V4(ip1);
+    assert_ne!(
+        sel_ho.decide(&f_ho, &d1, &[s1.clone(), s2.clone()], secs(12)),
+        adpi_model::Decision::Apply(s2.clone())
+    );
 
     // handle_goodput_collapse переключает домен и очищает устаревший would_switch.
     let mut sel2 = Selector::new(policy);

@@ -1635,7 +1635,6 @@ impl Selector {
         let has_penalty_override = !unpenalized.is_empty() && unpenalized.len() < candidates.len();
         let (decision, domain_probe) = {
             let state = self.ensure_key(key.clone(), candidates, now);
-            state.ensure_candidates(candidates, now);
             let ip = match flow.dst_ip {
                 std::net::IpAddr::V4(ip) => Some(ip),
                 std::net::IpAddr::V6(_) => None,
@@ -1647,8 +1646,8 @@ impl Selector {
                 state.stable_decision(candidates, &policy, ip, ip_blocked, now)
             };
             // Если текущее решение попало в стратегию под план-широким штрафом,
-            // переключаем выбор на не-оштрафованного кандидата без урезания
-            // `state.candidates` (для обеих веток: adaptive и stable).
+            // переключаем выбор на не-оштрафованного Closed-кандидата без
+            // урезания `state.candidates` и без утечки выданной пробы.
             let decision = if has_penalty_override {
                 let chosen_penalized = match &raw_decision {
                     Decision::Apply(strategy) | Decision::Probe(strategy) => {
@@ -1657,10 +1656,17 @@ impl Selector {
                     Decision::Direct | Decision::Quarantine(_) => false,
                 };
                 if chosen_penalized {
-                    if let Some(alt) = unpenalized
-                        .iter()
-                        .find(|candidate| !state.strategy_blocked(candidate, now))
-                    {
+                    if let Some(alt) = unpenalized.iter().find(|candidate| {
+                        !state.strategy_blocked(candidate, now)
+                            && state
+                                .breaker(candidate)
+                                .is_none_or(|breaker| breaker.state() == CircuitBreaker::Closed)
+                    }) {
+                        if let Decision::Probe(penalized) = &raw_decision {
+                            if let Some(ownership) = state.probe_ownership(penalized) {
+                                state.cancel_probe(penalized, ownership);
+                            }
+                        }
                         Decision::Apply(alt.clone())
                     } else {
                         raw_decision
