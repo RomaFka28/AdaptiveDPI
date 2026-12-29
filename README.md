@@ -41,7 +41,7 @@
 <div align="center">
   <img src="docs/assets/windows-overview.png" alt="AdaptiveDPI в Windows. Вкладка «Обзор» со статусом защиты сети, голоса и игр, DNS и Clash Verge и кнопкой «Проверить сайты»." width="860" />
   <br />
-  <sub><em>Вкладка «Обзор» в <a href="https://github.com/RomaFka28/AdaptiveDPI/pull/32">тестовой сборке 1.2.0 для Windows</a>. Снимок сделан до смены номера версии.</em></sub>
+  <sub><em>Вкладка «Обзор» в приложении AdaptiveDPI для Windows.</em></sub>
 </div>
 
 <br />
@@ -56,12 +56,12 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>🛡️ Локально и без просадки скорости</strong><br />
+      <strong>🛡️ Локально и напрямую</strong><br />
       Работает напрямую через WinDivert 2.2.2 на Windows и нативное приложение в строке меню на macOS. Без TLS MITM и чужих прокси.
     </td>
     <td width="50%" valign="top">
       <strong>⚡ Автономная служба на Rust</strong><br />
-      Работает в фоне даже при закрытом окне, сама восстанавливается после сна и смены сети и уходит в fail-open при любой ошибке.
+      Работает в фоне даже при закрытом окне, сама восстанавливается после сна и смены сети и уходит в fail-open при ошибке разбора или преобразования пакетов.
     </td>
   </tr>
   <tr>
@@ -79,9 +79,6 @@
 ---
 
 ## Установка
-
-> [!NOTE]
-> **Версия 1.2.0 в разработке.** На странице показан новый графический интерфейс для Windows. Ссылки в таблице ведут на [последний опубликованный выпуск][latest].
 
 | Система | Файлы | Инструкция |
 | --- | --- | --- |
@@ -364,12 +361,9 @@ sh macos/scripts/build-app.sh
 
 ## English
 
-> [!NOTE]
-> **Version 1.2.0 is in development.** The screenshot above shows the upcoming Windows app. Download links point to the [latest published release][latest].
-
 AdaptiveDPI processes traffic on your device to help you access services affected by DPI filtering. Results depend on your network. The app provides no additional encryption or anonymity.
 
-- **Windows 10/11 x64** — verify [AdaptiveDPI-Setup.exe][setup] against [checksums.txt][checksums] and run the installer as administrator. In version 1.2.0, use **Обзор → Проверить сайты** to check connectivity. Select **Приостановить защиту** to pause protection and **Возобновить защиту** to resume it.
+- **Windows 10/11 x64** — verify [AdaptiveDPI-Setup.exe][setup] against [checksums.txt][checksums] and run the installer as administrator. Use **Обзор → Проверить сайты** to check connectivity. Select **Приостановить защиту** to pause protection and **Возобновить защиту** to resume it.
 - **macOS 14+ on Apple Silicon** — use the [installer script](macos/scripts/install.sh) or verify the [arm64 ZIP][mac-zip] against the [SHA-256 checksums][mac-sums]. The app is unsigned. For standalone use, select **Самостоятельно** and click **Включить прокси**. To use Clash Verge, select your local YAML file under **Clash Verge → Настроить мой конфиг (.yaml)...**. Save the new profile, import and select it in Clash Verge, then choose **С Clash Verge** in AdaptiveDPI and start the proxy.
 - **Support** — on Windows, select **Для профи → Скопировать отчёт для Issue**. On macOS, take a screenshot of the diagnostics view. Remove personal information before [opening an issue](https://github.com/RomaFka28/AdaptiveDPI/issues/new/choose).
 
