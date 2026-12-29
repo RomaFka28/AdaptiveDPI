@@ -244,7 +244,7 @@ impl DpiRedirect {
             return None;
         }
         let location = location.into();
-        if location.trim().is_empty() {
+        if location.trim().is_empty() || location.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return None;
         }
         Some(Self { status, location })
@@ -3196,6 +3196,8 @@ mod tests {
         assert!(DpiRedirect::new(200, "http://block.local").is_none());
         assert!(DpiRedirect::new(301, "http://block.local").is_none());
         assert!(DpiRedirect::new(302, "   ").is_none());
+        assert!(DpiRedirect::new(302, "http://block.local\r\nInjected: 1").is_none());
+        assert!(DpiRedirect::new(307, "http://block.local\0x").is_none());
 
         let r302 = DpiRedirect::new(302, "http://block.isp/deny").unwrap();
         assert_eq!(r302.status, 302);

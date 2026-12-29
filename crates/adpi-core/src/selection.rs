@@ -1627,6 +1627,16 @@ impl Selector {
             std::net::IpAddr::V4(ip) => self.ip_blocked(ip, now),
             std::net::IpAddr::V6(_) => false,
         };
+        let unpenalized: Vec<StrategyId> = candidates
+            .iter()
+            .filter(|strategy| !self.is_plan_wide_penalized(strategy))
+            .cloned()
+            .collect();
+        let effective = if unpenalized.is_empty() {
+            candidates
+        } else {
+            unpenalized.as_slice()
+        };
         let (decision, domain_probe) = {
             let state = self.ensure_key(key.clone(), candidates, now);
             let ip = match flow.dst_ip {
@@ -1635,9 +1645,9 @@ impl Selector {
             };
             state.set_last_ip(ip);
             let decision = if adaptive {
-                state.choose_decision(candidates, &policy, now)
+                state.choose_decision(effective, &policy, now)
             } else {
-                state.stable_decision(candidates, &policy, ip, ip_blocked, now)
+                state.stable_decision(effective, &policy, ip, ip_blocked, now)
             };
             // Shadow-измерение идёт после настоящего решения и не меняет его:
             // would-switch описывает только failover из-за вердикта/breaker'а.
@@ -2082,14 +2092,59 @@ impl Selector {
         if !auto_switch {
             return None;
         }
+        let before_status = self.status_marker(rule, self.last_now);
         self.last_now = self.last_now.max(now);
-        let state = self.domains.get_mut(rule)?;
-        let candidates = state.candidates().to_vec();
-        let upgraded = state.maybe_auto_upgrade(&candidates, auto_switch, now);
-        if upgraded.is_some() {
+        let policy = self.policy;
+        let last_ip = self.domains.get(rule).and_then(DomainState::last_ip);
+        let ip_blocked = last_ip.is_some_and(|ip| self.ip_blocked(ip, now));
+        let upgraded = {
+            let state = self.domains.get_mut(rule)?;
+            let candidates = state.candidates().to_vec();
+            let upgraded = state.maybe_auto_upgrade(&candidates, auto_switch, now);
+            if upgraded.is_some() {
+                state.refresh_would_switch(&policy, last_ip, ip_blocked, now);
+            }
+            upgraded
+        };
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if upgraded.is_some() || due || self.status_changed(rule, &before_status) {
             self.bump_status_generation();
         }
         upgraded
+    }
+
+    /// Обрабатывает `own_collapse` goodput для домена, обновляя `would_switch` и статус.
+    pub fn handle_goodput_collapse(
+        &mut self,
+        rule: &RuleKey,
+        current_bps: u64,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        let before_status = self.status_marker(rule, self.last_now);
+        self.last_now = self.last_now.max(now);
+        let policy = self.policy;
+        let last_ip = self.domains.get(rule).and_then(DomainState::last_ip);
+        let ip_blocked = last_ip.is_some_and(|ip| self.ip_blocked(ip, now));
+        let switched = {
+            let state = self.domains.get_mut(rule)?;
+            let candidates = state.candidates().to_vec();
+            let switched = state.handle_goodput_collapse(&candidates, current_bps, now);
+            if switched.is_some() {
+                state.refresh_would_switch(&policy, last_ip, ip_blocked, now);
+            }
+            switched
+        };
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if switched.is_some() || due || self.status_changed(rule, &before_status) {
+            self.bump_status_generation();
+        }
+        switched
     }
 
     fn record_failure_internal(
@@ -2326,6 +2381,24 @@ impl SelectorController {
             self.publish_selection_status(false);
         }
         upgraded
+    }
+
+    /// Обрабатывает `own_collapse` goodput для домена через контроллер.
+    pub fn handle_goodput_collapse(
+        &mut self,
+        rule: &RuleKey,
+        current_bps: u64,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        let switched = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handle_goodput_collapse(rule, current_bps, now);
+        if switched.is_some() {
+            self.publish_selection_status(false);
+        }
+        switched
     }
 
     /// Заменяет карту кандидатов после config apply и снимает старые pins.

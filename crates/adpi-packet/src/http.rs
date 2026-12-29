@@ -284,10 +284,22 @@ pub struct HttpRedirect<'a> {
 /// `302`/`307`, обрезан или не содержит корректного заголовка `Location`.
 pub fn parse_http_redirect(payload: &[u8]) -> Result<HttpRedirect<'_>, HttpError> {
     // Минимальная строка статуса: "HTTP/1.1 302\n"
-    if payload.len() < HTTP_VERSION_PREFIX.len() {
+    if payload.len() < 8 {
+        if payload.len() < HTTP_VERSION_PREFIX.len()
+            || payload.starts_with(&HTTP_VERSION_PREFIX[..payload.len()])
+        {
+            return Err(HttpError::Truncated);
+        }
+        return Err(HttpError::NotHttp);
+    }
+    if !payload.starts_with(b"HTTP/1.0") && !payload.starts_with(b"HTTP/1.1") {
+        return Err(HttpError::NotHttp);
+    }
+    // После "HTTP/1.x" обязан идти пробел (иначе это не HTTP/1.x).
+    if payload.len() == 8 {
         return Err(HttpError::Truncated);
     }
-    if !payload.starts_with(HTTP_VERSION_PREFIX) {
+    if payload[8] != b' ' {
         return Err(HttpError::NotHttp);
     }
 
@@ -300,10 +312,7 @@ pub fn parse_http_redirect(payload: &[u8]) -> Result<HttpRedirect<'_>, HttpError
         status_line = &status_line[..status_line.len() - 1];
     }
 
-    let Some(space) = status_line.iter().position(|byte| *byte == b' ') else {
-        return Err(HttpError::Malformed);
-    };
-    let after_version = trim_ows(&status_line[space + 1..]);
+    let after_version = trim_ows(&status_line[9..]);
     if after_version.len() < 3 {
         return Err(HttpError::Malformed);
     }
@@ -426,6 +435,23 @@ mod tests {
         assert_eq!(
             parse_http_redirect(b"HTTP/1.1 302 Found\r\nLocation: http://a\x00b\r\n\r\n"),
             Err(HttpError::Malformed)
+        );
+        // Строгая валидация HTTP/1.0 или HTTP/1.1.
+        assert_eq!(
+            parse_http_redirect(b"HTTP/2.0 302 Found\r\nLocation: http://a\r\n\r\n"),
+            Err(HttpError::NotHttp)
+        );
+        assert_eq!(
+            parse_http_redirect(b"HTTP/garbage 302 Found\r\nLocation: http://a\r\n\r\n"),
+            Err(HttpError::NotHttp)
+        );
+        assert_eq!(
+            parse_http_redirect(b"HTTP/ 302 Found\r\nLocation: http://a\r\n\r\n"),
+            Err(HttpError::NotHttp)
+        );
+        assert_eq!(
+            parse_http_redirect(b"HTTP/1.2 302 Found\r\nLocation: http://a\r\n\r\n"),
+            Err(HttpError::NotHttp)
         );
     }
 }

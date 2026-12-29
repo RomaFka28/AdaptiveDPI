@@ -361,5 +361,10 @@ mod tests {
         let at_two_half_lives = score.score_at(super::DECAY_HALF_LIFE * 2);
         assert!((at_two_half_lives - base * 0.25).abs() < 1e-9);
         assert!((score.wilson_lower_bound() - wilson).abs() < 1e-12);
+
+        // Момент раньше последнего свидетельства не усиливает оценку.
+        let mut later = StrategyScore::new();
+        later.record_success(Duration::ZERO, Duration::from_secs(120));
+        assert!((later.score_at(Duration::from_secs(60)) - later.score()).abs() < 1e-12);
     }
 }

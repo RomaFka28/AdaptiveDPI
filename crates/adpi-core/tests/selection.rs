@@ -3333,7 +3333,8 @@ fn compare_selection_modes_on_identical_handshake_timelines() {
         (
             "all fail",
             &[[Failed, Failed]; 10][..],
-            [(0, 0, 0, None), (0, 4, 1, None), (0, 3, 0, None)],
+            // Adaptive holds off extra failing sweeps once sweep backoff activates.
+            [(0, 0, 0, None), (0, 4, 1, None), (0, 4, 0, None)],
         ),
     ] {
         for ((passive, adaptive), (successes, direct, switches, recovery)) in
@@ -3519,4 +3520,59 @@ fn t32_plan_wide_penalty_and_dpi_redirect_ban() {
     );
     assert_eq!(would.evidence, DPI_REDIRECT_LABEL);
     assert_eq!(would.candidate, s2);
+}
+
+#[test]
+fn t32_selector_applies_plan_wide_penalty_and_handles_collapse_and_upgrade() {
+    use adpi_core::rules::RuleKey;
+    use adpi_core::verdicts::{DpiRedirect, DPI_REDIRECT_LABEL};
+    use std::net::Ipv4Addr;
+
+    let secs = Duration::from_secs;
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        min_samples: 0,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let s1 = strategy("s1");
+    let s2 = strategy("s2");
+    let d1 = domain("alpha.example");
+    let r1 = RuleKey::Domain(d1.clone());
+    let r2 = RuleKey::Domain(domain("beta.example"));
+    let ip1 = Ipv4Addr::new(198, 51, 100, 10);
+    let ip2 = Ipv4Addr::new(198, 51, 100, 11);
+
+    // После 2 разных достижимых хостов s1 штрафуется и выбор падает на s2.
+    assert!(!selector.note_reachable_host_failure(&r1, ip1, &s1, secs(1)));
+    assert!(selector.note_reachable_host_failure(&r2, ip2, &s1, secs(2)));
+    let mut f = flow(41_001);
+    f.dst_ip = std::net::IpAddr::V4(ip1);
+    assert_eq!(
+        selector.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(3)),
+        adpi_model::Decision::Apply(s2.clone())
+    );
+
+    // handle_goodput_collapse переключает домен и очищает устаревший would_switch.
+    let mut sel2 = Selector::new(policy);
+    let _ = sel2.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(1));
+    let redirect = DpiRedirect::new(307, "http://block.isp.local/").unwrap();
+    sel2.note_dpi_redirect(&r1, ip1, &s1, &redirect, secs(600), secs(2));
+    assert_eq!(
+        sel2.rule_state(&r1)
+            .unwrap()
+            .would_switch
+            .as_ref()
+            .unwrap()
+            .evidence,
+        DPI_REDIRECT_LABEL
+    );
+    assert_eq!(
+        sel2.handle_goodput_collapse(&r1, 5_000, secs(3)),
+        Some(s2.clone())
+    );
+    assert!(sel2.rule_state(&r1).unwrap().would_switch.is_none());
+
+    // try_auto_upgrade строго требует auto_switch = true.
+    assert_eq!(sel2.try_auto_upgrade(&r1, false, secs(10)), None);
 }
