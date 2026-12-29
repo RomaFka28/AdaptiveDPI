@@ -576,8 +576,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             if secondary_button(ui, !state.busy, "Проверить").clicked() {
                 action = Some(UiAction::CheckClashVerge);
             }
-            let can_restore = !state.busy
-                && (!state.clash.checked || state.clash.patched || state.clash.backup_exists);
+            let can_restore = !state.busy && (!state.clash.checked || state.clash.patched);
             if secondary_button(ui, can_restore, "Отменить изменения").clicked() {
                 action = Some(UiAction::RestoreClashVerge);
             }

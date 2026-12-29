@@ -259,6 +259,7 @@ impl AdaptiveDpiApp {
                     match result {
                         Ok(Some(path)) => {
                             self.state.clash_profile_path = path.clone();
+                            self.state.clash = Default::default();
                             self.state.apply_action_result_with_summary(
                                 "Профиль Clash Verge выбран",
                                 Some(format!(

@@ -342,7 +342,7 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
             value
                 .get("profile")
                 .and_then(Value::as_str)
-                .map(|s| !s.is_empty())
+                .map(|s| !s.trim().is_empty())
         })
         .unwrap_or(patched);
     let summary = value
@@ -1089,7 +1089,7 @@ pub fn format_clash_status_summary(raw: &str) -> Option<String> {
         ))
     } else {
         Some(
-            "Профиль найден, правила AdaptiveDPI ещё не добавлены. Нажмите «Применить (patch)»."
+            "Профиль найден, правила AdaptiveDPI ещё не добавлены. Нажмите «Добавить правила в файл»."
                 .to_owned(),
         )
     }
