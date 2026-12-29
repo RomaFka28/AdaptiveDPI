@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 
+use crate::ipc_client::CalibrateTarget;
 use crate::model::{GuiMode, PillStatus, StatusPill, VerdictKind};
 use crate::state::GuiState;
 
@@ -12,6 +13,10 @@ pub enum UiAction {
     PrimaryToggle,
     /// Refresh status, selection, and Clash Verge status.
     Refresh,
+    /// Open native Windows file picker for Clash Verge `.yaml`.
+    PickClashProfile,
+    /// Cancel currently running cancellable CLI operation.
+    CancelAction,
     /// «Статус Clash Verge»
     CheckClashVerge,
     /// «Настроить с Clash Verge»
@@ -138,11 +143,19 @@ pub fn render_simple_view(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction>
                     }
                 });
         }
-        ui.add(
-            egui::TextEdit::singleline(&mut state.clash_profile_path)
-                .desired_width(f32::INFINITY)
-                .hint_text("Пусто — автопоиск, или вставьте путь к profile.yaml"),
-        );
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.clash_profile_path)
+                    .desired_width((ui.available_width() - 140.0).max(160.0))
+                    .hint_text("Пусто — автопоиск, или нажмите «Выбрать файл...»"),
+            );
+            if ui
+                .add_enabled(!state.busy, egui::Button::new("Выбрать файл..."))
+                .clicked()
+            {
+                action = Some(UiAction::PickClashProfile);
+            }
+        });
     });
 
     action
@@ -235,8 +248,8 @@ pub fn render_expert_view(ui: &mut Ui, state: &GuiState) {
     }
 }
 
-/// Renders the shared bottom action bar, busy spinner, and last action output preview.
-pub fn render_actions_bar(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
+/// Renders the shared bottom action bar, busy spinner with cancel button, and output preview.
+pub fn render_actions_bar(ui: &mut Ui, state: &mut GuiState, can_cancel: bool) -> Option<UiAction> {
     let mut action = None;
     ui.separator();
 
@@ -244,7 +257,14 @@ pub fn render_actions_bar(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
         ui.horizontal(|ui| {
             ui.spinner();
             let what = state.active_action.as_deref().unwrap_or("Операция");
-            ui.label(RichText::new(format!("Выполняется: {what}...")).strong());
+            let elapsed = state
+                .action_started_at
+                .map(|t| format!(" ({} сек)", t.elapsed().as_secs()))
+                .unwrap_or_default();
+            ui.label(RichText::new(format!("Выполняется: {what}{elapsed}...")).strong());
+            if can_cancel && ui.button("Отмена").clicked() {
+                action = Some(UiAction::CancelAction);
+            }
         });
         ui.add_space(4.0);
     }
@@ -280,6 +300,14 @@ pub fn render_actions_bar(ui: &mut Ui, state: &GuiState) -> Option<UiAction> {
         {
             action = Some(UiAction::Calibrate);
         }
+        egui::ComboBox::from_id_salt("calibrate_target_combo")
+            .width(86.0)
+            .selected_text(state.calibrate_target.label())
+            .show_ui(ui, |ui| {
+                for target in CalibrateTarget::ALL {
+                    ui.selectable_value(&mut state.calibrate_target, target, target.label());
+                }
+            });
         if ui.button("Скопировать отчёт для Issue").clicked() {
             action = Some(UiAction::CopyIssueReport);
         }

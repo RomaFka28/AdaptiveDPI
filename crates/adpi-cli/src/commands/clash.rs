@@ -275,25 +275,29 @@ fn resolve_profile_path(explicit: Option<&str>) -> Result<PathBuf, (&'static str
 }
 
 /// Discovers the active Clash Verge profile `.yaml` under `appdata`.
+/// Supports both `<app_dir>/profiles.yaml` (Clash Verge Rev) and `<app_dir>/profiles/profiles.yaml`.
 #[must_use]
 pub fn discover_active_profile(appdata: &Path) -> Option<PathBuf> {
-    let candidates = [
-        appdata
-            .join("io.github.clash-verge-rev.clash-verge-rev")
-            .join("profiles"),
-        appdata.join("clash-verge").join("profiles"),
+    let app_dirs = [
+        appdata.join("io.github.clash-verge-rev.clash-verge-rev"),
+        appdata.join("clash-verge"),
     ];
-    for dir in candidates {
-        let index = dir.join("profiles.yaml");
-        let Ok(content) = read_safe_profile(&index) else {
-            continue;
-        };
-        let Some(uid) = parse_current_profile_uid(&content) else {
-            continue;
-        };
-        let profile = dir.join(format!("{uid}.yaml"));
-        if profile.is_file() && validate_safe_path(&profile).is_ok() {
-            return Some(profile);
+    for app_dir in app_dirs {
+        let profiles_dir = app_dir.join("profiles");
+        for index in [
+            app_dir.join("profiles.yaml"),
+            profiles_dir.join("profiles.yaml"),
+        ] {
+            let Ok(content) = read_safe_profile(&index) else {
+                continue;
+            };
+            let Some(uid) = parse_current_profile_uid(&content) else {
+                continue;
+            };
+            let profile = profiles_dir.join(format!("{uid}.yaml"));
+            if profile.is_file() && validate_safe_path(&profile).is_ok() {
+                return Some(profile);
+            }
         }
     }
     None
@@ -994,6 +998,20 @@ mod tests {
         fs::create_dir_all(&profiles).unwrap();
         fs::write(profiles.join("profiles.yaml"), "current: uid123\n").unwrap();
         let active = profiles.join("uid123.yaml");
+        fs::write(&active, "rules: []\n").unwrap();
+
+        assert_eq!(discover_active_profile(&dir), Some(active));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_active_clash_verge_rev_parent_index_profile() {
+        let dir = temp_dir("discover-parent");
+        let app_dir = dir.join("io.github.clash-verge-rev.clash-verge-rev");
+        let profiles = app_dir.join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::write(app_dir.join("profiles.yaml"), "current: rev456\n").unwrap();
+        let active = profiles.join("rev456.yaml");
         fs::write(&active, "rules: []\n").unwrap();
 
         assert_eq!(discover_active_profile(&dir), Some(active));

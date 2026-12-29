@@ -620,4 +620,41 @@ mod tests {
         assert!(tls_only.contains("НЕОПРЕДЕЛЕНО"));
         assert!(tls_only.contains("TLS 55 ms"));
     }
+
+    #[test]
+    fn calibrate_target_args_and_cli_error_formatter() {
+        use crate::ipc_client::CalibrateTarget;
+
+        assert_eq!(
+            CliAction::Calibrate.args_with_options(None, CalibrateTarget::YouTube),
+            vec!["calibrate", "--service", "youtube", "--json"]
+        );
+        assert_eq!(
+            CliAction::Calibrate.args_with_options(None, CalibrateTarget::All),
+            vec!["calibrate", "--service", "all", "--json"]
+        );
+
+        let err = r#"{"code":"clash_profile_not_found","message":"could not auto-discover active Clash Verge profile; pass --profile <path>","status":"error"}"#;
+        let pretty = crate::model::format_cli_error(err);
+        assert!(pretty.contains("Выбрать файл..."), "got: {pretty}");
+
+        let ctrl =
+            r#"{"code":"control_unreachable","message":"example.com timeout","status":"error"}"#;
+        assert!(crate::model::format_cli_error(ctrl).contains("example.com timeout"));
+        assert_eq!(crate::model::format_cli_error("plain error"), "plain error");
+    }
+
+    #[test]
+    fn run_cancellable_honors_pre_set_cancel_flag() {
+        use crate::ipc_client::CliRunner;
+        let runner = crate::ipc_client::ProcessCliRunner::new("nonexistent-adpi-cli.exe");
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let res = runner.run_cancellable(
+            CliAction::Calibrate,
+            None,
+            crate::ipc_client::CalibrateTarget::All,
+            &cancel,
+        );
+        assert!(res.unwrap_err().contains("отменена"));
+    }
 }

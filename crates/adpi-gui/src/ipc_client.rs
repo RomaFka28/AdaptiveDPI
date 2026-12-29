@@ -1,8 +1,11 @@
 //! Safe IPC protocol client and fixed-argument `adpi-cli` runner.
 
 use std::fmt;
-use std::path::PathBuf;
-use std::process::Command as ProcessCommand;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use adpi_ipc::proto::{Command, DomainCommand, Request, Response, PROTOCOL_VERSION};
@@ -183,6 +186,57 @@ pub fn send_doctor(client: &mut dyn IpcClient) -> Result<Response, IpcClientErro
     client.request(Command::Doctor)
 }
 
+/// Target service selector for `adpi-cli calibrate --service <target>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CalibrateTarget {
+    /// All supported services (`youtube`, `discord`, `roblox`, `x`).
+    #[default]
+    All,
+    /// YouTube only (faster).
+    YouTube,
+    /// Discord only (faster).
+    Discord,
+    /// Roblox only (faster).
+    Roblox,
+    /// X/Twitter only (faster).
+    X,
+}
+
+impl CalibrateTarget {
+    /// All selectable targets in UI order.
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::YouTube,
+        Self::Discord,
+        Self::Roblox,
+        Self::X,
+    ];
+
+    /// Returns the fixed `--service` CLI value.
+    #[must_use]
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::YouTube => "youtube",
+            Self::Discord => "discord",
+            Self::Roblox => "roblox",
+            Self::X => "x",
+        }
+    }
+
+    /// Returns the UI label shown in the dropdown.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "Все",
+            Self::YouTube => "YouTube",
+            Self::Discord => "Discord",
+            Self::Roblox => "Roblox",
+            Self::X => "X",
+        }
+    }
+}
+
 /// Fixed, non-shell actions executed through `adpi-cli` (no elevation or arbitrary arguments).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliAction {
@@ -246,6 +300,24 @@ impl CliAction {
     /// Builds argv with optional `--profile <path>` appended for Clash actions.
     #[must_use]
     pub fn args_with_profile(self, profile_path: Option<&str>) -> Vec<String> {
+        self.args_with_options(profile_path, CalibrateTarget::All)
+    }
+
+    /// Builds argv with optional `--profile <path>` (Clash) and `--service <target>` (Calibrate).
+    #[must_use]
+    pub fn args_with_options(
+        self,
+        profile_path: Option<&str>,
+        calibrate_target: CalibrateTarget,
+    ) -> Vec<String> {
+        if self == Self::Calibrate {
+            return vec![
+                "calibrate".to_owned(),
+                "--service".to_owned(),
+                calibrate_target.as_cli_value().to_owned(),
+                "--json".to_owned(),
+            ];
+        }
         let mut args: Vec<String> = self.args().iter().map(|s| (*s).to_owned()).collect();
         if matches!(
             self,
@@ -283,6 +355,20 @@ pub trait CliRunner: Send {
         _profile_path: Option<&str>,
     ) -> Result<CliOutput, String> {
         self.run(action)
+    }
+
+    /// Runs the given action with optional profile/service options and cooperative cancellation.
+    fn run_cancellable(
+        &self,
+        action: CliAction,
+        profile_path: Option<&str>,
+        _calibrate_target: CalibrateTarget,
+        cancel: &AtomicBool,
+    ) -> Result<CliOutput, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Операция отменена пользователем".to_owned());
+        }
+        self.run_with_profile(action, profile_path)
     }
 }
 
@@ -335,15 +421,125 @@ impl CliRunner for ProcessCliRunner {
         action: CliAction,
         profile_path: Option<&str>,
     ) -> Result<CliOutput, String> {
-        let args = action.args_with_profile(profile_path);
-        let output = ProcessCommand::new(&self.executable)
+        let cancel = AtomicBool::new(false);
+        self.run_cancellable(action, profile_path, CalibrateTarget::All, &cancel)
+    }
+
+    fn run_cancellable(
+        &self,
+        action: CliAction,
+        profile_path: Option<&str>,
+        calibrate_target: CalibrateTarget,
+        cancel: &AtomicBool,
+    ) -> Result<CliOutput, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Операция отменена пользователем".to_owned());
+        }
+        let args = action.args_with_options(profile_path, calibrate_target);
+        let mut child = ProcessCommand::new(&self.executable)
             .args(&args)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|err| format!("failed to launch {}: {err}", self.executable.display()))?;
+
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let status = loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err("Операция отменена пользователем".to_owned());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "failed to wait for {}: {err}",
+                        self.executable.display()
+                    ));
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
         Ok(CliOutput {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            success: status.success(),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
+    }
+}
+
+/// Opens a native Windows Explorer file picker for `.yaml` / `.yml` files without `unsafe` or new crates.
+/// The optional initial directory is passed strictly via the `ADPI_PICKER_DIR` env variable.
+pub fn pick_yaml_file_dialog(initial_dir: Option<&Path>) -> Result<Option<String>, String> {
+    if !cfg!(windows) {
+        return Err("Системный выбор файла поддерживается только на Windows".to_owned());
+    }
+    const SCRIPT: &str = "\
+Add-Type -AssemblyName System.Windows.Forms | Out-Null;\
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\
+$d = New-Object System.Windows.Forms.OpenFileDialog;\
+$d.Title = 'Выберите профиль Clash Verge (.yaml)';\
+$d.Filter = 'YAML файлы (*.yaml;*.yml)|*.yaml;*.yml|Все файлы (*.*)|*.*';\
+if ($env:ADPI_PICKER_DIR -and (Test-Path -LiteralPath $env:ADPI_PICKER_DIR)) { $d.InitialDirectory = $env:ADPI_PICKER_DIR };\
+if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }";
+
+    let mut cmd = ProcessCommand::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        SCRIPT,
+    ]);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        cmd.env("ADPI_PICKER_DIR", dir);
+    } else {
+        cmd.env_remove("ADPI_PICKER_DIR");
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| format!("не удалось открыть проводник выбора файла: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ошибка диалога выбора файла: {}", stderr.trim()));
+    }
+    let selected = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if selected.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(selected))
     }
 }
