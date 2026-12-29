@@ -78,6 +78,46 @@ pub struct QuicPipelineConfig {
     /// the fixed voice port ranges; media and the original are untouched.
     pub voice: Option<VoiceFakeProfile>,
 }
+
+/// Rate-limited configuration for synthetic ICMP Port Unreachable on stuck
+/// QUIC/UDP flows (`udp_silence`).
+///
+/// Only applies to non-voice streaming UDP/443 flows after sustained outbound
+/// traffic with no inbound reply. Generation is strictly capped by cooldown and
+/// per-flow maximum; failures to build or deliver ICMP always fail open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpSilenceConfig {
+    /// Minimum duration without an inbound reply before triggering ICMP.
+    pub threshold: Duration,
+    /// Minimum outbound packets sent without an inbound reply.
+    pub min_outbound_packets: u32,
+    /// Minimum interval between consecutive synthetic ICMP packets per flow.
+    pub cooldown: Duration,
+    /// Maximum synthetic ICMP packets emitted per flow before reset.
+    pub max_icmp_per_flow: u32,
+}
+
+impl Default for UdpSilenceConfig {
+    fn default() -> Self {
+        Self {
+            threshold: Duration::from_secs(3),
+            min_outbound_packets: 3,
+            cooldown: Duration::from_secs(5),
+            max_icmp_per_flow: 1,
+        }
+    }
+}
+
+impl UdpSilenceConfig {
+    /// Clamps durations and packet count to safe non-zero minimums.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.threshold = self.threshold.max(MIN_FLOW_TTL);
+        self.min_outbound_packets = self.min_outbound_packets.max(1);
+        self.cooldown = self.cooldown.max(MIN_FLOW_TTL);
+        self
+    }
+}
 /// Жёсткий предел осмотра потока после первого пакета.
 ///
 /// Значение ограничивает конфигурируемый `max_data_packets`: даже конфиг,

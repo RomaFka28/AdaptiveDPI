@@ -18,7 +18,7 @@ use std::time::Duration;
 use adpi_model::{DomainName, FlowKey};
 
 use crate::classify::{
-    segment_outcome, Classification, HandshakeBuffer, SegmentOutcome, HTTP_PORT,
+    segment_outcome, Classification, HandshakeBuffer, SegmentOutcome, UdpProtoClass, HTTP_PORT,
     MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
 
@@ -87,6 +87,14 @@ pub struct FlowEntry {
     /// MSS, объявленный сервером в SYN-ACK.
     server_mss: Option<u16>,
     handshake: HandshakeBuffer,
+    /// Protocol class observed for raw-IP UDP flows.
+    udp_proto_class: Option<UdpProtoClass>,
+    /// True once at least one inbound server reply has been seen on a voice UDP flow.
+    udp_voice_reply_seen: bool,
+    /// Accumulated UDP loss observations while not suppressed.
+    udp_loss_count: u32,
+    /// Suppresses further loss penalties for voice UDP flows after the first reply.
+    udp_loss_suppressed: bool,
 }
 
 impl FlowEntry {
@@ -103,6 +111,10 @@ impl FlowEntry {
             origin: None,
             server_mss: None,
             handshake: HandshakeBuffer::new(),
+            udp_proto_class: None,
+            udp_voice_reply_seen: false,
+            udp_loss_count: 0,
+            udp_loss_suppressed: false,
         }
     }
 
@@ -182,6 +194,81 @@ impl FlowEntry {
         self.classification
             .as_ref()
             .is_some_and(Classification::is_known)
+    }
+
+    /// Records the observed raw-IP UDP protocol class for this flow.
+    ///
+    /// A previously classified voice class (`Stun` / `DiscordIpDiscovery`) is
+    /// never downgraded to a non-voice class.
+    pub fn observe_udp_proto_class(&mut self, class: UdpProtoClass) {
+        if self.is_udp_voice() && !class.is_voice() {
+            return;
+        }
+        if class != UdpProtoClass::Unknown {
+            self.udp_proto_class = Some(class);
+        } else if self.udp_proto_class.is_none() {
+            self.udp_proto_class = Some(UdpProtoClass::Unknown);
+        }
+    }
+
+    /// Returns the observed raw-IP UDP protocol class, if any.
+    #[must_use]
+    pub const fn udp_proto_class(&self) -> Option<UdpProtoClass> {
+        self.udp_proto_class
+    }
+
+    /// Returns true when this flow was classified as a voice UDP flow
+    /// (`Stun` or `DiscordIpDiscovery`).
+    #[must_use]
+    pub const fn is_udp_voice(&self) -> bool {
+        matches!(
+            self.udp_proto_class,
+            Some(UdpProtoClass::Stun | UdpProtoClass::DiscordIpDiscovery)
+        )
+    }
+
+    /// Returns true after the first inbound server reply was seen on this flow.
+    #[must_use]
+    pub const fn udp_voice_reply_seen(&self) -> bool {
+        self.udp_voice_reply_seen
+    }
+
+    /// Returns true when loss counting/penalties are suppressed for this flow.
+    #[must_use]
+    pub const fn udp_loss_suppressed(&self) -> bool {
+        self.udp_loss_suppressed
+    }
+
+    /// Returns the number of unsuppressed UDP loss events recorded on this flow.
+    #[must_use]
+    pub const fn udp_loss_count(&self) -> u32 {
+        self.udp_loss_count
+    }
+
+    /// Observes an inbound server reply on a UDP flow.
+    ///
+    /// For voice UDP flows (`udp_voice`), the first reply disables loss
+    /// counting/penalties so microphone or voice silence does not trigger false
+    /// positives. Returns `true` only on the first reply for a voice flow.
+    pub fn observe_udp_server_reply(&mut self) -> bool {
+        if !self.is_udp_voice() {
+            return false;
+        }
+        let first_voice_reply = !self.udp_voice_reply_seen;
+        self.udp_voice_reply_seen = true;
+        self.udp_loss_suppressed = true;
+        self.udp_loss_count = 0;
+        first_voice_reply
+    }
+
+    /// Records a UDP loss observation unless suppressed (e.g. after the first
+    /// reply on a voice UDP flow). Returns `true` when the loss was counted.
+    pub fn record_udp_loss(&mut self) -> bool {
+        if self.udp_loss_suppressed {
+            return false;
+        }
+        self.udp_loss_count = self.udp_loss_count.saturating_add(1);
+        true
     }
 
     /// Клиентский SYN не задаёт MSS выпуска.

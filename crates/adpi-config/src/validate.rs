@@ -10,8 +10,8 @@ use std::fmt;
 use adpi_model::DomainName;
 
 use crate::schema::{
-    valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig,
-    StrategyParameters, StrategyStep, UpdateMode, UpdateSource, ALLOWED_TCP_PORTS,
+    valid_domain_pattern, valid_group_name, valid_rule_pattern, ConfigBundle, DomainRule,
+    StrategyConfig, StrategyParameters, StrategyStep, UpdateMode, UpdateSource, ALLOWED_TCP_PORTS,
     DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS,
     QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES,
     QUIC_FRAGMENT_UNIT_BYTES, SCHEMA_VERSION, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
@@ -2501,6 +2501,18 @@ fn validate_domains(
                 format!("domains[{index}].exclusions"),
                 "an exclude rule cannot list exclusions; list every excluded pattern as its own rule",
             );
+        }
+        if let Some(group) = rule.group.as_deref() {
+            if !valid_group_name(group) {
+                push(
+                    issues,
+                    ValidationCode::InvalidPattern,
+                    format!("domains[{index}].group"),
+                    format!(
+                        "rule group {group:?} must be non-empty ASCII alphanumeric with optional '.', '-', '_' and no whitespace"
+                    ),
+                );
+            }
         }
 
         if rule.action == RuleAction::Allow {

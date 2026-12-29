@@ -1155,6 +1155,8 @@ mod tests {
             action,
             strategy_candidates: Vec::new(),
             exclusions: Vec::new(),
+            group: None,
+            no_direct: false,
         };
         let config = DnsPinConfig {
             enabled: true,
@@ -1199,6 +1201,8 @@ mod tests {
             action: RuleAction::Allow,
             strategy_candidates: Vec::new(),
             exclusions: Vec::new(),
+            group: None,
+            no_direct: false,
         }];
         assert_eq!(effective_config(&config, &rules).hosts, config.hosts);
     }
@@ -1211,6 +1215,8 @@ mod tests {
                 action: RuleAction::Allow,
                 strategy_candidates: Vec::new(),
                 exclusions: Vec::new(),
+                group: None,
+                no_direct: false,
             })
             .collect();
         let config = DnsPinConfig {
@@ -1234,6 +1240,8 @@ mod tests {
             action,
             strategy_candidates: Vec::new(),
             exclusions: exclusions.into_iter().map(str::to_owned).collect(),
+            group: None,
+            no_direct: false,
         };
         let rules = vec![
             rule("self.example", RuleAction::Allow, vec!["self.example"]),
@@ -1456,6 +1464,8 @@ mod tests {
                 action: RuleAction::Allow,
                 strategy_candidates: Vec::new(),
                 exclusions: Vec::new(),
+                group: None,
+                no_direct: false,
             })
             .collect();
         let statics: std::collections::BTreeMap<String, Ipv4Addr> = (0..DNS_PIN_MAX_HOSTS)
@@ -1591,6 +1601,8 @@ mod tests {
             action: RuleAction::Allow,
             strategy_candidates: Vec::new(),
             exclusions: Vec::new(),
+            group: None,
+            no_direct: false,
         };
         let config = DnsPinConfig {
             enabled: true,

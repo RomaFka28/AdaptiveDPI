@@ -1024,3 +1024,62 @@ fn default_config_uses_the_documented_capacity_and_ttl() {
     assert_eq!(table.ttl(), Duration::from_secs(120));
     assert_eq!(Classification::default(), Classification::unknown());
 }
+
+#[test]
+fn udp_voice_suppresses_loss_after_first_server_reply() {
+    use adpi_core::classify::UdpProtoClass;
+
+    let mut table = FlowTable::default();
+    let key = FlowKey::new(
+        "192.0.2.10".parse().expect("ip"),
+        "198.51.100.20".parse().expect("ip"),
+        51_000,
+        50_000,
+        adpi_model::Protocol::Udp,
+    );
+    let entry = table
+        .get_or_create(key, Duration::from_millis(10))
+        .expect("flow created");
+    entry.observe_udp_proto_class(UdpProtoClass::DiscordIpDiscovery);
+    assert!(entry.is_udp_voice());
+    assert!(!entry.udp_voice_reply_seen());
+    assert!(!entry.udp_loss_suppressed());
+
+    // Before the first server reply, losses still count.
+    assert!(entry.record_udp_loss());
+    assert_eq!(entry.udp_loss_count(), 1);
+
+    // First server reply suppresses and clears loss penalties.
+    assert!(entry.observe_udp_server_reply());
+    assert!(entry.udp_voice_reply_seen());
+    assert!(entry.udp_loss_suppressed());
+    assert_eq!(entry.udp_loss_count(), 0);
+
+    // Subsequent replies return false (not first reply) and silence/loss is ignored.
+    assert!(!entry.observe_udp_server_reply());
+    assert!(!entry.record_udp_loss());
+    assert_eq!(entry.udp_loss_count(), 0);
+}
+
+#[test]
+fn non_voice_udp_keeps_counting_loss_after_reply() {
+    use adpi_core::classify::UdpProtoClass;
+
+    let mut table = FlowTable::default();
+    let key = FlowKey::new(
+        "192.0.2.10".parse().expect("ip"),
+        "198.51.100.20".parse().expect("ip"),
+        51_001,
+        50_100,
+        adpi_model::Protocol::Udp,
+    );
+    let entry = table
+        .get_or_create(key, Duration::from_millis(10))
+        .expect("flow created");
+    entry.observe_udp_proto_class(UdpProtoClass::RakNet);
+    assert!(!entry.is_udp_voice());
+    assert!(!entry.observe_udp_server_reply());
+    assert!(!entry.udp_loss_suppressed());
+    assert!(entry.record_udp_loss());
+    assert_eq!(entry.udp_loss_count(), 1);
+}

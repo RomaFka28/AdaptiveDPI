@@ -3300,3 +3300,55 @@ seqovl_pattern = "google"
         "seqovl_pattern",
     );
 }
+
+#[test]
+fn domain_rule_group_and_no_direct_are_optional_and_validated() {
+    assert_eq!(SCHEMA_VERSION, 1);
+    let domains = r#"
+version = 1
+
+[[rules]]
+pattern = "*.discord.media"
+action = "allow"
+strategy_candidates = ["tls_split"]
+group = "discord.media"
+no_direct = true
+
+[[rules]]
+pattern = "gateway.discord.gg"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let bundle = parse(SERVICE, domains, STRATEGIES);
+    validate_bundle(&bundle).expect("valid group and no_direct fields");
+    assert_eq!(bundle.domains[0].group.as_deref(), Some("discord.media"));
+    assert!(bundle.domains[0].no_direct);
+    assert_eq!(bundle.domains[1].group, None);
+    assert!(!bundle.domains[1].no_direct);
+
+    // Invalid group names (whitespace, empty, leading dot, underscore, >63-byte label) are rejected.
+    let overlong_label = "a".repeat(64);
+    for bad in [
+        "",
+        "bad group",
+        ".leading.dot",
+        "trailing.dot.",
+        "a..b",
+        "discord_voice",
+        overlong_label.as_str(),
+    ] {
+        let bad_domains = format!(
+            r#"
+version = 1
+
+[[rules]]
+pattern = "*.discord.media"
+action = "allow"
+strategy_candidates = ["tls_split"]
+group = "{bad}"
+"#
+        );
+        let err = validate_bundle(&parse(SERVICE, &bad_domains, STRATEGIES)).unwrap_err();
+        assert_issue(&err, ValidationCode::InvalidPattern, "domains[0].group");
+    }
+}

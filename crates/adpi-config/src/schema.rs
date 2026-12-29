@@ -874,6 +874,13 @@ pub struct DomainRule {
     pub strategy_candidates: Vec<StrategyId>,
     /// Domain patterns that stay direct even when the rule matches.
     pub exclusions: Vec<String>,
+    /// Optional zone/group name merging matching subdomains into one rule state key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// When true, strategy selection must not downgrade this rule to direct passthrough.
+    /// Fail-open on malformed packets or runtime errors still applies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_direct: bool,
 }
 
 impl DomainRule {
@@ -902,6 +909,10 @@ struct DomainRuleWire {
     strategy_candidates: Vec<StrategyId>,
     #[serde(default)]
     exclusions: Vec<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    no_direct: bool,
 }
 
 impl<'de> Deserialize<'de> for DomainRule {
@@ -924,6 +935,8 @@ impl<'de> Deserialize<'de> for DomainRule {
             action: wire.action,
             strategy_candidates: wire.strategy_candidates,
             exclusions,
+            group: wire.group,
+            no_direct: wire.no_direct,
         })
     }
 }
@@ -1388,6 +1401,32 @@ pub(crate) fn valid_rule_pattern(pattern: &str) -> bool {
         return true;
     }
     domain_pattern_is_safe(&canonical)
+}
+
+/// Returns true for a valid domain rule `group` identifier.
+///
+/// Matches `adpi_model::DomainName::parse` constraints so any accepted group
+/// name converts cleanly to a canonical zone [`DomainName`]: non-empty ASCII
+/// labels (1..=63 bytes) separated by `.`, using only alphanumeric characters
+/// and `-` (no whitespace, underscores, leading/trailing dots or hyphens, or
+/// empty labels), up to 128 bytes total.
+#[must_use]
+pub(crate) fn valid_group_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    if name.starts_with('.') || name.ends_with('.') || name.contains("..") {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 fn domain_pattern_is_safe(canonical: &str) -> bool {
