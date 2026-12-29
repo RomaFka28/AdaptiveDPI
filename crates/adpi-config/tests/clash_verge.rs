@@ -12,6 +12,8 @@ fn allow_rule(pattern: &str, exclusions: &[&str]) -> DomainRule {
         action: RuleAction::Allow,
         strategy_candidates: Vec::new(),
         exclusions: exclusions.iter().map(|s| (*s).to_owned()).collect(),
+        group: None,
+        no_direct: false,
     }
 }
 
@@ -21,6 +23,8 @@ fn exclude_rule(pattern: &str) -> DomainRule {
         action: RuleAction::Exclude,
         strategy_candidates: Vec::new(),
         exclusions: Vec::new(),
+        group: None,
+        no_direct: false,
     }
 }
 

@@ -66,10 +66,11 @@ use adpi_strategies::{
 };
 
 use crate::classify::{
-    classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
+    classify_by_ip_at, classify_udp_payload, segment_outcome, SegmentOutcome, UdpProtoClass,
+    HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
-use crate::decision::MIN_FLOW_TTL;
 pub use crate::decision::{PipelineConfig, PipelineStep};
+use crate::decision::{UdpSilenceConfig, MIN_FLOW_TTL};
 use crate::flow_table::{FlowEntry, FlowTable, FlowTableConfig, FlowUpdate};
 use crate::health::{HealthLedger, TcpObservation};
 use crate::metric_names::{
@@ -776,6 +777,17 @@ impl QuicReassembly {
 /// was followed by a failed original delivery may already have reached the
 /// wire, so it is not evidence that the datagram stayed untouched.
 pub const METRIC_UDP_FAIL_OPEN: &str = "pipeline.udp.fail_open";
+/// Outbound UDP datagrams classified as STUN.
+pub const METRIC_UDP_CLASS_STUN: &str = "pipeline.udp.class.stun";
+/// Outbound UDP datagrams classified as Discord IP discovery.
+pub const METRIC_UDP_CLASS_DISCORD_DISCOVERY: &str = "pipeline.udp.class.discord_ip_discovery";
+/// Outbound UDP datagrams classified as RakNet offline handshake/ping.
+pub const METRIC_UDP_CLASS_RAKNET: &str = "pipeline.udp.class.raknet";
+/// First inbound server reply observed on a classified `udp_voice` flow.
+pub const METRIC_UDP_VOICE_REPLY: &str = "pipeline.udp.voice_reply";
+/// Synthetic inbound ICMPv4 Port Unreachable packets emitted for `udp_silence`.
+pub const METRIC_UDP_SILENCE_ICMP_SENT: &str = "pipeline.udp.silence_icmp_sent";
+
 /// Individual fake datagrams accepted by the sink.
 pub const METRIC_UDP_FAKE_SENT: &str = "pipeline.udp.fake_sent";
 
@@ -1020,6 +1032,10 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     quic_flows: HashMap<QuicFlowKey, QuicReassembly>,
     /// Last instant a full TTL sweep ran on `quic_flows` when at capacity.
     last_quic_full_prune: Option<Duration>,
+    /// Optional rate-limited synthetic ICMP Port Unreachable policy for `udp_silence`.
+    udp_silence: Option<UdpSilenceConfig>,
+    /// Per-flow outbound/inbound activity for `udp_silence` detection.
+    udp_silence_flows: HashMap<FlowKey, UdpSilenceState>,
     /// Последний фоновый проход timeout-проверки.
     last_handshake_reap: Option<Duration>,
     /// Последний периодический maintenance-проход packet loop.
@@ -1036,6 +1052,17 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     test_transform_panic: bool,
     paused: bool,
     shutdown: bool,
+}
+
+/// Per-flow activity tracker used by rate-limited `udp_silence` detection.
+#[derive(Clone, Copy, Debug)]
+struct UdpSilenceState {
+    first_outbound_at: Duration,
+    last_seen: Duration,
+    last_reply_at: Option<Duration>,
+    outbound_packets: u32,
+    icmp_sent_count: u32,
+    last_icmp_sent_at: Option<Duration>,
 }
 
 /// Sticky-direct решение потока до истечения TTL.
@@ -1092,6 +1119,8 @@ where
             held_deadlines: BinaryHeap::new(),
             quic_flows: HashMap::new(),
             last_quic_full_prune: None,
+            udp_silence: None,
+            udp_silence_flows: HashMap::new(),
             last_handshake_reap: None,
             last_maintenance_prune: None,
             #[cfg(debug_assertions)]
@@ -1126,6 +1155,21 @@ where
         self
     }
 
+    /// Enables rate-limited synthetic ICMP Port Unreachable on stuck QUIC/UDP flows.
+    #[must_use]
+    pub fn with_udp_silence(mut self, config: UdpSilenceConfig) -> Self {
+        self.udp_silence = Some(config.sanitized());
+        self
+    }
+
+    /// Updates or disables the `udp_silence` synthetic ICMP policy.
+    pub fn set_udp_silence(&mut self, config: Option<UdpSilenceConfig>) {
+        self.udp_silence = config.map(UdpSilenceConfig::sanitized);
+        if self.udp_silence.is_none() {
+            self.udp_silence_flows.clear();
+        }
+    }
+
     /// Заменяет controller политики выбора стратегии.
     pub fn with_controller<NewPolicy: Controller>(
         self,
@@ -1156,6 +1200,8 @@ where
             held_deadlines: self.held_deadlines,
             quic_flows: self.quic_flows,
             last_quic_full_prune: self.last_quic_full_prune,
+            udp_silence: self.udp_silence,
+            udp_silence_flows: self.udp_silence_flows,
             last_handshake_reap: self.last_handshake_reap,
             last_maintenance_prune: self.last_maintenance_prune,
             #[cfg(debug_assertions)]
@@ -1399,6 +1445,8 @@ where
         self.last_quic_full_prune = Some(now);
         self.quic_flows
             .retain(|_, flow| now.saturating_sub(flow.last_seen) < QUIC_FLOW_TTL);
+        self.udp_silence_flows
+            .retain(|_, state| now.saturating_sub(state.last_seen) < QUIC_FLOW_TTL);
         self.direct_flows.retain(|_, sticky| sticky.until > now);
         let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
         let _ = catch_unwind(AssertUnwindSafe(|| self.verdicts.prune(now)));
@@ -2460,8 +2508,34 @@ where
         // `fragment_bytes` replaces it with two IPv4 fragments.
         if let Some(datagram) = view.udp() {
             if packet.addr.direction == PacketDirection::Outbound {
-                if let Some(config) = self.config.quic.as_ref() {
-                    if datagram.header.dst_port == QUIC_PORT {
+                let flow_key = view.flow_key();
+                let proto_class = classify_udp_payload(datagram.header.dst_port, datagram.payload);
+                match proto_class {
+                    UdpProtoClass::Stun => {
+                        self.increment(METRIC_UDP_CLASS_STUN, 1);
+                    }
+                    UdpProtoClass::DiscordIpDiscovery => {
+                        self.increment(METRIC_UDP_CLASS_DISCORD_DISCOVERY, 1);
+                    }
+                    UdpProtoClass::RakNet => {
+                        self.increment(METRIC_UDP_CLASS_RAKNET, 1);
+                    }
+                    UdpProtoClass::Quic | UdpProtoClass::Unknown => {}
+                }
+                if proto_class.is_voice_discovery() {
+                    if let Some(entry) = self.flows.get_or_create(flow_key, started) {
+                        entry.observe_udp_proto_class(proto_class);
+                    }
+                }
+                if datagram.header.dst_port == QUIC_PORT {
+                    let is_voice_flow = self
+                        .flows
+                        .lookup(&flow_key, started)
+                        .is_some_and(FlowEntry::is_udp_voice);
+                    if !is_voice_flow {
+                        self.maybe_send_udp_silence_icmp(&packet, flow_key, started);
+                    }
+                    if let Some(config) = self.config.quic.as_ref() {
                         let outcome = Self::quic_outcome(
                             config,
                             &mut self.quic_flows,
@@ -2472,17 +2546,35 @@ where
                         );
                         return self.process_quic(packet, outcome);
                     }
+                }
+                if let Some(config) = self.config.quic.as_ref() {
                     // Discord voice branch: fakes are separate impostor
                     // datagrams and the captured packet is forwarded unchanged.
                     if let Some(profile) = config.voice {
-                        // Only discovery/STUN announcements are decoyed; media
-                        // keeps the direct path and is not a fail-open case.
+                        // Only discovery/STUN/RakNet announcements are decoyed;
+                        // media keeps the direct path and is not a fail-open case.
                         if voice_fake::is_voice_port(datagram.header.dst_port)
-                            && voice_fake::is_discovery_payload(datagram.payload)
+                            && (proto_class.is_voice_discovery()
+                                || voice_fake::is_discovery_payload(datagram.payload))
                         {
                             let fakes = voice_fake::fake_datagrams(&view, profile);
                             return self.process_voice(packet, fakes, profile.delay_ms());
                         }
+                    }
+                }
+            } else if packet.addr.direction == PacketDirection::Inbound {
+                let flow_key = view.flow_key().reversed();
+                if let Some(entry) = self.flows.entry_mut(&flow_key, started) {
+                    if entry.observe_udp_server_reply() {
+                        self.increment(METRIC_UDP_VOICE_REPLY, 1);
+                    }
+                }
+                if datagram.header.src_port == QUIC_PORT {
+                    if let Some(state) = self.udp_silence_flows.get_mut(&flow_key) {
+                        state.last_seen = started;
+                        state.last_reply_at = Some(started);
+                        state.outbound_packets = 0;
+                        state.first_outbound_at = started;
                     }
                 }
             }
@@ -3471,6 +3563,85 @@ where
     /// is still delivered exactly once and the fake burst is abandoned, unless
     /// a fragment already reached the sink, in which case the original is not
     /// retried and the partial delivery is reported.
+    /// Emits a rate-limited local synthetic ICMPv4 Port Unreachable when a
+    /// non-voice QUIC/UDP flow hits `udp_silence`. Always fails open if the
+    /// packet cannot be built or delivered.
+    fn maybe_send_udp_silence_icmp(
+        &mut self,
+        packet: &PacketRecord,
+        flow_key: FlowKey,
+        now: Duration,
+    ) {
+        let Some(cfg) = self.udp_silence else {
+            return;
+        };
+        if self.udp_silence_flows.len() >= MAX_QUIC_FLOWS
+            && !self.udp_silence_flows.contains_key(&flow_key)
+        {
+            self.udp_silence_flows
+                .retain(|_, state| now.saturating_sub(state.last_seen) < QUIC_FLOW_TTL);
+            if self.udp_silence_flows.len() >= MAX_QUIC_FLOWS {
+                return;
+            }
+        }
+        let state = self
+            .udp_silence_flows
+            .entry(flow_key)
+            .or_insert(UdpSilenceState {
+                first_outbound_at: now,
+                last_seen: now,
+                last_reply_at: None,
+                outbound_packets: 0,
+                icmp_sent_count: 0,
+                last_icmp_sent_at: None,
+            });
+        if now.saturating_sub(state.last_seen) >= QUIC_FLOW_TTL {
+            *state = UdpSilenceState {
+                first_outbound_at: now,
+                last_seen: now,
+                last_reply_at: None,
+                outbound_packets: 0,
+                icmp_sent_count: 0,
+                last_icmp_sent_at: None,
+            };
+        }
+        state.last_seen = now;
+        state.outbound_packets = state.outbound_packets.saturating_add(1);
+
+        let silent_since = state.last_reply_at.unwrap_or(state.first_outbound_at);
+        let silent_for = now.saturating_sub(silent_since);
+        let cooldown_elapsed = state
+            .last_icmp_sent_at
+            .is_none_or(|last| now.saturating_sub(last) >= cfg.cooldown);
+        if silent_for < cfg.threshold
+            || state.outbound_packets < cfg.min_outbound_packets
+            || state.icmp_sent_count >= cfg.max_icmp_per_flow
+            || !cooldown_elapsed
+        {
+            return;
+        }
+        let Some(icmp_bytes) = build_icmp_port_unreachable(&packet.bytes) else {
+            return;
+        };
+        let icmp_addr = PacketAddr::new(PacketDirection::Inbound)
+            .with_if_idx(packet.addr.if_idx)
+            .with_sub_if_idx(packet.addr.sub_if_idx)
+            .with_impostor(true);
+        match self.deliver_parts(&icmp_bytes, &icmp_addr) {
+            Ok(()) => {
+                if let Some(state) = self.udp_silence_flows.get_mut(&flow_key) {
+                    state.icmp_sent_count = state.icmp_sent_count.saturating_add(1);
+                    state.last_icmp_sent_at = Some(now);
+                }
+                self.increment(METRIC_UDP_SILENCE_ICMP_SENT, 1);
+            }
+            Err(DeliveryError::Failed(_)) | Err(DeliveryError::Panicked) => {
+                // Fail-open: never drop the original datagram when ICMP fails.
+                self.increment_id(CounterId::SinkErrors, 1);
+            }
+        }
+    }
+
     fn process_quic(
         &mut self,
         packet: PacketRecord,
