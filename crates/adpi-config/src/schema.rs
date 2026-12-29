@@ -255,6 +255,10 @@ pub struct QuicConfig {
     /// is delivered whole.
     #[serde(default)]
     pub fragment_bytes: u32,
+    /// Emit rate-limited synthetic ICMPv4 Port Unreachable when a non-voice
+    /// QUIC/UDP flow goes silent after repeated outbound packets (`udp_silence`).
+    #[serde(default)]
+    pub udp_silence_icmp: bool,
 }
 
 /// Fake QUIC Initial parameters from the opt-in quic section.

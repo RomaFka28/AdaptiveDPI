@@ -413,6 +413,21 @@ pub trait Controller {
         _until: Duration,
     ) {
     }
+
+    /// Возвращает `true`, если автоматическое переключение стратегий включено.
+    fn auto_switch(&self) -> bool {
+        false
+    }
+
+    /// Обрабатывает `own_collapse` goodput для правила.
+    fn handle_goodput_collapse(
+        &mut self,
+        _rule: &RuleKey,
+        _current_bps: u64,
+        _now: Duration,
+    ) -> Option<adpi_model::StrategyId> {
+        None
+    }
 }
 
 #[cfg(test)]

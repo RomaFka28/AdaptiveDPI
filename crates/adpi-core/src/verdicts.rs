@@ -1878,6 +1878,12 @@ impl VerdictState {
             .is_some_and(|evidence| evidence.is_banned(now))
     }
 
+    /// Возвращает ключ правила для отслеживаемого потока, если он известен.
+    #[must_use]
+    pub fn rule_for(&self, flow: &FlowKey) -> Option<RuleKey> {
+        self.conns.endpoint(flow).map(|(rule, _, _)| rule.clone())
+    }
+
     /// Возвращает идентичность защёлкнутого негативного вердикта потока.
     ///
     /// Проверяются оба источника latch: вердикт самого ConnEvidence и вердикт

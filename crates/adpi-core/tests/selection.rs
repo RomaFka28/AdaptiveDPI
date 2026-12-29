@@ -3614,3 +3614,54 @@ fn t32_selector_applies_plan_wide_penalty_and_handles_collapse_and_upgrade() {
     // try_auto_upgrade строго требует auto_switch = true.
     assert_eq!(sel2.try_auto_upgrade(&r1, false, secs(10)), None);
 }
+
+#[test]
+fn selector_controller_shares_zone_group_state_and_respects_no_direct() {
+    use adpi_core::rules::{zone_group_domain, RuleCandidates, RuleIndex};
+    use adpi_core::selection::SelectorController;
+    use adpi_core::traits::Controller;
+    use adpi_model::{Decision, DomainName};
+
+    let s1 = strategy("s1");
+    let apex = DomainName::parse("discord.media").unwrap();
+    let group_key = zone_group_domain("discord.media").unwrap();
+    let sub1 = DomainName::parse("a.discord.media").unwrap();
+    let sub2 = DomainName::parse("b.discord.media").unwrap();
+    let unknown = DomainName::parse("other.example").unwrap();
+
+    let mut index = RuleIndex::default();
+    index.insert_suffix(apex.clone(), vec![s1.clone()], Vec::new());
+    index.insert_suffix_group(apex.clone(), group_key.clone(), vec![s1.clone()]);
+    index.mark_no_direct_suffix(apex);
+
+    let candidates = RuleCandidates::new(std::collections::BTreeMap::new(), index);
+    let mut controller = SelectorController::with_rules(SelectionPolicy::default(), candidates);
+    controller.set_auto_switch(true);
+
+    let f1 = flow(53_001);
+    let f2 = flow(53_002);
+    let f3 = flow(53_003);
+
+    assert_eq!(
+        controller.decide_at(&f1, Some(&sub1), Duration::from_secs(1)),
+        Decision::Apply(s1.clone())
+    );
+    assert_eq!(
+        controller.decide_at(&f2, Some(&sub2), Duration::from_secs(2)),
+        Decision::Apply(s1.clone())
+    );
+
+    let status = controller.selection_status();
+    assert_eq!(
+        status.domains.len(),
+        1,
+        "subdomains in one zone group must share a single DomainState"
+    );
+    assert_eq!(status.domains[0].domain, group_key);
+
+    // Empty candidates still fail open to Direct.
+    assert_eq!(
+        controller.decide_at(&f3, Some(&unknown), Duration::from_secs(3)),
+        Decision::Direct
+    );
+}

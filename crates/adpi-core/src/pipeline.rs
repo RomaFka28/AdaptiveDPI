@@ -84,7 +84,10 @@ use crate::traits::{
     Clock, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics, PacketSink,
     PacketSource,
 };
-use crate::verdicts::{RstOrigin, Verdict, VerdictState, DEFAULT_VERDICT_TTL};
+use crate::verdicts::{
+    GoodputJudge, GoodputOutcome, GoodputTransport, RstOrigin, Verdict, VerdictState,
+    DEFAULT_VERDICT_TTL,
+};
 
 /// Число байтов, достаточных для проверки framing одной TLS-записи.
 const CLIENT_HELLO_PREFIX_LEN: usize = 9;
@@ -1038,6 +1041,10 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     udp_silence_flows: HashMap<FlowKey, UdpSilenceState>,
     /// Last instant a full TTL sweep ran on `udp_silence_flows` when at capacity.
     last_udp_silence_prune: Option<Duration>,
+    /// Bounded per-flow goodput judges for TCP streams (`own_collapse`).
+    goodput_flows: HashMap<FlowKey, GoodputEntry>,
+    /// Last instant a full TTL sweep ran on `goodput_flows` when at capacity.
+    last_goodput_prune: Option<Duration>,
     /// Последний фоновый проход timeout-проверки.
     last_handshake_reap: Option<Duration>,
     /// Последний периодический maintenance-проход packet loop.
@@ -1054,6 +1061,17 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     test_transform_panic: bool,
     paused: bool,
     shutdown: bool,
+}
+
+/// Upper bound on tracked TCP flows for `GoodputJudge`.
+const MAX_GOODPUT_FLOWS: usize = 4_096;
+
+/// Per-flow goodput tracker entry with idle timestamp and optional rule key.
+#[derive(Clone, Debug)]
+struct GoodputEntry {
+    judge: GoodputJudge,
+    last_seen: Duration,
+    rule: Option<RuleKey>,
 }
 
 /// Per-flow activity tracker used by rate-limited `udp_silence` detection.
@@ -1095,6 +1113,7 @@ where
         resolver: Resolver,
     ) -> Pipeline<Source, Sink, Time, Counters, Resolver, DirectController> {
         let config = config.sanitized();
+        let udp_silence = config.udp_silence.map(UdpSilenceConfig::sanitized);
         let flows = FlowTable::new(FlowTableConfig::new(config.flow_capacity, config.flow_ttl));
         Pipeline {
             config,
@@ -1121,9 +1140,11 @@ where
             held_deadlines: BinaryHeap::new(),
             quic_flows: HashMap::new(),
             last_quic_full_prune: None,
-            udp_silence: None,
+            udp_silence,
             udp_silence_flows: HashMap::new(),
             last_udp_silence_prune: None,
+            goodput_flows: HashMap::new(),
+            last_goodput_prune: None,
             last_handshake_reap: None,
             last_maintenance_prune: None,
             #[cfg(debug_assertions)]
@@ -1206,6 +1227,8 @@ where
             udp_silence: self.udp_silence,
             udp_silence_flows: self.udp_silence_flows,
             last_udp_silence_prune: self.last_udp_silence_prune,
+            goodput_flows: self.goodput_flows,
+            last_goodput_prune: self.last_goodput_prune,
             last_handshake_reap: self.last_handshake_reap,
             last_maintenance_prune: self.last_maintenance_prune,
             #[cfg(debug_assertions)]
@@ -1271,6 +1294,10 @@ where
                 config.strategies.push(Arc::clone(old));
                 retained.insert(old.id.clone());
             }
+        }
+        self.udp_silence = config.udp_silence.map(UdpSilenceConfig::sanitized);
+        if self.udp_silence.is_none() {
+            self.udp_silence_flows.clear();
         }
         self.config = config;
         self.retained_strategies = retained;
@@ -1452,6 +1479,9 @@ where
         self.udp_silence_flows
             .retain(|_, state| now.saturating_sub(state.last_seen) < QUIC_FLOW_TTL);
         self.last_udp_silence_prune = Some(now);
+        self.goodput_flows
+            .retain(|_, entry| now.saturating_sub(entry.last_seen) < self.config.flow_ttl);
+        self.last_goodput_prune = Some(now);
         self.direct_flows.retain(|_, sticky| sticky.until > now);
         let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
         let _ = catch_unwind(AssertUnwindSafe(|| self.verdicts.prune(now)));
@@ -1668,6 +1698,7 @@ where
         // B1: переход состояния сначала выталкивает удержанные пакеты в FIFO.
         self.flush_held_flow(flow);
         self.take_segmented(flow);
+        self.goodput_flows.remove(flow);
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.complete_flow(flow)));
     }
 
@@ -2623,6 +2654,19 @@ where
                 .lookup(&flow, started)
                 .is_some_and(|entry| entry.has_payload());
             let is_override = self.is_override_flow(&flow);
+            let http_redirect = !is_override
+                && tcp.header.src_port == HTTP_PORT
+                && payload_bytes > 0
+                && adpi_packet::http::parse_http_redirect(payload)
+                    .ok()
+                    .is_some_and(|redirect| {
+                        let flow_rule = self.verdicts.rule_for(&flow);
+                        let flow_host = match flow_rule.as_ref() {
+                            Some(RuleKey::Domain(domain)) => Some(domain.as_str()),
+                            _ => None,
+                        };
+                        is_dpi_redirect_location(redirect.location, flow_host)
+                    });
             if self.config.drop_injected_rst
                 && !is_override
                 && relevant_port
@@ -2763,6 +2807,10 @@ where
                             classified,
                         );
                         self.count_verdict(&flow, verdict, started);
+                        if http_redirect {
+                            self.count_verdict(&flow, Some(Verdict::DpiRedirect), started);
+                        }
+                        self.record_goodput_server(flow, payload_bytes as u64, started);
                     } else if payload_bytes > 0 && flow.dst_port == TLS_PORT {
                         // IPv6 has no TLS traffic identity: it is a reason.
                         self.traffic.on_loss(TrafficAttribution::Ipv6);
@@ -2844,6 +2892,9 @@ where
                     self.traffic.on_flow_reused(key);
                 }
             }
+        }
+        if !is_override && matches!(key.dst_ip, IpAddr::V4(_)) && !payload.is_empty() {
+            self.record_goodput_client(key, payload.len() as u64, started);
         }
         if !is_override && key.dst_port == TLS_PORT && matches!(key.dst_ip, IpAddr::V4(_)) {
             // TLS 1.3 шифрует всё после ServerHello, поэтому Finished тоже
@@ -4384,6 +4435,68 @@ where
         }));
     }
 
+    fn goodput_entry_mut(&mut self, flow: FlowKey, now: Duration) -> Option<&mut GoodputEntry> {
+        let capacity = self.config.flow_capacity.min(MAX_GOODPUT_FLOWS);
+        if capacity == 0 {
+            return None;
+        }
+        if !self.goodput_flows.contains_key(&flow) && self.goodput_flows.len() >= capacity {
+            let should_prune = self
+                .last_goodput_prune
+                .is_none_or(|last| now.saturating_sub(last) >= self.config.flow_ttl);
+            if should_prune {
+                self.last_goodput_prune = Some(now);
+                let ttl = self.config.flow_ttl;
+                self.goodput_flows
+                    .retain(|_, entry| now.saturating_sub(entry.last_seen) < ttl);
+            }
+            if self.goodput_flows.len() >= capacity {
+                return None;
+            }
+        }
+        let rule = self.verdicts.rule_for(&flow);
+        let entry = self
+            .goodput_flows
+            .entry(flow)
+            .or_insert_with(|| GoodputEntry {
+                judge: GoodputJudge::new(GoodputTransport::Tcp, now),
+                last_seen: now,
+                rule: rule.clone(),
+            });
+        entry.last_seen = now;
+        if entry.rule.is_none() {
+            entry.rule = rule;
+        }
+        Some(entry)
+    }
+
+    fn record_goodput_client(&mut self, flow: FlowKey, bytes: u64, now: Duration) {
+        if let Some(entry) = self.goodput_entry_mut(flow, now) {
+            entry.judge.add_bytes(0, bytes);
+        }
+    }
+
+    fn record_goodput_server(&mut self, flow: FlowKey, bytes: u64, now: Duration) {
+        let Some(entry) = self.goodput_entry_mut(flow, now) else {
+            return;
+        };
+        entry.judge.add_bytes(bytes, 0);
+        let outcome = entry.judge.evaluate(now, None);
+        if let GoodputOutcome::OwnCollapse { current_bps, .. } = outcome {
+            let rule = entry.rule.clone();
+            if let Some(rule) = rule.or_else(|| self.verdicts.rule_for(&flow)) {
+                let auto_switch = catch_unwind(AssertUnwindSafe(|| self.controller.auto_switch()))
+                    .unwrap_or(false);
+                if auto_switch {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        self.controller
+                            .handle_goodput_collapse(&rule, current_bps, now)
+                    }));
+                }
+            }
+        }
+    }
+
     /// Проводит FIN/RST клиента через вердикты P2.
     ///
     /// `abort_counted` означает, что detect.client_abort уже вырос из
@@ -4666,6 +4779,231 @@ impl Controller for DirectController {
 
     fn is_override_flow(&self, _flow: &FlowKey) -> bool {
         false
+    }
+}
+
+/// Returns `true` when an HTTP 302/307 `Location` points to a different host
+/// than `flow_host` or matches a known ISP block-page marker. Never allocates
+/// or panics.
+fn is_dpi_redirect_location(location: &str, flow_host: Option<&str>) -> bool {
+    if let (Some(expected), Some(redirect_host)) = (flow_host, extract_redirect_host(location)) {
+        if !redirect_host.eq_ignore_ascii_case(expected) {
+            return true;
+        }
+    }
+    const STUB_MARKERS: &[&str] = &[
+        "block",
+        "stub",
+        "forbidden",
+        "rkn",
+        "eais",
+        "restrict",
+        "lawfilter",
+        "warning",
+        "deny",
+    ];
+    STUB_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ignore_case(location, marker))
+}
+
+fn extract_redirect_host(location: &str) -> Option<&str> {
+    let rest = if location.len() >= 7 && location[..7].eq_ignore_ascii_case("http://") {
+        &location[7..]
+    } else if location.len() >= 8 && location[..8].eq_ignore_ascii_case("https://") {
+        &location[8..]
+    } else {
+        return None;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        &after_bracket[..end]
+    } else {
+        let host_part = authority.rsplit('@').next().unwrap_or(authority);
+        host_part.split(':').next().unwrap_or(host_part)
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[cfg(test)]
+mod p3_wire_tests {
+    use super::*;
+    use crate::resolver::InMemoryResolver;
+    use crate::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+    use adpi_model::{DomainName, PacketAddr, Protocol};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct TrackingController {
+        auto_switch: bool,
+        collapses: Arc<Mutex<Vec<(RuleKey, u64)>>>,
+    }
+
+    impl Controller for TrackingController {
+        fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+            Decision::Direct
+        }
+
+        fn observe(&self, _event: &AuditEvent) {}
+
+        fn is_override_flow(&self, _flow: &FlowKey) -> bool {
+            false
+        }
+
+        fn auto_switch(&self) -> bool {
+            self.auto_switch
+        }
+
+        fn handle_goodput_collapse(
+            &mut self,
+            rule: &RuleKey,
+            current_bps: u64,
+            _now: Duration,
+        ) -> Option<StrategyId> {
+            self.collapses
+                .lock()
+                .expect("collapses lock")
+                .push((rule.clone(), current_bps));
+            None
+        }
+    }
+
+    fn inbound_http_packet(client_port: u16, payload: &[u8]) -> PacketRecord {
+        let packet =
+            super::tests::generate::tcp_packet(HTTP_PORT, 10, TCP_FLAG_ACK | TCP_FLAG_PSH, payload);
+        let mut bytes = packet.bytes().to_vec();
+        bytes[20..22].copy_from_slice(&HTTP_PORT.to_be_bytes());
+        bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
+        let source = bytes[12..16].to_vec();
+        let destination = bytes[16..20].to_vec();
+        bytes[12..16].copy_from_slice(&destination);
+        bytes[16..20].copy_from_slice(&source);
+        fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+        PacketRecord::new(bytes, PacketAddr::inbound())
+    }
+
+    #[test]
+    fn http_redirect_location_checks_cross_host_and_stub_markers() {
+        assert!(is_dpi_redirect_location(
+            "http://block.isp.local/deny",
+            None
+        ));
+        assert!(is_dpi_redirect_location(
+            "https://other.example/path",
+            Some("target.example")
+        ));
+        assert!(!is_dpi_redirect_location(
+            "https://target.example/login",
+            Some("target.example")
+        ));
+        assert!(!is_dpi_redirect_location(
+            "/relative/redirect",
+            Some("target.example")
+        ));
+    }
+
+    #[test]
+    fn inbound_http_302_and_307_increment_dpi_redirect_counter() {
+        let r302 = inbound_http_packet(
+            51_000,
+            b"HTTP/1.1 302 Found\r\nLocation: http://block.isp.local/\r\n\r\n",
+        );
+        let r307 = inbound_http_packet(
+            51_001,
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://stub.isp/warn\r\n\r\n",
+        );
+        let ok = inbound_http_packet(51_002, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(vec![r302, r307, ok]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::default(),
+        );
+        assert!(matches!(
+            pipeline.run_next(),
+            Ok(PipelineStep::Forwarded(_))
+        ));
+        assert!(matches!(
+            pipeline.run_next(),
+            Ok(PipelineStep::Forwarded(_))
+        ));
+        assert!(matches!(
+            pipeline.run_next(),
+            Ok(PipelineStep::Forwarded(_))
+        ));
+        assert_eq!(metrics.counter("detect.dpi_redirect"), 2);
+    }
+
+    #[test]
+    fn goodput_collapse_calls_controller_only_when_auto_switch_enabled() {
+        for auto_switch in [false, true] {
+            let flow = FlowKey::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+                52_000,
+                443,
+                Protocol::Tcp,
+            );
+            let rule = RuleKey::domain(DomainName::parse("video.example").expect("domain"));
+            let collapses = Arc::new(Mutex::new(Vec::new()));
+            let controller = TrackingController {
+                auto_switch,
+                collapses: Arc::clone(&collapses),
+            };
+            let mut pipeline = Pipeline::new(
+                PipelineConfig::default(),
+                FakePacketSource::new(Vec::new()),
+                FakePacketSink::new(),
+                FakeClock::new(),
+                FakeMetrics::new(),
+                InMemoryResolver::default(),
+            )
+            .with_controller(controller);
+            pipeline.goodput_flows.insert(
+                flow,
+                GoodputEntry {
+                    judge: GoodputJudge::new(GoodputTransport::Tcp, Duration::ZERO),
+                    last_seen: Duration::ZERO,
+                    rule: Some(rule.clone()),
+                },
+            );
+            // Window 1: strong peak (> 600 KB/s over 3s window).
+            pipeline.record_goodput_client(flow, 1_000, Duration::from_secs(1));
+            pipeline.record_goodput_server(flow, 2_000_000, Duration::from_secs(3));
+            // Window 2: collapse (< 25% of peak and < 100 KB/s) with client active.
+            pipeline.record_goodput_client(flow, 1_000, Duration::from_secs(4));
+            pipeline.record_goodput_server(flow, 5_000, Duration::from_secs(6));
+
+            let recorded = collapses.lock().expect("collapses lock");
+            if auto_switch {
+                assert_eq!(recorded.len(), 1);
+                assert_eq!(recorded[0].0, rule);
+            } else {
+                assert!(recorded.is_empty());
+            }
+        }
     }
 }
 
