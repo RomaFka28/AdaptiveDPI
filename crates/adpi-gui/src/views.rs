@@ -409,15 +409,25 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
     let mut action = None;
 
     card_frame().show(ui, |ui| {
-        ui.label(
-            RichText::new("Связка с Clash Verge")
-                .size(20.0)
-                .strong(),
-        );
-        ui.add_space(4.0);
+        ui.label(RichText::new("Связка с Clash Verge").size(20.0).strong());
+        ui.add_space(6.0);
         ui.label(
             RichText::new(
-                "AdaptiveDPI обновляет выбранный .yaml файл прямо на месте (ничего не скачивается). Рядом автоматически создаётся резервная копия .adpi-backup — её всегда можно откатить.",
+                "Шаг 1. В режиме «Автопоиск» программа сама читает активный профиль из Clash Verge (profiles.yaml, поле current) — или выберите любой .yaml вручную.",
+            )
+            .size(13.0)
+            .color(theme::TEXT_SECONDARY),
+        );
+        ui.label(
+            RichText::new(
+                "Шаг 2. Нажмите «Добавить правила в файл» — файл обновится на месте (ничего не скачивается), рядом создастся копия .adpi-backup.",
+            )
+            .size(13.0)
+            .color(theme::TEXT_SECONDARY),
+        );
+        ui.label(
+            RichText::new(
+                "Шаг 3. Откройте Clash Verge → раздел «Профили» (Profiles) → нажмите кнопку обновления профиля, чтобы применить новые правила.",
             )
             .size(13.0)
             .color(theme::TEXT_SECONDARY),
@@ -427,21 +437,44 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
     ui.add_space(12.0);
 
     card_frame().show(ui, |ui| {
-        ui.label(RichText::new("Выбранный файл профиля").size(15.0).strong());
+        let is_manual = !state.clash_profile_path.trim().is_empty();
+        let effective_path = state.effective_clash_profile_path().map(ToOwned::to_owned);
+        let already_patched = state.clash.checked && state.clash.patched;
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Рабочий файл профиля").size(15.0).strong());
+            if state.clash.checked {
+                if state.clash.patched {
+                    let badge = if state.clash.managed_rule_count > 0 {
+                        format!("Настроен · {} правил", state.clash.managed_rule_count)
+                    } else {
+                        "Настроен".to_owned()
+                    };
+                    status_badge(ui, &badge, theme::ACCENT_GREEN);
+                } else if state.clash.detected {
+                    status_badge(ui, "Не настроен", theme::ACCENT_AMBER);
+                }
+            }
+        });
         ui.add_space(6.0);
 
-        let display_name = if state.clash_profile_path.trim().is_empty() {
-            "Автопоиск активного профиля".to_owned()
-        } else {
-            Path::new(&state.clash_profile_path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| state.clash_profile_path.clone())
-        };
-        let display_path = if state.clash_profile_path.trim().is_empty() {
-            "Будет использован текущий активный профиль Clash Verge".to_owned()
-        } else {
-            state.clash_profile_path.clone()
+        let (display_name, display_path) = match effective_path.as_deref() {
+            Some(path) => {
+                let file_name = Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_owned());
+                let name = if is_manual {
+                    format!("{file_name} (выбран вручную)")
+                } else {
+                    format!("{file_name} (найден автоматически из Clash Verge)")
+                };
+                (name, path.to_owned())
+            }
+            None => (
+                "Профиль пока не найден".to_owned(),
+                "Нажмите «Проверить» для автопоиска или «Выбрать файл...»".to_owned(),
+            ),
         };
 
         egui::Frame::new()
@@ -470,6 +503,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
 
         if !state.detected_clash_profiles.is_empty() {
             ui.add_space(6.0);
+            let before = state.clash_profile_path.clone();
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Найденные профили:")
@@ -480,7 +514,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
                     egui::ComboBox::from_id_salt("clash_profile_combo")
                         .width(280.0)
                         .selected_text(if state.clash_profile_path.is_empty() {
-                            "Автопоиск".to_owned()
+                            "Автопоиск активного".to_owned()
                         } else {
                             Path::new(&state.clash_profile_path)
                                 .file_name()
@@ -507,16 +541,33 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
                         });
                 });
             });
+            if state.clash_profile_path != before {
+                state.clash = Default::default();
+                action = Some(UiAction::CheckClashVerge);
+            }
         }
 
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
+            let patch_label = if already_patched {
+                if state.clash.managed_rule_count > 0 {
+                    format!("Уже настроено ({} правил)", state.clash.managed_rule_count)
+                } else {
+                    "Уже настроено".to_owned()
+                }
+            } else {
+                "Добавить правила в файл".to_owned()
+            };
             if accent_button(
                 ui,
-                !state.busy,
-                "Добавить правила в файл",
-                theme::ACCENT_BLUE,
-                egui::vec2(190.0, 36.0),
+                !state.busy && !already_patched,
+                &patch_label,
+                if already_patched {
+                    theme::ACCENT_GREEN
+                } else {
+                    theme::ACCENT_BLUE
+                },
+                egui::vec2(200.0, 36.0),
             )
             .clicked()
             {
@@ -525,11 +576,12 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             if secondary_button(ui, !state.busy, "Проверить").clicked() {
                 action = Some(UiAction::CheckClashVerge);
             }
-            if secondary_button(ui, !state.busy, "Отменить изменения").clicked() {
+            let can_restore = !state.busy && (!state.clash.checked || state.clash.patched);
+            if secondary_button(ui, can_restore, "Отменить изменения").clicked() {
                 action = Some(UiAction::RestoreClashVerge);
             }
-            let can_reveal = !state.clash_profile_path.trim().is_empty();
-            if secondary_button(ui, can_reveal, "Показать в папке").clicked() {
+            if secondary_button(ui, effective_path.is_some(), "Показать в папке").clicked()
+            {
                 action = Some(UiAction::RevealClashProfile);
             }
         });

@@ -715,4 +715,32 @@ mod tests {
             .label()
             .contains("30с"));
     }
+
+    #[test]
+    fn clash_snapshot_stores_profile_rules_and_backup_and_effective_path() {
+        let mut state = GuiState::new();
+        assert_eq!(state.effective_clash_profile_path(), None);
+
+        state.apply_clash_status_json(&serde_json::json!({
+            "profile": r"C:\Users\Roman\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev\profiles\abc.yaml",
+            "patched": true,
+            "managed_rule_count": 36,
+            "backup_exists": true
+        }));
+        assert!(state.clash.patched);
+        assert_eq!(state.clash.managed_rule_count, 36);
+        assert!(state.clash.backup_exists);
+        assert_eq!(
+            state.effective_clash_profile_path(),
+            Some(
+                r"C:\Users\Roman\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev\profiles\abc.yaml"
+            )
+        );
+
+        state.clash_profile_path = r"C:\manual.yaml".to_owned();
+        assert_eq!(
+            state.effective_clash_profile_path(),
+            Some(r"C:\manual.yaml")
+        );
+    }
 }

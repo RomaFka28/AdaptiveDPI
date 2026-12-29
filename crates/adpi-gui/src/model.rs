@@ -165,6 +165,12 @@ pub struct ClashSnapshot {
     pub detected: bool,
     /// Whether AdaptiveDPI DIRECT rules are currently patched into the profile.
     pub patched: bool,
+    /// Resolved profile path reported by `adpi-cli clash status --json`.
+    pub profile_path: Option<String>,
+    /// Number of managed AdaptiveDPI DIRECT rules currently present in the profile.
+    pub managed_rule_count: u64,
+    /// Whether an `.adpi-backup` file exists alongside the profile.
+    pub backup_exists: bool,
     /// Human-readable status summary.
     pub summary: String,
 }
@@ -336,7 +342,7 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
             value
                 .get("profile")
                 .and_then(Value::as_str)
-                .map(|s| !s.is_empty())
+                .map(|s| !s.trim().is_empty())
         })
         .unwrap_or(patched);
     let summary = value
@@ -354,10 +360,28 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
             }
         });
 
+    let profile_path = value
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let managed_rule_count = value
+        .get("managed_rule_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let backup_exists = value
+        .get("backup_exists")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     ClashSnapshot {
         checked: true,
         detected,
         patched,
+        profile_path,
+        managed_rule_count,
+        backup_exists,
         summary,
     }
 }
@@ -1065,7 +1089,7 @@ pub fn format_clash_status_summary(raw: &str) -> Option<String> {
         ))
     } else {
         Some(
-            "Профиль найден, правила AdaptiveDPI ещё не добавлены. Нажмите «Применить (patch)»."
+            "Профиль найден, правила AdaptiveDPI ещё не добавлены. Нажмите «Добавить правила в файл»."
                 .to_owned(),
         )
     }
