@@ -2732,14 +2732,12 @@ impl SelectorController {
                 .candidates
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(list) = table.candidates_for(domain) else {
+                return Decision::Direct;
+            };
             let key = table.rule_key_for(domain);
-            let list = table
-                .candidates_for(domain)
-                .or_else(|| table.candidates_for_rule_key(&key))
-                .map(<[StrategyId]>::to_vec)
-                .unwrap_or_default();
             let no_direct = table.is_no_direct(domain) || table.is_rule_key_no_direct(&key);
-            (key, list, no_direct)
+            (key, list.to_vec(), no_direct)
         };
         let adaptive = self.runtime.auto_switch();
         let decision = {

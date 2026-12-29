@@ -4454,18 +4454,17 @@ where
                 return None;
             }
         }
-        let rule = self.verdicts.rule_for(&flow);
         let entry = self
             .goodput_flows
             .entry(flow)
             .or_insert_with(|| GoodputEntry {
                 judge: GoodputJudge::new(GoodputTransport::Tcp, now),
                 last_seen: now,
-                rule: rule.clone(),
+                rule: None,
             });
         entry.last_seen = now;
         if entry.rule.is_none() {
-            entry.rule = rule;
+            entry.rule = self.verdicts.rule_for(&flow);
         }
         Some(entry)
     }
@@ -4782,15 +4781,11 @@ impl Controller for DirectController {
     }
 }
 
-/// Returns `true` when an HTTP 302/307 `Location` points to a different host
-/// than `flow_host` or matches a known ISP block-page marker. Never allocates
-/// or panics.
+/// Returns `true` when an HTTP 302/307 `Location` is a cross-host redirect
+/// relative to `flow_host` or targets a host matching a known ISP block-page
+/// marker. Relative paths and same-host redirects always return `false`.
+/// Never allocates or panics.
 fn is_dpi_redirect_location(location: &str, flow_host: Option<&str>) -> bool {
-    if let (Some(expected), Some(redirect_host)) = (flow_host, extract_redirect_host(location)) {
-        if !redirect_host.eq_ignore_ascii_case(expected) {
-            return true;
-        }
-    }
     const STUB_MARKERS: &[&str] = &[
         "block",
         "stub",
@@ -4802,9 +4797,27 @@ fn is_dpi_redirect_location(location: &str, flow_host: Option<&str>) -> bool {
         "warning",
         "deny",
     ];
+    let Some(redirect_host) = extract_redirect_host(location) else {
+        return false;
+    };
+    if let Some(expected) = flow_host {
+        if let Some(apex) = expected.strip_prefix("group.") {
+            if redirect_host.eq_ignore_ascii_case(apex)
+                || (redirect_host.len() > apex.len()
+                    && redirect_host.as_bytes()[redirect_host.len() - apex.len() - 1] == b'.'
+                    && redirect_host[redirect_host.len() - apex.len()..].eq_ignore_ascii_case(apex))
+            {
+                return false;
+            }
+            return STUB_MARKERS
+                .iter()
+                .any(|marker| contains_ascii_ignore_case(redirect_host, marker));
+        }
+        return !redirect_host.eq_ignore_ascii_case(expected);
+    }
     STUB_MARKERS
         .iter()
-        .any(|marker| contains_ascii_ignore_case(location, marker))
+        .any(|marker| contains_ascii_ignore_case(redirect_host, marker))
 }
 
 fn extract_redirect_host(location: &str) -> Option<&str> {
@@ -4813,7 +4826,7 @@ fn extract_redirect_host(location: &str) -> Option<&str> {
     } else if location.len() >= 8 && location[..8].eq_ignore_ascii_case("https://") {
         &location[8..]
     } else {
-        return None;
+        location.strip_prefix("//")?
     };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
@@ -4907,18 +4920,36 @@ mod p3_wire_tests {
             "http://block.isp.local/deny",
             None
         ));
+        assert!(is_dpi_redirect_location("//block.isp.local/deny", None));
         assert!(is_dpi_redirect_location(
             "https://other.example/path",
             Some("target.example")
         ));
-        assert!(!is_dpi_redirect_location(
-            "https://target.example/login",
+        assert!(is_dpi_redirect_location(
+            "//other.example/path",
             Some("target.example")
         ));
         assert!(!is_dpi_redirect_location(
-            "/relative/redirect",
+            "https://target.example/warning",
             Some("target.example")
         ));
+        assert!(!is_dpi_redirect_location(
+            "https://rtc.discord.media/warning",
+            Some("group.discord.media")
+        ));
+        assert!(!is_dpi_redirect_location(
+            "https://other.example/path",
+            Some("group.discord.media")
+        ));
+        assert!(is_dpi_redirect_location(
+            "http://block.isp.local/deny",
+            Some("group.discord.media")
+        ));
+        assert!(!is_dpi_redirect_location(
+            "/login?next=/block",
+            Some("target.example")
+        ));
+        assert!(!is_dpi_redirect_location("/login?next=/block", None));
     }
 
     #[test]

@@ -1593,7 +1593,7 @@ cooldown_seconds = 60
                 pattern: "*.discord.media".to_owned(),
                 action: RuleAction::Allow,
                 strategy_candidates: vec![enabled_id.clone()],
-                exclusions: Vec::new(),
+                exclusions: vec!["excluded.discord.media".to_owned()],
                 group: Some("discord.media".to_owned()),
                 no_direct: true,
             },
@@ -1624,5 +1624,10 @@ cooldown_seconds = 60
         let api_group = zone_group_domain("example-zone").expect("group");
         assert_eq!(table.group_for(&api), Some(&api_group));
         assert!(table.is_no_direct(&api));
+
+        let excluded = DomainName::parse("excluded.discord.media").expect("domain");
+        assert!(table.candidates_for(&excluded).is_none());
+        assert!(table.group_for(&excluded).is_none());
+        assert!(!table.is_no_direct(&excluded));
     }
 }

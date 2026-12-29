@@ -3617,7 +3617,7 @@ fn t32_selector_applies_plan_wide_penalty_and_handles_collapse_and_upgrade() {
 
 #[test]
 fn selector_controller_shares_zone_group_state_and_respects_no_direct() {
-    use adpi_core::rules::{zone_group_domain, RuleCandidates, RuleIndex};
+    use adpi_core::rules::{zone_group_domain, DomainExclusion, RuleCandidates, RuleIndex};
     use adpi_core::selection::SelectorController;
     use adpi_core::traits::Controller;
     use adpi_model::{Decision, DomainName};
@@ -3627,10 +3627,15 @@ fn selector_controller_shares_zone_group_state_and_respects_no_direct() {
     let group_key = zone_group_domain("discord.media").unwrap();
     let sub1 = DomainName::parse("a.discord.media").unwrap();
     let sub2 = DomainName::parse("b.discord.media").unwrap();
+    let excluded = DomainName::parse("excluded.discord.media").unwrap();
     let unknown = DomainName::parse("other.example").unwrap();
 
     let mut index = RuleIndex::default();
-    index.insert_suffix(apex.clone(), vec![s1.clone()], Vec::new());
+    index.insert_suffix(
+        apex.clone(),
+        vec![s1.clone()],
+        vec![DomainExclusion::Exact(excluded.clone())],
+    );
     index.insert_suffix_group(apex.clone(), group_key.clone(), vec![s1.clone()]);
     index.mark_no_direct_suffix(apex);
 
@@ -3641,6 +3646,7 @@ fn selector_controller_shares_zone_group_state_and_respects_no_direct() {
     let f1 = flow(53_001);
     let f2 = flow(53_002);
     let f3 = flow(53_003);
+    let f4 = flow(53_004);
 
     assert_eq!(
         controller.decide_at(&f1, Some(&sub1), Duration::from_secs(1)),
@@ -3659,7 +3665,11 @@ fn selector_controller_shares_zone_group_state_and_respects_no_direct() {
     );
     assert_eq!(status.domains[0].domain, group_key);
 
-    // Empty candidates still fail open to Direct.
+    // Per-rule exclusion and empty candidates still fail open to Direct.
+    assert_eq!(
+        controller.decide_at(&f4, Some(&excluded), Duration::from_secs(3)),
+        Decision::Direct
+    );
     assert_eq!(
         controller.decide_at(&f3, Some(&unknown), Duration::from_secs(3)),
         Decision::Direct
