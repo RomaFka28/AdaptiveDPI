@@ -105,6 +105,8 @@ impl GuiState {
     pub const fn service_status_headline(&self) -> &'static str {
         if !self.service_available {
             "Служба недоступна"
+        } else if self.snapshot.fatal.is_some() {
+            "Ошибка pipeline"
         } else if self.snapshot.paused {
             "Служба на паузе"
         } else {

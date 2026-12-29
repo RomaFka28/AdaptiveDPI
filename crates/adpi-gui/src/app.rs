@@ -36,14 +36,11 @@ pub struct AdaptiveDpiApp {
 
 impl AdaptiveDpiApp {
     /// Creates the live GUI application using `ProcessCliRunner` and `NoopTrayController`.
+    /// Leaves `clash_profile_path` empty so `adpi-cli` auto-discovers the active `current:` profile.
     #[must_use]
     pub fn new_live() -> Self {
         let mut state = GuiState::new();
-        let profiles = discover_clash_profiles();
-        if let Some(first) = profiles.first() {
-            state.clash_profile_path = first.clone();
-        }
-        state.detected_clash_profiles = profiles;
+        state.detected_clash_profiles = discover_clash_profiles();
         let mut app = Self {
             state,
             runner: Arc::new(ProcessCliRunner::discover()),
@@ -164,6 +161,11 @@ impl AdaptiveDpiApp {
                     keep = None;
                     match result {
                         Ok(out) => {
+                            if action == CliAction::ClashStatus {
+                                if let Ok(val) = serde_json::from_str::<Value>(&out) {
+                                    self.state.apply_clash_status_json(&val);
+                                }
+                            }
                             let summary = match action {
                                 CliAction::Diagnose => format_diagnose_summary(&out),
                                 CliAction::Calibrate => format_calibrate_summary(&out),

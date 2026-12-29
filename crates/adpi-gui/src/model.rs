@@ -755,6 +755,7 @@ pub fn build_ladder(verdicts: &[VerdictEntry]) -> Vec<LadderEntry> {
 }
 
 /// Discovers local Clash Verge `.yaml` profile files in standard user directories.
+/// Excludes index/helper files (`profiles.yaml`, `Merge.yaml`, `Script.yaml`) and skips symlinks.
 #[must_use]
 pub fn discover_clash_profiles() -> Vec<String> {
     let mut dirs = Vec::new();
@@ -774,19 +775,40 @@ pub fn discover_clash_profiles() -> Vec<String> {
                 .join("profiles"),
         );
     }
+    discover_clash_profiles_in(&dirs)
+}
 
+/// Scans the given directories for candidate Clash Verge profile files (testable helper).
+#[must_use]
+pub fn discover_clash_profiles_in(dirs: &[std::path::PathBuf]) -> Vec<String> {
     let mut found = Vec::new();
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = file_name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "profiles.yaml" | "profiles.yml" | "merge.yaml" | "merge.yml" | "script.yaml"
+            ) {
+                continue;
+            }
             let is_yaml = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
-            if is_yaml && path.is_file() {
+            if !is_yaml {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_file() {
                 found.push(path.to_string_lossy().into_owned());
             }
         }
@@ -838,17 +860,19 @@ pub fn format_diagnose_summary(raw: &str) -> Option<String> {
         let latency = match (tcp_ms, tls_ms) {
             (Some(tcp), Some(tls)) => format!(" (TCP {tcp} ms, TLS {tls} ms)"),
             (Some(tcp), None) => format!(" (TCP {tcp} ms)"),
-            _ => String::new(),
+            (None, Some(tls)) => format!(" (TLS {tls} ms)"),
+            (None, None) => String::new(),
         };
         let status_label = match verdict {
             "ok" => "OK",
             "blocked" => "БЛОКИРОВКА",
+            "inconclusive" => "НЕОПРЕДЕЛЕНО",
             other => other,
         };
         lines.push(format!("• {domain} — {status_label}{strategy}{latency}"));
     }
 
-    Some(lines.join("\n"))
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Formats `adpi-cli calibrate --service all --json` into a readable Russian summary for users.

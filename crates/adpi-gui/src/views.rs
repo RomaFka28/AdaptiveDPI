@@ -78,7 +78,7 @@ pub fn render_simple_view(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction>
 
     ui.add_space(8.0);
     ui.vertical_centered(|ui| {
-        let headline_color = if !state.service_available {
+        let headline_color = if !state.service_available || state.snapshot.fatal.is_some() {
             Color32::from_rgb(218, 54, 51)
         } else if state.snapshot.paused {
             Color32::from_rgb(210, 153, 34)

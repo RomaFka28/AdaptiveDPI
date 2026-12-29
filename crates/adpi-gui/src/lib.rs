@@ -581,5 +581,43 @@ mod tests {
         state.apply_status_json(&serde_json::json!({ "paused": true }));
         assert_eq!(state.service_status_headline(), "Служба на паузе");
         assert_eq!(state.primary_button_label(), "Возобновить защиту");
+
+        state
+            .apply_status_json(&serde_json::json!({ "paused": false, "fatal": "WinDivert error" }));
+        assert_eq!(state.service_status_headline(), "Ошибка pipeline");
+    }
+
+    #[test]
+    fn discover_clash_profiles_excludes_index_and_helpers() {
+        let dir =
+            std::env::temp_dir().join(format!("adpi-gui-clash-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("profiles.yaml"), "current: abc").expect("write index");
+        std::fs::write(dir.join("Merge.yaml"), "").expect("write merge");
+        std::fs::write(dir.join("Script.yaml"), "").expect("write script");
+        std::fs::write(dir.join("R123.yaml"), "proxies: []").expect("write profile");
+        std::fs::write(dir.join("notes.txt"), "ignore").expect("write txt");
+
+        let found = crate::model::discover_clash_profiles_in(std::slice::from_ref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("R123.yaml"), "unexpected: {found:?}");
+    }
+
+    #[test]
+    fn format_diagnose_summary_handles_empty_and_invalid_json() {
+        assert_eq!(crate::model::format_diagnose_summary("not json"), None);
+        assert_eq!(
+            crate::model::format_diagnose_summary(r#"{"entries":[]}"#),
+            None
+        );
+        let tls_only = crate::model::format_diagnose_summary(
+            r#"{"entries":[{"domain":"a.test","verdict":"inconclusive","tls":{"latency_ms":55}}]}"#,
+        )
+        .expect("tls-only summary");
+        assert!(tls_only.contains("НЕОПРЕДЕЛЕНО"));
+        assert!(tls_only.contains("TLS 55 ms"));
     }
 }
