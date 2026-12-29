@@ -33,16 +33,42 @@ const RAKNET_OFFLINE_MAGIC: [u8; 16] = [
     0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78,
 ];
 
+/// Fixed 16-byte decoy pre-packet emitted once at the start of a `PreJunk` burst.
+pub const VOICE_PRE_PAYLOAD: [u8; 16] = [
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Fixed 64-byte zero-filled junk packet emitted in a `PreJunk` burst.
+pub const JUNK_00_PAYLOAD: [u8; 64] = [0x00; 64];
+
+/// Fixed 64-byte `0x01`-filled junk packet emitted in a `PreJunk` burst.
+pub const JUNK_01_PAYLOAD: [u8; 64] = [0x01; 64];
+
+/// Fake burst payload mode for voice/RakNet discovery datagrams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoiceFakeMode {
+    /// Emit `repeats` decoy QUIC v1 Initial datagrams.
+    #[default]
+    QuicInitial,
+    /// Emit `VOICE_PRE_PAYLOAD` followed by `repeats` pairs of `JUNK_00_PAYLOAD` and `JUNK_01_PAYLOAD`.
+    PreJunk,
+}
+
 /// Checked parameters of the Discord voice fake strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoiceFakeProfile {
     ttl: u8,
     repeats: u8,
+    mode: VoiceFakeMode,
+    delay_ms: u16,
 }
 
 impl VoiceFakeProfile {
     /// Maximum number of fake datagrams sent before one real packet.
     pub const MAX_REPEATS: u8 = 8;
+
+    /// Maximum optional delay (milliseconds) after a `PreJunk` burst.
+    pub const MAX_DELAY_MS: u16 = 50;
 
     /// Creates a profile with an explicit TTL and repeat count.
     ///
@@ -52,13 +78,41 @@ impl VoiceFakeProfile {
     /// is. Returns `ProfileError::ZeroRepeats`/`RepeatsTooLarge` for a repeat
     /// count outside `1..=MAX_REPEATS`.
     pub fn new(ttl: u8, repeats: u8) -> Result<Self, ProfileError> {
+        Self::with_mode(ttl, repeats, VoiceFakeMode::QuicInitial, 0)
+    }
+
+    /// Creates a profile with explicit burst mode and optional post-burst delay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProfileError::ZeroRepeats`] / [`ProfileError::RepeatsTooLarge`]
+    /// when `repeats` is outside `1..=MAX_REPEATS`, and
+    /// [`ProfileError::InvalidVoiceDelay`] when `delay_ms > MAX_DELAY_MS` or
+    /// when `delay_ms > 0` is used with [`VoiceFakeMode::QuicInitial`].
+    pub fn with_mode(
+        ttl: u8,
+        repeats: u8,
+        mode: VoiceFakeMode,
+        delay_ms: u16,
+    ) -> Result<Self, ProfileError> {
         if repeats == 0 {
             return Err(ProfileError::ZeroRepeats);
         }
         if repeats > Self::MAX_REPEATS {
             return Err(ProfileError::RepeatsTooLarge);
         }
-        Ok(Self { ttl, repeats })
+        if delay_ms > Self::MAX_DELAY_MS {
+            return Err(ProfileError::InvalidVoiceDelay);
+        }
+        if mode == VoiceFakeMode::QuicInitial && delay_ms > 0 {
+            return Err(ProfileError::InvalidVoiceDelay);
+        }
+        Ok(Self {
+            ttl,
+            repeats,
+            mode,
+            delay_ms,
+        })
     }
 
     /// Returns the IPv4 TTL of every fake datagram.
@@ -67,10 +121,22 @@ impl VoiceFakeProfile {
         self.ttl
     }
 
-    /// Returns how many fake datagrams are sent before one real packet.
+    /// Returns how many fake datagrams (or junk pairs in `PreJunk`) are sent before one real packet.
     #[must_use]
     pub const fn repeats(self) -> u8 {
         self.repeats
+    }
+
+    /// Returns the fake burst payload mode.
+    #[must_use]
+    pub const fn mode(self) -> VoiceFakeMode {
+        self.mode
+    }
+
+    /// Returns the optional delay in milliseconds between a `PreJunk` burst and the real packet.
+    #[must_use]
+    pub const fn delay_ms(self) -> u16 {
+        self.delay_ms
     }
 }
 
@@ -144,29 +210,57 @@ pub fn fake_datagrams(packet: &PacketView<'_>, profile: VoiceFakeProfile) -> Vec
     if !is_discovery_payload(udp.payload) {
         return Vec::new();
     }
-    let body = decoy_initial_datagram(packet);
-    if body.is_empty() {
-        return Vec::new();
-    }
     let ttl = if profile.ttl() == 0 {
         packet.ipv4().ttl
     } else {
         profile.ttl()
     };
-    let Some(bytes) = wrap_udp_with_id(
-        packet,
-        udp.header.src_port,
-        udp.header.dst_port,
-        ttl,
-        &body,
-        Some(packet.ipv4().identification),
-    ) else {
-        return Vec::new();
-    };
     let address = packet.addr().with_impostor(true);
-    (0..profile.repeats())
-        .map(|_| plan::fake(bytes.clone(), address))
-        .collect()
+    match profile.mode() {
+        VoiceFakeMode::QuicInitial => {
+            let body = decoy_initial_datagram(packet);
+            if body.is_empty() {
+                return Vec::new();
+            }
+            let Some(bytes) = wrap_udp_with_id(
+                packet,
+                udp.header.src_port,
+                udp.header.dst_port,
+                ttl,
+                &body,
+                Some(packet.ipv4().identification),
+            ) else {
+                return Vec::new();
+            };
+            (0..profile.repeats())
+                .map(|_| plan::fake(bytes.clone(), address))
+                .collect()
+        }
+        VoiceFakeMode::PreJunk => {
+            let base_id = packet.ipv4().identification;
+            let count = 1 + 2 * usize::from(profile.repeats());
+            let mut fakes = Vec::with_capacity(count);
+            let mut seq_idx: u16 = 0;
+            for payload in std::iter::once(VOICE_PRE_PAYLOAD.as_slice()).chain(
+                (0..profile.repeats())
+                    .flat_map(|_| [JUNK_00_PAYLOAD.as_slice(), JUNK_01_PAYLOAD.as_slice()]),
+            ) {
+                let Some(bytes) = wrap_udp_with_id(
+                    packet,
+                    udp.header.src_port,
+                    udp.header.dst_port,
+                    ttl,
+                    payload,
+                    Some(base_id.wrapping_add(seq_idx)),
+                ) else {
+                    return Vec::new();
+                };
+                fakes.push(plan::fake(bytes, address));
+                seq_idx = seq_idx.wrapping_add(1);
+            }
+            fakes
+        }
+    }
 }
 
 fn decoy_host() -> DomainName {
@@ -333,5 +427,93 @@ mod tests {
             !is_discovery_payload(&game_data),
             "regular RakNet in-game data packet"
         );
+    }
+
+    #[test]
+    fn pre_junk_payloads_are_not_discovery() {
+        assert!(!is_discovery_payload(&super::VOICE_PRE_PAYLOAD));
+        assert!(!is_discovery_payload(&super::JUNK_00_PAYLOAD));
+        assert!(!is_discovery_payload(&super::JUNK_01_PAYLOAD));
+    }
+
+    fn build_udp_packet(payload: &[u8]) -> Vec<u8> {
+        let udp_len = 8 + payload.len();
+        let total_len = 20 + udp_len;
+        let mut bytes = vec![0u8; total_len];
+        bytes[0] = 0x45;
+        bytes[2..4].copy_from_slice(&u16::try_from(total_len).expect("len").to_be_bytes());
+        bytes[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        bytes[8] = 64;
+        bytes[9] = adpi_packet::IPPROTO_UDP;
+        bytes[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        bytes[16..20].copy_from_slice(&[198, 51, 100, 10]);
+        bytes[20..22].copy_from_slice(&51_000u16.to_be_bytes());
+        bytes[22..24].copy_from_slice(&50_005u16.to_be_bytes());
+        bytes[24..26].copy_from_slice(&u16::try_from(udp_len).expect("udp len").to_be_bytes());
+        bytes[28..].copy_from_slice(payload);
+        let csum = adpi_packet::ipv4_header_checksum(&bytes).expect("ipv4 csum");
+        bytes[10..12].copy_from_slice(&csum.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn pre_junk_emits_exact_sequence_with_distinct_ip_ids_and_valid_checksums() {
+        let addr = adpi_model::PacketAddr::outbound();
+        let raw = build_udp_packet(&discovery());
+        let view = adpi_packet::PacketView::parse(&raw, &addr).expect("parse");
+        let base_id = view.ipv4().identification;
+        let profile = super::VoiceFakeProfile::with_mode(4, 2, super::VoiceFakeMode::PreJunk, 5)
+            .expect("profile");
+        assert_eq!(profile.mode(), super::VoiceFakeMode::PreJunk);
+        assert_eq!(profile.delay_ms(), 5);
+
+        let fakes = super::fake_datagrams(&view, profile);
+        assert_eq!(fakes.len(), 5);
+        let expected: [&[u8]; 5] = [
+            &super::VOICE_PRE_PAYLOAD,
+            &super::JUNK_00_PAYLOAD,
+            &super::JUNK_01_PAYLOAD,
+            &super::JUNK_00_PAYLOAD,
+            &super::JUNK_01_PAYLOAD,
+        ];
+        for (idx, (fake, want)) in fakes.iter().zip(expected).enumerate() {
+            assert!(fake.address.impostor);
+            let parsed = adpi_packet::PacketView::parse(&fake.bytes, &fake.address).expect("parse");
+            assert_eq!(
+                u16::from_be_bytes([fake.bytes[10], fake.bytes[11]]),
+                adpi_packet::ipv4_header_checksum(&fake.bytes).expect("ipv4 csum")
+            );
+            assert_eq!(parsed.ipv4().ttl, 4);
+            assert_eq!(
+                parsed.ipv4().identification,
+                base_id.wrapping_add(u16::try_from(idx).expect("idx"))
+            );
+            assert_eq!(parsed.udp().expect("udp").payload, want);
+        }
+
+        // Media packets stay direct even in PreJunk mode.
+        let media = build_udp_packet(&[0x80; 64]);
+        let media_view = adpi_packet::PacketView::parse(&media, &addr).expect("parse media");
+        assert!(super::fake_datagrams(&media_view, profile).is_empty());
+    }
+
+    #[test]
+    fn voice_fake_delay_validation_rejects_invalid_combinations() {
+        assert_eq!(
+            super::VoiceFakeProfile::with_mode(0, 2, super::VoiceFakeMode::QuicInitial, 1),
+            Err(crate::ProfileError::InvalidVoiceDelay)
+        );
+        assert_eq!(
+            super::VoiceFakeProfile::with_mode(
+                0,
+                2,
+                super::VoiceFakeMode::PreJunk,
+                super::VoiceFakeProfile::MAX_DELAY_MS + 1
+            ),
+            Err(crate::ProfileError::InvalidVoiceDelay)
+        );
+        let default = super::VoiceFakeProfile::new(0, 6).expect("default");
+        assert_eq!(default.mode(), super::VoiceFakeMode::QuicInitial);
+        assert_eq!(default.delay_ms(), 0);
     }
 }

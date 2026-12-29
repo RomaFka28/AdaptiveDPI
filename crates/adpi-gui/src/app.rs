@@ -1,0 +1,466 @@
+//! `eframe::App` shell coordinating background `adpi-cli` calls and UI rendering.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
+
+use eframe::egui;
+use serde_json::Value;
+
+use crate::ipc_client::{
+    pick_yaml_file_dialog, reveal_file_in_explorer, CliAction, CliRunner, ProcessCliRunner,
+};
+use crate::model::{
+    default_clash_profiles_dir, discover_clash_profiles, format_calibrate_summary,
+    format_clash_action_summary, format_clash_status_summary, format_cli_error,
+    format_diagnose_summary,
+};
+use crate::redact::format_issue_report;
+use crate::state::GuiState;
+use crate::tray::{NoopTrayController, TrayController};
+use crate::views::{self, UiAction};
+
+enum WorkerEvent {
+    Refreshed {
+        status: Result<Value, String>,
+        selection: Option<Value>,
+        clash: Option<Value>,
+    },
+    ActionDone {
+        action: CliAction,
+        result: Result<String, String>,
+    },
+    FilePicked(Result<Option<String>, String>),
+}
+
+/// Top-level `eframe` application struct for AdaptiveDPI.
+pub struct AdaptiveDpiApp {
+    state: GuiState,
+    runner: Arc<dyn CliRunner + Sync>,
+    tray: Box<dyn TrayController>,
+    rx: Option<Receiver<WorkerEvent>>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+impl AdaptiveDpiApp {
+    /// Creates the live GUI application using `ProcessCliRunner` and `NoopTrayController`.
+    /// Leaves `clash_profile_path` empty so `adpi-cli` auto-discovers the active `current:` profile.
+    #[must_use]
+    pub fn new_live() -> Self {
+        let mut state = GuiState::new();
+        state.detected_clash_profiles = discover_clash_profiles();
+        let mut app = Self {
+            state,
+            runner: Arc::new(ProcessCliRunner::discover()),
+            tray: Box::new(NoopTrayController::new()),
+            rx: None,
+            cancel_flag: None,
+        };
+        app.start_refresh();
+        app
+    }
+
+    /// Creates the GUI application with a custom runner (useful for integration testing).
+    #[must_use]
+    pub fn with_runner(runner: Arc<dyn CliRunner + Sync>) -> Self {
+        Self {
+            state: GuiState::new(),
+            runner,
+            tray: Box::new(NoopTrayController::new()),
+            rx: None,
+            cancel_flag: None,
+        }
+    }
+
+    /// Returns a read-only reference to the underlying `GuiState`.
+    #[must_use]
+    pub fn state(&self) -> &GuiState {
+        &self.state
+    }
+
+    /// Starts a background refresh via the configured `CliRunner`.
+    pub fn start_refresh(&mut self) {
+        if self.state.busy {
+            return;
+        }
+        self.state.busy = true;
+        self.state.active_action = Some("Обновление статуса".to_owned());
+        self.state.action_started_at = Some(Instant::now());
+        self.cancel_flag = None;
+        let runner = Arc::clone(&self.runner);
+        let profile = optional_profile(&self.state.clash_profile_path);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let status = run_json(runner.as_ref(), CliAction::Status, None);
+            let selection = run_json(runner.as_ref(), CliAction::ListSelection, None).ok();
+            let clash = run_json(runner.as_ref(), CliAction::ClashStatus, profile.as_deref()).ok();
+            let _ = tx.send(WorkerEvent::Refreshed {
+                status,
+                selection,
+                clash,
+            });
+        });
+    }
+
+    fn start_action(&mut self, action: CliAction) {
+        if self.state.busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.state.busy = true;
+        self.state.active_action = Some(action.label().to_owned());
+        self.state.action_started_at = Some(Instant::now());
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        let runner = Arc::clone(&self.runner);
+        let profile = optional_profile(&self.state.clash_profile_path);
+        let calibrate_target = self.state.calibrate_target;
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let result =
+                match runner.run_cancellable(action, profile.as_deref(), calibrate_target, &cancel)
+                {
+                    Ok(output) if output.success => {
+                        let body = if output.stdout.trim().is_empty() {
+                            "OK".to_owned()
+                        } else {
+                            output.stdout
+                        };
+                        Ok(body)
+                    }
+                    Ok(output) => {
+                        let msg = if output.stderr.trim().is_empty() {
+                            output.stdout
+                        } else {
+                            output.stderr
+                        };
+                        Err(format_cli_error(&msg))
+                    }
+                    Err(err) => Err(format_cli_error(&err)),
+                };
+            let _ = tx.send(WorkerEvent::ActionDone { action, result });
+        });
+    }
+
+    fn start_file_picker(&mut self) {
+        if self.state.busy {
+            return;
+        }
+        self.state.busy = true;
+        self.state.active_action = Some("Выбор файла профиля".to_owned());
+        self.state.action_started_at = Some(Instant::now());
+        self.cancel_flag = None;
+        let initial_dir = optional_profile(&self.state.clash_profile_path)
+            .and_then(|p| {
+                std::path::PathBuf::from(p)
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+            })
+            .or_else(default_clash_profiles_dir);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let result = pick_yaml_file_dialog(initial_dir.as_deref());
+            let _ = tx.send(WorkerEvent::FilePicked(result));
+        });
+    }
+
+    fn cancel_active_action(&mut self) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+            self.state.active_action = Some("Отмена операции".to_owned());
+        }
+    }
+
+    /// Drains any completed background worker event into `GuiState`.
+    pub fn drain_events(&mut self) {
+        let Some(rx) = self.rx.take() else {
+            return;
+        };
+        let mut keep = Some(rx);
+        if let Some(receiver) = &keep {
+            match receiver.try_recv() {
+                Ok(WorkerEvent::Refreshed {
+                    status,
+                    selection,
+                    clash,
+                }) => {
+                    self.state.busy = false;
+                    self.state.active_action = None;
+                    self.state.action_started_at = None;
+                    self.cancel_flag = None;
+                    keep = None;
+                    match status {
+                        Ok(val) => self.state.apply_status_json(&val),
+                        Err(err) => self.state.mark_unavailable(err),
+                    }
+                    if let Some(sel) = selection {
+                        self.state.apply_selection_json(&sel);
+                    }
+                    if let Some(clash_val) = clash {
+                        self.state.apply_clash_status_json(&clash_val);
+                    }
+                    self.tray.update(&self.state.tray);
+                }
+                Ok(WorkerEvent::ActionDone { action, result }) => {
+                    self.state.busy = false;
+                    self.state.active_action = None;
+                    self.state.action_started_at = None;
+                    self.cancel_flag = None;
+                    keep = None;
+                    match result {
+                        Ok(out) => {
+                            if action == CliAction::ClashStatus {
+                                if let Ok(val) = serde_json::from_str::<Value>(&out) {
+                                    self.state.apply_clash_status_json(&val);
+                                }
+                            }
+                            let summary = match action {
+                                CliAction::Diagnose => format_diagnose_summary(&out),
+                                CliAction::Calibrate => format_calibrate_summary(&out),
+                                CliAction::ClashStatus => format_clash_status_summary(&out),
+                                CliAction::ClashSetup => format_clash_action_summary(false, &out),
+                                CliAction::ClashRestore => format_clash_action_summary(true, &out),
+                                _ => None,
+                            };
+                            self.state.apply_action_result_with_summary(
+                                action.label(),
+                                summary,
+                                out,
+                            );
+                        }
+                        Err(err) => self
+                            .state
+                            .apply_action_result(format!("{} (ошибка)", action.label()), err),
+                    }
+                    self.tray.update(&self.state.tray);
+                    if matches!(
+                        action,
+                        CliAction::Pause
+                            | CliAction::Resume
+                            | CliAction::ClashSetup
+                            | CliAction::ClashRestore
+                    ) {
+                        self.start_refresh();
+                    }
+                }
+                Ok(WorkerEvent::FilePicked(result)) => {
+                    self.state.busy = false;
+                    self.state.active_action = None;
+                    self.state.action_started_at = None;
+                    self.cancel_flag = None;
+                    keep = None;
+                    match result {
+                        Ok(Some(path)) => {
+                            self.state.clash_profile_path = path.clone();
+                            self.state.clash = Default::default();
+                            self.state.apply_action_result_with_summary(
+                                "Профиль Clash Verge выбран",
+                                Some(format!(
+                                    "Выбран файл: {path}\nНажмите «Добавить правила в файл», чтобы направить сайты AdaptiveDPI в DIRECT."
+                                )),
+                                path,
+                            );
+                            self.start_refresh();
+                        }
+                        Ok(None) => {}
+                        Err(err) => self.state.apply_action_result("Выбор файла (ошибка)", err),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.state.busy = false;
+                    self.state.active_action = None;
+                    self.state.action_started_at = None;
+                    self.cancel_flag = None;
+                    keep = None;
+                }
+            }
+        }
+        if self.rx.is_none() {
+            self.rx = keep;
+        }
+    }
+
+    fn handle_action(&mut self, ctx: &egui::Context, action: UiAction) {
+        match action {
+            UiAction::PrimaryToggle => {
+                if self.state.service_available {
+                    self.start_action(self.state.primary_action());
+                } else {
+                    self.start_refresh();
+                }
+            }
+            UiAction::Refresh => self.start_refresh(),
+            UiAction::SelectTab(tab) => self.state.set_tab(tab),
+            UiAction::PickClashProfile => self.start_file_picker(),
+            UiAction::RevealClashProfile => {
+                let target = self
+                    .state
+                    .effective_clash_profile_path()
+                    .unwrap_or("")
+                    .to_owned();
+                if let Err(err) = reveal_file_in_explorer(&target) {
+                    self.state
+                        .apply_action_result("Показать в папке (ошибка)", err);
+                }
+            }
+            UiAction::CancelAction => self.cancel_active_action(),
+            UiAction::CheckClashVerge => self.start_action(CliAction::ClashStatus),
+            UiAction::SetupClashVerge => self.start_action(CliAction::ClashSetup),
+            UiAction::RestoreClashVerge => self.start_action(CliAction::ClashRestore),
+            UiAction::Diagnose => self.start_action(CliAction::Diagnose),
+            UiAction::Calibrate => self.start_action(CliAction::Calibrate),
+            UiAction::CopyIssueReport => {
+                let report = format_issue_report(&self.state);
+                ctx.copy_text(report);
+                self.state.issue_report_copied = true;
+            }
+        }
+    }
+}
+
+impl eframe::App for AdaptiveDpiApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events();
+        if self.state.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
+        let outer_radius = 18.0_f32;
+        let mood = if !self.state.service_available || self.state.snapshot.fatal.is_some() {
+            crate::theme::BackdropMood::Offline
+        } else if self.state.snapshot.paused {
+            crate::theme::BackdropMood::Paused
+        } else {
+            crate::theme::BackdropMood::Active
+        };
+
+        let mut pending = None;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
+            .show(ctx, |ui| {
+                crate::theme::paint_window_backdrop(
+                    ui.painter(),
+                    ctx.screen_rect(),
+                    outer_radius,
+                    mood,
+                );
+
+                let total_rect = ui.max_rect();
+                let gap = 14.0_f32;
+                let sidebar_w = 212.0_f32.min(total_rect.width() * 0.34_f32);
+                let sidebar_rect = egui::Rect::from_min_max(
+                    total_rect.min,
+                    egui::pos2(total_rect.left() + sidebar_w, total_rect.bottom()),
+                );
+                let content_rect = egui::Rect::from_min_max(
+                    egui::pos2(sidebar_rect.right() + gap, total_rect.top()),
+                    total_rect.max,
+                );
+
+                // Floating Liquid Glass sidebar.
+                let mut sidebar_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(sidebar_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                if let Some(a) = views::render_sidebar(&mut sidebar_ui, &mut self.state, mood) {
+                    pending = Some(a);
+                }
+
+                // Right main glass canvas.
+                let mut main_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(content_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                let header_title = match self.state.active_tab {
+                    crate::model::NavTab::Overview => "Обзор",
+                    crate::model::NavTab::ClashVerge => "Связка с Clash Verge",
+                    crate::model::NavTab::Calibrate => "Подбор стратегии",
+                    crate::model::NavTab::Expert => "Для профи",
+                };
+                let status_pill = match mood {
+                    crate::theme::BackdropMood::Active => {
+                        Some(("Активна", crate::theme::ACCENT_GREEN))
+                    }
+                    crate::theme::BackdropMood::Paused => {
+                        Some(("Пауза", crate::theme::ACCENT_AMBER))
+                    }
+                    crate::theme::BackdropMood::Offline => {
+                        Some(("Нет связи", crate::theme::ACCENT_RED))
+                    }
+                };
+                crate::theme::render_titlebar_drag_strip(&mut main_ui, header_title, status_pill);
+                main_ui.add_space(6.0_f32);
+
+                if let Some(a) =
+                    views::render_busy_banner(&mut main_ui, &self.state, self.cancel_flag.is_some())
+                {
+                    pending = Some(a);
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("main_content_scroll")
+                    .auto_shrink([false, false])
+                    .show(&mut main_ui, |ui| {
+                        let tab_action = match self.state.active_tab {
+                            crate::model::NavTab::Overview => {
+                                views::render_overview_tab(ui, &self.state, mood)
+                            }
+                            crate::model::NavTab::ClashVerge => {
+                                views::render_clash_tab(ui, &mut self.state)
+                            }
+                            crate::model::NavTab::Calibrate => {
+                                views::render_calibrate_tab(ui, &mut self.state)
+                            }
+                            crate::model::NavTab::Expert => {
+                                views::render_expert_tab(ui, &mut self.state)
+                            }
+                        };
+                        if let Some(a) = tab_action {
+                            pending = Some(a);
+                        }
+                        ui.add_space(10.0_f32);
+                    });
+            });
+
+        if let Some(action) = pending {
+            self.handle_action(ctx, action);
+        }
+    }
+}
+
+fn optional_profile(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn run_json(
+    runner: &dyn CliRunner,
+    action: CliAction,
+    profile: Option<&str>,
+) -> Result<Value, String> {
+    let output = runner.run_with_profile(action, profile)?;
+    if !output.success {
+        let msg = if output.stderr.trim().is_empty() {
+            output.stdout
+        } else {
+            output.stderr
+        };
+        return Err(msg.trim().to_owned());
+    }
+    serde_json::from_str(&output.stdout).map_err(|err| format!("invalid JSON: {err}"))
+}

@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
-use super::apply::ApplySummary;
-use super::probe::{ControlCheck, Stage2Verdict, TargetCalibration};
+use super::apply::{has_applicable_winners, ApplySummary};
+use super::probe::{CalibrationCompleteness, ControlCheck, Stage2Verdict, TargetCalibration};
 use super::{CalibrateService, OutputFormat};
 
 /// Полный отчёт калибровки.
@@ -11,6 +11,76 @@ pub(crate) struct CalibrationReport {
     pub(crate) enabled_strategies: Vec<String>,
     pub(crate) targets: Vec<TargetCalibration>,
     pub(crate) apply: ApplySummary,
+}
+
+/// Формирует краткую честную сводку (tally) по всем целям калибровки.
+#[must_use]
+pub(crate) fn describe_tally(targets: &[TargetCalibration]) -> String {
+    if targets.is_empty() {
+        return "цели не проверялись".to_owned();
+    }
+    let mut full = 0_usize;
+    let mut direct = 0_usize;
+    let mut partial = 0_usize;
+    let mut failed = 0_usize;
+    let mut details = Vec::new();
+
+    for target in targets {
+        let label = match target.service {
+            Some(svc) => svc.label_ru(),
+            None => target.resolution.domain.as_str(),
+        };
+        match target.completeness {
+            CalibrationCompleteness::Full => full += 1,
+            CalibrationCompleteness::Direct => direct += 1,
+            CalibrationCompleteness::Partial => {
+                partial += 1;
+                let failed_probes: Vec<&str> = target
+                    .deep_probes
+                    .iter()
+                    .filter(|p| !p.ok)
+                    .map(|p| p.name)
+                    .collect();
+                if failed_probes.is_empty() {
+                    details.push(format!("{label}: частичная"));
+                } else {
+                    details.push(format!(
+                        "{label}: частичная (не пройдены: {})",
+                        failed_probes.join(", ")
+                    ));
+                }
+            }
+            CalibrationCompleteness::Failed => {
+                failed += 1;
+                details.push(format!("{label}: ошибка ({})", target.note));
+            }
+        }
+    }
+
+    let summary = format!(
+        "пройдено={full}, напрямую={direct}, частично={partial}, ошибок={failed} из {}",
+        targets.len()
+    );
+    if details.is_empty() {
+        summary
+    } else {
+        format!("{summary} [{}]", details.join("; "))
+    }
+}
+
+// Только определённый результат чтения тела даёт прикладную проверку.
+fn application_counts(target: &TargetCalibration) -> (u32, u32) {
+    let mut successes = 0;
+    let mut checks = 0;
+    for trial in &target.strategy_trials {
+        match trial.stage2_verdict {
+            Some(Stage2Verdict::Pass { .. }) => successes += 1,
+            Some(Stage2Verdict::Fail { .. }) => {}
+            Some(Stage2Verdict::Inconclusive { .. }) | None => continue,
+        }
+        checks += 1;
+    }
+    (successes, checks)
 }
 
 /// Рендерит итоговый отчёт калибровки (русская таблица или JSON).
@@ -59,6 +129,12 @@ pub(crate) fn render_report(report: &CalibrationReport, format: OutputFormat) ->
             target.resolution.domain, target.resolution.dns_status
         ));
 
+        let (successes, checks) = application_counts(target);
+        if checks == 0 {
+            out.push_str("  Прикладные проверки: нет данных (not_checked)\n");
+        } else {
+            out.push_str(&format!("  Прикладные проверки: {successes}/{checks}\n"));
+        }
         if let Some(direct) = &target.direct_trial {
             let direct_med = direct
                 .median_latency_ms()
@@ -109,10 +185,21 @@ pub(crate) fn render_report(report: &CalibrationReport, format: OutputFormat) ->
                 "  Предупреждение: stage2_schannel_inconclusive — WinHTTP/SChannel завершился до начала тела ответа на всех кандидатах; сохранено наблюдение Stage 1.\n",
             );
         }
-        out.push_str("  Доступность приложения не подтверждена.\n");
+        if !target.deep_probes.is_empty() {
+            out.push_str("  Глубокие проверки:\n");
+            for probe in &target.deep_probes {
+                let mark = if probe.ok { "ok" } else { "ошибка" };
+                out.push_str(&format!(
+                    "    - {} ({}): {} — {}\n",
+                    probe.name, probe.host, mark, probe.detail
+                ));
+            }
+        }
+        out.push_str(&format!("  Полнота: {}\n", target.completeness.label_ru()));
         out.push_str(&format!("  Вывод: {}\n\n", target.note));
     }
 
+    out.push_str(&format!("Итог: {}\n", describe_tally(&report.targets)));
     append_apply_summary(&mut out, &report.apply);
 
     out
@@ -126,12 +213,17 @@ pub(super) fn append_apply_summary(out: &mut String, apply: &ApplySummary) {
     if let Some(dir) = &apply.config_dir {
         out.push_str(&format!("  Каталог: {dir}\n"));
     }
-    let status = if apply.applied {
-        "правила доменов обновлены и применены через ConfigCommand::Apply"
+    let status = if apply.saved {
+        match apply.state {
+            Some("active") => "правила доменов сохранены и действуют",
+            Some("requires_restart") => {
+                "правила доменов сохранены, для полного применения требуется перезапуск службы"
+            }
+            Some("failed") => "правила доменов сохранены, при применении произошла ошибка",
+            _ => "правила доменов сохранены, ожидается подтверждение применения",
+        }
     } else if apply.error.is_some() {
         "применение не подтверждено"
-    } else if !apply.updated_patterns.is_empty() || !apply.added_patterns.is_empty() {
-        "правила доменов сохранены (не применены к активному конвейеру)"
     } else {
         "domains.toml не изменён"
     };
@@ -156,11 +248,30 @@ pub(super) fn append_apply_summary(out: &mut String, apply: &ApplySummary) {
     }
 }
 
+pub(super) fn apply_json(apply: &ApplySummary) -> Value {
+    json!({
+        "requested": apply.requested,
+        "saved": apply.saved,
+        "applied": apply.applied,
+        "effective": apply.state == Some("active"),
+        "restart_required": apply.restart_required,
+        "state": apply.state,
+        "new_version": apply.new_version,
+        "config_dir": apply.config_dir,
+        "updated_patterns": apply.updated_patterns,
+        "added_patterns": apply.added_patterns,
+        "notes": apply.notes,
+        "error": apply.error,
+    })
+}
+
 fn render_json(report: &CalibrationReport) -> String {
     let targets: Vec<Value> = report
         .targets
         .iter()
         .map(|target| {
+            let (successes, checks) = application_counts(target);
+            let rate = (checks > 0).then(|| f64::from(successes) / f64::from(checks));
             let trials: Vec<Value> = target
                 .strategy_trials
                 .iter()
@@ -206,6 +317,21 @@ fn render_json(report: &CalibrationReport) -> String {
                     })
                 })
                 .collect();
+            let deep_probes: Vec<Value> = target
+                .deep_probes
+                .iter()
+                .map(|probe| {
+                    json!({
+                        "name": probe.name,
+                        "host": probe.host,
+                        "ok": probe.ok,
+                        "required": probe.required,
+                        "status": probe.status,
+                        "bytes_read": probe.bytes_read,
+                        "detail": probe.detail,
+                    })
+                })
+                .collect();
             json!({
                 "service": target.service.map(CalibrateService::as_str),
                 "domain": target.resolution.domain,
@@ -214,7 +340,16 @@ fn render_json(report: &CalibrationReport) -> String {
                 "doh_addresses": target.resolution.doh_addresses,
                 "target_ip": target.resolution.target_ip.map(|ip| ip.to_string()),
                 "direct_accessible": target.direct_accessible,
-                "application_verified": false,
+                "application_verified": !target.deep_probes.is_empty()
+                    && target.completeness == CalibrationCompleteness::Full
+                    && !target.stage2_schannel_inconclusive
+                    && has_applicable_winners(std::slice::from_ref(target)),
+                "application_status": if checks == 0 { "not_checked" } else { "checked" },
+                "application_successes": successes,
+                "application_checks": checks,
+                "application_success_rate": rate,
+                "completeness": target.completeness.as_str(),
+                "deep_probes": deep_probes,
                 "direct": target.direct_trial.as_ref().map(|trial| json!({
                     "successes": trial.initial_successes,
                     "attempts": trial.initial_attempts,
@@ -239,16 +374,9 @@ fn render_json(report: &CalibrationReport) -> String {
             "detail": report.control.detail,
         },
         "enabled_strategies": report.enabled_strategies,
+        "tally": describe_tally(&report.targets),
         "targets": targets,
-        "apply": {
-            "requested": report.apply.requested,
-            "applied": report.apply.applied,
-            "config_dir": report.apply.config_dir,
-            "updated_patterns": report.apply.updated_patterns,
-            "added_patterns": report.apply.added_patterns,
-            "notes": report.apply.notes,
-            "error": report.apply.error,
-        }
+        "apply": apply_json(&report.apply),
     })
     .to_string()
 }

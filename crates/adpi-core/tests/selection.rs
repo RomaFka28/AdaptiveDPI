@@ -3087,3 +3087,591 @@ fn strategy_counters_survive_an_adaptive_switch() {
     assert_eq!(unused.success_ppm, None);
     assert_eq!(unused.ttfb_micros, None);
 }
+
+#[test]
+fn discord_voice_gateway_subdomains_match_wildcards_and_ru_excludes_win() {
+    let mut index = RuleIndex::default();
+    index.insert_suffix(
+        DomainName::parse("discord.media").expect("valid domain"),
+        vec![strategy("tls_fake_sni"), strategy("tls_multidisorder")],
+        Vec::new(),
+    );
+    index.insert_suffix(
+        DomainName::parse("discord.gg").expect("valid domain"),
+        vec![strategy("tls_fake_sni"), strategy("tls_multidisorder")],
+        Vec::new(),
+    );
+    index.insert_suffix(
+        DomainName::parse("gosuslugi.ru").expect("valid domain"),
+        vec![strategy("tls_fake_sni")],
+        Vec::new(),
+    );
+    index.exclude_exact(DomainName::parse("gosuslugi.ru").expect("valid domain"));
+    index.exclude_subdomains(DomainName::parse("gosuslugi.ru").expect("valid domain"));
+    index.exclude_exact(DomainName::parse("sberbank.ru").expect("valid domain"));
+    index.exclude_subdomains(DomainName::parse("sberbank.ru").expect("valid domain"));
+
+    let mut exact = BTreeMap::new();
+    exact.insert(
+        DomainName::parse("gosuslugi.ru").expect("valid domain"),
+        vec![strategy("tls_fake_sni")],
+    );
+    exact.insert(
+        DomainName::parse("sberbank.ru").expect("valid domain"),
+        vec![strategy("tls_fake_sni")],
+    );
+
+    let rules = RuleCandidates::new(exact, index);
+
+    let media_host = DomainName::parse("c-fra1-a1b2c3d4.discord.media").expect("valid domain");
+    assert_eq!(
+        rules.candidates_for(&media_host),
+        Some([strategy("tls_fake_sni"), strategy("tls_multidisorder")].as_slice()),
+        "wildcard *.discord.media must match c-<region>-<hash>.discord.media"
+    );
+
+    let gg_host = DomainName::parse("c-rot1-99887766.discord.gg").expect("valid domain");
+    assert_eq!(
+        rules.candidates_for(&gg_host),
+        Some([strategy("tls_fake_sni"), strategy("tls_multidisorder")].as_slice()),
+        "wildcard *.discord.gg must match c-<region>-<hash>.discord.gg"
+    );
+
+    for excluded in [
+        "gosuslugi.ru",
+        "esia.gosuslugi.ru",
+        "sberbank.ru",
+        "online.sberbank.ru",
+    ] {
+        let host = DomainName::parse(excluded).expect("valid domain");
+        assert!(
+            rules.candidates_for(&host).is_none(),
+            "RU exclude rule must override allow for {excluded}"
+        );
+    }
+}
+
+// One row per ten seconds. Only the chosen column is observable by each selector.
+#[derive(Clone, Copy)]
+enum Handshake {
+    Fast,
+    Slow,
+    Failed,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Replay {
+    successes: usize,
+    direct: usize,
+    switches: u64,
+    // First successful handshake after the first observed failure, in ticks.
+    recovery: Option<usize>,
+}
+
+fn replay(rows: &[[Handshake; 2]], passive: bool, adaptive: bool) -> Replay {
+    let policy = SelectionPolicy {
+        passive_failover: passive,
+        ..SelectionPolicy::default()
+    };
+    let name = domain("matrix.example");
+    let candidates = [strategy("first"), strategy("second")];
+    let mut selector = SelectorController::new(
+        policy,
+        BTreeMap::from([(name.clone(), candidates.to_vec())]),
+    );
+    selector.set_auto_switch(adaptive);
+    let mut result = Replay::default();
+    let mut first_failure = None;
+    let mut observations = [0_u64; 2];
+
+    for (tick, row) in rows.iter().enumerate() {
+        let now = Duration::from_secs(tick as u64 * 10);
+        let key = flow(1000 + tick as u16);
+        let decision = selector.decide_at(&key, Some(&name), now);
+        let state = selector.domain_state(&name).unwrap();
+        let current = state.current().cloned();
+        if !adaptive && !passive {
+            assert_eq!(current.as_ref(), Some(&candidates[0]));
+        }
+        let remaining = state.switch_budget().remaining(now);
+        let shadow: Option<adpi_core::WouldSwitch> =
+            state.would_switch(&candidates, &policy, None, false, now);
+        assert_eq!(shadow, state.would_switch);
+        assert_eq!(state.current(), current.as_ref());
+        assert_eq!(state.switch_budget().remaining(now), remaining);
+        if !adaptive && !passive {
+            assert!(shadow.is_none());
+        }
+
+        let chosen = match decision {
+            Decision::Apply(id) | Decision::Probe(id) => id,
+            Decision::Direct | Decision::Quarantine(_) => {
+                result.direct += 1;
+                continue;
+            }
+        };
+        let index = candidates.iter().position(|id| id == &chosen).unwrap();
+        observations[index] += 1;
+        let ownership = selector.flow_probe_ownership(&key);
+        let (outcome, latency) = match row[index] {
+            Handshake::Failed => {
+                first_failure.get_or_insert(tick);
+                (adpi_core::HandshakeOutcome::Reset, millis(100))
+            }
+            success => {
+                let latency = if matches!(success, Handshake::Slow) {
+                    millis(40)
+                } else {
+                    millis(1)
+                };
+                result.successes += 1;
+                if let Some(start) = first_failure {
+                    result.recovery.get_or_insert(tick - start);
+                }
+                (adpi_core::HandshakeOutcome::Success, latency)
+            }
+        };
+        selector.record_outcome_with_probe(
+            &key,
+            &name,
+            &chosen,
+            outcome,
+            latency,
+            now + latency,
+            ownership,
+        );
+        // The next passive decision will already have performed failover.
+        // Inspect the prediction while the first candidate is still current.
+        if passive
+            && !adaptive
+            && now >= policy.min_dwell
+            && first_failure.is_some_and(|start| tick == start + 2)
+        {
+            let at = now + latency;
+            let state = selector.domain_state(&name).unwrap();
+            let prediction = state
+                .would_switch(&candidates, &policy, None, false, at)
+                .expect("three consecutive failures predict passive failover");
+            assert_eq!(prediction.candidate, candidates[1]);
+            assert_eq!(prediction.budget_remaining, remaining);
+            assert_eq!(state.current(), Some(&candidates[0]));
+            assert_eq!(state.switch_budget().remaining(at), remaining);
+        }
+        selector.complete_flow(&key);
+    }
+
+    let state = selector.domain_state(&name).unwrap();
+    result.switches = state.switches();
+    for (id, count) in candidates.iter().zip(observations) {
+        let score = state.score(id).unwrap();
+        // Passive feedback updates only breakers. Fixed mode has both gates off.
+        let count = if adaptive { count } else { 0 };
+        assert_eq!(score.attempts(), count);
+        assert_eq!(
+            score.is_eligible(policy.min_samples),
+            count >= policy.min_samples
+        );
+        if count == 0 {
+            assert_eq!(score.score(), 0.0);
+        }
+    }
+    result
+}
+
+#[test]
+fn compare_selection_modes_on_identical_handshake_timelines() {
+    use Handshake::{Failed, Fast, Slow};
+
+    let stable = [[Fast, Slow]; 36];
+    let mut outage = stable;
+    outage[8..11].fill([Failed, Failed]);
+    let mut early_failure = [[Fast, Fast]; 12];
+    early_failure[..3].fill([Failed, Fast]);
+    let mut primary_fails = [[Fast, Fast]; 42];
+    primary_fails[32..].fill([Failed, Fast]);
+    let mut changed = [[Slow, Fast]; 42];
+    changed[32..].fill([Fast, Failed]);
+
+    // Direct counts use the same denominator as successes, including quarantine.
+    // Order: fixed (both gates off), passive failover, active selection.
+    // The active selector promotes the fast second candidate at tick 31.
+    // When that candidate fails at tick 32, the return costs three handshakes.
+    let steady = |n| (n, 0, 0, None);
+    for (scenario, rows, expected) in [
+        ("stable", &stable[..], [steady(36); 3]),
+        (
+            "brief outage",
+            &outage[..],
+            [
+                (33, 0, 0, Some(3)),
+                (33, 0, 1, Some(3)),
+                (33, 0, 1, Some(3)),
+            ],
+        ),
+        (
+            "slow success",
+            &[[Slow, Fast]; 36][..],
+            [steady(36), steady(36), (36, 0, 1, None)],
+        ),
+        ("few samples", &[[Slow, Fast]; 7][..], [steady(7); 3]),
+        (
+            "early failure",
+            &early_failure[..],
+            [(9, 0, 0, Some(3)), (9, 0, 1, Some(3)), (9, 0, 1, Some(3))],
+        ),
+        (
+            "primary fails",
+            &primary_fails[..],
+            [(32, 0, 0, None), (39, 0, 1, Some(3)), (41, 0, 1, Some(1))],
+        ),
+        (
+            "best changes",
+            &changed[..],
+            [steady(42), steady(42), (39, 0, 2, Some(3))],
+        ),
+        ("tie", &[[Fast, Fast]; 36][..], [steady(36); 3]),
+        (
+            "all fail",
+            &[[Failed, Failed]; 10][..],
+            // Adaptive holds off extra failing sweeps once sweep backoff activates.
+            [(0, 0, 0, None), (0, 4, 1, None), (0, 4, 0, None)],
+        ),
+    ] {
+        for ((passive, adaptive), (successes, direct, switches, recovery)) in
+            [(false, false), (true, false), (true, true)]
+                .into_iter()
+                .zip(expected)
+        {
+            assert_eq!(
+                replay(rows, passive, adaptive),
+                Replay {
+                    successes,
+                    direct,
+                    switches,
+                    recovery
+                },
+                "{scenario}, passive={passive}, adaptive={adaptive}"
+            );
+        }
+    }
+}
+
+#[test]
+fn t32_auto_upgrade_requires_auto_switch_ratio_and_cooldown() {
+    use adpi_core::domain_state::{DomainState, AUTO_UPGRADE_COOLDOWN, SUCCESS_GUARD};
+
+    let secs = Duration::from_secs;
+    let key = adpi_core::rules::RuleKey::Domain(domain("stream.example"));
+    let s1 = strategy("s1");
+    let s2 = strategy("s2");
+    let s3 = strategy("s3");
+    let candidates = vec![s1.clone(), s2.clone(), s3.clone()];
+    let mut state = DomainState::new(key, &candidates, SelectionPolicy::default(), Duration::ZERO);
+
+    state.record_goodput(&s1, 100_000, Duration::ZERO);
+    state.record_goodput(&s2, 129_000, Duration::ZERO);
+    // Ниже 1.3x: перехода нет даже при auto_switch = true.
+    assert_eq!(state.maybe_auto_upgrade(&candidates, true, secs(20)), None);
+
+    state.record_goodput(&s2, 130_000, secs(20));
+    // При auto_switch = false переход строго запрещён.
+    assert_eq!(state.maybe_auto_upgrade(&candidates, false, secs(20)), None);
+    assert_eq!(state.current(), Some(&s1));
+
+    // При auto_switch = true и >= 1.3x: переход на s2.
+    assert_eq!(
+        state.maybe_auto_upgrade(&candidates, true, secs(20)),
+        Some(s2.clone())
+    );
+    assert_eq!(state.current(), Some(&s2));
+
+    // Внутри cooldown 60 s повторный upgrade заблокирован.
+    state.record_goodput(&s3, 300_000, secs(25));
+    assert_eq!(
+        state.maybe_auto_upgrade(
+            &candidates,
+            true,
+            secs(20) + AUTO_UPGRADE_COOLDOWN - secs(1)
+        ),
+        None
+    );
+    // После cooldown переход разрешён.
+    assert_eq!(
+        state.maybe_auto_upgrade(&candidates, true, secs(20) + AUTO_UPGRADE_COOLDOWN),
+        Some(s3.clone())
+    );
+
+    // Проверка success_guard = 12 s.
+    let _ = state.observe(
+        &s3,
+        adpi_core::scoring::AttemptOutcome::Success,
+        millis(5),
+        secs(100),
+    );
+    assert!(state.success_guard_active(secs(100)));
+    assert!(state.success_guard_active(secs(100) + SUCCESS_GUARD - secs(1)));
+    assert!(!state.success_guard_active(secs(100) + SUCCESS_GUARD));
+    state.record_goodput(&s1, 1_000_000, secs(105));
+    assert_eq!(state.maybe_auto_upgrade(&candidates, true, secs(105)), None);
+}
+
+#[test]
+fn t32_sweep_cap_and_backoff_with_one_full_sweep() {
+    use adpi_core::domain_state::{
+        DomainState, SWEEP_BACKOFF_INITIAL, SWEEP_BACKOFF_MAX, SWEEP_CAP,
+    };
+
+    let key = adpi_core::rules::RuleKey::Domain(domain("sweep.example"));
+    let candidates: Vec<_> = (0..6).map(|i| strategy(&format!("s{i}"))).collect();
+    let mut state = DomainState::new(key, &candidates, SelectionPolicy::default(), Duration::ZERO);
+
+    // Первый полный свип нового хоста: 6 проб без backoff.
+    for i in 0..candidates.len() {
+        assert!(state.sweep_allows_probe(Duration::ZERO), "probe {i}");
+        state.record_sweep_probe(candidates.len(), Duration::ZERO);
+    }
+    assert!(!state.sweep_allows_probe(Duration::ZERO));
+    assert_eq!(
+        state.sweep_backoff_remaining(Duration::ZERO),
+        Some(SWEEP_BACKOFF_INITIAL)
+    );
+
+    // После 120 s включается sweep_cap = 4 и backoff удваивается до 240 s.
+    let mut now = SWEEP_BACKOFF_INITIAL;
+    for _ in 0..SWEEP_CAP {
+        assert!(state.sweep_allows_probe(now));
+        state.record_sweep_probe(candidates.len(), now);
+    }
+    assert!(!state.sweep_allows_probe(now));
+    assert_eq!(
+        state.sweep_backoff_remaining(now),
+        Some(SWEEP_BACKOFF_INITIAL * 2)
+    );
+
+    // Доводим backoff до потолка 1800 s.
+    for _ in 0..6 {
+        now += SWEEP_BACKOFF_MAX;
+        for _ in 0..SWEEP_CAP {
+            state.record_sweep_probe(candidates.len(), now);
+        }
+    }
+    assert_eq!(state.sweep_backoff_remaining(now), Some(SWEEP_BACKOFF_MAX));
+
+    // Успех сбрасывает backoff.
+    state.reset_sweep_backoff();
+    assert!(state.sweep_allows_probe(now));
+    assert_eq!(state.sweep_backoff_remaining(now), None);
+}
+
+#[test]
+fn t32_plan_wide_penalty_and_dpi_redirect_ban() {
+    use adpi_core::rules::RuleKey;
+    use adpi_core::verdicts::{DpiRedirect, DPI_REDIRECT_LABEL};
+    use std::net::Ipv4Addr;
+
+    let secs = Duration::from_secs;
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        min_samples: 0,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let s1 = strategy("s1");
+    let s2 = strategy("s2");
+    let d1 = domain("one.example");
+    let r1 = RuleKey::Domain(d1.clone());
+    let r2 = RuleKey::Domain(domain("two.example"));
+    let ip1 = Ipv4Addr::new(198, 51, 100, 1);
+    let ip2 = Ipv4Addr::new(198, 51, 100, 2);
+    let blocked_ip = Ipv4Addr::new(198, 51, 100, 99);
+
+    // Недоступный IP (tcp_failing) не должен засчитываться в план-широкий штраф.
+    selector.note_ip_state(blocked_ip, true, false, secs(1));
+    assert!(!selector.note_reachable_host_failure(&r1, blocked_ip, &s1, secs(1)));
+    assert!(!selector.note_reachable_host_failure(&r2, blocked_ip, &s1, secs(1)));
+    assert!(!selector.is_plan_wide_penalized(&s1));
+
+    // 1 достижимый хост (даже повторно) ещё не включает план-широкий штраф.
+    assert!(!selector.note_reachable_host_failure(&r1, ip1, &s1, secs(2)));
+    assert!(!selector.note_reachable_host_failure(&r1, ip1, &s1, secs(3)));
+    assert!(!selector.is_plan_wide_penalized(&s1));
+
+    // 2-й разный достижимый хост включает штраф.
+    assert!(selector.note_reachable_host_failure(&r2, ip2, &s1, secs(4)));
+    assert!(selector.is_plan_wide_penalized(&s1));
+
+    selector.clear_plan_wide_penalty(&s1);
+    assert!(!selector.is_plan_wide_penalized(&s1));
+
+    // DPI-редирект 302 банит стратегию на существующем домене с меткой dpi_redirect.
+    let mut f = flow(40_001);
+    f.dst_ip = std::net::IpAddr::V4(ip1);
+    let _ = selector.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(5));
+    let redirect = DpiRedirect::new(302, "http://block.isp.local/").unwrap();
+    selector.note_dpi_redirect(&r1, ip1, &s1, &redirect, secs(600), secs(6));
+    let state = selector.rule_state(&r1).unwrap();
+    let would = state
+        .would_switch
+        .as_ref()
+        .expect("would_switch should be populated");
+    assert_eq!(
+        would.reason,
+        adpi_core::domain_state::WouldSwitchReason::Verdict
+    );
+    assert_eq!(would.evidence, DPI_REDIRECT_LABEL);
+    assert_eq!(would.candidate, s2);
+}
+
+#[test]
+fn t32_selector_applies_plan_wide_penalty_and_handles_collapse_and_upgrade() {
+    use adpi_core::rules::RuleKey;
+    use adpi_core::verdicts::{DpiRedirect, DPI_REDIRECT_LABEL};
+    use std::net::Ipv4Addr;
+
+    let secs = Duration::from_secs;
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        min_samples: 0,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let s1 = strategy("s1");
+    let s2 = strategy("s2");
+    let d1 = domain("alpha.example");
+    let r1 = RuleKey::Domain(d1.clone());
+    let r2 = RuleKey::Domain(domain("beta.example"));
+    let ip1 = Ipv4Addr::new(198, 51, 100, 10);
+    let ip2 = Ipv4Addr::new(198, 51, 100, 11);
+
+    // После 2 разных достижимых хостов s1 штрафуется и выбор падает на s2,
+    // при этом state.candidates сохраняет полный список.
+    assert!(!selector.note_reachable_host_failure(&r1, ip1, &s1, secs(1)));
+    assert!(selector.note_reachable_host_failure(&r2, ip2, &s1, secs(2)));
+    let mut f = flow(41_001);
+    f.dst_ip = std::net::IpAddr::V4(ip1);
+    assert_eq!(
+        selector.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(3)),
+        adpi_model::Decision::Apply(s2.clone())
+    );
+    assert_eq!(
+        selector.rule_state(&r1).unwrap().candidates().len(),
+        2,
+        "plan-wide penalty must not shrink state.candidates"
+    );
+    // В ветке stable (adaptive = false) штраф также применяется без урезания списка.
+    let mut f_stable = flow(41_002);
+    f_stable.dst_ip = std::net::IpAddr::V4(ip1);
+    assert_eq!(
+        selector.decide_adaptive(&f_stable, &d1, &[s1.clone(), s2.clone()], secs(4), false),
+        adpi_model::Decision::Apply(s2.clone())
+    );
+    assert_eq!(selector.rule_state(&r1).unwrap().candidates().len(), 2);
+
+    // Если альтернатива находится в HalfOpen, override не должен обходить single-flight через Apply.
+    let short_policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        min_samples: 0,
+        breaker: adpi_core::breaker::BreakerConfig {
+            failures: 1,
+            cooldown: secs(10),
+            ..adpi_core::breaker::BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut sel_ho = Selector::new(short_policy);
+    let _ = sel_ho.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(1));
+    sel_ho.record_failure(&d1, &s2, millis(5), secs(1));
+    assert!(!sel_ho.note_reachable_host_failure(&r1, ip1, &s1, secs(2)));
+    assert!(sel_ho.note_reachable_host_failure(&r2, ip2, &s1, secs(2)));
+    // После cooldown s2 переходит в HalfOpen; override не должен возвращать Apply(s2).
+    let mut f_ho = flow(41_003);
+    f_ho.dst_ip = std::net::IpAddr::V4(ip1);
+    assert_ne!(
+        sel_ho.decide(&f_ho, &d1, &[s1.clone(), s2.clone()], secs(12)),
+        adpi_model::Decision::Apply(s2.clone())
+    );
+
+    // handle_goodput_collapse переключает домен и очищает устаревший would_switch.
+    let mut sel2 = Selector::new(policy);
+    let _ = sel2.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(1));
+    let redirect = DpiRedirect::new(307, "http://block.isp.local/").unwrap();
+    sel2.note_dpi_redirect(&r1, ip1, &s1, &redirect, secs(600), secs(2));
+    assert_eq!(
+        sel2.rule_state(&r1)
+            .unwrap()
+            .would_switch
+            .as_ref()
+            .unwrap()
+            .evidence,
+        DPI_REDIRECT_LABEL
+    );
+    assert_eq!(
+        sel2.handle_goodput_collapse(&r1, 5_000, secs(3)),
+        Some(s2.clone())
+    );
+    assert!(sel2.rule_state(&r1).unwrap().would_switch.is_none());
+
+    // try_auto_upgrade строго требует auto_switch = true.
+    assert_eq!(sel2.try_auto_upgrade(&r1, false, secs(10)), None);
+}
+
+#[test]
+fn selector_controller_shares_zone_group_state_and_respects_no_direct() {
+    use adpi_core::rules::{zone_group_domain, DomainExclusion, RuleCandidates, RuleIndex};
+    use adpi_core::selection::SelectorController;
+    use adpi_core::traits::Controller;
+    use adpi_model::{Decision, DomainName};
+
+    let s1 = strategy("s1");
+    let apex = DomainName::parse("discord.media").unwrap();
+    let group_key = zone_group_domain("discord.media").unwrap();
+    let sub1 = DomainName::parse("a.discord.media").unwrap();
+    let sub2 = DomainName::parse("b.discord.media").unwrap();
+    let excluded = DomainName::parse("excluded.discord.media").unwrap();
+    let unknown = DomainName::parse("other.example").unwrap();
+
+    let mut index = RuleIndex::default();
+    index.insert_suffix(
+        apex.clone(),
+        vec![s1.clone()],
+        vec![DomainExclusion::Exact(excluded.clone())],
+    );
+    index.insert_suffix_group(apex.clone(), group_key.clone(), vec![s1.clone()]);
+    index.mark_no_direct_suffix(apex);
+
+    let candidates = RuleCandidates::new(std::collections::BTreeMap::new(), index);
+    let mut controller = SelectorController::with_rules(SelectionPolicy::default(), candidates);
+    controller.set_auto_switch(true);
+
+    let f1 = flow(53_001);
+    let f2 = flow(53_002);
+    let f3 = flow(53_003);
+    let f4 = flow(53_004);
+
+    assert_eq!(
+        controller.decide_at(&f1, Some(&sub1), Duration::from_secs(1)),
+        Decision::Apply(s1.clone())
+    );
+    assert_eq!(
+        controller.decide_at(&f2, Some(&sub2), Duration::from_secs(2)),
+        Decision::Apply(s1.clone())
+    );
+
+    let status = controller.selection_status();
+    assert_eq!(
+        status.domains.len(),
+        1,
+        "subdomains in one zone group must share a single DomainState"
+    );
+    assert_eq!(status.domains[0].domain, group_key);
+
+    // Per-rule exclusion and empty candidates still fail open to Direct.
+    assert_eq!(
+        controller.decide_at(&f4, Some(&excluded), Duration::from_secs(3)),
+        Decision::Direct
+    );
+    assert_eq!(
+        controller.decide_at(&f3, Some(&unknown), Duration::from_secs(3)),
+        Decision::Direct
+    );
+}

@@ -33,6 +33,8 @@ pub(crate) const SETUP_EXE: &str = "adpi-setup.exe";
 pub(crate) const CLI_EXE: &str = "adpi-cli.exe";
 /// Name of the service binary in the payload and the install root.
 pub(crate) const SERVICE_EXE: &str = "adpi-service.exe";
+/// Name of the native desktop GUI binary bundled in the payload.
+pub(crate) const GUI_EXE: &str = "adpi-gui.exe";
 
 const HELP_TEXT: &str = "AdaptiveDPI setup
 
@@ -199,14 +201,18 @@ fn main() -> ExitCode {
         }
     }
 
-    let menu = matches!(mode, Mode::Menu);
+    let is_menu = matches!(mode, Mode::Menu);
+    let mut gui_launched = false;
     let outcome = match mode {
-        Mode::Install => install::run_install(),
+        Mode::Install => install::run_install(!no_pause).map(|launched| {
+            gui_launched = launched;
+        }),
         Mode::Menu => status::run_menu(),
         Mode::Status => status::run_status(),
         Mode::Uninstall => uninstall::run_uninstall(),
         Mode::Help | Mode::ExtractOnly(_) => unreachable!(),
     };
+    let ok = outcome.is_ok();
     let code = match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -214,12 +220,23 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     };
-    // The menu is its own interactive session: [0] closes without an extra
-    // Enter. `--no-pause` still governs every other mode.
-    if !menu {
+    // The menu is its own interactive session, and a successful install that
+    // already opened the GUI closes its console automatically. Errors always
+    // pause unless `--no-pause` is given.
+    if should_pause(no_pause, is_menu, gui_launched, ok) {
         pause_unless_disabled(no_pause);
     }
     code
+}
+
+fn should_pause(no_pause: bool, is_menu: bool, gui_launched: bool, ok: bool) -> bool {
+    if no_pause {
+        return false;
+    }
+    if !ok {
+        return true;
+    }
+    !is_menu && !gui_launched
 }
 
 /// Install root: `%ProgramFiles%\AdaptiveDPI`.
@@ -448,5 +465,16 @@ mod tests {
         .expect("extract-only with target parses");
         assert_eq!(parsed.mode, Mode::ExtractOnly(Some(PathBuf::from("out"))));
         assert!(parsed.no_pause);
+    }
+
+    #[test]
+    fn should_pause_closes_console_only_after_successful_gui_launch_or_menu() {
+        assert!(!super::should_pause(false, false, true, true));
+        assert!(super::should_pause(false, false, false, true));
+        assert!(!super::should_pause(false, true, false, true));
+        assert!(super::should_pause(false, false, true, false));
+        assert!(super::should_pause(false, true, false, false));
+        assert!(!super::should_pause(true, false, false, false));
+        assert!(!super::should_pause(true, false, false, true));
     }
 }

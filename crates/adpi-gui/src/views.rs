@@ -1,0 +1,1051 @@
+//! macOS Tahoe Liquid Glass `egui` views with floating sidebar and 4 clean tabs.
+
+use std::path::Path;
+
+use eframe::egui::{
+    self, pos2, vec2, Color32, CornerRadius, CursorIcon, RichText, Sense, Shape, Stroke,
+    StrokeKind, Ui, ViewportCommand,
+};
+
+use crate::ipc_client::CalibrateTarget;
+use crate::model::{NavTab, PillStatus, StatusPill, VerdictKind};
+use crate::state::GuiState;
+use crate::theme::{
+    self, accent_button, format_bytes_human, glass_card, glass_subpanel, liquid_completed_pill,
+    secondary_button, status_badge, BackdropMood, MetricIcon,
+};
+
+/// User action emitted by rendering controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiAction {
+    /// Primary Start/Pause/Resume button in Overview.
+    PrimaryToggle,
+    /// Refresh status, selection, and Clash Verge status.
+    Refresh,
+    /// Switch active sidebar tab.
+    SelectTab(NavTab),
+    /// Open native Windows file picker for Clash Verge `.yaml`.
+    PickClashProfile,
+    /// Open containing folder in Windows Explorer for the selected profile.
+    RevealClashProfile,
+    /// Cancel currently running cancellable CLI operation.
+    CancelAction,
+    /// Check Clash Verge status (`clash status --json`).
+    CheckClashVerge,
+    /// Patch Clash Verge profile in place (`clash patch`).
+    SetupClashVerge,
+    /// Restore Clash Verge profile (`clash restore`).
+    RestoreClashVerge,
+    /// Run read-only site check (`diagnose --suite --json`).
+    Diagnose,
+    /// Run strategy calibration (`calibrate --service <target> --json`).
+    Calibrate,
+    /// Copy redacted issue report to clipboard.
+    CopyIssueReport,
+}
+
+fn pill_color(status: PillStatus) -> Color32 {
+    match status {
+        PillStatus::Healthy => theme::ACCENT_GREEN,
+        PillStatus::Warning => theme::ACCENT_AMBER,
+        PillStatus::Offline => theme::ACCENT_RED,
+        PillStatus::Unknown => theme::TEXT_SECONDARY,
+    }
+}
+
+fn verdict_color(kind: VerdictKind) -> Color32 {
+    match kind {
+        VerdictKind::Valid => theme::ACCENT_GREEN,
+        VerdictKind::Testing => theme::ACCENT_BLUE,
+        VerdictKind::Error => theme::ACCENT_RED,
+        VerdictKind::BreakerOpen => theme::ACCENT_AMBER,
+    }
+}
+
+/// Renders the detached floating macOS Tahoe Liquid Glass sidebar.
+pub fn render_sidebar(ui: &mut Ui, state: &mut GuiState, mood: BackdropMood) -> Option<UiAction> {
+    let mut action = None;
+    let sidebar_rect = ui.max_rect();
+    let bg_idx = ui.painter().add(Shape::Noop);
+
+    let inner_rect = sidebar_rect.shrink2(vec2(14.0_f32, 14.0_f32));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+
+    // Top row: authentic macOS traffic lights + drag region.
+    child.horizontal(|ui| {
+        theme::render_traffic_lights(ui);
+        let drag_w = ui.available_width().max(16.0_f32);
+        let (_, drag_resp) =
+            ui.allocate_exact_size(vec2(drag_w, 18.0_f32), Sense::click_and_drag());
+        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    });
+
+    child.add_space(16.0_f32);
+
+    // Brand emblem + title + state caption.
+    let accent = theme::mood_accent(mood);
+    child.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0_f32;
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(34.0_f32, 34.0_f32), Sense::hover());
+        theme::paint_app_emblem(ui.painter(), icon_rect, accent);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0_f32;
+            ui.label(
+                RichText::new("AdaptiveDPI")
+                    .size(16.5_f32)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            let sub = match mood {
+                BackdropMood::Active => "Защита активна",
+                BackdropMood::Paused => "Режим паузы",
+                BackdropMood::Offline => "Служба недоступна",
+            };
+            ui.label(RichText::new(sub).size(11.0_f32).color(accent));
+        });
+    });
+
+    child.add_space(18.0_f32);
+
+    // 4 Liquid Glass navigation capsules with custom vector icons.
+    for tab in NavTab::ALL {
+        let selected = state.active_tab == tab;
+        let (row_rect, resp) =
+            child.allocate_exact_size(vec2(child.available_width(), 38.0_f32), Sense::click());
+        let hovered = resp.hovered();
+        if child.is_rect_visible(row_rect) {
+            let cr = CornerRadius::same(11);
+            if selected {
+                child.painter().rect_filled(
+                    row_rect,
+                    cr,
+                    Color32::from_rgba_unmultiplied(
+                        theme::ACCENT_BLUE.r(),
+                        theme::ACCENT_BLUE.g(),
+                        theme::ACCENT_BLUE.b(),
+                        72,
+                    ),
+                );
+                child.painter().rect_stroke(
+                    row_rect,
+                    cr,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 195, 255, 130)),
+                    StrokeKind::Inside,
+                );
+                child.painter().line_segment(
+                    [
+                        pos2(row_rect.left() + 12.0_f32, row_rect.top() + 1.0_f32),
+                        pos2(row_rect.right() - 12.0_f32, row_rect.top() + 1.0_f32),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                );
+            } else if hovered {
+                child.painter().rect_filled(
+                    row_rect,
+                    cr,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                );
+                child.painter().rect_stroke(
+                    row_rect,
+                    cr,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+                    StrokeKind::Inside,
+                );
+            }
+
+            let icon_color = if selected {
+                Color32::WHITE
+            } else if hovered {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            let icon_rect = egui::Rect::from_center_size(
+                pos2(row_rect.left() + 20.0_f32, row_rect.center().y),
+                vec2(18.0_f32, 18.0_f32),
+            );
+            theme::paint_nav_icon(child.painter(), icon_rect, tab, icon_color);
+
+            let galley = child.painter().layout_no_wrap(
+                tab.label().to_owned(),
+                egui::FontId::proportional(13.5_f32),
+                icon_color,
+            );
+            child.painter().galley(
+                pos2(
+                    row_rect.left() + 38.0_f32,
+                    row_rect.center().y - galley.size().y * 0.5_f32,
+                ),
+                galley,
+                icon_color,
+            );
+        }
+        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
+            action = Some(UiAction::SelectTab(tab));
+        }
+        child.add_space(4.0_f32);
+    }
+
+    // Bottom utility actions.
+    child.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+        ui.add_space(2.0_f32);
+        if let Some(version) = &state.snapshot.version {
+            ui.label(
+                RichText::new(format!("Версия {version}"))
+                    .size(11.0_f32)
+                    .color(theme::TEXT_SECONDARY),
+            );
+        }
+        ui.add_space(6.0_f32);
+        let refresh_label = if state.busy {
+            "Обновление..."
+        } else {
+            "Обновить"
+        };
+        if secondary_button(ui, !state.busy, refresh_label).clicked() {
+            action = Some(UiAction::Refresh);
+        }
+        ui.add_space(4.0_f32);
+        let copy_label = if state.issue_report_copied {
+            "Отчёт скопирован"
+        } else {
+            "Скопировать отчёт"
+        };
+        if secondary_button(ui, true, copy_label).clicked() {
+            action = Some(UiAction::CopyIssueReport);
+        }
+        ui.add_space(8.0_f32);
+        let (sep_rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 1.0_f32), Sense::hover());
+        ui.painter().line_segment(
+            [
+                pos2(sep_rect.left(), sep_rect.center().y),
+                pos2(sep_rect.right(), sep_rect.center().y),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+        );
+    });
+
+    theme::set_glass_sidebar_backdrop(ui, bg_idx, sidebar_rect);
+    action
+}
+
+/// Renders the shared busy progress banner with elapsed timer and cancel button.
+pub fn render_busy_banner(ui: &mut Ui, state: &GuiState, can_cancel: bool) -> Option<UiAction> {
+    if !state.busy {
+        return None;
+    }
+    let mut action = None;
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            theme::ACCENT_BLUE.r(),
+            theme::ACCENT_BLUE.g(),
+            theme::ACCENT_BLUE.b(),
+            36,
+        ))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(120, 195, 255, 118),
+        ))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let what = state.active_action.as_deref().unwrap_or("Операция");
+                let elapsed = state
+                    .action_started_at
+                    .map(|t| format!(" ({} сек)", t.elapsed().as_secs()))
+                    .unwrap_or_default();
+                ui.label(
+                    RichText::new(format!("Выполняется: {what}{elapsed}"))
+                        .size(13.5_f32)
+                        .strong(),
+                );
+                if can_cancel {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, true, "Отмена").clicked() {
+                            action = Some(UiAction::CancelAction);
+                        }
+                    });
+                }
+            });
+        });
+    ui.add_space(12.0_f32);
+    action
+}
+
+/// Renders Tab 1: Simple user Overview dashboard in Liquid Glass style.
+pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) -> Option<UiAction> {
+    let mut action = None;
+
+    // Hero Liquid Glass card with luminous protection orb.
+    glass_card(ui, |ui| {
+        let btn_color = if !state.service_available {
+            theme::ACCENT_BLUE
+        } else if state.snapshot.paused {
+            theme::ACCENT_GREEN
+        } else {
+            theme::ACCENT_BLUE
+        };
+        let stack_button = ui.available_width() < 590.0_f32;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0_f32;
+            ui.vertical(|ui| {
+                ui.add_space(6.0_f32);
+                let (orb_rect, _) =
+                    ui.allocate_exact_size(vec2(64.0_f32, 64.0_f32), Sense::hover());
+                theme::paint_hero_orb(ui.painter(), orb_rect.center(), 26.0_f32, mood);
+            });
+
+            let text_max_w = if stack_button {
+                (ui.available_width() - 4.0_f32).max(120.0_f32)
+            } else {
+                (ui.available_width() - 232.0_f32).max(180.0_f32)
+            };
+            ui.allocate_ui_with_layout(
+                vec2(text_max_w, 0.0_f32),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(text_max_w);
+                    ui.spacing_mut().item_spacing.y = 4.0_f32;
+                    ui.label(
+                        RichText::new(state.service_status_headline())
+                            .size(21.0_f32)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Локальный обход блокировок без VPN и подмены сертификатов",
+                            )
+                            .size(12.5_f32)
+                            .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        let main_color = match mood {
+                            BackdropMood::Active => theme::ACCENT_GREEN,
+                            BackdropMood::Paused => theme::ACCENT_AMBER,
+                            BackdropMood::Offline => theme::ACCENT_RED,
+                        };
+                        status_badge(ui, state.service_status_headline(), main_color);
+                        let pills = state.status_pills();
+                        let clash_badge_text = match pills[3].status {
+                            PillStatus::Healthy => "Clash Verge настроен",
+                            PillStatus::Warning => "Clash Verge: нужна настройка",
+                            _ => "Clash Verge: не проверен",
+                        };
+                        status_badge(ui, clash_badge_text, pill_color(pills[3].status));
+                    });
+                },
+            );
+
+            if !stack_button {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    ui.add_space(16.0_f32);
+                    if accent_button(
+                        ui,
+                        !state.busy,
+                        state.primary_button_label(),
+                        btn_color,
+                        vec2(178.0_f32, 42.0_f32),
+                    )
+                    .clicked()
+                    {
+                        action = Some(UiAction::PrimaryToggle);
+                    }
+                });
+            }
+        });
+
+        if stack_button {
+            ui.add_space(12.0_f32);
+            if accent_button(
+                ui,
+                !state.busy,
+                state.primary_button_label(),
+                btn_color,
+                vec2(ui.available_width().min(220.0_f32), 40.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::PrimaryToggle);
+            }
+        }
+
+        if let Some(err) = &state.last_error {
+            ui.add_space(10.0_f32);
+            ui.colored_label(theme::ACCENT_RED, err);
+        }
+    });
+
+    ui.add_space(14.0_f32);
+
+    // 2x2 Liquid Glass status tiles with vector icons.
+    let pills = state.status_pills();
+    ui.columns(2, |cols| {
+        render_simple_card(
+            &mut cols[0],
+            MetricIcon::Network,
+            "Защита сети",
+            friendly_pipeline_value(&pills[0]),
+            pills[0].status,
+            false,
+        );
+        cols[0].add_space(12.0_f32);
+        render_simple_card(
+            &mut cols[0],
+            MetricIcon::DnsLock,
+            "Защита DNS",
+            friendly_dns_value(&pills[2]),
+            pills[2].status,
+            false,
+        );
+
+        render_simple_card(
+            &mut cols[1],
+            MetricIcon::VoiceGame,
+            "Голос и игры",
+            friendly_voice_game_value(&pills[1]),
+            pills[1].status,
+            false,
+        );
+        cols[1].add_space(12.0_f32);
+        let resp = render_simple_card(
+            &mut cols[1],
+            MetricIcon::ClashLayers,
+            "Clash Verge",
+            friendly_clash_value(&pills[3]),
+            pills[3].status,
+            true,
+        );
+        if resp.clicked() {
+            action = Some(UiAction::SelectTab(NavTab::ClashVerge));
+        }
+    });
+
+    ui.add_space(14.0_f32);
+
+    // Quick site check glass card.
+    glass_card(ui, |ui| {
+        let text_w = (ui.available_width() - 180.0_f32).max(180.0_f32);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(text_w, 0.0_f32),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(text_w);
+                    ui.label(RichText::new("Проверка сайтов").size(16.0_f32).strong());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Быстро проверяет, открываются ли YouTube, Discord, Roblox и X.",
+                            )
+                            .size(12.5_f32)
+                            .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.add_space(2.0_f32);
+                if accent_button(
+                    ui,
+                    !state.busy,
+                    "Проверить сайты",
+                    theme::ACCENT_BLUE,
+                    vec2(154.0_f32, 36.0_f32),
+                )
+                .clicked()
+                {
+                    action = Some(UiAction::Diagnose);
+                }
+            });
+        });
+
+        if state.last_action_label.as_deref() == Some("Диагностика")
+            || state.last_action_label.as_deref() == Some("Диагностика (ошибка)")
+        {
+            render_action_feedback(ui, state);
+        }
+    });
+
+    action
+}
+
+fn friendly_pipeline_value(pill: &StatusPill) -> (&'static str, &str) {
+    match pill.status {
+        PillStatus::Healthy => ("Работает", "WinDivert активен"),
+        PillStatus::Warning => ("Ожидание", pill.detail.as_str()),
+        PillStatus::Offline => ("Выключена", "Служба не запущена"),
+        PillStatus::Unknown => ("Нет данных", pill.detail.as_str()),
+    }
+}
+
+fn friendly_voice_game_value(pill: &StatusPill) -> (&'static str, &str) {
+    match pill.status {
+        PillStatus::Healthy => ("Готово", "Discord и Roblox"),
+        PillStatus::Warning if pill.value.eq_ignore_ascii_case("degraded") => {
+            ("Сбой", "Проверьте диагностику")
+        }
+        PillStatus::Warning => ("На паузе", "Прямой режим без обхода"),
+        PillStatus::Offline if pill.value.eq_ignore_ascii_case("degraded") => {
+            ("Сбой", "Ошибка конвейера")
+        }
+        PillStatus::Offline => ("Недоступно", "Служба не запущена или сбой"),
+        PillStatus::Unknown => ("Нет данных", "Discord и Roblox"),
+    }
+}
+
+fn friendly_dns_value(pill: &StatusPill) -> (&'static str, &str) {
+    match pill.status {
+        PillStatus::Healthy => ("Включена", pill.detail.as_str()),
+        PillStatus::Warning => ("Частично", pill.detail.as_str()),
+        _ => ("Нет данных", "Защищённый DNS"),
+    }
+}
+
+fn friendly_clash_value(pill: &StatusPill) -> (&'static str, &str) {
+    match pill.status {
+        PillStatus::Healthy => ("Настроен", "DIRECT-правила добавлены"),
+        PillStatus::Warning => ("Нужна настройка", "Нажмите, чтобы открыть"),
+        _ => ("Не проверен", "Нажмите, чтобы выбрать .yaml"),
+    }
+}
+
+fn render_simple_card(
+    ui: &mut Ui,
+    icon: MetricIcon,
+    title: &str,
+    (value, subtitle): (&str, &str),
+    status: PillStatus,
+    show_chevron: bool,
+) -> egui::Response {
+    let color = pill_color(status);
+    let inner = glass_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0_f32;
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(34.0_f32, 34.0_f32), Sense::hover());
+            theme::paint_metric_icon(ui.painter(), icon_rect.center(), icon, color);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0_f32;
+                ui.label(
+                    RichText::new(title)
+                        .size(12.5_f32)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.label(
+                    RichText::new(value)
+                        .size(17.5_f32)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+            });
+
+            if show_chevron {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("›")
+                            .size(22.0_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+            }
+        });
+        ui.add_space(6.0_f32);
+        ui.label(
+            RichText::new(subtitle)
+                .size(12.0_f32)
+                .color(theme::TEXT_SECONDARY),
+        );
+    });
+    if show_chevron {
+        inner
+            .response
+            .interact(Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        inner.response
+    }
+}
+
+/// Renders Tab 2: Dedicated Clash Verge YAML setup screen.
+pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
+    let mut action = None;
+
+    glass_card(ui, |ui| {
+        ui.label(RichText::new("Как это работает").size(16.0_f32).strong());
+        ui.add_space(8.0_f32);
+        render_step_row(
+            ui,
+            "1",
+            "В режиме «Автопоиск» программа сама читает активный профиль из Clash Verge (profiles.yaml → current) — или выберите любой .yaml вручную.",
+        );
+        ui.add_space(6.0_f32);
+        render_step_row(
+            ui,
+            "2",
+            "Нажмите «Добавить правила в файл» — файл обновится на месте (ничего не скачивается), рядом создастся копия .adpi-backup.",
+        );
+        ui.add_space(6.0_f32);
+        render_step_row(
+            ui,
+            "3",
+            "Откройте Clash Verge → раздел «Профили» (Profiles) → нажмите кнопку обновления профиля, чтобы применить новые правила.",
+        );
+    });
+
+    ui.add_space(14.0_f32);
+
+    glass_card(ui, |ui| {
+        let is_manual = !state.clash_profile_path.trim().is_empty();
+        let effective_path = state.effective_clash_profile_path().map(ToOwned::to_owned);
+        let already_patched = state.clash.checked && state.clash.patched;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Рабочий файл профиля")
+                    .size(16.0_f32)
+                    .strong(),
+            );
+            if state.clash.checked {
+                if state.clash.patched {
+                    let badge = if state.clash.managed_rule_count > 0 {
+                        format!("Настроен · {} правил", state.clash.managed_rule_count)
+                    } else {
+                        "Настроен".to_owned()
+                    };
+                    status_badge(ui, &badge, theme::ACCENT_GREEN);
+                } else if state.clash.detected {
+                    status_badge(ui, "Не настроен", theme::ACCENT_AMBER);
+                }
+            }
+        });
+        ui.add_space(8.0_f32);
+
+        let (display_name, display_path) = match effective_path.as_deref() {
+            Some(path) => {
+                let file_name = Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_owned());
+                let name = if is_manual {
+                    format!("{file_name} (выбран вручную)")
+                } else {
+                    format!("{file_name} (найден автоматически из Clash Verge)")
+                };
+                (name, path.to_owned())
+            }
+            None => (
+                "Профиль пока не найден".to_owned(),
+                "Нажмите «Проверить» для автопоиска или «Выбрать файл...»".to_owned(),
+            ),
+        };
+
+        glass_subpanel(ui, |ui| {
+            let text_w = (ui.available_width() - 152.0_f32).max(180.0_f32);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(text_w, 0.0_f32),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(text_w);
+                        ui.add(
+                            egui::Label::new(RichText::new(display_name).size(14.0_f32).strong())
+                                .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(display_path)
+                                    .size(11.5_f32)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    ui.add_space(2.0_f32);
+                    if secondary_button(ui, !state.busy, "Выбрать файл...").clicked() {
+                        action = Some(UiAction::PickClashProfile);
+                    }
+                });
+            });
+        });
+
+        if !state.detected_clash_profiles.is_empty() {
+            ui.add_space(8.0_f32);
+            let before = state.clash_profile_path.clone();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Найденные профили:")
+                        .size(12.5_f32)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_enabled_ui(!state.busy, |ui| {
+                    egui::ComboBox::from_id_salt("clash_profile_combo")
+                        .width(280.0_f32)
+                        .selected_text(if state.clash_profile_path.is_empty() {
+                            "Автопоиск активного".to_owned()
+                        } else {
+                            Path::new(&state.clash_profile_path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Выбран вручную".to_owned())
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut state.clash_profile_path,
+                                String::new(),
+                                "Автопоиск активного",
+                            );
+                            for candidate in &state.detected_clash_profiles {
+                                let short = Path::new(candidate)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| candidate.clone());
+                                ui.selectable_value(
+                                    &mut state.clash_profile_path,
+                                    candidate.clone(),
+                                    short,
+                                );
+                            }
+                        });
+                });
+            });
+            if state.clash_profile_path != before {
+                state.clash = Default::default();
+                action = Some(UiAction::CheckClashVerge);
+            }
+        }
+
+        ui.add_space(14.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            let patch_label = if already_patched {
+                if state.clash.managed_rule_count > 0 {
+                    format!("Уже настроено ({} правил)", state.clash.managed_rule_count)
+                } else {
+                    "Уже настроено".to_owned()
+                }
+            } else {
+                "Добавить правила в файл".to_owned()
+            };
+            if already_patched {
+                liquid_completed_pill(
+                    ui,
+                    &patch_label,
+                    theme::ACCENT_GREEN,
+                    vec2(216.0_f32, 36.0_f32),
+                );
+            } else if accent_button(
+                ui,
+                !state.busy,
+                &patch_label,
+                theme::ACCENT_BLUE,
+                vec2(204.0_f32, 36.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::SetupClashVerge);
+            }
+            if secondary_button(ui, !state.busy, "Проверить").clicked() {
+                action = Some(UiAction::CheckClashVerge);
+            }
+            let can_restore = !state.busy && (!state.clash.checked || state.clash.patched);
+            if secondary_button(ui, can_restore, "Отменить изменения").clicked() {
+                action = Some(UiAction::RestoreClashVerge);
+            }
+            if secondary_button(ui, effective_path.is_some(), "Показать в папке").clicked()
+            {
+                action = Some(UiAction::RevealClashProfile);
+            }
+        });
+
+        let is_clash_result = state.last_action_label.as_deref().is_some_and(|l| {
+            l.contains("Clash")
+                || l.starts_with("Профиль Clash")
+                || l.starts_with("Выбор файла")
+                || l.starts_with("Показать в папке")
+        });
+        if is_clash_result {
+            render_action_feedback(ui, state);
+        }
+    });
+
+    action
+}
+
+fn render_step_row(ui: &mut Ui, num: &str, text: &str) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0_f32;
+        let (rect, _) = ui.allocate_exact_size(vec2(22.0_f32, 22.0_f32), Sense::hover());
+        ui.painter().circle_filled(
+            rect.center(),
+            10.5_f32,
+            Color32::from_rgba_unmultiplied(
+                theme::ACCENT_BLUE.r(),
+                theme::ACCENT_BLUE.g(),
+                theme::ACCENT_BLUE.b(),
+                58,
+            ),
+        );
+        ui.painter().circle_stroke(
+            rect.center(),
+            10.5_f32,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 195, 255, 130)),
+        );
+        let galley = ui.painter().layout_no_wrap(
+            num.to_owned(),
+            egui::FontId::proportional(11.5_f32),
+            Color32::WHITE,
+        );
+        ui.painter().galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5_f32,
+                rect.center().y - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            Color32::WHITE,
+        );
+        let text_w = (ui.available_width() - 4.0_f32).max(120.0_f32);
+        ui.allocate_ui_with_layout(
+            vec2(text_w, 0.0_f32),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(text_w);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text)
+                            .size(13.0_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            },
+        );
+    });
+}
+
+/// Renders Tab 3: Strategy calibration screen.
+pub fn render_calibrate_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
+    let mut action = None;
+
+    glass_card(ui, |ui| {
+        ui.label(
+            RichText::new("Автоподбор стратегии")
+                .size(16.0_f32)
+                .strong(),
+        );
+        ui.add_space(4.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Проверяет рабочие стратегии для выбранного сервиса в пробном режиме (конфиг не перезаписывается). Обычно занимает 40–60 секунд на один сервис и 2–3 минуты для всех сразу.",
+                )
+                .size(13.0_f32)
+                .color(theme::TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+        ui.add_space(14.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Сервис:").size(13.5_f32).strong());
+            ui.add_enabled_ui(!state.busy, |ui| {
+                egui::ComboBox::from_id_salt("calibrate_target_combo")
+                    .width(170.0_f32)
+                    .selected_text(state.calibrate_target.label())
+                    .show_ui(ui, |ui| {
+                        for target in CalibrateTarget::ALL {
+                            ui.selectable_value(
+                                &mut state.calibrate_target,
+                                target,
+                                target.label(),
+                            );
+                        }
+                    });
+            });
+            if accent_button(
+                ui,
+                !state.busy,
+                "Запустить подбор",
+                theme::ACCENT_BLUE,
+                vec2(168.0_f32, 36.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::Calibrate);
+            }
+        });
+
+        let is_cal_result = state
+            .last_action_label
+            .as_deref()
+            .is_some_and(|l| l.starts_with("Калибровка"));
+        if is_cal_result {
+            render_action_feedback(ui, state);
+        }
+    });
+
+    action
+}
+
+/// Renders Tab 4: Expert telemetry only (no duplicated Simple controls).
+pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
+    let mut action = None;
+
+    glass_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Стратегии (Ladder)").size(16.5_f32).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let copy_text = if state.issue_report_copied {
+                    "Скопировано"
+                } else {
+                    "Скопировать отчёт для Issue"
+                };
+                if secondary_button(ui, true, copy_text).clicked() {
+                    action = Some(UiAction::CopyIssueReport);
+                }
+            });
+        });
+        ui.add_space(8.0_f32);
+        if state.ladder.is_empty() {
+            ui.label(RichText::new("Активных стратегий пока нет.").color(theme::TEXT_SECONDARY));
+        } else {
+            egui::ScrollArea::horizontal()
+                .id_salt("ladder_hscroll")
+                .show(ui, |ui| {
+                    egui::Grid::new("ladder_grid")
+                        .striped(true)
+                        .spacing([22.0_f32, 7.0_f32])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Стратегия").strong());
+                            ui.label(RichText::new("Оценка").strong());
+                            ui.label(RichText::new("Трафик").strong());
+                            ui.label(RichText::new("Доменов").strong());
+                            ui.label(RichText::new("Статус").strong());
+                            ui.end_row();
+
+                            for entry in &state.ladder {
+                                ui.label(RichText::new(&entry.strategy).monospace());
+                                ui.label(entry.score.to_string());
+                                ui.label(format_bytes_human(entry.goodput_bytes));
+                                ui.label(entry.domains_count.to_string());
+                                ui.label(entry.state_label);
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
+    });
+
+    ui.add_space(14.0_f32);
+
+    glass_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Домены (Verdict Board)")
+                    .size(16.5_f32)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(&mut state.expert_only_active, "Только активные");
+            });
+        });
+        ui.add_space(8.0_f32);
+        let rows: Vec<_> = state
+            .verdicts
+            .iter()
+            .filter(|r| {
+                !state.expert_only_active || r.kind != VerdictKind::Testing || r.switches > 0
+            })
+            .collect();
+        if rows.is_empty() {
+            ui.label(
+                RichText::new(
+                    "Нет подходящих доменов. Снимите «Только активные», чтобы увидеть все.",
+                )
+                .color(theme::TEXT_SECONDARY),
+            );
+        } else {
+            egui::ScrollArea::horizontal()
+                .id_salt("verdict_board_hscroll")
+                .show(ui, |ui| {
+                    egui::Grid::new("verdict_board_grid")
+                        .striped(true)
+                        .spacing([20.0_f32, 6.0_f32])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Домен").strong());
+                            ui.label(RichText::new("Статус").strong());
+                            ui.label(RichText::new("Стратегия").strong());
+                            ui.label(RichText::new("Смены").strong());
+                            ui.label(RichText::new("Трафик").strong());
+                            ui.label(RichText::new("Причина").strong());
+                            ui.end_row();
+
+                            for row in rows {
+                                ui.label(&row.domain);
+                                ui.colored_label(verdict_color(row.kind), row.kind.tag());
+                                ui.label(RichText::new(&row.active_strategy).monospace());
+                                ui.label(row.switches.to_string());
+                                let traffic = match row.server_bytes_after_hello {
+                                    Some(bytes) => format_bytes_human(bytes),
+                                    None => "—".to_owned(),
+                                };
+                                ui.label(traffic);
+                                ui.label(&row.last_switch_reason);
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
+    });
+
+    action
+}
+
+fn render_action_feedback(ui: &mut Ui, state: &GuiState) {
+    let Some(output) = &state.last_action_output else {
+        return;
+    };
+    if output.trim().is_empty() && state.last_action_summary.is_none() {
+        return;
+    }
+    ui.add_space(12.0_f32);
+    glass_subpanel(ui, |ui| {
+        if let Some(label) = &state.last_action_label {
+            ui.label(RichText::new(label).size(12.5_f32).strong());
+            ui.add_space(3.0_f32);
+        }
+        if let Some(summary) = &state.last_action_summary {
+            ui.add(egui::Label::new(RichText::new(summary).size(13.0_f32)).wrap());
+            ui.add_space(4.0_f32);
+            ui.collapsing("Подробности (JSON)", |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("raw_action_output_scroll")
+                    .max_height(140.0_f32)
+                    .show(ui, |ui| {
+                        ui.monospace(output);
+                    });
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("action_output_scroll")
+                .max_height(140.0_f32)
+                .show(ui, |ui| {
+                    ui.monospace(output);
+                });
+        }
+    });
+}

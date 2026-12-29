@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/adpi-model", "crates/adpi-core", "crates/adpi-packet", "crates/adpi-config", "crates/adpi-win", "crates/adpi-strategies", "crates/adpi-ipc", "crates/adpi-service", "crates/adpi-cli", "crates/adpi-window", "crates/adpi-setup"]
+members = ["crates/adpi-model", "crates/adpi-core", "crates/adpi-packet", "crates/adpi-config", "crates/adpi-win", "crates/adpi-strategies", "crates/adpi-ipc", "crates/adpi-service", "crates/adpi-cli", "crates/adpi-window", "crates/adpi-setup", "crates/adpi-gui"]
 
 [workspace.package]
-version = "1.1.4"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"

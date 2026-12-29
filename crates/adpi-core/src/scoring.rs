@@ -30,6 +30,21 @@ pub const LATENCY_BUDGET: Duration = Duration::from_millis(20);
 /// Максимальный штраф за задержку: половина единицы успешности.
 pub const LATENCY_PENALTY_WEIGHT: f64 = 0.5;
 
+/// Период полураспада (half-life) экспоненциального затухания оценки.
+pub const DECAY_HALF_LIFE: Duration = Duration::from_secs(600);
+
+/// Коэффициент экспоненциального затухания за прошедшее время.
+///
+/// При `elapsed == 0` возвращает `1.0`, при `elapsed == DECAY_HALF_LIFE` — `0.5`.
+#[must_use]
+pub fn decay_factor(elapsed: Duration) -> f64 {
+    if elapsed.is_zero() {
+        return 1.0;
+    }
+    let half_life_secs = DECAY_HALF_LIFE.as_secs_f64();
+    0.5_f64.powf(elapsed.as_secs_f64() / half_life_secs)
+}
+
 /// Коэффициент EWMA успешности. Первое наблюдение задаёт значение напрямую.
 ///
 /// α=0.2 — граница recency: два свежих отказа после длинной успешной истории
@@ -104,6 +119,11 @@ impl StrategyScore {
 
     /// Учитывает одну попытку и её задержку.
     pub fn record(&mut self, outcome: AttemptOutcome, latency: Duration, now: Duration) {
+        // После перезапуска совместимость сети неизвестна. Первое локальное
+        // наблюдение начинает свою выборку, не освежая сохранённые счётчики.
+        if self.evidence_wall_ms.is_some() {
+            *self = Self::new();
+        }
         self.attempts = self.attempts.saturating_add(1);
 
         if outcome.is_success() {
@@ -232,10 +252,31 @@ impl StrategyScore {
         (self.wilson_lower_bound() * self.ewma_success - self.latency_penalty()).max(0.0)
     }
 
+    /// Возвращает итоговый счёт с экспоненциальным затуханием к моменту `now`.
+    ///
+    /// При `now <= evidence_at` коэффициент затухания равен `1.0`, поэтому
+    /// значение совпадает с [`Self::score`]. Сама нижняя граница Wilson не
+    /// искажается затуханием.
+    #[must_use]
+    pub fn score_at(&self, now: Duration) -> f64 {
+        let elapsed = now.saturating_sub(self.evidence_at);
+        let decayed = self.wilson_lower_bound() * self.ewma_success * decay_factor(elapsed);
+        (decayed - self.latency_penalty()).max(0.0)
+    }
+
+    /// Число попыток в этой сети без сохранённого ранга предыдущего запуска.
+    pub(crate) const fn live_attempts(&self) -> u64 {
+        if self.evidence_wall_ms.is_some() {
+            0
+        } else {
+            self.attempts
+        }
+    }
+
     /// Возвращает true, когда наблюдений достаточно для участия в выборе.
     #[must_use]
     pub const fn is_eligible(&self, min_samples: u64) -> bool {
-        self.attempts >= min_samples
+        self.evidence_wall_ms.is_none() && self.attempts >= min_samples
     }
 
     /// Заполняет оценку сохранёнными счётчиками ранга.
@@ -281,5 +322,49 @@ impl StrategyScore {
 impl Default for StrategyScore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StrategyScore;
+    use std::time::Duration;
+
+    #[test]
+    fn active_selection_requires_min_samples_from_live_observations() {
+        let mut score = StrategyScore::new();
+        for attempts in 1..=3 {
+            score.record_success(Duration::ZERO, Duration::ZERO);
+            assert_eq!(score.is_eligible(2), attempts >= 2);
+        }
+
+        score.seed(3, 3, Duration::ZERO, Duration::ZERO, Some(1));
+        assert!(!score.is_eligible(2));
+    }
+
+    #[test]
+    fn exponential_decay_uses_ten_minute_half_life_without_mutating_wilson() {
+        let mut score = StrategyScore::new();
+        for _ in 0..10 {
+            score.record_success(Duration::ZERO, Duration::ZERO);
+        }
+        let base = score.score();
+        let wilson = score.wilson_lower_bound();
+
+        assert!((score.score_at(Duration::ZERO) - base).abs() < 1e-12);
+        let at_half_life = score.score_at(super::DECAY_HALF_LIFE);
+        assert!(
+            (at_half_life - base * 0.5).abs() < 1e-9,
+            "expected half score {expected}, got {at_half_life}",
+            expected = base * 0.5
+        );
+        let at_two_half_lives = score.score_at(super::DECAY_HALF_LIFE * 2);
+        assert!((at_two_half_lives - base * 0.25).abs() < 1e-9);
+        assert!((score.wilson_lower_bound() - wilson).abs() < 1e-12);
+
+        // Момент раньше последнего свидетельства не усиливает оценку.
+        let mut later = StrategyScore::new();
+        later.record_success(Duration::ZERO, Duration::from_secs(120));
+        assert!((later.score_at(Duration::from_secs(60)) - later.score()).abs() < 1e-12);
     }
 }

@@ -325,6 +325,25 @@ impl DataPathStatus for ManySkippedRules {
 }
 
 #[test]
+fn status_treats_busy_calibration_gate_as_active_without_waiting_for_apply() {
+    let app = Arc::new(ServiceApp::new(None));
+    let gate = lock(&app.calibration_session);
+    let client = Arc::clone(&app);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let _ = tx.send(client.status().unwrap());
+    });
+    let status = rx.recv_timeout(std::time::Duration::from_secs(2));
+    drop(gate);
+    reader.join().unwrap();
+    assert_eq!(
+        status.expect("status blocked on apply")["calibration_active"],
+        true
+    );
+    assert_eq!(app.status().unwrap()["calibration_active"], false);
+}
+
+#[test]
 fn status_with_many_skipped_rules_stays_within_the_frame_limit() {
     let total = 10_000_usize;
     let rules = (0..total)
@@ -396,7 +415,15 @@ fn doctor_preserves_conflict_probe_observation() {
     let app = ServiceApp::new(None);
     for conflicts in [ConflictReport::checked(), ConflictReport::default()] {
         let value = app
-            .doctor_with_probes(DriverCheck::Missing, conflicts.clone(), None, None)
+            .doctor_with_probes(
+                DriverCheck::Missing,
+                conflicts.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .expect("doctor succeeds without a driver");
         let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
         assert_eq!(report.conflicts, conflicts);
@@ -405,6 +432,54 @@ fn doctor_preserves_conflict_probe_observation() {
             .unwrap()
             .contains("Task"));
     }
+}
+
+#[test]
+fn recovery_replaces_control_invalidates_calibration_and_stops_after_one_attempt() {
+    struct Owner {
+        control: Arc<dyn DataPathStatus>,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl DataPathOwner for Owner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            self.control.clone()
+        }
+        fn stop(&mut self) {}
+        fn worker_finished(&self) -> Option<bool> {
+            Some(true)
+        }
+        fn restart(&mut self, cancelled: &dyn Fn() -> bool) -> Result<bool, String> {
+            assert!(!cancelled());
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.control = Arc::new(ManySkippedRules {
+                rules: vec!["active".into()],
+            });
+            Ok(true)
+        }
+    }
+    let app = ServiceApp::new(None);
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    app.attach_data_path(Box::new(Owner {
+        control: Arc::new(ManySkippedRules { rules: Vec::new() }),
+        attempts: attempts.clone(),
+    }))
+    .unwrap();
+    app.service_start().unwrap();
+    let session = app.begin_calibration().unwrap();
+    let token = session["session"].as_str().unwrap();
+    *lock(&app.test_override_owner) = Some(TestOverrideOwner {
+        lease: Some("old".into()),
+        expires: Instant::now() + Duration::from_secs(30),
+    });
+    assert!(!app.recover_data_path(&|| true).unwrap());
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    assert!(app.recover_data_path(&|| false).unwrap());
+    assert!(app.check_calibration(token).is_err());
+    assert!(lock(&app.test_override_owner).is_none());
+    assert_eq!(app.attached_status().unwrap().skipped_rules(), ["active"]);
+    assert!(app.recover_data_path(&|| false).is_err());
+    assert!(app.data_path_failed());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -435,6 +510,9 @@ fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
             },
             Some(adpi_win::service_manager::ServiceStartMode::DelayedAuto),
             None,
+            None,
+            None,
+            None,
         )
         .expect("doctor succeeds");
     let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
@@ -449,6 +527,85 @@ fn service_doctor_reports_healthy_when_running_attached_and_probes_are_clean() {
         report.fail_open,
         adpi_win::doctor::FailOpenCheck::Ready { .. }
     ));
+    assert_eq!(
+        report.primary_cause,
+        Some(adpi_win::doctor::DoctorCause::Healthy)
+    );
+}
+
+#[test]
+fn doctor_with_probes_propagates_environment_event_log_and_primary_cause() {
+    let app = ServiceApp::new(None);
+    let env = EnvironmentCheck {
+        path_issues: Vec::new(),
+        motw_files: vec!["WinDivert64.sys".to_owned()],
+    };
+    let event_log = EventLogReport {
+        available: true,
+        scm_events: Vec::new(),
+        defender_events: Vec::new(),
+        note: None,
+    };
+    let value = app
+        .doctor_with_probes(
+            DriverCheck::Ready { major: 2, minor: 2 },
+            ConflictReport::checked(),
+            None,
+            Some(ServiceCheck::Running),
+            Some(env.clone()),
+            Some(event_log.clone()),
+            None,
+        )
+        .expect("doctor succeeds");
+    let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
+    assert_eq!(report.environment, Some(env));
+    assert_eq!(report.event_log, Some(event_log));
+    assert_eq!(
+        report.primary_cause,
+        Some(adpi_win::doctor::DoctorCause::MarkOfTheWeb)
+    );
+}
+
+#[test]
+fn doctor_with_probes_propagates_tcp_timestamps_warning_and_cause() {
+    struct HealthyOwner(Arc<dyn DataPathStatus>);
+    impl DataPathOwner for HealthyOwner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            Arc::clone(&self.0)
+        }
+        fn stop(&mut self) {}
+    }
+
+    let temp = TestConfigDir::new("doctor-tcp-timestamps");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+    app.attach_data_path(Box::new(HealthyOwner(Arc::new(ManySkippedRules {
+        rules: Vec::new(),
+    }))))
+    .expect("attach data path");
+    lock(&app.host).start().expect("service starts");
+
+    let ts = adpi_win::doctor::evaluate_tcp_timestamps(
+        &["tls_fake_ts_md5".to_owned()],
+        adpi_win::doctor::Tcp1323RegistryState::Present(0),
+    );
+    let value = app
+        .doctor_with_probes(
+            DriverCheck::Ready { major: 2, minor: 2 },
+            ConflictReport::checked(),
+            Some(adpi_win::service_manager::ServiceStartMode::DelayedAuto),
+            Some(ServiceCheck::Running),
+            None,
+            None,
+            Some(ts.clone()),
+        )
+        .expect("doctor succeeds");
+    let report: DoctorReport = serde_json::from_value(value).expect("doctor report");
+    assert_eq!(report.tcp_timestamps, Some(ts));
+    assert_eq!(
+        report.primary_cause,
+        Some(adpi_win::doctor::DoctorCause::TcpTimestampsDisabled)
+    );
 }
 
 #[test]
@@ -540,7 +697,9 @@ fn exclusive_override_rejects_other_clients_and_late_release() {
 
     assert!(app.begin_calibration().is_err());
     app.service_start().unwrap();
+    assert_eq!(app.status().unwrap()["calibration_active"], false);
     let first_session = app.begin_calibration().unwrap();
+    assert_eq!(app.status().unwrap()["calibration_active"], true);
     let first_session = first_session["session"].as_str().unwrap();
     assert!(app.begin_calibration().is_err());
     assert!(app
@@ -556,6 +715,7 @@ fn exclusive_override_rejects_other_clients_and_late_release() {
     lock(&app.calibration_session).as_mut().unwrap().expires =
         Instant::now() - Duration::from_secs(1);
     assert!(app.check_calibration(first_session).is_err());
+    assert_eq!(app.status().unwrap()["calibration_active"], false);
     let second_session = app.begin_calibration().unwrap();
     let second_session = second_session["session"].as_str().unwrap();
     let current = app

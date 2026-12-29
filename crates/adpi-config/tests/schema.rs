@@ -158,6 +158,43 @@ fn valid_v1_config_parses_and_validates() {
 }
 
 #[test]
+fn legacy_queue_settings_preserve_values_and_warn_only_for_clamped_batches() {
+    for batch_size in [1, 64, 65] {
+        for wait in [0, 1, 2000, 20_000] {
+            let service = SERVICE
+                .replace("capacity = 1024", "capacity = 4096")
+                .replace("batch_size = 32", &format!("batch_size = {batch_size}"))
+                .replace(
+                    "max_wait_micros = 2000",
+                    &format!("max_wait_micros = {wait}"),
+                );
+            let bundle = ConfigBundle::from_toml_strs(&service, DOMAINS, STRATEGIES).unwrap();
+            let queue = &bundle.service.queue;
+            assert_eq!(queue.capacity, 4096);
+            assert_eq!(queue.batch_size, batch_size);
+            assert_eq!(queue.max_wait_micros, wait);
+            if wait == 0 {
+                let err = validate_bundle(&bundle).unwrap_err();
+                assert!(err
+                    .issues()
+                    .iter()
+                    .any(|issue| issue.field() == "service.queue.max_wait_micros"));
+                continue;
+            }
+            let warnings = validate_bundle(&bundle).unwrap();
+            if batch_size == 65 {
+                assert_eq!(warnings.len(), 1);
+                assert_eq!(warnings[0].code, "queue.batch_size_clamped");
+                assert!(warnings[0].message.contains("65"));
+                assert!(warnings[0].message.contains("64"));
+            } else {
+                assert!(warnings.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn default_service_config_is_safe() {
     let parsed = valid_bundle();
     let service = adpi_config::ServiceConfig::default();
@@ -391,6 +428,26 @@ fn missing_max_data_packets_keeps_the_cutoff_disabled() {
         "an older service.toml must keep parsing with the cutoff off"
     );
     validate_bundle(&bundle).expect("omitting the cutoff must stay valid");
+}
+
+#[test]
+fn vpn_auto_pause_defaults_false_and_is_omitted_when_default() {
+    let bundle = bundle_with_service(SERVICE);
+    assert!(!bundle.service.limits.vpn_auto_pause);
+    let serialized = toml::to_string(&bundle.service).expect("serialize service");
+    assert!(
+        !serialized.contains("vpn_auto_pause"),
+        "default vpn_auto_pause=false must be omitted for rollback compatibility"
+    );
+
+    let enabled_toml = SERVICE.replace(
+        "auto_switch = false\n",
+        "auto_switch = false\nvpn_auto_pause = true\n",
+    );
+    let enabled = bundle_with_service(&enabled_toml);
+    assert!(enabled.service.limits.vpn_auto_pause);
+    let serialized_enabled = toml::to_string(&enabled.service).expect("serialize enabled");
+    assert!(serialized_enabled.contains("vpn_auto_pause = true"));
 }
 
 #[test]
@@ -630,10 +687,48 @@ fn quic_opt_in_still_rejects_ipv6() {
 
 #[test]
 fn invalid_ports_are_rejected() {
-    for ports in ["ports = []", "ports = [80, 8080]", "ports = [80, 80]"] {
+    for ports in [
+        "ports = []",
+        "ports = [80, 22]",
+        "ports = [80, 8080]",
+        "ports = [80, 9443]",
+        "ports = [80, 80]",
+        "ports = [80, 443, 2053, 2053]",
+    ] {
         let service = SERVICE.replace("ports = [80, 443]", ports);
         let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
         assert_issue(&error, ValidationCode::InvalidFilter, "filter.ports");
+    }
+}
+
+#[test]
+fn optional_discord_tcp_ports_are_accepted() {
+    assert_eq!(adpi_config::MVP_TCP_PORTS, [80, 443]);
+    assert_eq!(
+        adpi_config::DISCORD_OPTIONAL_TCP_PORTS,
+        [2053, 2083, 2087, 2096, 8443]
+    );
+    assert_eq!(
+        adpi_config::ALLOWED_TCP_PORTS,
+        [80, 443, 2053, 2083, 2087, 2096, 8443]
+    );
+    assert_eq!(adpi_config::FilterConfig::default().ports, vec![80, 443]);
+
+    let service = SERVICE.replace(
+        "ports = [80, 443]",
+        "ports = [80, 443, 2053, 2083, 2087, 2096, 8443]",
+    );
+    let warnings = validate_bundle(&bundle_with_service(&service))
+        .expect("all optional Discord TCP ports must validate");
+    assert!(
+        warnings.is_empty(),
+        "unexpected warnings for Discord TCP ports: {warnings:?}"
+    );
+
+    for port in adpi_config::DISCORD_OPTIONAL_TCP_PORTS {
+        let service = SERVICE.replace("ports = [80, 443]", &format!("ports = [80, 443, {port}]"));
+        validate_bundle(&bundle_with_service(&service))
+            .unwrap_or_else(|err| panic!("Discord port {port} must be accepted: {err}"));
     }
 }
 
@@ -1186,7 +1281,27 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
         );
     }
     assert!(bundle.strategies.len() >= 3);
-    assert!(bundle.strategies.iter().all(|strategy| strategy.enabled));
+    let enabled_count = bundle
+        .strategies
+        .iter()
+        .filter(|strategy| strategy.enabled)
+        .count();
+    assert!(enabled_count >= 8);
+    let disabled_ids: Vec<&str> = bundle
+        .strategies
+        .iter()
+        .filter(|strategy| !strategy.enabled)
+        .map(|strategy| strategy.id.as_str())
+        .collect();
+    assert_eq!(
+        disabled_ids,
+        vec![
+            "tls_hostfakesplit",
+            "tls_fake_ts_md5",
+            "tls_seqovl_681",
+            "tls_syndata",
+        ]
+    );
 
     let fake = bundle
         .strategies
@@ -2909,4 +3024,331 @@ fn shipped_strategies_validate_and_include_orthogonal_and_autottl_profiles() {
             .and_then(toml::Value::as_bool),
         Some(true)
     );
+}
+
+#[test]
+fn shipped_domains_include_compact_additions_ru_excludes_and_no_broad_patterns() {
+    let bundle =
+        ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
+    let warnings = validate_bundle(&bundle).expect("shipped config validates");
+    assert!(
+        warnings.is_empty(),
+        "shipped config should validate with zero warnings: {warnings:?}"
+    );
+
+    let find_rule = |pattern: &str| {
+        bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("missing shipped rule for pattern `{pattern}`"))
+    };
+
+    let youtube_expected = [
+        "youtu.be",
+        "gvt1.com",
+        "*.gvt1.com",
+        "gstatic.com",
+        "*.gstatic.com",
+        "youtube-nocookie.com",
+        "*.youtube-nocookie.com",
+    ];
+    for pattern in youtube_expected {
+        let rule = find_rule(pattern);
+        assert_eq!(rule.action, RuleAction::Allow);
+        let ids: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(adpi_model::StrategyId::as_str)
+            .collect();
+        assert_eq!(ids, vec!["tls_multidisorder", "tls_fake_sni"], "{pattern}");
+    }
+
+    let discord_cf_roblox_expected = [
+        "dis.gd",
+        "discordstatus.com",
+        "*.discordstatus.com",
+        "discordactivities.com",
+        "*.discordactivities.com",
+        "betterttv.net",
+        "*.betterttv.net",
+        "frankerfacez.com",
+        "*.frankerfacez.com",
+        "cloudflare-ech.com",
+        "*.cloudflare-ech.com",
+        "encryptedsni.com",
+        "*.encryptedsni.com",
+        "rblx.com",
+        "*.rblx.com",
+        "*.rbxinfra.net",
+        "roblox.net",
+        "*.roblox.net",
+        "roblox.org",
+        "*.roblox.org",
+    ];
+    for pattern in discord_cf_roblox_expected {
+        let rule = find_rule(pattern);
+        assert_eq!(rule.action, RuleAction::Allow);
+        let ids: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(adpi_model::StrategyId::as_str)
+            .collect();
+        assert_eq!(ids, vec!["tls_fake_sni", "tls_multidisorder"], "{pattern}");
+    }
+
+    let ru_excludes_expected = [
+        "gosuslugi.ru",
+        "*.gosuslugi.ru",
+        "nalog.gov.ru",
+        "*.nalog.gov.ru",
+        "mos.ru",
+        "*.mos.ru",
+        "sberbank.ru",
+        "*.sberbank.ru",
+        "tbank.ru",
+        "*.tbank.ru",
+        "tinkoff.ru",
+        "*.tinkoff.ru",
+        "vtb.ru",
+        "*.vtb.ru",
+        "alfabank.ru",
+        "*.alfabank.ru",
+        "gazprombank.ru",
+        "*.gazprombank.ru",
+        "raiffeisen.ru",
+        "*.raiffeisen.ru",
+        "yandex.ru",
+        "*.yandex.ru",
+        "ya.ru",
+        "*.ya.ru",
+        "vk.com",
+        "*.vk.com",
+        "vk.ru",
+        "*.vk.ru",
+        "ozon.ru",
+        "*.ozon.ru",
+        "wildberries.ru",
+        "*.wildberries.ru",
+        "wb.ru",
+        "*.wb.ru",
+        "steampowered.com",
+        "*.steampowered.com",
+        "steamcommunity.com",
+        "*.steamcommunity.com",
+        "steamstatic.com",
+        "*.steamstatic.com",
+    ];
+    for pattern in ru_excludes_expected {
+        let rule = find_rule(pattern);
+        assert_eq!(rule.action, RuleAction::Exclude, "{pattern}");
+    }
+
+    for rule in &bundle.domains {
+        assert!(
+            !rule.pattern.contains("amazonaws.com"),
+            "broad amazonaws.com rule is forbidden: {}",
+            rule.pattern
+        );
+        assert!(
+            !rule.pattern.contains("akamai.net"),
+            "broad akamai.net rule is forbidden: {}",
+            rule.pattern
+        );
+        assert!(
+            !rule.pattern.ends_with("/16"),
+            "broad /16 CIDR rule is forbidden: {}",
+            rule.pattern
+        );
+    }
+}
+
+#[test]
+fn sniext_host_seqovl_pattern_and_hostfakesplit_validate() {
+    let valid_strategies = r#"
+version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+[strategies.parameters]
+split_positions = ["sniext+1", "host+3"]
+seqovl = 568
+seqovl_pattern = "google"
+
+[[strategies]]
+id = "tls_hostfakesplit"
+enabled = true
+risk = "medium"
+cost = 20
+[strategies.parameters]
+fake_host = "www.google.com"
+ttl = 3
+midhost = "midsld"
+disorder_after = true
+altorder = 1
+nofake2 = true
+badsum = true
+tcp_md5 = true
+ip_id_zero = true
+ack_offset = -5
+
+[[strategies]]
+id = "composed_hfs"
+enabled = true
+risk = "medium"
+cost = 25
+[[strategies.steps]]
+kind = "hostfakesplit"
+fake_host = "www.iana.org"
+ttl = 4
+"#;
+    let hfs_domains = r#"
+version = 1
+
+[[rules]]
+pattern = "example.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_hostfakesplit", "composed_hfs"]
+"#;
+    let bundle = parse(SERVICE, hfs_domains, valid_strategies);
+    validate_bundle(&bundle).expect("valid T2.1 strategies should pass validation");
+
+    // seqovl_pattern != "real" without seqovl must fail.
+    let bad_pattern = r#"
+version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+[strategies.parameters]
+split_positions = ["sni"]
+seqovl_pattern = "stun"
+"#;
+    let err = validate_bundle(&parse(SERVICE, DOMAINS, bad_pattern)).unwrap_err();
+    assert_issue(
+        &err,
+        ValidationCode::InvalidStrategyParameter,
+        "seqovl_pattern",
+    );
+
+    // Combining split and hostfakesplit steps must fail.
+    let conflict_steps = r#"
+version = 1
+
+[[strategies]]
+id = "bad_combo"
+enabled = true
+risk = "medium"
+cost = 20
+[[strategies.steps]]
+kind = "split"
+split_positions = ["sni"]
+[[strategies.steps]]
+kind = "hostfakesplit"
+fake_host = "www.google.com"
+ttl = 3
+"#;
+    let err = validate_bundle(&parse(SERVICE, DOMAINS, conflict_steps)).unwrap_err();
+    assert_issue(&err, ValidationCode::InvalidStrategySteps, "steps[1].kind");
+
+    // Combining fake and hostfakesplit steps must also fail (matches policy.rs).
+    let fake_hfs_conflict = r#"
+version = 1
+
+[[strategies]]
+id = "bad_fake_hfs"
+enabled = true
+risk = "medium"
+cost = 25
+[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 3
+[[strategies.steps]]
+kind = "hostfakesplit"
+fake_host = "www.iana.org"
+ttl = 4
+"#;
+    let err = validate_bundle(&parse(SERVICE, hfs_domains, fake_hfs_conflict)).unwrap_err();
+    assert_issue(&err, ValidationCode::InvalidStrategySteps, "steps[1].kind");
+
+    // Flat tls_fake_sni must reject seqovl_pattern until fake_tls.rs supports it.
+    let fake_sni_pattern = r#"
+version = 1
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+[strategies.parameters]
+fake_host = "www.google.com"
+ttl = 3
+split_positions = ["sni"]
+seqovl = 480
+seqovl_pattern = "google"
+"#;
+    let err = validate_bundle(&parse(SERVICE, hfs_domains, fake_sni_pattern)).unwrap_err();
+    assert_issue(
+        &err,
+        ValidationCode::UnknownStrategyParameter,
+        "seqovl_pattern",
+    );
+}
+
+#[test]
+fn domain_rule_group_and_no_direct_are_optional_and_validated() {
+    assert_eq!(SCHEMA_VERSION, 1);
+    let domains = r#"
+version = 1
+
+[[rules]]
+pattern = "*.discord.media"
+action = "allow"
+strategy_candidates = ["tls_split"]
+group = "discord.media"
+no_direct = true
+
+[[rules]]
+pattern = "gateway.discord.gg"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let bundle = parse(SERVICE, domains, STRATEGIES);
+    validate_bundle(&bundle).expect("valid group and no_direct fields");
+    assert_eq!(bundle.domains[0].group.as_deref(), Some("discord.media"));
+    assert!(bundle.domains[0].no_direct);
+    assert_eq!(bundle.domains[1].group, None);
+    assert!(!bundle.domains[1].no_direct);
+
+    // Invalid group names (whitespace, empty, leading dot, underscore, >63-byte label) are rejected.
+    let overlong_label = "a".repeat(64);
+    for bad in [
+        "",
+        "bad group",
+        ".leading.dot",
+        "trailing.dot.",
+        "a..b",
+        "discord_voice",
+        overlong_label.as_str(),
+    ] {
+        let bad_domains = format!(
+            r#"
+version = 1
+
+[[rules]]
+pattern = "*.discord.media"
+action = "allow"
+strategy_candidates = ["tls_split"]
+group = "{bad}"
+"#
+        );
+        let err = validate_bundle(&parse(SERVICE, &bad_domains, STRATEGIES)).unwrap_err();
+        assert_issue(&err, ValidationCode::InvalidPattern, "domains[0].group");
+    }
 }

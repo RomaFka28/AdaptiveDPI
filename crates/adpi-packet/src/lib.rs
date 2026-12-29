@@ -48,19 +48,24 @@ pub use icmp::{
 };
 pub use ip::{Ipv4Header, IPPROTO_TCP, IPPROTO_UDP, IPV4_MIN_HEADER_LEN};
 pub use ipfrag::{
-    fragment_udp_datagram, valid_fragment_bytes, Ipv4FragmentPair, IPV4_FRAGMENT_MAX_BYTES,
-    IPV4_FRAGMENT_MIN_BYTES,
+    fragment_tcp_segment, fragment_udp_datagram, valid_fragment_bytes, valid_tcp_fragment_bytes,
+    Ipv4FragmentPair, IPV4_FRAGMENT_MAX_BYTES, IPV4_FRAGMENT_MIN_BYTES,
+    IPV4_TCP_FRAGMENT_MIN_BYTES,
 };
 pub use quic::{
     parse_quic_initial, QuicError, QuicInitial, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1,
 };
 pub use tcp::{
-    TcpHeader, TcpSegment, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
-    TCP_FLAG_URG, TCP_MIN_HEADER_LEN,
+    rewrite_tcp_timestamp, tcp_timestamp_option, TcpHeader, TcpSegment, TcpTimestamp, TCP_FLAG_ACK,
+    TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_FLAG_URG, TCP_MIN_HEADER_LEN,
+    TCP_OPTION_TIMESTAMP,
 };
 pub use tls::{
     client_hello_info, extract_sni, extract_sni_from_handshake, ClientHelloInfo, TlsError,
     TLS_CONTENT_TYPE_HANDSHAKE,
 };
-pub use udp::{UdpDatagram, UdpHeader, UDP_MIN_HEADER_LEN};
+pub use udp::{
+    pad_udp_datagram, UdpDatagram, UdpHeader, DEFAULT_IPV4_MTU, UDP_MIN_HEADER_LEN,
+    UDP_PADDING_MAX, UDP_PADDING_MIN,
+};
 pub use view::{extract_tcp_payload, PacketView, ParseError, TransportView};

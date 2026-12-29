@@ -21,10 +21,12 @@ use adpi_ipc::proto::MAX_TEST_OVERRIDE_TTL_SECS;
 use adpi_ipc::{Command, ConfigCommand, IpcTransport, Request, PROTOCOL_VERSION};
 use serde_json::Value;
 
-use self::apply::{apply_calibration_results, has_applicable_winners, ApplySummary};
+use self::apply::{
+    apply_calibration_results, has_applicable_winners, sweep_completeness, ApplySummary,
+};
 use self::probe::{
-    calibrate_one_domain, check_control_domain, order_candidate_strategies, CalibrateProber,
-    SystemProber, CONTROL_DOMAIN,
+    calibrate_one_domain_with_cache, check_control_domain, order_candidate_strategies,
+    CalibrateProber, CalibrationCompleteness, SystemProber, YouTubeCdnCache, CONTROL_DOMAIN,
 };
 use self::report::{append_apply_summary, render_report, CalibrationReport};
 use super::diagnose::OutputFormat;
@@ -136,6 +138,10 @@ impl CalibrateService {
                     "ytimg.com",
                     "ggpht.com",
                     "yt3.googleusercontent.com",
+                    "youtu.be",
+                    "gvt1.com",
+                    "gstatic.com",
+                    "youtube-nocookie.com",
                 ],
             ),
             Self::Discord => matches_domain_suffix(
@@ -146,6 +152,11 @@ impl CalibrateService {
                     "discordapp.com",
                     "discordapp.net",
                     "discord.media",
+                    "dis.gd",
+                    "discordstatus.com",
+                    "discordactivities.com",
+                    "betterttv.net",
+                    "frankerfacez.com",
                 ],
             ),
             Self::Roblox => matches_domain_suffix(
@@ -155,6 +166,10 @@ impl CalibrateService {
                     "rbxcdn.com",
                     "rbx.com",
                     "roblox-api.arkoselabs.com",
+                    "rblx.com",
+                    "rbxinfra.net",
+                    "roblox.net",
+                    "roblox.org",
                 ],
             ),
             Self::X => matches_domain_suffix(host, &["x.com", "t.co", "twimg.com"]),
@@ -186,6 +201,14 @@ pub(crate) enum ApplyMode {
     Apply,
     /// Показать отчёт и запросить подтверждение пользователя перед применением.
     Ask,
+    /// Подтверждение на консоли, машинный результат для установщика в stdout.
+    AskSetup,
+}
+
+impl ApplyMode {
+    fn interactive(self) -> bool {
+        matches!(self, Self::Ask | Self::AskSetup)
+    }
 }
 
 /// Порт IPC-взаимодействия со службой AdaptiveDPI.
@@ -439,6 +462,7 @@ fn translate_ipc_failure(failure: CliFailure) -> CliFailure {
 pub(crate) fn run(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
+    allow_partial: bool,
     format: OutputFormat,
     transport: &mut dyn IpcTransport,
     budget: Duration,
@@ -446,24 +470,10 @@ pub(crate) fn run(
     let mut ipc = TransportIpc::new(transport, budget);
     let mut prober = SystemProber;
     let data_root = default_data_root();
-    if apply_mode == ApplyMode::Ask {
-        let stdin = std::io::stdin();
-        let mut reader = stdin.lock();
-        let mut writer = std::io::stdout();
-        return run_with_interactive_deps(
-            target,
-            apply_mode,
-            format,
-            data_root.as_deref(),
-            &mut ipc,
-            &mut prober,
-            &mut reader,
-            &mut writer,
-        );
-    }
-    run_with_deps(
+    run_with_deps_opts(
         target,
         apply_mode,
+        allow_partial,
         format,
         data_root.as_deref(),
         &mut ipc,
@@ -480,6 +490,7 @@ pub(crate) fn default_data_root() -> Option<PathBuf> {
 }
 
 /// Выполняет полный цикл калибровки через внедрённые порты (для unit-тестов и production).
+#[cfg(test)]
 pub(crate) fn run_with_deps(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
@@ -488,33 +499,88 @@ pub(crate) fn run_with_deps(
     ipc: &mut dyn CalibrateIpc,
     prober: &mut dyn CalibrateProber,
 ) -> RunResult {
-    if apply_mode == ApplyMode::Ask {
+    run_with_deps_opts(target, apply_mode, false, format, data_root, ipc, prober)
+}
+
+/// Выполняет полный цикл калибровки с явным флагом `allow_partial`.
+pub(crate) fn run_with_deps_opts(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    allow_partial: bool,
+    format: OutputFormat,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+) -> RunResult {
+    if apply_mode.interactive() {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
-        let mut writer = std::io::stdout();
-        return run_with_interactive_deps(
+        // Setup читает stdout после завершения процесса и освобождения аренды.
+        let setup_result = std::env::var_os("ADPI_SETUP_CALIBRATION_RESULT").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        let writer: &mut dyn Write = if setup_result {
+            &mut stderr
+        } else {
+            &mut stdout
+        };
+        let apply_mode = if setup_result {
+            ApplyMode::AskSetup
+        } else {
+            apply_mode
+        };
+        return run_with_interactive_deps_opts(
             target,
             apply_mode,
+            allow_partial,
             format,
             data_root,
             ipc,
             prober,
             &mut reader,
-            &mut writer,
+            writer,
         );
     }
     let mut empty = std::io::empty();
     let mut sink = std::io::sink();
-    run_with_interactive_deps(
-        target, apply_mode, format, data_root, ipc, prober, &mut empty, &mut sink,
+    run_with_interactive_deps_opts(
+        target,
+        apply_mode,
+        allow_partial,
+        format,
+        data_root,
+        ipc,
+        prober,
+        &mut empty,
+        &mut sink,
     )
 }
 
 /// Выполняет полный цикл калибровки с инъектируемыми интерактивными потоками ввода-вывода.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_interactive_deps(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
+    format: OutputFormat,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> RunResult {
+    run_with_interactive_deps_opts(
+        target, apply_mode, false, format, data_root, ipc, prober, reader, writer,
+    )
+}
+
+/// Выполняет полный цикл калибровки с инъектируемыми потоками и флагом `allow_partial`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_interactive_deps_opts(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    allow_partial: bool,
     format: OutputFormat,
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
@@ -535,7 +601,15 @@ pub(crate) fn run_with_interactive_deps(
     }
     let mut guard = SessionGuard(ipc, false);
     let result = run_with_session(
-        target, apply_mode, format, data_root, guard.0, prober, reader, writer,
+        target,
+        apply_mode,
+        allow_partial,
+        format,
+        data_root,
+        guard.0,
+        prober,
+        reader,
+        writer,
     );
     if let Err(failure) = guard.0.check_calibration() {
         return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json));
@@ -551,6 +625,7 @@ pub(crate) fn run_with_interactive_deps(
 fn run_with_session(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
+    allow_partial: bool,
     format: OutputFormat,
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
@@ -558,7 +633,7 @@ fn run_with_session(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
 ) -> RunResult {
-    if apply_mode == ApplyMode::Ask && format == OutputFormat::Json {
+    if apply_mode.interactive() && format == OutputFormat::Json {
         return RunResult::failed(
             ExitCode::Usage,
             super::error_output(true, "usage", "--ask-apply cannot be combined with --json"),
@@ -604,15 +679,17 @@ fn run_with_session(
         );
     }
 
+    let mut cdn_cache = YouTubeCdnCache::new();
     let mut target_results = Vec::new();
     match target {
         CalibrateTarget::Service(service) => {
             for svc in service.targets() {
-                match calibrate_one_domain(
+                match calibrate_one_domain_with_cache(
                     Some(*svc),
                     svc.probe_domain(),
                     svc.stage2_url(),
                     &candidate_strategies,
+                    &mut cdn_cache,
                     ipc,
                     prober,
                 ) {
@@ -627,7 +704,15 @@ fn run_with_session(
             }
         }
         CalibrateTarget::Domain(domain) => {
-            match calibrate_one_domain(None, domain, None, &candidate_strategies, ipc, prober) {
+            match calibrate_one_domain_with_cache(
+                None,
+                domain,
+                None,
+                &candidate_strategies,
+                &mut cdn_cache,
+                ipc,
+                prober,
+            ) {
                 Ok(item) => target_results.push(item),
                 Err(failure) => {
                     return RunResult::failed(
@@ -639,20 +724,12 @@ fn run_with_session(
         }
     }
 
-    if apply_mode == ApplyMode::Ask {
+    if apply_mode.interactive() {
         let preview_report = CalibrationReport {
             control,
             enabled_strategies: candidate_strategies,
             targets: target_results,
-            apply: ApplySummary {
-                requested: false,
-                applied: false,
-                config_dir: None,
-                updated_patterns: Vec::new(),
-                added_patterns: Vec::new(),
-                notes: Vec::new(),
-                error: None,
-            },
+            apply: ApplySummary::default(),
         };
         let rendered = render_report(&preview_report, OutputFormat::Text);
         if let Err(error) = write_and_flush(writer, &rendered) {
@@ -660,6 +737,29 @@ fn run_with_session(
                 ExitCode::Runtime,
                 super::error_output(false, "interactive_io_failed", &error.to_string()),
             );
+        }
+        let is_partial_blocked = sweep_completeness(&preview_report.targets)
+            == CalibrationCompleteness::Partial
+            && !allow_partial;
+        if is_partial_blocked {
+            let msg = if has_applicable_winners(&preview_report.targets) {
+                format!(
+                    "Частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы).\n",
+                    self::report::describe_tally(&preview_report.targets)
+                )
+            } else {
+                format!(
+                    "Частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён.\n",
+                    self::report::describe_tally(&preview_report.targets)
+                )
+            };
+            if let Err(error) = write_and_flush(writer, &msg) {
+                return RunResult::failed(
+                    ExitCode::Runtime,
+                    super::error_output(false, "interactive_io_failed", &error.to_string()),
+                );
+            }
+            return interactive_success(&preview_report.apply, apply_mode);
         }
         if !has_applicable_winners(&preview_report.targets) {
             if let Err(error) = write_and_flush(
@@ -671,7 +771,7 @@ fn run_with_session(
                     super::error_output(false, "interactive_io_failed", &error.to_string()),
                 );
             }
-            return RunResult::ok(ExitCode::Ok, String::new());
+            return interactive_success(&preview_report.apply, apply_mode);
         }
         if let Err(error) = write_and_flush(writer, "Применить найденные стратегии? [y/N]: ")
         {
@@ -695,7 +795,7 @@ fn run_with_session(
                     super::error_output(false, "interactive_io_failed", &error.to_string()),
                 );
             }
-            return RunResult::ok(ExitCode::Ok, String::new());
+            return interactive_success(&preview_report.apply, apply_mode);
         }
 
         let apply = apply_calibration_results(
@@ -704,6 +804,7 @@ fn run_with_session(
             data_root,
             ipc,
             baseline_store_version,
+            allow_partial,
         );
         let mut summary_text = String::new();
         append_apply_summary(&mut summary_text, &apply);
@@ -713,34 +814,27 @@ fn run_with_session(
                 super::error_output(false, "interactive_io_failed", &error.to_string()),
             );
         }
-        if let Some(err) = apply.error {
+        if let Some(err) = &apply.error {
             return RunResult {
                 code: ExitCode::Runtime,
                 stdout: String::new(),
-                stderr: super::error_output(false, "apply_failed", &err),
+                stderr: super::error_output(false, "apply_failed", err),
             };
         }
-        return RunResult::ok(ExitCode::Ok, String::new());
+        return interactive_success(&apply, apply_mode);
     }
 
     let apply = match apply_mode {
-        ApplyMode::DryRun => ApplySummary {
-            requested: false,
-            applied: false,
-            config_dir: None,
-            updated_patterns: Vec::new(),
-            added_patterns: Vec::new(),
-            notes: Vec::new(),
-            error: None,
-        },
+        ApplyMode::DryRun => ApplySummary::default(),
         ApplyMode::Apply => apply_calibration_results(
             target,
             &target_results,
             data_root,
             ipc,
             baseline_store_version,
+            allow_partial,
         ),
-        ApplyMode::Ask => unreachable!("ApplyMode::Ask handled above"),
+        ApplyMode::Ask | ApplyMode::AskSetup => unreachable!("ApplyMode::Ask handled above"),
     };
 
     let apply_error = apply.error.clone();
@@ -761,6 +855,15 @@ fn run_with_session(
     }
 
     RunResult::ok(ExitCode::Ok, rendered)
+}
+
+fn interactive_success(apply: &ApplySummary, mode: ApplyMode) -> RunResult {
+    let stdout = if mode == ApplyMode::AskSetup {
+        report::apply_json(apply).to_string()
+    } else {
+        String::new()
+    };
+    RunResult::ok(ExitCode::Ok, stdout)
 }
 
 fn write_and_flush(writer: &mut dyn Write, text: &str) -> std::io::Result<()> {

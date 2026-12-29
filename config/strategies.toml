@@ -168,3 +168,61 @@ auto_ttl_max = 12
 [[strategies.steps]]
 kind = "split"
 split_positions = ["sni", "midsld"]
+
+# Opt-in профили фазы 2 (выключены по умолчанию, поведение не меняют):
+
+[[strategies]]
+id = "tls_hostfakesplit"
+enabled = false
+risk = "medium"
+cost = 25
+
+[[strategies.steps]]
+kind = "hostfakesplit"
+fake_host = "www.google.com"
+ttl = 8
+midhost = "midsld"
+disorder_after = true
+tcp_md5 = true
+
+[[strategies]]
+id = "tls_fake_ts_md5"
+enabled = false
+risk = "medium"
+cost = 28
+
+[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 8
+repeats = 2
+seq_offset = 1000
+tcp_ts_offset = -600000
+tcp_md5 = true
+
+[[strategies.steps]]
+kind = "split"
+split_positions = ["sni", "midsld"]
+
+[[strategies]]
+id = "tls_seqovl_681"
+enabled = false
+risk = "medium"
+cost = 22
+
+[[strategies.steps]]
+kind = "split"
+split_positions = ["sniext+1"]
+disorder = true
+seqovl = 681
+seqovl_pattern = "google"
+
+[[strategies]]
+id = "tls_syndata"
+enabled = false
+risk = "high"
+cost = 35
+
+[[strategies.steps]]
+kind = "syndata"
+fake_host = "www.google.com"

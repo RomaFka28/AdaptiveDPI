@@ -1,0 +1,1003 @@
+//! Native desktop GUI crate for AdaptiveDPI built on `egui`/`eframe` and `adpi-ipc`.
+//!
+//! All domain models, IPC protocol mapping, Verdict Board classification,
+//! strategy Ladder sorting, tray state abstraction, and secret redaction live in
+//! pure headless modules so they can be verified without a window or GPU.
+
+pub mod app;
+pub mod icon;
+pub mod ipc_client;
+pub mod model;
+pub mod redact;
+pub mod state;
+pub mod theme;
+pub mod tray;
+pub mod views;
+
+pub use app::AdaptiveDpiApp;
+pub use model::{
+    GuiMode, LadderEntry, PillStatus, SelectionEntry, ServiceSnapshot, StatusPill, VerdictEntry,
+    VerdictKind,
+};
+pub use redact::{format_issue_report, redact_secrets};
+pub use state::GuiState;
+pub use tray::{NoopTrayController, TrayController, TrayMenuAction, TrayState, TrayStatusKind};
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use adpi_ipc::proto::{Command, Response};
+    use adpi_ipc::{encode_frame, MemoryTransport};
+    use serde_json::json;
+
+    use crate::ipc_client::{
+        fetch_selection, fetch_status, CliAction, IpcClient, IpcClientError, TransportIpcClient,
+    };
+    use crate::model::{classify_verdict, GuiMode, PillStatus, SelectionEntry, VerdictKind};
+    use crate::redact::{format_issue_report, redact_secrets};
+    use crate::state::GuiState;
+    use crate::tray::{NoopTrayController, TrayController, TrayStatusKind};
+
+    fn response_frame(request_id: u64, ok: bool, data: Option<serde_json::Value>) -> Vec<u8> {
+        let resp = if ok {
+            Response::success(request_id, data.unwrap_or(serde_json::Value::Null))
+        } else {
+            Response::error(request_id, "service_fault", "boom")
+        };
+        encode_frame(resp.to_json().expect("serialize response").as_bytes()).expect("encode frame")
+    }
+
+    #[test]
+    fn ipc_client_maps_status_and_selection_responses() {
+        let (client_transport, mut server_transport) = MemoryTransport::pair();
+        server_transport
+            .send(response_frame(
+                1,
+                true,
+                Some(json!({
+                    "service": "AdaptiveDPI",
+                    "version": "1.2.0",
+                    "state": "running",
+                    "paused": false,
+                    "pipeline": "active",
+                    "windivert": "open",
+                    "dns_pin": {
+                        "enabled": true,
+                        "mode": "hosts",
+                        "last": { "pinned": 4, "failed": 0 }
+                    },
+                    "selection": {
+                        "auto_switch": true,
+                        "domains": [
+                            {
+                                "domain": "youtube.com",
+                                "active_strategy": "fake_split",
+                                "last_switch_reason": "healthy",
+                                "switches": 1
+                            }
+                        ]
+                    }
+                })),
+            ))
+            .expect("enqueue status response");
+
+        server_transport
+            .send(response_frame(
+                2,
+                true,
+                Some(json!({
+                    "total": 2,
+                    "returned": 2,
+                    "offset": 0,
+                    "entries": [
+                        {
+                            "domain": "youtube.com",
+                            "active_strategy": "fake_split",
+                            "last_switch_reason": "ok",
+                            "switches": 1,
+                            "traffic": {
+                                "server_bytes_after_hello": 4096,
+                                "client_bytes_after_hello": 512,
+                                "attribution": "exact"
+                            }
+                        },
+                        {
+                            "domain": "discord.com",
+                            "active_strategy": "disorder",
+                            "last_switch_reason": "timeout",
+                            "switches": 3,
+                            "traffic": {
+                                "server_bytes_after_hello": 0,
+                                "client_bytes_after_hello": 256,
+                                "attribution": "exact"
+                            }
+                        }
+                    ]
+                })),
+            ))
+            .expect("enqueue selection response");
+
+        let mut client =
+            TransportIpcClient::new(client_transport).with_timeout(Duration::from_millis(200));
+        let status_resp = fetch_status(&mut client).expect("status response");
+        let sel_resp = fetch_selection(&mut client, 0, 64).expect("selection response");
+
+        let mut state = GuiState::new();
+        state.apply_status_response(&status_resp);
+        state.apply_selection_response(&sel_resp);
+
+        assert!(state.service_available);
+        assert_eq!(state.primary_button_label(), "Приостановить защиту");
+        assert_eq!(state.primary_action(), CliAction::Pause);
+        assert_eq!(state.tray.status, TrayStatusKind::Active);
+
+        let pills = state.status_pills();
+        assert_eq!(pills[0].label, "Pipeline");
+        assert_eq!(pills[0].status, PillStatus::Healthy);
+        assert_eq!(pills[1].label, "Voice/Game");
+        assert_eq!(pills[2].label, "DNS Pin");
+        assert_eq!(pills[2].status, PillStatus::Healthy);
+        assert_eq!(pills[3].label, "Clash Verge");
+
+        assert_eq!(state.verdicts.len(), 2);
+        assert_eq!(state.verdicts[0].domain, "discord.com");
+        assert_eq!(state.verdicts[0].kind, VerdictKind::Error);
+        assert_eq!(state.verdicts[1].domain, "youtube.com");
+        assert_eq!(state.verdicts[1].kind, VerdictKind::Valid);
+    }
+
+    #[test]
+    fn toggle_simple_and_expert_modes() {
+        let mut state = GuiState::new();
+        assert_eq!(state.mode, GuiMode::Simple);
+        state.toggle_mode();
+        assert_eq!(state.mode, GuiMode::Expert);
+        state.set_mode(GuiMode::Simple);
+        assert_eq!(state.mode, GuiMode::Simple);
+    }
+
+    #[test]
+    fn verdict_board_classifies_all_four_kinds() {
+        let valid = SelectionEntry {
+            domain: "a.example".to_owned(),
+            active_strategy: Some("s1".to_owned()),
+            server_bytes_after_hello: Some(1200),
+            ..SelectionEntry::default()
+        };
+        let testing = SelectionEntry {
+            domain: "b.example".to_owned(),
+            active_strategy: None,
+            last_switch_reason: Some("probe".to_owned()),
+            ..SelectionEntry::default()
+        };
+        let error = SelectionEntry {
+            domain: "c.example".to_owned(),
+            active_strategy: Some("s2".to_owned()),
+            last_switch_reason: Some("tls_timeout".to_owned()),
+            ..SelectionEntry::default()
+        };
+        let breaker = SelectionEntry {
+            domain: "d.example".to_owned(),
+            active_strategy: Some("s3".to_owned()),
+            last_switch_reason: Some("breaker_cooldown".to_owned()),
+            ..SelectionEntry::default()
+        };
+
+        assert_eq!(classify_verdict(&valid), VerdictKind::Valid);
+        assert_eq!(classify_verdict(&testing), VerdictKind::Testing);
+        assert_eq!(classify_verdict(&error), VerdictKind::Error);
+        assert_eq!(classify_verdict(&breaker), VerdictKind::BreakerOpen);
+    }
+
+    #[test]
+    fn ladder_sorts_by_score_then_goodput() {
+        let mut state = GuiState::new();
+        state.apply_selection_json(&json!({
+            "entries": [
+                {
+                    "domain": "slow.example",
+                    "active_strategy": "strat_low",
+                    "verdict": "valid",
+                    "score": 80,
+                    "traffic": { "server_bytes_after_hello": 10000 }
+                },
+                {
+                    "domain": "fast-a.example",
+                    "active_strategy": "strat_tie_small",
+                    "verdict": "valid",
+                    "score": 120,
+                    "traffic": { "server_bytes_after_hello": 2048 }
+                },
+                {
+                    "domain": "fast-b.example",
+                    "active_strategy": "strat_tie_big",
+                    "verdict": "valid",
+                    "score": 120,
+                    "traffic": { "server_bytes_after_hello": 8192 }
+                },
+                {
+                    "domain": "broken.example",
+                    "active_strategy": "strat_broken",
+                    "verdict": "breaker_open",
+                    "score": -20,
+                    "traffic": { "server_bytes_after_hello": 0 }
+                }
+            ]
+        }));
+
+        let names: Vec<&str> = state.ladder.iter().map(|e| e.strategy.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "strat_tie_big",
+                "strat_tie_small",
+                "strat_low",
+                "strat_broken"
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_report_redacts_secrets_and_proxy_credentials() {
+        let raw = "proxy=http://alice:hunter2@127.0.0.1:7890/api\n\
+                   Authorization: Bearer sk_live_abc123\n\
+                   token=my_secret_token_999\n\
+                   {\"password\":\"s3cr3t!\",\"api_key\":\"key-xyz\"}\n\
+                   domain=youtube.com strategy=fake_split";
+        let redacted = redact_secrets(raw);
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("alice:"));
+        assert!(!redacted.contains("sk_live_abc123"));
+        assert!(!redacted.contains("my_secret_token_999"));
+        assert!(!redacted.contains("s3cr3t!"));
+        assert!(!redacted.contains("key-xyz"));
+        assert!(redacted.contains("127.0.0.1:7890"));
+        assert!(redacted.contains("domain=youtube.com strategy=fake_split"));
+
+        let mut state = GuiState::new();
+        state.apply_action_result("Диагностика", raw);
+        let report = format_issue_report(&state);
+        assert!(!report.contains("hunter2"));
+        assert!(!report.contains("sk_live_abc123"));
+        assert!(!report.contains("my_secret_token_999"));
+        assert!(report.contains("[REDACTED]"));
+        assert!(report.contains("AdaptiveDPI GUI Report"));
+    }
+
+    #[test]
+    fn handles_unavailable_service_and_tray_sync() {
+        let (client_transport, mut server_transport) = MemoryTransport::pair();
+        server_transport.close();
+
+        let mut client =
+            TransportIpcClient::new(client_transport).with_timeout(Duration::from_millis(50));
+        let err = client
+            .request(Command::Status)
+            .expect_err("closed pipe must fail");
+        assert!(matches!(err, IpcClientError::Unavailable(_)));
+
+        let mut state = GuiState::new();
+        state.mark_unavailable(err.to_string());
+        assert!(!state.service_available);
+        assert_eq!(state.primary_button_label(), "Проверить службу");
+        assert_eq!(state.primary_action(), CliAction::Resume);
+        assert_eq!(state.status_pills()[0].status, PillStatus::Offline);
+        assert_eq!(state.tray.status, TrayStatusKind::Offline);
+
+        let mut tray = NoopTrayController::new();
+        tray.update(&state.tray);
+        assert_eq!(tray.last_state(), Some(&state.tray));
+        assert_eq!(tray.poll_action(), None);
+    }
+
+    #[test]
+    fn cli_action_args_match_real_adpi_cli_contract() {
+        assert_eq!(CliAction::Status.args(), &["status", "--json"]);
+        assert_eq!(
+            CliAction::ListSelection.args(),
+            &["domains", "list", "--selection", "--json"]
+        );
+        assert_eq!(CliAction::Pause.args(), &["pause", "--json"]);
+        assert_eq!(CliAction::Resume.args(), &["resume", "--json"]);
+        assert_eq!(
+            CliAction::ClashStatus.args(),
+            &["clash", "status", "--json"]
+        );
+        assert_eq!(CliAction::ClashSetup.args(), &["clash", "patch"]);
+        assert_eq!(
+            CliAction::Diagnose.args(),
+            &["diagnose", "--suite", "--json"]
+        );
+        assert_eq!(
+            CliAction::Calibrate.args(),
+            &["calibrate", "--service", "all", "--json"]
+        );
+        assert_eq!(CliAction::DoctorIssue.args(), &["doctor", "--issue"]);
+    }
+
+    #[test]
+    fn pipeline_pill_maps_real_service_states() {
+        for (pipeline, expected) in [
+            ("attached", PillStatus::Healthy),
+            ("not_attached", PillStatus::Warning),
+            ("control_only", PillStatus::Warning),
+            ("closing", PillStatus::Warning),
+        ] {
+            let mut state = GuiState::new();
+            state.apply_status_json(&json!({
+                "service": "AdaptiveDPI",
+                "state": "running",
+                "paused": false,
+                "pipeline": pipeline
+            }));
+            let pill = &state.status_pills()[0];
+            assert_eq!(pill.value, pipeline);
+            assert_eq!(pill.status, expected, "pipeline={pipeline}");
+        }
+    }
+
+    #[test]
+    fn verdict_distinguishes_breaker_recovery_from_quarantined() {
+        let recovered = SelectionEntry {
+            domain: "recovered.example".to_owned(),
+            active_strategy: Some("fake_split".to_owned()),
+            last_switch_reason: Some("breaker_recovery".to_owned()),
+            quarantined: false,
+            last_probe_outcome: Some("ok".to_owned()),
+            ..SelectionEntry::default()
+        };
+        assert_eq!(classify_verdict(&recovered), VerdictKind::Valid);
+
+        let quarantined = SelectionEntry {
+            domain: "quarantined.example".to_owned(),
+            active_strategy: Some("disorder".to_owned()),
+            last_switch_reason: Some("breaker_failover".to_owned()),
+            quarantined: true,
+            ..SelectionEntry::default()
+        };
+        assert_eq!(classify_verdict(&quarantined), VerdictKind::BreakerOpen);
+
+        let mut state = GuiState::new();
+        state.apply_selection_json(&json!({
+            "entries": [
+                {
+                    "domain": "q.example",
+                    "active_strategy": "s1",
+                    "last_switch_reason": "breaker_recovery",
+                    "quarantined": [{ "strategy": "s1", "remaining_seconds": 30 }]
+                }
+            ]
+        }));
+        assert_eq!(state.verdicts[0].kind, VerdictKind::BreakerOpen);
+    }
+
+    #[test]
+    fn redact_handles_auth_headers_multiple_bearers_unicode_and_quotes() {
+        let input = "\u{00A0}Authorization: Basic dXNlcjpwYXNzMTIz\n\
+                     \u{2003}Proxy-Authorization: Token tok_abc_111\n\
+                     first Bearer secret_one second bearer secret_two\n\
+                     {\"api-key\":\"esc\\\"aped_secret\",\"pwd\":\"unclosed_end\n\
+                     x-api-key=header_key_999 cookie=sid=xyz123; private-key=pemdata";
+        let out = redact_secrets(input);
+        for leak in [
+            "dXNlcjpwYXNzMTIz",
+            "tok_abc_111",
+            "secret_one",
+            "secret_two",
+            "esc\\\"aped_secret",
+            "unclosed_end",
+            "header_key_999",
+            "xyz123",
+            "pemdata",
+        ] {
+            assert!(!out.contains(leak), "leaked secret `{leak}` in: {out}");
+        }
+        assert!(out.contains("[REDACTED]"));
+
+        // Long Cyrillic string must not panic.
+        let long = format!("токен={} {}", "Ж".repeat(4096), "token=long_secret_val");
+        let long_out = redact_secrets(&long);
+        assert!(!long_out.contains("long_secret_val"));
+    }
+
+    #[test]
+    fn ipc_client_reports_malformed_json_mismatch_and_service_error() {
+        // Malformed JSON
+        let (ct, mut st) = MemoryTransport::pair();
+        st.send(encode_frame(b"{not-json").expect("frame"))
+            .expect("send");
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(100));
+        assert!(matches!(
+            client.request(Command::Status),
+            Err(IpcClientError::Protocol(_))
+        ));
+
+        // RequestIdMismatch
+        let (ct, mut st) = MemoryTransport::pair();
+        st.send(response_frame(99, true, Some(json!({}))))
+            .expect("send");
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(100));
+        assert!(matches!(
+            client.request(Command::Status),
+            Err(IpcClientError::RequestIdMismatch {
+                expected: 1,
+                actual: 99
+            })
+        ));
+
+        // ServiceError
+        let (ct, mut st) = MemoryTransport::pair();
+        st.send(response_frame(1, false, None)).expect("send");
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(100));
+        assert!(matches!(
+            client.request(Command::Status),
+            Err(IpcClientError::ServiceError { .. })
+        ));
+    }
+
+    #[test]
+    fn app_refreshes_state_via_mock_cli_runner() {
+        use std::sync::Arc;
+
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+
+        struct MockRunner;
+        impl CliRunner for MockRunner {
+            fn run(&self, action: CliAction) -> Result<CliOutput, String> {
+                let body = match action {
+                    CliAction::Status => json!({
+                        "service": "AdaptiveDPI",
+                        "version": "1.2.0",
+                        "state": "running",
+                        "paused": false,
+                        "pipeline": "attached"
+                    })
+                    .to_string(),
+                    CliAction::ListSelection => json!({
+                        "entries": [{
+                            "domain": "youtube.com",
+                            "active_strategy": "fake_split",
+                            "last_switch_reason": "breaker_recovery",
+                            "last_probe_outcome": "ok",
+                            "traffic": { "server_bytes_after_hello": 4096 }
+                        }]
+                    })
+                    .to_string(),
+                    CliAction::ClashStatus => json!({
+                        "detected": true,
+                        "patched": true,
+                        "status": "ok"
+                    })
+                    .to_string(),
+                    _ => "{}".to_owned(),
+                };
+                Ok(CliOutput {
+                    success: true,
+                    stdout: body,
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(MockRunner));
+        app.start_refresh();
+        for _ in 0..50 {
+            app.drain_events();
+            if !app.state().busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(!app.state().busy);
+        assert!(app.state().service_available);
+        assert_eq!(app.state().status_pills()[0].status, PillStatus::Healthy);
+        assert_eq!(app.state().status_pills()[3].status, PillStatus::Healthy);
+        assert_eq!(app.state().verdicts.len(), 1);
+        assert_eq!(app.state().verdicts[0].kind, VerdictKind::Valid);
+    }
+
+    #[test]
+    fn format_diagnose_and_calibrate_summaries_are_human_readable() {
+        let diag = serde_json::json!({
+            "summary": {
+                "headline": "все проверенные сервисы доступны без признаков блокировки",
+                "ok": 2,
+                "total": 2,
+                "blocked": 0
+            },
+            "entries": [
+                {
+                    "domain": "youtube.com",
+                    "verdict": "ok",
+                    "strategy": null,
+                    "tcp": { "latency_ms": 68 },
+                    "tls": { "latency_ms": 239 }
+                },
+                {
+                    "domain": "discord.com",
+                    "verdict": "ok",
+                    "strategy": "tls_fake_sni",
+                    "tcp": { "latency_ms": 80 },
+                    "tls": { "latency_ms": 246 }
+                }
+            ]
+        })
+        .to_string();
+        let diag_text = crate::model::format_diagnose_summary(&diag).expect("diagnose summary");
+        assert!(diag_text.contains("2/2 OK"));
+        assert!(diag_text.contains("youtube.com — OK (TCP 68 ms, TLS 239 ms)"));
+        assert!(diag_text.contains("discord.com — OK [tls_fake_sni] (TCP 80 ms, TLS 246 ms)"));
+
+        let cal = serde_json::json!({
+            "tally": "1/1 ok",
+            "apply": { "requested": false, "saved": false },
+            "targets": [
+                {
+                    "service": "youtube",
+                    "domain": "youtube.com",
+                    "winner": "tls_fake_sni",
+                    "winner_median_ms": 140,
+                    "completeness": "complete"
+                }
+            ]
+        })
+        .to_string();
+        let cal_text = crate::model::format_calibrate_summary(&cal).expect("calibrate summary");
+        assert!(cal_text.contains("пробный прогон"));
+        assert!(cal_text.contains("youtube: кандидат `tls_fake_sni` (140 ms)"));
+    }
+
+    #[test]
+    fn clash_args_append_profile_path_when_provided() {
+        assert_eq!(
+            CliAction::ClashSetup.args_with_profile(Some(r"C:\profiles\my.yaml")),
+            vec!["clash", "patch", "--profile", r"C:\profiles\my.yaml"]
+        );
+        assert_eq!(
+            CliAction::ClashStatus.args_with_profile(Some("   ")),
+            vec!["clash", "status", "--json"]
+        );
+        assert_eq!(
+            CliAction::ClashRestore.args_with_profile(Some(r"C:\profiles\my.yaml")),
+            vec!["clash", "restore", "--profile", r"C:\profiles\my.yaml"]
+        );
+        assert_eq!(
+            CliAction::Diagnose.args_with_profile(Some(r"C:\profiles\my.yaml")),
+            vec!["diagnose", "--suite", "--json"]
+        );
+    }
+
+    #[test]
+    fn simple_status_headline_matches_service_state() {
+        let mut state = GuiState::new();
+        assert_eq!(state.service_status_headline(), "Служба недоступна");
+        assert_eq!(state.primary_button_label(), "Проверить службу");
+
+        state.apply_status_json(&serde_json::json!({ "paused": false }));
+        assert_eq!(state.service_status_headline(), "Защита активна");
+        assert_eq!(state.primary_button_label(), "Приостановить защиту");
+
+        state.apply_status_json(&serde_json::json!({ "paused": true }));
+        assert_eq!(state.service_status_headline(), "Служба на паузе");
+        assert_eq!(state.primary_button_label(), "Возобновить защиту");
+
+        state
+            .apply_status_json(&serde_json::json!({ "paused": false, "fatal": "WinDivert error" }));
+        assert_eq!(state.service_status_headline(), "Ошибка pipeline");
+    }
+
+    #[test]
+    fn discover_clash_profiles_excludes_index_and_helpers() {
+        let dir =
+            std::env::temp_dir().join(format!("adpi-gui-clash-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("profiles.yaml"), "current: abc").expect("write index");
+        std::fs::write(dir.join("Merge.yaml"), "").expect("write merge");
+        std::fs::write(dir.join("Script.yaml"), "").expect("write script");
+        std::fs::write(dir.join("script.yml"), "").expect("write script yml");
+        std::fs::write(dir.join("R123.yaml"), "proxies: []").expect("write profile");
+        std::fs::write(dir.join("notes.txt"), "ignore").expect("write txt");
+
+        let found = crate::model::discover_clash_profiles_in(std::slice::from_ref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("R123.yaml"), "unexpected: {found:?}");
+    }
+
+    #[test]
+    fn format_diagnose_summary_handles_empty_and_invalid_json() {
+        assert_eq!(crate::model::format_diagnose_summary("not json"), None);
+        assert_eq!(
+            crate::model::format_diagnose_summary(r#"{"entries":[]}"#),
+            None
+        );
+        let tls_only = crate::model::format_diagnose_summary(
+            r#"{"entries":[{"domain":"a.test","verdict":"inconclusive","tls":{"latency_ms":55}}]}"#,
+        )
+        .expect("tls-only summary");
+        assert!(tls_only.contains("НЕОПРЕДЕЛЕНО"));
+        assert!(tls_only.contains("TLS 55 ms"));
+    }
+
+    #[test]
+    fn calibrate_target_args_and_cli_error_formatter() {
+        use crate::ipc_client::CalibrateTarget;
+
+        assert_eq!(
+            CliAction::Calibrate.args_with_options(None, CalibrateTarget::YouTube),
+            vec!["calibrate", "--service", "youtube", "--json"]
+        );
+        assert_eq!(
+            CliAction::Calibrate.args_with_options(None, CalibrateTarget::All),
+            vec!["calibrate", "--service", "all", "--json"]
+        );
+
+        let err = r#"{"code":"clash_profile_not_found","message":"could not auto-discover active Clash Verge profile; pass --profile <path>","status":"error"}"#;
+        let pretty = crate::model::format_cli_error(err);
+        assert!(pretty.contains("Выбрать файл..."), "got: {pretty}");
+
+        let ctrl =
+            r#"{"code":"control_unreachable","message":"example.com timeout","status":"error"}"#;
+        assert!(crate::model::format_cli_error(ctrl).contains("example.com timeout"));
+        assert_eq!(crate::model::format_cli_error("plain error"), "plain error");
+    }
+
+    #[test]
+    fn run_cancellable_honors_pre_set_cancel_flag() {
+        use crate::ipc_client::CliRunner;
+        let runner = crate::ipc_client::ProcessCliRunner::new("nonexistent-adpi-cli.exe");
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let res = runner.run_cancellable(
+            CliAction::Calibrate,
+            None,
+            crate::ipc_client::CalibrateTarget::All,
+            &cancel,
+        );
+        assert!(res.unwrap_err().contains("отменена"));
+    }
+
+    #[test]
+    fn format_clash_status_and_action_summaries() {
+        let status = r#"{"backup_exists":false,"has_rules_section":true,"malformed_markers":false,"managed_rule_count":0,"patched":false,"profile":"C:\\p.yaml"}"#;
+        let text = crate::model::format_clash_status_summary(status).expect("status summary");
+        assert!(text.contains("ещё не добавлены"), "got: {text}");
+
+        let restore_noop =
+            "profile: C:\\p.yaml\nchanged: false\nremoved_rules: 0\nrestored_from_backup: false\n";
+        let rtext = crate::model::format_clash_action_summary(true, restore_noop).expect("restore");
+        assert!(rtext.contains("не было"), "got: {rtext}");
+
+        let patched =
+            "profile: C:\\p.yaml\nchanged: true\nmanaged_rules: 18\nbackup_created: true\n";
+        let ptext = crate::model::format_clash_action_summary(false, patched).expect("patch");
+        assert!(ptext.contains("18 DIRECT-правил"), "got: {ptext}");
+        assert!(ptext.contains("Резервная копия"), "got: {ptext}");
+        assert!(ptext.contains("ничего не скачивалось"), "got: {ptext}");
+
+        let patched_no_backup =
+            "profile: C:\\p.yaml\nchanged: true\nmanaged_rules: 5\nbackup_created: false\n";
+        let ptext2 =
+            crate::model::format_clash_action_summary(false, patched_no_backup).expect("patch2");
+        assert!(ptext2.contains("5 DIRECT-правил"), "got: {ptext2}");
+        assert!(!ptext2.contains("Резервная копия"), "got: {ptext2}");
+
+        assert_eq!(
+            crate::model::format_clash_action_summary(false, "changed: maybe\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn theme_format_bytes_and_nav_tab_sync_and_explorer_guard() {
+        assert_eq!(crate::theme::format_bytes_human(512), "512 Б");
+        assert_eq!(crate::theme::format_bytes_human(2048), "2 КБ");
+        assert_eq!(crate::theme::format_bytes_human(1_048_575), "1.0 МБ");
+        assert_eq!(crate::theme::format_bytes_human(15_244_247), "14.5 МБ");
+        assert_eq!(crate::theme::format_bytes_human(1_073_741_823), "1.00 ГБ");
+
+        let mut state = GuiState::new();
+        assert_eq!(state.active_tab, crate::model::NavTab::Overview);
+        assert!(state.expert_only_active);
+        state.set_tab(crate::model::NavTab::Expert);
+        assert_eq!(state.mode, GuiMode::Expert);
+        state.set_tab(crate::model::NavTab::ClashVerge);
+        assert_eq!(state.mode, GuiMode::Simple);
+
+        assert!(crate::ipc_client::reveal_file_in_explorer(r"\\server\share\a.yaml").is_err());
+        assert!(crate::ipc_client::reveal_file_in_explorer("//server/share/a.yaml").is_err());
+        let mixed1 = crate::ipc_client::reveal_file_in_explorer(r"\/server\share\a.yaml")
+            .expect_err("mixed UNC prefix must fail");
+        assert!(mixed1.contains("UNC"), "got: {mixed1}");
+        let mixed2 = crate::ipc_client::reveal_file_in_explorer(r"/\server\share\a.yaml")
+            .expect_err("mixed UNC prefix must fail");
+        assert!(mixed2.contains("UNC"), "got: {mixed2}");
+        assert!(crate::ipc_client::reveal_file_in_explorer("relative/a.yaml").is_err());
+        assert!(
+            crate::ipc_client::reveal_file_in_explorer(r"C:\definitely-missing-adpi.yaml").is_err()
+        );
+        assert!(!crate::ipc_client::CalibrateTarget::YouTube
+            .label()
+            .contains("30с"));
+    }
+
+    #[test]
+    fn liquid_glass_geometry_bounds_and_mood_accents() {
+        let rect = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(10.0_f32, 20.0_f32),
+            eframe::egui::vec2(200.0_f32, 100.0_f32),
+        );
+        let pts = crate::theme::rounded_rect_perimeter_points(rect, 16.0_f32, 6);
+        assert!(!pts.is_empty());
+        for p in &pts {
+            assert!(
+                p.x >= rect.left() - 0.01_f32
+                    && p.x <= rect.right() + 0.01_f32
+                    && p.y >= rect.top() - 0.01_f32
+                    && p.y <= rect.bottom() + 0.01_f32,
+                "point out of bounds: {p:?} for {rect:?}"
+            );
+        }
+
+        let zero_pts = crate::theme::rounded_rect_perimeter_points(rect, 0.0_f32, 6);
+        assert_eq!(zero_pts.len(), 4);
+        let huge_pts = crate::theme::rounded_rect_perimeter_points(rect, 999.0_f32, 4);
+        assert!(!huge_pts.is_empty());
+        assert!(crate::theme::rounded_rect_perimeter_points(
+            eframe::egui::Rect::NOTHING,
+            8.0_f32,
+            4
+        )
+        .is_empty());
+
+        let a = crate::theme::mood_accent(crate::theme::BackdropMood::Active);
+        let p = crate::theme::mood_accent(crate::theme::BackdropMood::Paused);
+        let o = crate::theme::mood_accent(crate::theme::BackdropMood::Offline);
+        assert_ne!(a, p);
+        assert_ne!(a, o);
+        assert_ne!(p, o);
+    }
+
+    #[test]
+    fn headless_static_layout_stays_within_window_bounds() {
+        let ctx = eframe::egui::Context::default();
+        let w = 1040.0_f32;
+        let h = 680.0_f32;
+        let mut base_state = GuiState::new();
+        base_state.apply_clash_status_json(&serde_json::json!({
+            "profile": r"C:\Users\Roman\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev\profiles\LLrXjvcXBWvW.yaml",
+            "patched": true,
+            "managed_rule_count": 36,
+            "backup_exists": true
+        }));
+        base_state.ladder.push(crate::model::LadderEntry {
+            strategy: "tls_fake_sni".to_owned(),
+            score: 100,
+            goodput_bytes: 15_096_051,
+            domains_count: 15,
+            state_label: "valid",
+            is_active: true,
+        });
+
+        base_state.last_action_label = Some("Статус Clash Verge".to_owned());
+        base_state.last_action_summary = Some(
+            "Профиль уже настроен: добавлено 36 DIRECT-правил, резервная копия есть.".to_owned(),
+        );
+        base_state.last_action_output =
+            Some(r#"{"patched":true,"managed_rule_count":36,"backup_exists":true}"#.to_owned());
+
+        for tab in crate::model::NavTab::ALL {
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::pos2(0.0_f32, 0.0_f32),
+                    eframe::egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                let mut st = base_state.clone();
+                st.set_tab(tab);
+                eframe::egui::CentralPanel::default()
+                    .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
+                    .show(ctx, |ui| {
+                        crate::theme::paint_window_backdrop(
+                            ui.painter(),
+                            ctx.screen_rect(),
+                            18.0_f32,
+                            crate::theme::BackdropMood::Active,
+                        );
+                        let total = ui.max_rect();
+                        let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
+                        let sidebar_rect = eframe::egui::Rect::from_min_max(
+                            total.min,
+                            eframe::egui::pos2(total.left() + sidebar_w, total.bottom()),
+                        );
+                        let content_rect = eframe::egui::Rect::from_min_max(
+                            eframe::egui::pos2(sidebar_rect.right() + 14.0_f32, total.top()),
+                            total.max,
+                        );
+                        let mut s_ui =
+                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(sidebar_rect));
+                        let _ = crate::views::render_sidebar(
+                            &mut s_ui,
+                            &mut st,
+                            crate::theme::BackdropMood::Active,
+                        );
+                        let mut c_ui =
+                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(content_rect));
+                        crate::theme::render_titlebar_drag_strip(
+                            &mut c_ui,
+                            tab.label(),
+                            Some(("Активна", crate::theme::ACCENT_GREEN)),
+                        );
+                        c_ui.add_space(6.0_f32);
+                        eframe::egui::ScrollArea::vertical()
+                            .id_salt(("test_scroll", tab.label()))
+                            .auto_shrink([false, false])
+                            .show(&mut c_ui, |ui| {
+                                let _ = match tab {
+                                    crate::model::NavTab::Overview => {
+                                        crate::views::render_overview_tab(
+                                            ui,
+                                            &st,
+                                            crate::theme::BackdropMood::Active,
+                                        )
+                                    }
+                                    crate::model::NavTab::ClashVerge => {
+                                        crate::views::render_clash_tab(ui, &mut st)
+                                    }
+                                    crate::model::NavTab::Calibrate => {
+                                        crate::views::render_calibrate_tab(ui, &mut st)
+                                    }
+                                    crate::model::NavTab::Expert => {
+                                        crate::views::render_expert_tab(ui, &mut st)
+                                    }
+                                };
+                            });
+                    });
+            });
+            assert!(!output.shapes.is_empty(), "empty shapes for {tab:?}");
+            let mut found_title_badge = false;
+            let mut hero_title_min_y: Option<f32> = None;
+            for clipped in &output.shapes {
+                let raw = clipped.shape.visual_bounding_rect();
+                if raw.is_positive() && tab != crate::model::NavTab::Expert {
+                    assert!(
+                        raw.max.x <= w + 2.0_f32,
+                        "unclipped right-edge overflow on {tab:?}: {raw:?} > {w}"
+                    );
+                }
+                if let eframe::egui::Shape::Text(t) = &clipped.shape {
+                    if t.galley.text() == "Активна" {
+                        found_title_badge = true;
+                        assert!(
+                            raw.min.x > w * 0.6_f32 && raw.max.x <= w,
+                            "titlebar status badge misplaced on {tab:?}: {raw:?}"
+                        );
+                    }
+                    if tab == crate::model::NavTab::Overview && t.galley.text() == "Защита активна"
+                    {
+                        hero_title_min_y =
+                            Some(hero_title_min_y.map_or(raw.min.y, |prev| prev.min(raw.min.y)));
+                    }
+                    if tab == crate::model::NavTab::Overview
+                        && matches!(t.galley.text(), "Приостановить защиту" | "Проверить сайты")
+                    {
+                        assert!(
+                            raw.max.x > w - 70.0_f32 && raw.max.x <= w,
+                            "right-aligned button drifted left on Overview: {} {:?}",
+                            t.galley.text(),
+                            raw
+                        );
+                    }
+                    if tab == crate::model::NavTab::ClashVerge
+                        && t.galley.text() == "Выбрать файл..."
+                    {
+                        assert!(
+                            raw.max.x > w - 80.0_f32 && raw.max.x <= w,
+                            "right-aligned picker button drifted left on ClashVerge: {raw:?}"
+                        );
+                    }
+                }
+            }
+            assert!(found_title_badge, "titlebar badge not rendered on {tab:?}");
+            if tab == crate::model::NavTab::Overview {
+                let y = hero_title_min_y.expect("hero title rendered on Overview");
+                assert!(
+                    y < 105.0_f32,
+                    "hero title shifted downward below orb midpoint: min.y={y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clash_snapshot_stores_profile_rules_and_backup_and_effective_path() {
+        let mut state = GuiState::new();
+        assert_eq!(state.effective_clash_profile_path(), None);
+
+        state.apply_clash_status_json(&serde_json::json!({
+            "profile": r"C:\Users\Roman\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev\profiles\abc.yaml",
+            "patched": true,
+            "managed_rule_count": 36,
+            "backup_exists": true
+        }));
+        assert!(state.clash.patched);
+        assert_eq!(state.clash.managed_rule_count, 36);
+        assert!(state.clash.backup_exists);
+        assert_eq!(
+            state.effective_clash_profile_path(),
+            Some(
+                r"C:\Users\Roman\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev\profiles\abc.yaml"
+            )
+        );
+
+        state.clash_profile_path = r"C:\manual.yaml".to_owned();
+        assert_eq!(
+            state.effective_clash_profile_path(),
+            Some(r"C:\manual.yaml")
+        );
+    }
+
+    #[test]
+    fn app_window_icon_loads_from_repo_logo_ico() {
+        let icon = crate::icon::load_app_icon().expect("docs/assets/logo.ico must decode");
+        assert_eq!(icon.width, 128);
+        assert_eq!(icon.height, 128);
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        assert!(
+            icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+            "decoded icon must contain opaque pixels"
+        );
+    }
+
+    #[test]
+    fn extract_ico_png_handles_malformed_and_fallback() {
+        assert_eq!(crate::icon::extract_ico_png(&[], 128), None);
+        assert_eq!(crate::icon::extract_ico_png(&[0, 0, 2, 0, 1, 0], 128), None);
+        assert_eq!(crate::icon::extract_ico_png(&[0, 0, 1, 0, 0, 0], 128), None);
+        assert_eq!(
+            crate::icon::extract_ico_png(&[0, 0, 1, 0, 1, 0, 0, 0], 128),
+            None
+        );
+
+        // Overflowing offset + size must return None without panicking.
+        let mut overflow_ico = vec![0u8; 22];
+        overflow_ico[..6].copy_from_slice(&[0, 0, 1, 0, 1, 0]);
+        overflow_ico[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
+        overflow_ico[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(crate::icon::extract_ico_png(&overflow_ico, 128), None);
+
+        // Synthetic 2-entry ICO (16x16 and 256x256 encoded as 0x0): fallback picks 256x256.
+        let small_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1];
+        let large_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 2, 3];
+        let header_and_dir = 6 + 16 * 2;
+        let off_small = header_and_dir as u32;
+        let off_large = off_small + small_png.len() as u32;
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&[0, 0, 1, 0, 2, 0]);
+        // Entry 0: 16x16
+        ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(small_png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&off_small.to_le_bytes());
+        // Entry 1: 256x256 (0x0)
+        ico.extend_from_slice(&[0, 0, 0, 0, 1, 0, 32, 0]);
+        ico.extend_from_slice(&(large_png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&off_large.to_le_bytes());
+        ico.extend_from_slice(&small_png);
+        ico.extend_from_slice(&large_png);
+
+        assert_eq!(
+            crate::icon::extract_ico_png(&ico, 128),
+            Some(large_png.as_slice())
+        );
+        assert_eq!(
+            crate::icon::extract_ico_png(&ico, 16),
+            Some(small_png.as_slice())
+        );
+    }
+}

@@ -12,16 +12,22 @@ use adpi_config::{
 
 use serde_json::Value;
 
-use super::probe::{Stage2Verdict, TargetCalibration};
+use super::probe::{CalibrationCompleteness, Stage2Verdict, TargetCalibration};
+use super::report::describe_tally;
 use super::{CalibrateIpc, CalibrateService, CalibrateTarget, CliFailure};
 
 pub(super) static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Сводка применения конфигурации при `--apply`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ApplySummary {
     pub(crate) requested: bool,
+    pub(crate) saved: bool,
+    // Служба может установить правила в конвейер до перезапуска захвата или DNS.
     pub(crate) applied: bool,
+    pub(crate) restart_required: bool,
+    pub(crate) state: Option<&'static str>,
+    pub(crate) new_version: Option<u64>,
     pub(crate) config_dir: Option<String>,
     pub(crate) updated_patterns: Vec<String>,
     pub(crate) added_patterns: Vec<String>,
@@ -29,9 +35,36 @@ pub(crate) struct ApplySummary {
     pub(crate) error: Option<String>,
 }
 
-/// Подтверждает только доступность настроенного HTTPS-ресурса выбранного кандидата.
+impl ApplySummary {
+    pub(super) fn from_response(response: &Value) -> Self {
+        let applied = response["applied"].as_bool().unwrap_or(false);
+        let state = response["state"].as_str();
+        let restart_required =
+            response["restart_required"] == true || state == Some("requires_restart");
+        let state = match state {
+            Some("failed") => "failed",
+            _ if restart_required => "requires_restart",
+            Some("active") | None if applied => "active",
+            _ => "pending",
+        };
+        Self {
+            requested: true,
+            saved: true,
+            applied,
+            restart_required,
+            state: Some(state),
+            new_version: response["new_version"].as_u64(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Подтверждает только полную доступность настроенного HTTPS-ресурса выбранного кандидата.
 fn applicable_winner(item: &TargetCalibration) -> Option<&str> {
-    if item.direct_accessible {
+    if item.direct_accessible
+        || item.stage2_schannel_inconclusive
+        || item.completeness != CalibrationCompleteness::Full
+    {
         return None;
     }
     let service = item.service?;
@@ -55,6 +88,41 @@ fn applicable_winner(item: &TargetCalibration) -> Option<&str> {
             reached_cap: false,
         } if *bytes_read > 0 && *length == *bytes_read as u64 => Some(winner),
         _ => None,
+    }
+}
+
+#[must_use]
+pub(super) fn sweep_completeness(results: &[TargetCalibration]) -> CalibrationCompleteness {
+    if results.is_empty() {
+        return CalibrationCompleteness::Failed;
+    }
+    let all_direct = results
+        .iter()
+        .all(|item| item.completeness == CalibrationCompleteness::Direct);
+    if all_direct {
+        return CalibrationCompleteness::Direct;
+    }
+    let all_full_or_direct = results.iter().all(|item| {
+        matches!(
+            item.completeness,
+            CalibrationCompleteness::Full | CalibrationCompleteness::Direct
+        )
+    });
+    if all_full_or_direct {
+        return CalibrationCompleteness::Full;
+    }
+    let any_ok_or_partial = results.iter().any(|item| {
+        matches!(
+            item.completeness,
+            CalibrationCompleteness::Full
+                | CalibrationCompleteness::Partial
+                | CalibrationCompleteness::Direct
+        )
+    });
+    if any_ok_or_partial {
+        CalibrationCompleteness::Partial
+    } else {
+        CalibrationCompleteness::Failed
     }
 }
 
@@ -1147,7 +1215,29 @@ pub(super) fn apply_calibration_results(
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
     baseline_store_version: Option<u64>,
+    allow_partial: bool,
 ) -> ApplySummary {
+    let completeness = sweep_completeness(results);
+    if completeness == CalibrationCompleteness::Partial && !allow_partial {
+        let note = if has_applicable_winners(results) {
+            format!(
+                "частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы)",
+                describe_tally(results)
+            )
+        } else {
+            format!(
+                "частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён",
+                describe_tally(results)
+            )
+        };
+        return ApplySummary {
+            requested: true,
+            config_dir: data_root.map(|dir| dir.display().to_string()),
+            notes: vec![note],
+            ..ApplySummary::default()
+        };
+    }
+
     if !has_applicable_winners(results) {
         let notes = results
             .iter()
@@ -1165,27 +1255,20 @@ pub(super) fn apply_calibration_results(
             .collect();
         return ApplySummary {
             requested: true,
-            applied: false,
             config_dir: data_root.map(|dir| dir.display().to_string()),
-            updated_patterns: Vec::new(),
-            added_patterns: Vec::new(),
             notes,
-            error: None,
+            ..ApplySummary::default()
         };
     }
 
     let Some(dir) = data_root else {
         return ApplySummary {
             requested: true,
-            applied: false,
-            config_dir: None,
-            updated_patterns: Vec::new(),
-            added_patterns: Vec::new(),
-            notes: Vec::new(),
             error: Some(
                 "переменная окружения ProgramData не задана — невозможно найти domains.toml"
                     .to_owned(),
             ),
+            ..ApplySummary::default()
         };
     };
 
@@ -1205,24 +1288,18 @@ pub(super) fn apply_calibration_results(
             };
             return ApplySummary {
                 requested: true,
-                applied: false,
                 config_dir: Some(dir_display),
-                updated_patterns: Vec::new(),
-                added_patterns: Vec::new(),
-                notes: Vec::new(),
                 error: Some(detail),
+                ..ApplySummary::default()
             };
         }
     };
 
     let failed = |error| ApplySummary {
         requested: true,
-        applied: false,
         config_dir: Some(dir_display.clone()),
-        updated_patterns: Vec::new(),
-        added_patterns: Vec::new(),
-        notes: Vec::new(),
         error: Some(error),
+        ..ApplySummary::default()
     };
     let read = |name| -> Result<String, String> {
         let path = dir.join(name);
@@ -1319,12 +1396,11 @@ pub(super) fn apply_calibration_results(
     if changes().next().is_none() {
         return ApplySummary {
             requested: true,
-            applied: false,
             config_dir: Some(dir_display),
             updated_patterns: base_patch.updated_patterns,
             added_patterns: base_patch.added_patterns,
             notes: base_patch.notes,
-            error: None,
+            ..ApplySummary::default()
         };
     }
 
@@ -1402,37 +1478,27 @@ pub(super) fn apply_calibration_results(
     match ipc.apply_config(dir) {
         Ok(response) => {
             ctx.remove_backups();
-            let applied = response
-                .get("applied")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let mut notes = base_patch.notes;
-            if !applied {
-                notes.push(
-                    "изменения сохранены в конфигурации, но не применены к активному пакетному конвейеру (applied = false)"
+            let mut summary = ApplySummary::from_response(&response);
+            summary.config_dir = Some(dir_display);
+            summary.updated_patterns = base_patch.updated_patterns;
+            summary.added_patterns = base_patch.added_patterns;
+            summary.notes = base_patch.notes;
+            if !summary.applied {
+                summary.notes.push(
+                    "служба не подтвердила применение правил к конвейеру (applied = false)"
                         .to_owned(),
                 );
             }
-            ApplySummary {
-                requested: true,
-                applied,
-                config_dir: Some(dir_display),
-                updated_patterns: base_patch.updated_patterns,
-                added_patterns: base_patch.added_patterns,
-                notes,
-                error: None,
-            }
+            summary
         }
         Err(failure) => {
             let err_msg = handle_apply_failure(&failure, &ctx, ipc, baseline_store_version);
             ApplySummary {
                 requested: true,
-                applied: false,
                 config_dir: Some(dir_display),
-                updated_patterns: Vec::new(),
-                added_patterns: Vec::new(),
                 notes: base_patch.notes,
                 error: Some(err_msg),
+                ..ApplySummary::default()
             }
         }
     }

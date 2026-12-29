@@ -7,15 +7,20 @@ use adpi_config::{
     read_user_domains, validate_bundle, DirectoryLock, ACTIVE_FILE_NAME, DOMAINS_FILE,
     DOMAINS_USER_FILE, SERVICE_FILE, STRATEGIES_FILE,
 };
-use adpi_win::doh::HttpsBodyProbeOutcome;
+use adpi_win::doh::{HttpsBodyProbeOutcome, HttpsResponseOutcome};
 use serde_json::json;
 
-use super::apply::{patch_domains_toml, scan_rule_spans, TEMP_FILE_SEQ};
+use super::apply::{patch_domains_toml, scan_rule_spans, sweep_completeness, TEMP_FILE_SEQ};
 use super::probe::{
-    build_tls_client_hello, calibrate_one_domain, classify_stage2_outcome, ControlCheck,
-    Stage2Verdict, StrategyTrial, TargetCalibration, TargetResolution, TlsAttemptOutcome,
-    STAGE2_MAX_BODY_BYTES,
+    build_tls_client_hello, calibrate_one_domain, classify_stage2_outcome, compute_completeness,
+    compute_ws_accept, evaluate_discord_app_response, evaluate_discord_cdn_response,
+    evaluate_youtube_cdn_204_response, evaluate_youtube_volume_response, extract_youtube_cdn_host,
+    generate_ws_key, looks_like_block_notice, probe_ws_over_stream, validate_ws_upgrade_response,
+    CalibrationCompleteness, ControlCheck, DeepProbeResult, Stage2Verdict, StrategyTrial,
+    TargetCalibration, TargetResolution, TlsAttemptOutcome, YouTubeCdnCache, PNG_MAGIC,
+    STAGE2_MAX_BODY_BYTES, YOUTUBE_CDN_MAX_DISCOVERY_ATTEMPTS,
 };
+use super::report::describe_tally;
 use super::*;
 
 const SAMPLE_SERVICE_TOML: &str = r#"version = 1
@@ -123,6 +128,7 @@ struct MockIpc {
     events: Vec<String>,
     active_override: Option<String>,
     fail_set_override: bool,
+    fail_end: bool,
     apply_error: Option<CliFailure>,
     apply_outcomes: VecDeque<Result<Value, CliFailure>>,
     apply_actions: VecDeque<MockApplyAction>,
@@ -150,6 +156,7 @@ impl MockIpc {
             events: Vec::new(),
             active_override: None,
             fail_set_override: false,
+            fail_end: false,
             apply_error: None,
             apply_outcomes: VecDeque::new(),
             apply_actions: VecDeque::new(),
@@ -168,6 +175,13 @@ impl CalibrateIpc for MockIpc {
         Ok(())
     }
     fn end_calibration(&mut self) -> Result<(), CliFailure> {
+        if self.fail_end {
+            return Err(CliFailure::new(
+                ExitCode::Runtime,
+                "end_failed",
+                "lease still held",
+            ));
+        }
         Ok(())
     }
     fn status(&mut self) -> Result<Value, CliFailure> {
@@ -452,6 +466,13 @@ fn direct_baseline_2_of_2_marks_accessible_without_strategy_enumeration() {
     assert_eq!(result.code, ExitCode::Ok);
     let doc: Value = serde_json::from_str(&result.stdout).expect("valid json");
     assert_eq!(doc["targets"][0]["direct_accessible"], true);
+    assert_eq!(doc["targets"][0]["application_status"], "not_checked");
+    assert_eq!(doc["targets"][0]["application_checks"], 0);
+    assert_eq!(
+        doc["targets"][0].get("application_success_rate"),
+        Some(&Value::Null)
+    );
+    assert_eq!(doc["targets"][0]["application_verified"], false);
     assert_eq!(doc["targets"][0]["winner"], "direct");
     assert_eq!(doc["targets"][0]["trials"].as_array().unwrap().len(), 0);
     assert_eq!(doc["apply"]["requested"], true);
@@ -625,6 +646,8 @@ strategy_candidates = [\"http_host_split\"]
         strategy_trials: Vec::new(),
         stage2_url: None,
         stage2_schannel_inconclusive: false,
+        deep_probes: Vec::new(),
+        completeness: CalibrationCompleteness::Full,
         winner: Some("tls_fake_badsum".to_owned()),
         winner_median_ms: Some(90),
         note: "ok".to_owned(),
@@ -702,9 +725,12 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
                 content_length: Some(4096),
                 reached_cap: false,
             }),
+            deep_probes: Vec::new(),
         }],
         stage2_url: CalibrateService::YouTube.stage2_url().map(str::to_owned),
         stage2_schannel_inconclusive: false,
+        deep_probes: Vec::new(),
+        completeness: CalibrationCompleteness::Full,
         winner: Some("tls_unknown_bad".to_owned()),
         winner_median_ms: Some(50),
         note: "ok".to_owned(),
@@ -716,6 +742,7 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
         Some(&dir),
         &mut ipc,
         Some(1),
+        false,
     );
     assert!(!summary_bad.applied);
     assert!(summary_bad.error.is_some());
@@ -754,9 +781,12 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
                 content_length: Some(4096),
                 reached_cap: false,
             }),
+            deep_probes: Vec::new(),
         }],
         stage2_url: CalibrateService::YouTube.stage2_url().map(str::to_owned),
         stage2_schannel_inconclusive: false,
+        deep_probes: Vec::new(),
+        completeness: CalibrationCompleteness::Full,
         winner: Some("tls_multidisorder".to_owned()),
         winner_median_ms: Some(80),
         note: "ok".to_owned(),
@@ -772,6 +802,7 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
         Some(&dir),
         &mut ipc,
         Some(1),
+        false,
     );
     assert!(!summary_err.applied);
     assert!(summary_err.error.as_deref().unwrap().contains("откачен"));
@@ -828,9 +859,12 @@ action = \"exclude\"
             latencies_ms: vec![45, 55],
             errors: Vec::new(),
             stage2_verdict: None,
+            deep_probes: Vec::new(),
         }],
         stage2_url: None,
         stage2_schannel_inconclusive: false,
+        deep_probes: Vec::new(),
+        completeness: CalibrationCompleteness::Full,
         winner: Some("tls_fake_sni".to_owned()),
         winner_median_ms: Some(50),
         note: "ok".to_owned(),
@@ -872,6 +906,8 @@ action = \"exclude\"
         strategy_trials: Vec::new(),
         stage2_url: None,
         stage2_schannel_inconclusive: false,
+        deep_probes: Vec::new(),
+        completeness: CalibrationCompleteness::Full,
         winner: Some("tls_fake_sni".to_owned()),
         winner_median_ms: Some(50),
         note: "ok".to_owned(),
@@ -997,7 +1033,11 @@ fn transport_ipc_sends_override_and_config_apply_wire_commands() {
 fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
     use std::io::Cursor;
 
-    for answer in ["y\n", "Да\n"] {
+    for (answer, mode, fail_end) in [
+        ("y\n", ApplyMode::Ask, false),
+        ("Да\n", ApplyMode::AskSetup, false),
+        ("y\n", ApplyMode::AskSetup, true),
+    ] {
         let dir = temp_config_dir("ask-confirm");
         let domains_original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\", \"tls_fake_sni\"]\n";
         fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
@@ -1041,18 +1081,35 @@ fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
             ],
         );
 
-        prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
-            status: 200,
-            bytes_read: 4096,
-            content_length: Some(4096),
-            reached_cap: false,
-        }]);
+        prober.push_stage2_outcomes(vec![
+            HttpsBodyProbeOutcome::Completed {
+                status: 200,
+                bytes_read: 4096,
+                content_length: Some(4096),
+                reached_cap: false,
+            },
+            // redirector.googlevideo.com discovery (no CDN host)
+            HttpsBodyProbeOutcome::Completed {
+                status: 204,
+                bytes_read: 0,
+                content_length: None,
+                reached_cap: false,
+            },
+            // youtube-video-volume (32 KiB complete body)
+            HttpsBodyProbeOutcome::Completed {
+                status: 200,
+                bytes_read: 32_768,
+                content_length: Some(32_768),
+                reached_cap: false,
+            },
+        ]);
 
+        ipc.fail_end = fail_end;
         let mut reader = Cursor::new(answer.as_bytes());
         let mut writer = Vec::new();
         let result = run_with_interactive_deps(
             &CalibrateTarget::Service(CalibrateService::YouTube),
-            ApplyMode::Ask,
+            mode,
             OutputFormat::Text,
             Some(&dir),
             &mut ipc,
@@ -1061,8 +1118,22 @@ fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
             &mut writer,
         );
 
+        if fail_end {
+            assert_eq!(ipc.apply_calls, 1);
+            assert_eq!(result.code, ExitCode::Runtime);
+            assert!(result.stdout.is_empty());
+            assert!(result.stderr.contains("lease still held"));
+            fs::remove_dir_all(&dir).unwrap();
+            continue;
+        }
         assert_eq!(result.code, ExitCode::Ok);
-        assert!(result.stdout.is_empty(), "{}", result.stdout);
+        if mode == ApplyMode::AskSetup {
+            let summary: Value = serde_json::from_str(&result.stdout).unwrap();
+            assert_eq!(summary["saved"], true);
+            assert_eq!(summary["state"], "active");
+        } else {
+            assert!(result.stdout.is_empty(), "{}", result.stdout);
+        }
         assert!(result.stderr.is_empty(), "{}", result.stderr);
         assert_eq!(ipc.apply_calls, 1);
 
@@ -1072,8 +1143,8 @@ fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
             .filter(|ev| ev.starts_with("set:"))
             .count();
         assert_eq!(
-            set_calls, 5,
-            "calibration must run once (direct + 2 initial + 1 recheck + HTTPS): {:?}",
+            set_calls, 7,
+            "calibration must run once (direct + 2 initial + 1 recheck + HTTPS + 2 YouTube deep probes): {:?}",
             ipc.events
         );
         assert!(
@@ -1091,7 +1162,7 @@ fn ask_apply_confirms_with_y_and_cyrillic_da_without_recalibrating() {
         );
         assert!(out.contains("Применить найденные стратегии? [y/N]: "));
         assert!(out.contains("Обновлены правила: youtube.com"));
-        assert!(out.contains("правила доменов обновлены и применены через ConfigCommand::Apply"));
+        assert!(out.contains("правила доменов сохранены и действуют"));
 
         let updated_domains = fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap();
         assert!(updated_domains.contains("[\"tls_fake_sni\", \"tls_multidisorder\"]"));
@@ -1144,12 +1215,28 @@ fn ask_apply_declined_with_n_or_empty_leaves_domains_toml_untouched() {
             ],
         );
 
-        prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
-            status: 200,
-            bytes_read: 4096,
-            content_length: Some(4096),
-            reached_cap: false,
-        }]);
+        prober.push_stage2_outcomes(vec![
+            HttpsBodyProbeOutcome::Completed {
+                status: 200,
+                bytes_read: 4096,
+                content_length: Some(4096),
+                reached_cap: false,
+            },
+            // redirector.googlevideo.com discovery (no CDN host)
+            HttpsBodyProbeOutcome::Completed {
+                status: 204,
+                bytes_read: 0,
+                content_length: None,
+                reached_cap: false,
+            },
+            // youtube-video-volume (32 KiB complete body)
+            HttpsBodyProbeOutcome::Completed {
+                status: 200,
+                bytes_read: 32_768,
+                content_length: Some(32_768),
+                reached_cap: false,
+            },
+        ]);
 
         let mut reader = Cursor::new(answer.as_bytes());
         let mut writer = Vec::new();
@@ -1294,12 +1381,28 @@ fn ask_apply_returns_runtime_error_and_rolls_back_when_apply_config_fails() {
         ],
     );
 
-    prober.push_stage2_outcomes(vec![HttpsBodyProbeOutcome::Completed {
-        status: 200,
-        bytes_read: 4096,
-        content_length: Some(4096),
-        reached_cap: false,
-    }]);
+    prober.push_stage2_outcomes(vec![
+        HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 4096,
+            content_length: Some(4096),
+            reached_cap: false,
+        },
+        // redirector.googlevideo.com discovery (no CDN host)
+        HttpsBodyProbeOutcome::Completed {
+            status: 204,
+            bytes_read: 0,
+            content_length: None,
+            reached_cap: false,
+        },
+        // youtube-video-volume (32 KiB complete body)
+        HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 32_768,
+            content_length: Some(32_768),
+            reached_cap: false,
+        },
+    ]);
 
     let mut reader = Cursor::new(b"yes\n".as_slice());
     let mut writer = Vec::new();
@@ -1461,6 +1564,8 @@ strategy_candidates = [
         strategy_trials: Vec::new(),
         stage2_url: None,
         stage2_schannel_inconclusive: false,
+        deep_probes: Vec::new(),
+        completeness: CalibrationCompleteness::Full,
         winner: Some("tls_fake_sni".to_owned()),
         winner_median_ms: Some(45),
         note: "ok".to_owned(),
@@ -1556,9 +1661,12 @@ fn sample_winning_target(domain: &str, winner: &str) -> TargetCalibration {
                 content_length: Some(4096),
                 reached_cap: false,
             }),
+            deep_probes: Vec::new(),
         }],
         stage2_url: CalibrateService::YouTube.stage2_url().map(str::to_owned),
         stage2_schannel_inconclusive: false,
+        deep_probes: Vec::new(),
+        completeness: CalibrationCompleteness::Full,
         winner: Some(winner.to_owned()),
         winner_median_ms: Some(55),
         note: "ok".to_owned(),
@@ -1579,7 +1687,7 @@ fn apply_acquires_directory_lock_and_refuses_when_locked() {
     let held_lock = DirectoryLock::acquire(&dir).expect("acquire lock");
     let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
     let locked_summary =
-        apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+        apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1), false);
     assert!(!locked_summary.applied);
     assert_eq!(ipc.apply_calls, 0);
     assert!(
@@ -1597,7 +1705,8 @@ fn apply_acquires_directory_lock_and_refuses_when_locked() {
     assert!(list_domain_backups(&dir).is_empty());
 
     drop(held_lock);
-    let ok_summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+    let ok_summary =
+        apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1), false);
     assert!(ok_summary.applied, "{:?}", ok_summary.error);
     assert!(ok_summary.error.is_none());
     assert_eq!(ipc.apply_calls, 1);
@@ -1626,7 +1735,8 @@ fn calibration_patches_user_override_and_guards_unchanged_base() {
 
     let mut ipc = MockIpc::new(None);
     ipc.apply_outcomes.push_back(Err(reject()));
-    let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+    let summary =
+        apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1), false);
     assert_eq!(ipc.apply_calls, 1, "{:?}", summary.error);
     assert!(summary.error.unwrap().contains("откачен"));
     assert_eq!(fs::read_to_string(&user_path).unwrap(), user);
@@ -1635,7 +1745,8 @@ fn calibration_patches_user_override_and_guards_unchanged_base() {
     ipc.apply_actions
         .push_back(MockApplyAction::OverwriteDomains(concurrent.clone()));
     ipc.apply_outcomes.push_back(Err(reject()));
-    let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+    let summary =
+        apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1), false);
     assert!(summary.error.unwrap().contains("конфликта"));
     assert_eq!(
         fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
@@ -1676,7 +1787,8 @@ fn calibration_rejects_oversized_patch_before_ipc_or_disk_changes() {
     let target = CalibrateTarget::Domain("youtube.com".to_owned());
     let results = [sample_winning_target("youtube.com", "tls_multidisorder")];
     let mut ipc = MockIpc::new(None);
-    let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+    let summary =
+        apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1), false);
 
     assert_eq!(ipc.apply_calls, 0);
     let error = summary.error.expect("oversized patch must be rejected");
@@ -1717,11 +1829,13 @@ fn calibration_edits_both_effective_sources_and_adds_to_existing_user_source() {
         Some(&dir),
         &mut ipc,
         Some(1),
+        false,
     );
     assert!(rejected.error.unwrap().contains("откачен"));
     assert_eq!(fs::read_to_string(&base_path).unwrap(), base);
     assert_eq!(fs::read_to_string(&user_path).unwrap(), user);
-    let applied = apply_calibration_results(&target, &[result], Some(&dir), &mut ipc, Some(1));
+    let applied =
+        apply_calibration_results(&target, &[result], Some(&dir), &mut ipc, Some(1), false);
     assert!(applied.applied, "{:?}", applied.error);
     assert_eq!(applied.updated_patterns, ["youtube.com", "googlevideo.com"]);
     let reordered = "[\"tls_multidisorder\", \"tls_fake_sni\"]";
@@ -1734,7 +1848,8 @@ fn calibration_edits_both_effective_sources_and_adds_to_existing_user_source() {
         "new.example.com",
         "tls_multidisorder",
     )];
-    let rejected = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+    let rejected =
+        apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1), false);
     assert!(!rejected.applied);
     assert_eq!(fs::read_to_string(&base_path).unwrap(), base_after);
     assert!(fs::read_to_string(&user_path).unwrap().contains(reordered));
@@ -1763,7 +1878,8 @@ fn apply_rollback_refuses_to_clobber_concurrent_domains_edit() {
         "simulated validation rejection",
     )));
 
-    let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+    let summary =
+        apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1), false);
     assert!(!summary.applied);
     let err = summary.error.expect("conflict error expected");
     assert!(err.contains("конфликта"), "{err}");
@@ -1789,8 +1905,14 @@ fn apply_rollback_refuses_to_clobber_concurrent_domains_edit() {
         "simulated lock contention",
     )));
 
-    let locked_summary =
-        apply_calibration_results(&target, &results, Some(&dir), &mut ipc_locked, Some(1));
+    let locked_summary = apply_calibration_results(
+        &target,
+        &results,
+        Some(&dir),
+        &mut ipc_locked,
+        Some(1),
+        false,
+    );
     assert!(!locked_summary.applied);
     let locked_err = locked_summary.error.expect("lock conflict error expected");
     assert!(locked_err.contains("конфликта"), "{locked_err}");
@@ -1841,7 +1963,8 @@ fn apply_rollback_keeps_patch_when_another_apply_persists_it() {
 
         let target = CalibrateTarget::Domain("youtube.com".to_owned());
         let results = [sample_winning_target("youtube.com", "tls_multidisorder")];
-        let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+        let summary =
+            apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1), false);
         let error = summary.error.expect("active snapshot conflict expected");
         assert!(error.contains("active.toml изменился"), "{error}");
         assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
@@ -1855,6 +1978,90 @@ fn apply_rollback_keeps_patch_when_another_apply_persists_it() {
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn apply_outcome_distinguishes_pipeline_from_full_activation() {
+    for (response, state, effective, restart, message) in [
+        (json!({"applied":true}), "active", true, false, "действуют"),
+        (
+            json!({"applied":true,"restart_required":false,"state":"active"}),
+            "active",
+            true,
+            false,
+            "действуют",
+        ),
+        (
+            json!({"applied":false,"restart_required":false,"state":"pending"}),
+            "pending",
+            false,
+            false,
+            "ожидается",
+        ),
+        (
+            json!({"applied":false,"restart_required":false,"state":"failed"}),
+            "failed",
+            false,
+            false,
+            "ошибка",
+        ),
+        (
+            json!({"applied":true,"restart_required":true,"state":"requires_restart","new_version":3}),
+            "requires_restart",
+            false,
+            true,
+            "перезапуск",
+        ),
+        (
+            json!({"applied":false,"restart_required":true}),
+            "requires_restart",
+            false,
+            true,
+            "перезапуск",
+        ),
+        (
+            json!({"applied":true,"state":"requires_restart"}),
+            "requires_restart",
+            false,
+            true,
+            "перезапуск",
+        ),
+        (
+            json!({"applied":true,"state":"pending"}),
+            "pending",
+            false,
+            false,
+            "ожидается",
+        ),
+        (
+            json!({"applied":false,"state":"active"}),
+            "pending",
+            false,
+            false,
+            "ожидается",
+        ),
+        (
+            json!({"applied":true,"restart_required":true,"state":"active"}),
+            "requires_restart",
+            false,
+            true,
+            "перезапуск",
+        ),
+    ] {
+        let summary = ApplySummary::from_response(&response);
+        let doc = report::apply_json(&summary);
+        assert_eq!(doc["applied"], response["applied"]);
+        assert_eq!(doc["saved"], true);
+        assert_eq!(doc["effective"], effective);
+        assert_eq!(doc["restart_required"], restart);
+        assert_eq!(doc["state"], state);
+        assert_eq!(doc["new_version"], response["new_version"]);
+        let mut text = String::new();
+        append_apply_summary(&mut text, &summary);
+        assert!(text.contains("сохранены"), "{text}");
+        assert!(text.contains(message), "{text}");
+        assert_eq!(text.contains("действуют"), effective, "{text}");
     }
 }
 
@@ -1875,7 +2082,8 @@ fn apply_reports_applied_false_when_service_returns_applied_false() {
         "pipeline_attached": false,
     })));
 
-    let summary = apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1));
+    let summary =
+        apply_calibration_results(&target, &results, Some(&dir), &mut ipc, Some(1), false);
     assert!(!summary.applied);
     assert!(summary.error.is_none());
     assert_eq!(summary.updated_patterns, vec!["youtube.com"]);
@@ -1907,6 +2115,13 @@ fn apply_reports_applied_false_when_service_returns_applied_false() {
     let rendered = render_report(&report, OutputFormat::Text);
     assert!(!rendered.contains("domains.toml не изменён"), "{rendered}");
     assert!(rendered.contains("правила доменов сохранены"), "{rendered}");
+    assert!(rendered.contains("Прикладные проверки: 1/1"), "{rendered}");
+    let doc: Value = serde_json::from_str(&render_report(&report, OutputFormat::Json)).unwrap();
+    assert_eq!(doc["targets"][0]["application_status"], "checked");
+    assert_eq!(doc["targets"][0]["application_success_rate"], 1.0);
+    assert_eq!(doc["apply"]["saved"], true);
+    assert_eq!(doc["apply"]["effective"], false);
+    assert_eq!(doc["apply"]["state"], "pending");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1933,7 +2148,8 @@ fn apply_handles_policy_apply_failed_with_compensating_resync() {
         .apply_outcomes
         .push_back(Ok(json!({ "applied": true })));
 
-    let summary_ok = apply_calibration_results(&target, &results, Some(&dir), &mut ipc_ok, Some(1));
+    let summary_ok =
+        apply_calibration_results(&target, &results, Some(&dir), &mut ipc_ok, Some(1), false);
     assert!(!summary_ok.applied);
     assert_eq!(ipc_ok.apply_calls, 2);
     assert_eq!(ipc_ok.applied_domains_snapshots.len(), 2);
@@ -1962,8 +2178,14 @@ fn apply_handles_policy_apply_failed_with_compensating_resync() {
         "second swap failed",
     )));
 
-    let summary_double =
-        apply_calibration_results(&target, &results, Some(&dir), &mut ipc_double, Some(2));
+    let summary_double = apply_calibration_results(
+        &target,
+        &results,
+        Some(&dir),
+        &mut ipc_double,
+        Some(2),
+        false,
+    );
     assert!(!summary_double.applied);
     assert_eq!(ipc_double.apply_calls, 2);
     assert_eq!(
@@ -1991,8 +2213,14 @@ fn apply_handles_policy_apply_failed_with_compensating_resync() {
         "compensating apply blocked",
     )));
 
-    let summary_comp_err =
-        apply_calibration_results(&target, &results, Some(&dir), &mut ipc_comp_err, Some(3));
+    let summary_comp_err = apply_calibration_results(
+        &target,
+        &results,
+        Some(&dir),
+        &mut ipc_comp_err,
+        Some(3),
+        false,
+    );
     assert!(!summary_comp_err.applied);
     assert_eq!(ipc_comp_err.apply_calls, 2);
     assert_eq!(
@@ -2029,8 +2257,14 @@ fn apply_handles_indeterminate_ipc_error_by_checking_status_version() {
         "timed out waiting for response",
     )));
 
-    let summary_unchanged =
-        apply_calibration_results(&target, &results, Some(&dir), &mut ipc_unchanged, Some(3));
+    let summary_unchanged = apply_calibration_results(
+        &target,
+        &results,
+        Some(&dir),
+        &mut ipc_unchanged,
+        Some(3),
+        false,
+    );
     assert!(!summary_unchanged.applied);
     let mut output = String::new();
     append_apply_summary(&mut output, &summary_unchanged);
@@ -2055,8 +2289,14 @@ fn apply_handles_indeterminate_ipc_error_by_checking_status_version() {
         "timed out waiting for response",
     )));
 
-    let summary_advanced =
-        apply_calibration_results(&target, &results, Some(&dir), &mut ipc_advanced, Some(3));
+    let summary_advanced = apply_calibration_results(
+        &target,
+        &results,
+        Some(&dir),
+        &mut ipc_advanced,
+        Some(3),
+        false,
+    );
     assert!(!summary_advanced.applied);
     let mut output = String::new();
     append_apply_summary(&mut output, &summary_advanced);
@@ -2093,8 +2333,14 @@ fn apply_handles_indeterminate_ipc_error_by_checking_status_version() {
             "service unreachable",
         )));
 
-    let summary_unreachable =
-        apply_calibration_results(&target, &results, Some(&dir), &mut ipc_unreachable, Some(3));
+    let summary_unreachable = apply_calibration_results(
+        &target,
+        &results,
+        Some(&dir),
+        &mut ipc_unreachable,
+        Some(3),
+        false,
+    );
     assert!(!summary_unreachable.applied);
     assert!(fs::read_to_string(dir.join(DOMAINS_FILE))
         .unwrap()
@@ -2223,6 +2469,11 @@ fn stage2_rejects_mid_body_rst_and_selects_second_candidate() {
     assert_eq!(target["stage2_schannel_inconclusive"], false);
     assert_eq!(target["trials"][0]["stage2"]["status"], "fail");
     assert_eq!(target["trials"][1]["stage2"]["status"], "pass");
+    assert_eq!(target["application_successes"], 1);
+    assert_eq!(target["application_checks"], 2);
+    assert_eq!(target["application_success_rate"], 0.5);
+    // In T1.1, application_verified also requires non-empty Full deep_probes.
+    assert_eq!(target["application_verified"], false);
     assert_eq!(
         prober.stage2_calls,
         vec![
@@ -2235,6 +2486,16 @@ fn stage2_rejects_mid_body_rst_and_selects_second_candidate() {
                 "www.youtube.com".to_owned(),
                 "/".to_owned(),
                 STAGE2_MAX_BODY_BYTES
+            ),
+            (
+                "redirector.googlevideo.com".to_owned(),
+                "/".to_owned(),
+                STAGE2_MAX_BODY_BYTES
+            ),
+            (
+                "redirector.googlevideo.com".to_owned(),
+                "/".to_owned(),
+                super::probe::YOUTUBE_VOLUME_MAX_BODY_BYTES
             ),
         ]
     );
@@ -2326,6 +2587,8 @@ fn stage2_rejects_mid_body_timeout_when_content_length_absent_and_drops_all() {
     assert_eq!(target["stage2_schannel_inconclusive"], false);
     assert_eq!(target["trials"][0]["stage2"]["status"], "fail");
     assert_eq!(target["trials"][1]["stage2"]["status"], "fail");
+    assert_eq!(target["application_status"], "checked");
+    assert_eq!(target["application_success_rate"], 0.0);
 }
 
 #[test]
@@ -2357,6 +2620,8 @@ fn stage2_fail_open_on_schannel_pre_body_error_preserves_winner_and_warns() {
     assert_eq!(target["stage2_schannel_inconclusive"], true);
     assert_eq!(target["trials"][0]["stage2"]["status"], "inconclusive");
     assert_eq!(target["trials"][1]["stage2"]["status"], "inconclusive");
+    assert_eq!(target["application_status"], "not_checked");
+    assert_eq!(target["application_checks"], 0);
 
     // Verify text report also includes explicit warning token.
     let mut ipc_text = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
@@ -2432,11 +2697,23 @@ fn stage2_override_targets_exact_cdn_host_distinct_from_stage1_domain() {
     assert_eq!(res.winner.as_deref(), Some("tls_multidisorder"));
     assert_eq!(
         prober.stage2_calls,
-        vec![(
-            "i.ytimg.com".to_owned(),
-            "/vi/test/hqdefault.jpg".to_owned(),
-            STAGE2_MAX_BODY_BYTES
-        )]
+        vec![
+            (
+                "i.ytimg.com".to_owned(),
+                "/vi/test/hqdefault.jpg".to_owned(),
+                STAGE2_MAX_BODY_BYTES
+            ),
+            (
+                "redirector.googlevideo.com".to_owned(),
+                "/".to_owned(),
+                STAGE2_MAX_BODY_BYTES
+            ),
+            (
+                "redirector.googlevideo.com".to_owned(),
+                "/".to_owned(),
+                super::probe::YOUTUBE_VOLUME_MAX_BODY_BYTES
+            ),
+        ]
     );
     assert!(
         ipc.events
@@ -2616,6 +2893,8 @@ fn stage2_treats_redirects_short_errors_and_empty_bodies_as_inconclusive() {
     assert_eq!(target["winner"], "tls_fake_sni");
     assert_eq!(target["trials"][0]["stage2"]["status"], "inconclusive");
     assert_eq!(target["trials"][1]["stage2"]["status"], "pass");
+    assert_eq!(target["application_checks"], 1);
+    assert_eq!(target["application_success_rate"], 1.0);
 }
 
 #[test]
@@ -2727,4 +3006,780 @@ fn non_success_status_with_body_failure_remains_inconclusive() {
             ));
         }
     }
+}
+
+#[test]
+fn ws_accept_matches_rfc6455_vector_and_validates_headers() {
+    // RFC 6455 Section 4.2.2 test vector.
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let accept = compute_ws_accept(key);
+    assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    let generated = generate_ws_key();
+    assert_eq!(generated.len(), 24);
+    assert!(generated.ends_with("=="));
+
+    assert!(validate_ws_upgrade_response(
+        key,
+        101,
+        Some("WebSocket"),
+        Some("keep-alive, Upgrade"),
+        Some(&accept),
+    )
+    .is_ok());
+
+    assert!(validate_ws_upgrade_response(
+        key,
+        200,
+        Some("websocket"),
+        Some("Upgrade"),
+        Some(&accept),
+    )
+    .is_err());
+
+    assert!(validate_ws_upgrade_response(
+        key,
+        101,
+        Some("websocket"),
+        Some("Upgrade"),
+        Some("wrong=="),
+    )
+    .is_err());
+
+    assert!(validate_ws_upgrade_response(key, 101, None, Some("Upgrade"), Some(&accept)).is_err());
+    assert!(validate_ws_upgrade_response(
+        key,
+        101,
+        Some("websocket"),
+        Some("close"),
+        Some(&accept)
+    )
+    .is_err());
+    assert!(
+        validate_ws_upgrade_response(key, 101, Some("websocket"), Some("Upgrade"), None).is_err()
+    );
+}
+
+#[test]
+fn ws_probe_over_mock_tcp_listener_accepts_valid_and_rejects_bad_accept() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    let run_case = |bad_accept: bool| -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ws");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0_u8; 2048];
+            let n = sock.read(&mut buf).expect("read request");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    l.split_once(':').and_then(|(k, v)| {
+                        k.trim()
+                            .eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_owned())
+                    })
+                })
+                .expect("Sec-WebSocket-Key header present");
+            let accept = if bad_accept {
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned()
+            } else {
+                compute_ws_accept(&key)
+            };
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).expect("write response");
+            sock.flush().expect("flush");
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect mock ws");
+        let key = generate_ws_key();
+        let res = probe_ws_over_stream(
+            "gateway.discord.gg",
+            "/?v=10&encoding=json",
+            &key,
+            &mut client,
+        );
+        handle.join().expect("server thread");
+        res
+    };
+
+    assert!(run_case(false).is_ok());
+    assert!(run_case(true).is_err());
+}
+
+#[test]
+fn block_notice_detector_checks_title_on_large_and_body_on_small() {
+    let padding = "x".repeat(50_000);
+    let large_title_en =
+        format!("<html><head><title>Site Blocked</title></head><body>{padding}</body></html>");
+    assert!(looks_like_block_notice(large_title_en.as_bytes()));
+
+    let large_title_ru =
+        format!("<html><head><title>Доступ ограничен</title></head><body>{padding}</body></html>");
+    assert!(looks_like_block_notice(large_title_ru.as_bytes()));
+
+    let large_body_only = format!("<html><head><title>Video Platform</title></head><body>blocked user comment заблокирован {padding}</body></html>");
+    assert!(!looks_like_block_notice(large_body_only.as_bytes()));
+
+    let large_fake_tag =
+        format!("<html><head><titlefoo>blocked</titlefoo></head><body>{padding}</body></html>");
+    assert!(!looks_like_block_notice(large_fake_tag.as_bytes()));
+
+    let small_body = b"<html><body>This resource is blocked by your ISP</body></html>";
+    assert!(looks_like_block_notice(small_body));
+
+    let small_body_ru = "<html><body>Ресурс заблокирован</body></html>".as_bytes();
+    assert!(looks_like_block_notice(small_body_ru));
+
+    let small_clean = b"<html><head><title>OK</title></head><body>Hello world</body></html>";
+    assert!(!looks_like_block_notice(small_clean));
+}
+
+#[test]
+fn extract_youtube_cdn_host_respects_boundaries_and_cache_limit() {
+    assert_eq!(
+        extract_youtube_cdn_host("https://RR3---SN-4G5EDNSD.googlevideo.com/videoplayback?id=1"),
+        Some("rr3---sn-4g5ednsd.googlevideo.com".to_owned())
+    );
+    assert_eq!(
+        extract_youtube_cdn_host("Location: https://rr12---sn-a5mekn6r.googlevideo.com/"),
+        Some("rr12---sn-a5mekn6r.googlevideo.com".to_owned())
+    );
+    // Negative boundaries: prefix/suffix hostname chars, 4 digits, trailing hyphen.
+    assert_eq!(
+        extract_youtube_cdn_host("foo_rr3---sn-4g5ednsd.googlevideo.com"),
+        None
+    );
+    assert_eq!(
+        extract_youtube_cdn_host("rr3---sn-4g5ednsd.googlevideo.com.evil"),
+        None
+    );
+    assert_eq!(
+        extract_youtube_cdn_host("rr1234---sn-4g5ednsd.googlevideo.com"),
+        None
+    );
+    assert_eq!(
+        extract_youtube_cdn_host("rr1---sn-abc-.googlevideo.com"),
+        None
+    );
+
+    let mut cache = YouTubeCdnCache::new();
+    for _ in 0..YOUTUBE_CDN_MAX_DISCOVERY_ATTEMPTS {
+        assert!(cache.can_attempt_discovery());
+        assert!(cache.record_discovery_response(None, b"no match").is_none());
+    }
+    assert_eq!(cache.attempts(), YOUTUBE_CDN_MAX_DISCOVERY_ATTEMPTS);
+    assert!(!cache.can_attempt_discovery());
+    // 4th attempt ignored.
+    assert!(cache
+        .record_discovery_response(Some("https://rr1---sn-abcde123.googlevideo.com/"), b"",)
+        .is_none());
+
+    let ok_204 = evaluate_youtube_cdn_204_response(
+        "rr1---sn-abcde123.googlevideo.com",
+        &HttpsResponseOutcome::Completed {
+            status: 204,
+            body: Vec::new(),
+            content_length: None,
+            reached_cap: false,
+            location: None,
+        },
+    );
+    assert!(ok_204.ok);
+
+    let bad_200 = evaluate_youtube_cdn_204_response(
+        "rr1---sn-abcde123.googlevideo.com",
+        &HttpsResponseOutcome::Completed {
+            status: 200,
+            body: b"<html>blocked</html>".to_vec(),
+            content_length: Some(20),
+            reached_cap: false,
+            location: None,
+        },
+    );
+    assert!(!bad_200.ok);
+}
+
+#[test]
+fn volume_and_discord_deep_probe_evaluators_check_body_and_magic() {
+    let ok_vol = evaluate_youtube_volume_response(&HttpsResponseOutcome::Completed {
+        status: 200,
+        body: vec![b'a'; 32_768],
+        content_length: Some(32_768),
+        reached_cap: false,
+        location: None,
+    });
+    assert!(ok_vol.ok);
+
+    let mid_reset = evaluate_youtube_volume_response(&HttpsResponseOutcome::MidBodyError {
+        status: 200,
+        bytes_read: 16_384,
+        content_length: Some(1_000_000),
+        reason: "reset".to_owned(),
+    });
+    assert!(!mid_reset.ok);
+
+    let empty_chunked = evaluate_youtube_volume_response(&HttpsResponseOutcome::Completed {
+        status: 200,
+        body: Vec::new(),
+        content_length: None,
+        reached_cap: false,
+        location: None,
+    });
+    assert!(!empty_chunked.ok);
+
+    let tiny_chunked = evaluate_youtube_volume_response(&HttpsResponseOutcome::Completed {
+        status: 200,
+        body: vec![b'a'; 1_024],
+        content_length: None,
+        reached_cap: false,
+        location: None,
+    });
+    assert!(!tiny_chunked.ok);
+
+    let app_ok = evaluate_discord_app_response(&HttpsResponseOutcome::Completed {
+        status: 200,
+        body: format!(
+            "<html><head><title>Discord</title></head><body>GLOBAL_ENV = {{}}; {}</body></html>",
+            "z".repeat(20_000)
+        )
+        .into_bytes(),
+        content_length: None,
+        reached_cap: false,
+        location: None,
+    });
+    assert!(app_ok.ok);
+
+    let app_missing_marker = evaluate_discord_app_response(&HttpsResponseOutcome::Completed {
+        status: 200,
+        body: vec![b'z'; 20_000],
+        content_length: None,
+        reached_cap: false,
+        location: None,
+    });
+    assert!(!app_missing_marker.ok);
+
+    let mut png_bytes = PNG_MAGIC.to_vec();
+    png_bytes.extend_from_slice(&[0_u8; 64]);
+    let cdn_ok = evaluate_discord_cdn_response(&HttpsResponseOutcome::Completed {
+        status: 200,
+        body: png_bytes,
+        content_length: None,
+        reached_cap: false,
+        location: None,
+    });
+    assert!(cdn_ok.ok);
+
+    let cdn_html = evaluate_discord_cdn_response(&HttpsResponseOutcome::Completed {
+        status: 200,
+        body: b"<html>not a png</html>".to_vec(),
+        content_length: None,
+        reached_cap: false,
+        location: None,
+    });
+    assert!(!cdn_html.ok);
+}
+
+#[test]
+fn partial_sweep_refuses_apply_unless_allow_partial_and_describes_tally() {
+    let dir = temp_config_dir("partial-guard");
+    let original = "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n\n[[rules]]\npattern = \"discord.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\", \"tls_multidisorder\"]\n";
+    fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+    fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+    fs::write(dir.join(DOMAINS_FILE), original).unwrap();
+
+    let full_yt = sample_winning_target("youtube.com", "tls_multidisorder");
+    let mut partial_discord = sample_winning_target("discord.com", "tls_multidisorder");
+    partial_discord.service = Some(CalibrateService::Discord);
+    partial_discord.stage2_url = CalibrateService::Discord.stage2_url().map(str::to_owned);
+    partial_discord.deep_probes = vec![
+        DeepProbeResult {
+            name: "discord-app",
+            host: "discord.com".to_owned(),
+            ok: true,
+            required: true,
+            status: Some(200),
+            bytes_read: Some(20_000),
+            detail: "ok".to_owned(),
+        },
+        DeepProbeResult {
+            name: "discord-ws",
+            host: "gateway.discord.gg".to_owned(),
+            ok: false,
+            required: true,
+            status: Some(403),
+            bytes_read: None,
+            detail: "expected HTTP 101".to_owned(),
+        },
+    ];
+    partial_discord.completeness = compute_completeness(&partial_discord.deep_probes);
+    assert_eq!(
+        partial_discord.completeness,
+        CalibrationCompleteness::Partial
+    );
+
+    let results = vec![full_yt, partial_discord];
+    assert_eq!(
+        sweep_completeness(&results),
+        CalibrationCompleteness::Partial
+    );
+
+    let tally = describe_tally(&results);
+    assert!(tally.contains("пройдено=1"));
+    assert!(tally.contains("частично=1"));
+    assert!(tally.contains("discord-ws"));
+
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let refused = apply_calibration_results(
+        &CalibrateTarget::Service(CalibrateService::All),
+        &results,
+        Some(&dir),
+        &mut ipc,
+        Some(1),
+        false,
+    );
+    assert!(!refused.applied);
+    assert_eq!(ipc.apply_calls, 0);
+    assert!(refused
+        .notes
+        .iter()
+        .any(|n| n.contains("частичный результат") && n.contains("--allow-partial")));
+    assert_eq!(
+        fs::read_to_string(dir.join(DOMAINS_FILE)).unwrap(),
+        original
+    );
+
+    // allow_partial = true applies strictly Full (youtube.com), never Partial (discord.com).
+    let applied = apply_calibration_results(
+        &CalibrateTarget::Service(CalibrateService::All),
+        &results,
+        Some(&dir),
+        &mut ipc,
+        Some(1),
+        true,
+    );
+    assert!(applied.applied, "{:?}", applied.error);
+    assert_eq!(applied.updated_patterns, vec!["youtube.com"]);
+
+    // Deep-probe-Failed target after Stage 2 pass must NEVER be applied even without --allow-partial.
+    let mut deep_failed_yt = sample_winning_target("youtube.com", "tls_multidisorder");
+    deep_failed_yt.deep_probes = vec![DeepProbeResult {
+        name: "youtube-video-volume",
+        host: "redirector.googlevideo.com".to_owned(),
+        ok: false,
+        required: true,
+        status: Some(200),
+        bytes_read: Some(0),
+        detail: "empty body".to_owned(),
+    }];
+    deep_failed_yt.completeness = compute_completeness(&deep_failed_yt.deep_probes);
+    assert_eq!(deep_failed_yt.completeness, CalibrationCompleteness::Failed);
+
+    let mut ipc2 = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let refused_deep_failed = apply_calibration_results(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        &[deep_failed_yt],
+        Some(&dir),
+        &mut ipc2,
+        Some(1),
+        false,
+    );
+    assert!(!refused_deep_failed.applied);
+    assert_eq!(ipc2.apply_calls, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deep_probes_target_exact_sni_hosts_and_verify_ws_pass_and_fail() {
+    use adpi_win::doh::{DohError, WsUpgradeResponse};
+
+    struct DeepMockProber {
+        http_responses: VecDeque<HttpsResponseOutcome>,
+        ws_responses: VecDeque<Result<WsUpgradeResponse, DohError>>,
+        http_calls: Vec<(String, Option<String>, String)>,
+        ws_calls: Vec<(String, String)>,
+    }
+
+    impl CalibrateProber for DeepMockProber {
+        fn resolve_target(&mut self, domain: &str) -> TargetResolution {
+            TargetResolution {
+                domain: domain.to_owned(),
+                dns_status: "match",
+                system_addresses: vec![],
+                system_sinkhole: false,
+                system_error: None,
+                doh_addresses: vec![],
+                doh_error: None,
+                target_ip: None,
+            }
+        }
+        fn probe_tls(&mut self, _: &str, _: Ipv4Addr, _: Duration) -> TlsAttemptOutcome {
+            unreachable!("not used")
+        }
+        fn probe_stage2(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Duration,
+            _: usize,
+        ) -> HttpsBodyProbeOutcome {
+            unreachable!("not used")
+        }
+        fn probe_http_response(
+            &mut self,
+            sni_host: &str,
+            host_header_override: Option<&str>,
+            path: &str,
+            _: Duration,
+            _: usize,
+        ) -> HttpsResponseOutcome {
+            self.http_calls.push((
+                sni_host.to_owned(),
+                host_header_override.map(ToOwned::to_owned),
+                path.to_owned(),
+            ));
+            self.http_responses
+                .pop_front()
+                .expect("queued http response")
+        }
+        fn probe_ws_upgrade(
+            &mut self,
+            host: &str,
+            path: &str,
+            _: Duration,
+        ) -> Result<WsUpgradeResponse, DohError> {
+            self.ws_calls.push((host.to_owned(), path.to_owned()));
+            self.ws_responses.pop_front().expect("queued ws response")
+        }
+    }
+
+    // 1. YouTube deep probes: redirector discovery -> volume -> discovered CDN /generate_24
+    let mut yt_ipc = MockIpc::new(Some(vec!["tls_fake_sni"]));
+    let mut yt_cache = YouTubeCdnCache::new();
+    let mut yt_prober = DeepMockProber {
+        http_responses: VecDeque::from([
+            HttpsResponseOutcome::Completed {
+                status: 302,
+                body: Vec::new(),
+                content_length: None,
+                reached_cap: false,
+                location: Some("https://rr2---sn-4g5ednsd.googlevideo.com/".to_owned()),
+            },
+            HttpsResponseOutcome::Completed {
+                status: 200,
+                body: vec![b'v'; 32_768],
+                content_length: Some(32_768),
+                reached_cap: false,
+                location: None,
+            },
+            HttpsResponseOutcome::Completed {
+                status: 204,
+                body: Vec::new(),
+                content_length: None,
+                reached_cap: false,
+                location: None,
+            },
+        ]),
+        ws_responses: VecDeque::new(),
+        http_calls: Vec::new(),
+        ws_calls: Vec::new(),
+    };
+    let yt_probes = super::probe::run_youtube_deep_probes(
+        "tls_fake_sni",
+        &mut yt_cache,
+        &mut yt_ipc,
+        &mut yt_prober,
+    )
+    .expect("yt deep probes");
+    assert_eq!(yt_probes.len(), 2);
+    assert!(yt_probes.iter().all(|p| p.ok));
+    assert_eq!(
+        yt_prober.http_calls,
+        vec![
+            (
+                "redirector.googlevideo.com".to_owned(),
+                None,
+                "/".to_owned()
+            ),
+            (
+                "redirector.googlevideo.com".to_owned(),
+                Some("www.youtube.com".to_owned()),
+                "/".to_owned(),
+            ),
+            (
+                "rr2---sn-4g5ednsd.googlevideo.com".to_owned(),
+                None,
+                "/generate_24".to_owned(),
+            ),
+        ]
+    );
+    assert!(yt_ipc
+        .events
+        .contains(&"set:redirector.googlevideo.com:tls_fake_sni:12".to_owned()));
+    assert!(yt_ipc
+        .events
+        .contains(&"set:rr2---sn-4g5ednsd.googlevideo.com:tls_fake_sni:12".to_owned()));
+
+    // 2. Discord deep probes: all pass (native WinHTTP upgrade completed = true)
+    let mut dc_ipc = MockIpc::new(Some(vec!["tls_fake_sni"]));
+    let mut png = PNG_MAGIC.to_vec();
+    png.extend_from_slice(&[0_u8; 32]);
+    let mut dc_prober = DeepMockProber {
+        http_responses: VecDeque::from([
+            HttpsResponseOutcome::Completed {
+                status: 200,
+                body: format!(
+                    "<html><head><title>Discord</title></head><body>GLOBAL_ENV {}</body></html>",
+                    "x".repeat(20_000)
+                )
+                .into_bytes(),
+                content_length: None,
+                reached_cap: false,
+                location: None,
+            },
+            HttpsResponseOutcome::Completed {
+                status: 200,
+                body: png.clone(),
+                content_length: Some(png.len() as u64),
+                reached_cap: false,
+                location: None,
+            },
+        ]),
+        ws_responses: VecDeque::from([Ok(WsUpgradeResponse {
+            status: 101,
+            completed: true,
+            upgrade: Some("websocket".to_owned()),
+            connection: Some("Upgrade".to_owned()),
+            accept: Some("native".to_owned()),
+        })]),
+        http_calls: Vec::new(),
+        ws_calls: Vec::new(),
+    };
+    let dc_probes =
+        super::probe::run_discord_deep_probes("tls_fake_sni", &mut dc_ipc, &mut dc_prober)
+            .expect("dc deep probes");
+    assert_eq!(dc_probes.len(), 3);
+    assert!(dc_probes.iter().all(|p| p.ok));
+    assert_eq!(
+        dc_prober.http_calls,
+        vec![
+            ("discord.com".to_owned(), None, "/app".to_owned()),
+            (
+                "cdn.discordapp.com".to_owned(),
+                None,
+                "/embed/avatars/0.png".to_owned(),
+            ),
+        ]
+    );
+    assert_eq!(
+        dc_prober.ws_calls,
+        vec![(
+            "gateway.discord.gg".to_owned(),
+            "/?v=10&encoding=json".to_owned(),
+        )]
+    );
+    assert_eq!(
+        compute_completeness(&dc_probes),
+        CalibrationCompleteness::Full
+    );
+    assert!(dc_ipc
+        .events
+        .contains(&"set:discord.com:tls_fake_sni:12".to_owned()));
+    assert!(dc_ipc
+        .events
+        .contains(&"set:cdn.discordapp.com:tls_fake_sni:12".to_owned()));
+    assert!(dc_ipc
+        .events
+        .contains(&"set:gateway.discord.gg:tls_fake_sni:12".to_owned()));
+
+    // 3. Discord WS failure produces Partial completeness.
+    let mut dc_prober_fail = DeepMockProber {
+        http_responses: VecDeque::from([
+            HttpsResponseOutcome::Completed {
+                status: 200,
+                body: format!(
+                    "<html><head><title>Discord</title></head><body>GLOBAL_ENV {}</body></html>",
+                    "x".repeat(20_000)
+                )
+                .into_bytes(),
+                content_length: None,
+                reached_cap: false,
+                location: None,
+            },
+            HttpsResponseOutcome::Completed {
+                status: 200,
+                body: png,
+                content_length: None,
+                reached_cap: false,
+                location: None,
+            },
+        ]),
+        ws_responses: VecDeque::from([Ok(WsUpgradeResponse {
+            status: 403,
+            completed: false,
+            upgrade: None,
+            connection: None,
+            accept: None,
+        })]),
+        http_calls: Vec::new(),
+        ws_calls: Vec::new(),
+    };
+    let dc_probes_fail =
+        super::probe::run_discord_deep_probes("tls_fake_sni", &mut dc_ipc, &mut dc_prober_fail)
+            .expect("dc deep probes fail");
+    assert_eq!(
+        compute_completeness(&dc_probes_fail),
+        CalibrationCompleteness::Partial
+    );
+    assert!(!dc_probes_fail[2].ok);
+}
+
+#[test]
+fn report_application_verified_requires_non_empty_full_deep_probes() {
+    let mut target = sample_winning_target("youtube.com", "tls_multidisorder");
+    target.deep_probes.clear();
+    target.completeness = CalibrationCompleteness::Full;
+
+    let report_empty = super::report::CalibrationReport {
+        control: ControlCheck {
+            domain: "example.com".to_owned(),
+            ok: true,
+            target_ip: Some(Ipv4Addr::new(93, 184, 216, 34)),
+            latency_ms: Some(12),
+            detail: "ok".to_owned(),
+        },
+        enabled_strategies: vec!["tls_multidisorder".to_owned()],
+        targets: vec![target.clone()],
+        apply: super::apply::ApplySummary::default(),
+    };
+    let json_empty: Value = serde_json::from_str(&super::report::render_report(
+        &report_empty,
+        OutputFormat::Json,
+    ))
+    .expect("valid json");
+    assert_eq!(json_empty["targets"][0]["application_verified"], false);
+
+    target.deep_probes.push(DeepProbeResult {
+        name: "youtube-video-volume",
+        host: "redirector.googlevideo.com".to_owned(),
+        ok: true,
+        required: true,
+        status: Some(200),
+        bytes_read: Some(32_768),
+        detail: "ok".to_owned(),
+    });
+    let mut report_full = report_empty;
+    report_full.targets = vec![target];
+    let json_full: Value = serde_json::from_str(&super::report::render_report(
+        &report_full,
+        OutputFormat::Json,
+    ))
+    .expect("valid json");
+    assert_eq!(json_full["targets"][0]["application_verified"], true);
+}
+
+#[test]
+fn matches_rule_pattern_covers_all_shipped_service_allow_rules_and_excludes_others() {
+    let domains_toml = include_str!("../../../../../config/domains.toml");
+    let bundle =
+        ConfigBundle::from_toml_strs(SAMPLE_SERVICE_TOML, domains_toml, SAMPLE_STRATEGIES_TOML)
+            .expect("default domains.toml parses");
+    validate_bundle(&bundle).expect("default domains.toml validates");
+
+    let non_service_allow = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "cloudflare-ech.com",
+        "*.cloudflare-ech.com",
+        "encryptedsni.com",
+        "*.encryptedsni.com",
+    ];
+
+    for rule in &bundle.domains {
+        match rule.action {
+            adpi_config::RuleAction::Allow => {
+                if non_service_allow.contains(&rule.pattern.as_str()) {
+                    assert!(
+                        !CalibrateService::All.matches_rule_pattern(&rule.pattern),
+                        "non-service allow pattern {} must not match any CalibrateService",
+                        rule.pattern
+                    );
+                } else {
+                    assert!(
+                        CalibrateService::All.matches_rule_pattern(&rule.pattern),
+                        "shipped allow pattern {} must match its CalibrateService",
+                        rule.pattern
+                    );
+                }
+            }
+            adpi_config::RuleAction::Exclude => {
+                for svc in CalibrateService::All.targets() {
+                    assert!(
+                        !svc.matches_rule_pattern(&rule.pattern),
+                        "exclude pattern {} must not match service {}",
+                        rule.pattern,
+                        svc.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    assert!(CalibrateService::YouTube.matches_rule_pattern("youtu.be"));
+    assert!(CalibrateService::YouTube.matches_rule_pattern("*.gvt1.com"));
+    assert!(CalibrateService::YouTube.matches_rule_pattern("gstatic.com"));
+    assert!(CalibrateService::YouTube.matches_rule_pattern("*.youtube-nocookie.com"));
+
+    assert!(CalibrateService::Discord.matches_rule_pattern("dis.gd"));
+    assert!(CalibrateService::Discord.matches_rule_pattern("*.discordstatus.com"));
+    assert!(CalibrateService::Discord.matches_rule_pattern("discordactivities.com"));
+    assert!(CalibrateService::Discord.matches_rule_pattern("*.betterttv.net"));
+    assert!(CalibrateService::Discord.matches_rule_pattern("frankerfacez.com"));
+
+    assert!(CalibrateService::Roblox.matches_rule_pattern("rblx.com"));
+    assert!(CalibrateService::Roblox.matches_rule_pattern("*.rbxinfra.net"));
+    assert!(CalibrateService::Roblox.matches_rule_pattern("roblox.net"));
+    assert!(CalibrateService::Roblox.matches_rule_pattern("*.roblox.org"));
+}
+
+#[test]
+fn ask_setup_returns_valid_json_apply_summary_when_partial_blocked() {
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let mut prober = MockProber::new().with_control_ok();
+    setup_two_stage1_winners(&mut prober, "youtube.com");
+    // Inconclusive stage2 forces Partial completeness without allow_partial.
+    prober.push_stage2_outcomes(vec![
+        HttpsBodyProbeOutcome::PreBodyError {
+            reason: "schannel handshake failed".to_owned(),
+        },
+        HttpsBodyProbeOutcome::PreBodyError {
+            reason: "schannel handshake failed".to_owned(),
+        },
+    ]);
+
+    let mut input = std::io::Cursor::new(b"y\n".as_slice());
+    let mut prompt_out = Vec::new();
+    let result = run_with_interactive_deps_opts(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        ApplyMode::AskSetup,
+        false,
+        OutputFormat::Text,
+        None,
+        &mut ipc,
+        &mut prober,
+        &mut input,
+        &mut prompt_out,
+    );
+    assert_eq!(result.code, ExitCode::Ok);
+    let doc: Value = serde_json::from_str(&result.stdout)
+        .expect("AskSetup partial-blocked branch must emit valid apply JSON on stdout");
+    assert_eq!(doc["requested"], false);
+    assert_eq!(doc["saved"], false);
+    assert_eq!(doc["applied"], false);
 }

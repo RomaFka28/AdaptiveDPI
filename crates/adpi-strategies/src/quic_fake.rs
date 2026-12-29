@@ -13,7 +13,7 @@
 
 use adpi_model::DomainName;
 use adpi_packet::{
-    checksum16,
+    checksum16, parse_quic_initial,
     quic_crypto::{
         aes128_gcm_seal, aes128_header_protection_mask, quic_nonce, quic_v1_client_initial_keys,
     },
@@ -21,7 +21,9 @@ use adpi_packet::{
 };
 
 use crate::fake_tls::expand_random;
-use crate::plan::{self, OutPacket};
+use crate::ipfrag::IpFragProfile;
+use crate::plan::{self, OutPacket, TransformPlan};
+use crate::udplen::UdpLenProfile;
 use crate::ProfileError;
 
 /// Destination port of the opt-in QUIC capture.
@@ -129,6 +131,36 @@ pub fn fake_initial(packet: &PacketView<'_>, profile: &QuicFakeProfile) -> Vec<O
     (0..profile.repeats())
         .map(|_| plan::fake(bytes.clone(), address))
         .collect()
+}
+
+/// Applies UDP padding to a captured datagram using `udplen`.
+#[must_use]
+pub fn apply_udp_padding(packet: &PacketView<'_>, udplen: &UdpLenProfile) -> TransformPlan {
+    udplen.apply(packet)
+}
+
+/// Fragments an outbound UDP/QUIC Initial datagram at `pos_udp`.
+///
+/// Only fragments packets targeting UDP port 443 whose payload parses as a
+/// valid QUIC Initial datagram. Falls back to a fail-open Direct plan when
+/// `pos_udp` is invalid, the packet is not a QUIC Initial on port 443, or the
+/// packet cannot be fragmented.
+#[must_use]
+pub fn fragment_quic_initial(
+    packet: &PacketView<'_>,
+    pos_udp: usize,
+    disorder: bool,
+) -> TransformPlan {
+    let Some(udp) = packet.udp() else {
+        return TransformPlan::direct_view(packet);
+    };
+    if udp.header.dst_port != QUIC_PORT || parse_quic_initial(udp.payload).is_err() {
+        return TransformPlan::direct_view(packet);
+    }
+    match IpFragProfile::new(None, Some(pos_udp), disorder) {
+        Ok(profile) => profile.apply(packet),
+        Err(_) => TransformPlan::direct_view(packet),
+    }
 }
 
 /// Builds one complete IPv4/UDP fake Initial datagram.

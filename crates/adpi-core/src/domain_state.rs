@@ -33,6 +33,90 @@ pub const VERDICT_BAN_CAPACITY: usize = 64;
 /// одной серии отказов.
 pub const PASSIVE_EPISODE_WINDOW: Duration = Duration::from_secs(600);
 
+/// Минимальное превосходство скорости альтернативы для `auto_upgrade` (1.3×).
+pub const AUTO_UPGRADE_RATIO: f64 = 1.3;
+
+/// Cooldown между последовательными `auto_upgrade` переходами.
+pub const AUTO_UPGRADE_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Защита свежего успеха от мгновенного переключения или штрафа.
+pub const SUCCESS_GUARD: Duration = Duration::from_secs(12);
+
+/// Лимит проб за один цикл свипа после первого полного свипа нового хоста.
+pub const SWEEP_CAP: u32 = 4;
+
+/// Начальный backoff после исчерпания цикла свипа.
+pub const SWEEP_BACKOFF_INITIAL: Duration = Duration::from_secs(120);
+
+/// Максимальный backoff между циклами свипа.
+pub const SWEEP_BACKOFF_MAX: Duration = Duration::from_secs(1_800);
+
+/// Состояние анти-флаппинг свипа для одного хоста.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SweepState {
+    /// Выполнен ли уже единственный полный свип нового хоста.
+    full_sweep_used: bool,
+    /// Число проб, выполненных в текущем цикле свипа.
+    probes_in_cycle: u32,
+    /// Текущая длительность backoff (120 -> 240 -> 480 -> 960 -> 1800 s).
+    current_backoff: Duration,
+    /// Момент окончания текущего backoff.
+    backoff_until: Option<Duration>,
+}
+
+impl Default for SweepState {
+    fn default() -> Self {
+        Self {
+            full_sweep_used: false,
+            probes_in_cycle: 0,
+            current_backoff: SWEEP_BACKOFF_INITIAL,
+            backoff_until: None,
+        }
+    }
+}
+
+impl SweepState {
+    fn allows_probe(&self, now: Duration) -> bool {
+        self.backoff_until.is_none_or(|until| now >= until)
+    }
+
+    fn backoff_remaining(&self, now: Duration) -> Option<Duration> {
+        let until = self.backoff_until?;
+        (now < until).then(|| until.saturating_sub(now))
+    }
+
+    fn record_probe(&mut self, total_candidates: usize, now: Duration) {
+        if let Some(until) = self.backoff_until {
+            if now >= until {
+                self.backoff_until = None;
+                self.probes_in_cycle = 0;
+            }
+        }
+        let limit = if self.full_sweep_used {
+            SWEEP_CAP
+        } else {
+            u32::try_from(total_candidates.max(1)).unwrap_or(u32::MAX)
+        };
+        self.probes_in_cycle = self.probes_in_cycle.saturating_add(1);
+        if self.probes_in_cycle >= limit {
+            self.full_sweep_used = true;
+            self.probes_in_cycle = 0;
+            let delay = self.current_backoff.min(SWEEP_BACKOFF_MAX);
+            self.backoff_until = Some(now.saturating_add(delay));
+            self.current_backoff = self
+                .current_backoff
+                .saturating_mul(2)
+                .min(SWEEP_BACKOFF_MAX);
+        }
+    }
+
+    fn reset_on_success(&mut self) {
+        self.probes_in_cycle = 0;
+        self.current_backoff = SWEEP_BACKOFF_INITIAL;
+        self.backoff_until = None;
+    }
+}
+
 /// Сохранённый ранг, который заполняет пустую оценку стратегии.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RankPrior {
@@ -147,6 +231,14 @@ pub struct DomainState {
     pub would_switch: Option<WouldSwitch>,
     /// Момент последней пассивной смены в текущем эпизоде отказов.
     passive_switch_at: Option<Duration>,
+    /// Последний измеренный goodput (байт/с) по стратегии.
+    last_rates: BTreeMap<StrategyId, u64>,
+    /// Момент последнего `auto_upgrade`.
+    last_upgrade_at: Option<Duration>,
+    /// Момент последнего свежего успеха текущей стратегии (для `success_guard`).
+    last_success_at: Option<Duration>,
+    /// Состояние свипа и экспоненциального backoff.
+    sweep: SweepState,
     last_seen: Duration,
     switches: u64,
 }
@@ -197,6 +289,10 @@ impl DomainState {
             last_ip: None,
             would_switch: None,
             passive_switch_at: None,
+            last_rates: BTreeMap::new(),
+            last_upgrade_at: None,
+            last_success_at: None,
+            sweep: SweepState::default(),
             last_seen: now,
             switches: 0,
         }
@@ -570,10 +666,182 @@ impl DomainState {
     }
 
     /// Сбрасывает эпизод пассивного failover после успеха текущей стратегии.
-    fn note_current_success(&mut self, strategy: &StrategyId) {
+    /// Фиксирует свежий успех текущей стратегии для `success_guard` и сбрасывает backoff свипа.
+    fn note_current_success_at(&mut self, strategy: &StrategyId, now: Duration) {
+        self.sweep.reset_on_success();
         if self.current.as_ref() == Some(strategy) {
             self.passive_switch_at = None;
+            self.last_success_at = Some(self.last_success_at.map_or(now, |prev| prev.max(now)));
         }
+    }
+
+    /// Возвращает `true`, пока активна защита свежего успеха (`success_guard = 12 s`).
+    #[must_use]
+    pub fn success_guard_active(&self, now: Duration) -> bool {
+        self.last_success_at
+            .is_some_and(|at| now.saturating_sub(at) < SUCCESS_GUARD)
+    }
+
+    /// Запоминает последнюю измеренную скорость goodput (байт/с) стратегии.
+    pub fn record_goodput(&mut self, strategy: &StrategyId, bps: u64, now: Duration) {
+        self.last_rates.insert(strategy.clone(), bps);
+        self.touch(now);
+    }
+
+    /// Возвращает последний измеренный goodput (байт/с) стратегии.
+    #[must_use]
+    pub fn last_rate(&self, strategy: &StrategyId) -> Option<u64> {
+        self.last_rates.get(strategy).copied()
+    }
+
+    /// Выполняет `auto_upgrade` на альтернативу быстрее в `>= 1.3×` с cooldown `60 s`.
+    ///
+    /// Работает **строго** при `auto_switch == true`.
+    pub fn maybe_auto_upgrade(
+        &mut self,
+        candidates: &[StrategyId],
+        auto_switch: bool,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        if !auto_switch {
+            return None;
+        }
+        if self.success_guard_active(now) {
+            return None;
+        }
+        if self
+            .last_upgrade_at
+            .is_some_and(|at| now.saturating_sub(at) < AUTO_UPGRADE_COOLDOWN)
+        {
+            return None;
+        }
+        if !self.budget.allows(now) {
+            return None;
+        }
+        let current = self.current.clone()?;
+        let current_rate = *self.last_rates.get(&current)?;
+        if current_rate == 0 {
+            return None;
+        }
+        let ip = self.last_ip;
+        let threshold_rhs = u128::from(current_rate) * 13;
+
+        let mut best: Option<(StrategyId, u64)> = None;
+        for candidate in candidates {
+            let is_closed = self
+                .breakers
+                .get(candidate)
+                .is_some_and(|breaker| breaker.state() == CircuitBreaker::Closed);
+            if candidate == &current
+                || !is_closed
+                || !self.strategy_ready(candidate, now)
+                || self.verdict_banned(ip, candidate, now)
+            {
+                continue;
+            }
+            let Some(&alt_rate) = self.last_rates.get(candidate) else {
+                continue;
+            };
+            if u128::from(alt_rate) * 10 >= threshold_rhs {
+                let replace = best.as_ref().is_none_or(|(best_id, best_rate)| {
+                    alt_rate.cmp(best_rate).then_with(|| best_id.cmp(candidate))
+                        == std::cmp::Ordering::Greater
+                });
+                if replace {
+                    best = Some((candidate.clone(), alt_rate));
+                }
+            }
+        }
+
+        let (chosen, _) = best?;
+        if !self.budget.record(now) {
+            return None;
+        }
+        self.current = Some(chosen.clone());
+        self.switches = self.switches.saturating_add(1);
+        self.last_switch = now;
+        self.last_upgrade_at = Some(now);
+        self.last_switch_reason = Some(SwitchReason::SustainedAdvantage);
+        self.would_switch = None;
+        self.passive_switch_at = None;
+        self.touch(now);
+        Some(chosen)
+    }
+
+    /// Обрабатывает `own_collapse` goodput: decisive-переход на альтернативу с лучшим `last_rate`.
+    pub fn handle_goodput_collapse(
+        &mut self,
+        candidates: &[StrategyId],
+        current_bps: u64,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        if self.success_guard_active(now) || !self.budget.allows(now) {
+            return None;
+        }
+        let current = self.current.clone()?;
+        let ip = self.last_ip;
+
+        let mut best_rated: Option<(StrategyId, u64)> = None;
+        let mut first_unrated: Option<StrategyId> = None;
+        for candidate in candidates {
+            if candidate == &current
+                || !self.strategy_ready(candidate, now)
+                || self.verdict_banned(ip, candidate, now)
+            {
+                continue;
+            }
+            if let Some(&alt_rate) = self.last_rates.get(candidate) {
+                if alt_rate > current_bps {
+                    let replace = best_rated.as_ref().is_none_or(|(best_id, best_rate)| {
+                        alt_rate.cmp(best_rate).then_with(|| best_id.cmp(candidate))
+                            == std::cmp::Ordering::Greater
+                    });
+                    if replace {
+                        best_rated = Some((candidate.clone(), alt_rate));
+                    }
+                }
+            } else if first_unrated.is_none() {
+                first_unrated = Some(candidate.clone());
+            }
+        }
+
+        let chosen = best_rated.map(|(id, _)| id).or(first_unrated)?;
+        if !self.budget.record(now) {
+            return None;
+        }
+        self.current = Some(chosen.clone());
+        self.switches = self.switches.saturating_add(1);
+        self.last_switch = now;
+        self.last_switch_reason = Some(SwitchReason::BreakerRecovery);
+        self.would_switch = None;
+        self.passive_switch_at = None;
+        self.touch(now);
+        Some(chosen)
+    }
+
+    /// Возвращает `true`, если свип разрешает очередную пробу в момент `now`.
+    #[must_use]
+    pub fn sweep_allows_probe(&self, now: Duration) -> bool {
+        self.sweep.allows_probe(now)
+    }
+
+    /// Регистрирует пробу в текущем цикле свипа.
+    ///
+    /// Новый хост получает `1` полный свип (`total_candidates` проб), затем
+    /// включается `sweep_cap = 4` и экспоненциальный backoff `120 -> 1800 s`.
+    pub fn record_sweep_probe(&mut self, total_candidates: usize, now: Duration) {
+        self.sweep.record_probe(total_candidates, now);
+    }
+
+    /// Сбрасывает backoff свипа после подтверждённого успеха.
+    pub fn reset_sweep_backoff(&mut self) {
+        self.sweep.reset_on_success();
+    }
+
+    /// Возвращает остаток backoff свипа, если он активен.
+    #[must_use]
+    pub fn sweep_backoff_remaining(&self, now: Duration) -> Option<Duration> {
+        self.sweep.backoff_remaining(now)
     }
 
     /// Возвращает true, когда в текущем эпизоде смена уже была.
@@ -765,7 +1033,7 @@ impl DomainState {
                 .get(strategy)
                 .is_some_and(|breaker| breaker.state() == CircuitBreaker::Closed)
         {
-            self.note_current_success(strategy);
+            self.note_current_success_at(strategy, now);
         }
         changed
     }
@@ -832,7 +1100,7 @@ impl DomainState {
                     .get(strategy)
                     .is_some_and(|breaker| breaker.state() == CircuitBreaker::Closed)
             {
-                self.note_current_success(strategy);
+                self.note_current_success_at(strategy, now);
             }
         }
         probe_settled
@@ -871,7 +1139,7 @@ impl DomainState {
                 .get(strategy)
                 .is_some_and(|breaker| breaker.state() == CircuitBreaker::Closed)
         {
-            self.note_current_success(strategy);
+            self.note_current_success_at(strategy, now);
         }
         self.breakers
             .get(strategy)
@@ -1090,12 +1358,12 @@ impl DomainState {
             // HalfOpen требует ровно одну пробу: её токен забирает
             // prepare_probe, и до исхода стратегия считается недоступной.
             if self.breaker_is_half_open(&current) {
-                if self.prepare_probe(&current, policy, now) {
+                if self.prepare_probe(&current, policy, now, false) {
                     return Decision::Probe(current);
                 }
             } else {
                 if let Some(candidate) = self.exploration_candidate(candidates, policy, now) {
-                    if self.prepare_probe(&candidate, policy, now) {
+                    if self.prepare_probe(&candidate, policy, now, true) {
                         return Decision::Probe(candidate);
                     }
                 }
@@ -1120,7 +1388,7 @@ impl DomainState {
             if candidate == &current || !self.strategy_ready(candidate, now) {
                 continue;
             }
-            if self.prepare_probe(candidate, policy, now) {
+            if self.prepare_probe(candidate, policy, now, true) {
                 return Decision::Probe(candidate.clone());
             }
         }
@@ -1165,10 +1433,11 @@ impl DomainState {
         strategy: &StrategyId,
         policy: &SelectionPolicy,
         now: Duration,
+        is_sweep: bool,
     ) -> bool {
-        // Budget is checked before the breaker issues a half-open token: an
-        // exhausted budget must not leave a probe in flight that nobody owns.
-        if !self.probe_budget.allows(now) {
+        // Budget and sweep backoff are checked before the breaker issues a
+        // half-open token: an exhausted budget must not leave a probe in flight.
+        if !self.probe_budget.allows(now) || (is_sweep && !self.sweep_allows_probe(now)) {
             return false;
         }
         if self.probe_deadlines.contains_key(strategy) {
@@ -1192,6 +1461,9 @@ impl DomainState {
             },
         );
         self.last_probe = now;
+        if is_sweep {
+            self.record_sweep_probe(self.candidates.len(), now);
+        }
         true
     }
 
@@ -1311,7 +1583,7 @@ impl DomainState {
             let attempts = self
                 .scores
                 .get(candidate)
-                .map_or(0, StrategyScore::attempts);
+                .map_or(0, StrategyScore::live_attempts);
             if attempts < policy.min_samples {
                 return Some(candidate.clone());
             }
@@ -1326,7 +1598,7 @@ impl DomainState {
         now: Duration,
         exclude: Option<&StrategyId>,
     ) -> Option<(StrategyId, f64)> {
-        let mut best: Option<(StrategyId, f64)> = None;
+        let mut best: Option<(StrategyId, f64, f64)> = None;
         for candidate in candidates {
             if exclude == Some(candidate) || !self.strategy_ready(candidate, now) {
                 continue;
@@ -1337,18 +1609,21 @@ impl DomainState {
             if !score.is_eligible(policy.min_samples) {
                 continue;
             }
-            let value = score.score();
-            let replace = best.as_ref().is_none_or(|(best_id, best_score)| {
-                value
-                    .total_cmp(best_score)
+            // Ранжирование между кандидатами использует затухающий score_at(now),
+            // а сравнение с hysteresis опирается на базовый score().
+            let ranked = score.score_at(now);
+            let raw = score.score();
+            let replace = best.as_ref().is_none_or(|(best_id, best_ranked, _)| {
+                ranked
+                    .total_cmp(best_ranked)
                     .then_with(|| best_id.cmp(candidate))
                     == std::cmp::Ordering::Greater
             });
             if replace {
-                best = Some((candidate.clone(), value));
+                best = Some((candidate.clone(), ranked, raw));
             }
         }
-        best
+        best.map(|(id, _, raw)| (id, raw))
     }
 
     fn best_switch_decision(
@@ -1379,7 +1654,7 @@ impl DomainState {
         let advantage = if recovering {
             best_score > policy.hysteresis
         } else {
-            self.is_sustained_advantage(best_score, policy)
+            self.is_sustained_advantage(best_score, policy, now)
         };
         if best == *current
             || !advantage
@@ -1430,13 +1705,20 @@ impl DomainState {
     }
 
     /// Возвращает true, когда кандидат лучше текущей стратегии сверх порога.
-    fn is_sustained_advantage(&self, candidate_score: f64, policy: &SelectionPolicy) -> bool {
+    fn is_sustained_advantage(
+        &self,
+        candidate_score: f64,
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> bool {
         let current_score = self
             .current
             .as_ref()
             .and_then(|current| self.scores.get(current))
+            .filter(|score| score.evidence_wall_ms().is_none())
             .map_or(0.0, StrategyScore::score);
 
+        let _ = now;
         candidate_score > current_score + policy.hysteresis
     }
 
@@ -1493,7 +1775,7 @@ mod tests {
             ..SelectionPolicy::default()
         };
         assert!(
-            !state.is_sustained_advantage(candidate_score, &at_boundary),
+            !state.is_sustained_advantage(candidate_score, &at_boundary, state.last_seen),
             "an advantage exactly equal to hysteresis must not switch"
         );
 
@@ -1502,9 +1784,15 @@ mod tests {
             ..SelectionPolicy::default()
         };
         assert!(
-            state.is_sustained_advantage(candidate_score, &below_boundary),
+            state.is_sustained_advantage(candidate_score, &below_boundary, state.last_seen),
             "an advantage just above hysteresis must switch"
         );
+
+        let above_boundary = SelectionPolicy {
+            hysteresis: exact_advantage + 1e-12,
+            ..SelectionPolicy::default()
+        };
+        assert!(!state.is_sustained_advantage(candidate_score, &above_boundary, state.last_seen));
 
         // Guard against a silent change of the default threshold.
         assert_eq!(SelectionPolicy::default().hysteresis, 0.05);
@@ -1710,6 +1998,107 @@ mod tests {
     ) {
         for _ in 0..policy.breaker.failures {
             state.observe(strategy, AttemptOutcome::Failure, Duration::ZERO, now);
+        }
+    }
+
+    fn record_successes(state: &mut DomainState, strategy: &StrategyId, attempts: u64) {
+        for _ in 0..attempts {
+            state.observe(
+                strategy,
+                AttemptOutcome::Success,
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+        }
+    }
+
+    #[test]
+    fn active_selection_probes_until_the_candidate_has_enough_samples() {
+        let candidates = [StrategyId::new("a"), StrategyId::new("b")];
+        let [current, candidate] = &candidates;
+        let policy = SelectionPolicy {
+            min_samples: 3,
+            ..shadow_policy()
+        };
+        for attempts in 2..=4 {
+            let mut state = shadow_state(&candidates, policy);
+            record_successes(&mut state, candidate, attempts);
+            let decision = state.choose_decision(&candidates, &policy, Duration::ZERO);
+            if attempts < policy.min_samples {
+                assert_eq!(decision, Decision::Probe(candidate.clone()));
+                assert_eq!(state.current(), Some(current));
+            } else {
+                assert_eq!(decision, Decision::Apply(candidate.clone()));
+                assert_eq!(state.current(), Some(candidate));
+            }
+        }
+    }
+
+    #[test]
+    fn active_selection_compares_the_live_current_even_below_min_samples() {
+        let candidates = [StrategyId::new("a"), StrategyId::new("b")];
+        let [current, candidate] = &candidates;
+        let policy = SelectionPolicy {
+            min_samples: 10,
+            ..shadow_policy()
+        };
+        let mut state = shadow_state(&candidates, policy);
+        record_successes(&mut state, current, policy.min_samples - 1);
+        record_successes(&mut state, candidate, policy.min_samples);
+        let score = state.scores[candidate].score();
+        assert!(score > policy.hysteresis);
+        assert!(score > state.scores[current].score());
+        assert!(score < state.scores[current].score() + policy.hysteresis);
+        assert_eq!(
+            state.choose_decision(&candidates, &policy, Duration::ZERO),
+            Decision::Apply(current.clone())
+        );
+        assert_eq!(state.current(), Some(current));
+    }
+
+    #[test]
+    fn active_selection_respects_dwell_budget_and_breaker_deadlines() {
+        let candidates = [StrategyId::new("a"), StrategyId::new("b")];
+        let [current, candidate] = &candidates;
+        let deadline = Duration::from_secs(10);
+        let tick = Duration::from_nanos(1);
+        let policy = SelectionPolicy {
+            min_dwell: Duration::from_secs(1),
+            max_switches_per_domain_per_hour: 1,
+            switch_window: deadline,
+            breaker: BreakerConfig {
+                cooldown: deadline,
+                ..BreakerConfig::default()
+            },
+            ..SelectionPolicy::default()
+        };
+        for (boundary, spent_budget) in [(policy.min_dwell, false), (deadline, true)] {
+            for now in [boundary - tick, boundary, boundary + tick] {
+                let mut state = shadow_state(&candidates, policy);
+                if spent_budget {
+                    assert!(state.budget.record(Duration::ZERO));
+                }
+                record_successes(&mut state, candidate, policy.min_samples);
+                let expected = if now < boundary { current } else { candidate };
+                assert_eq!(
+                    state.choose_decision(&candidates, &policy, now),
+                    Decision::Apply(expected.clone()),
+                    "boundary={boundary:?}, now={now:?}"
+                );
+                assert_eq!(state.current(), Some(expected));
+            }
+        }
+
+        for now in [deadline - tick, deadline, deadline + tick] {
+            let mut state = shadow_state(&candidates, policy);
+            open_breaker(&mut state, candidate, &policy, Duration::ZERO);
+            let expected = if now < deadline {
+                Decision::Apply(current.clone())
+            } else {
+                Decision::Probe(candidate.clone())
+            };
+            assert_eq!(state.choose_decision(&candidates, &policy, now), expected);
+            assert_eq!(state.current(), Some(current));
         }
     }
 
@@ -2351,5 +2740,27 @@ mod tests {
             unready.choose_decision(&candidates, &policy, now),
             Decision::Direct
         );
+    }
+
+    #[test]
+    fn t32_observe_breaker_only_activates_success_guard_and_resets_sweep_backoff() {
+        let secs = Duration::from_secs;
+        let key = RuleKey::Domain(DomainName::parse("passive.example").unwrap());
+        let s1 = StrategyId::new("s1");
+        let s2 = StrategyId::new("s2");
+        let candidates = vec![s1.clone(), s2];
+        let mut state =
+            DomainState::new(key, &candidates, SelectionPolicy::default(), Duration::ZERO);
+
+        for _ in 0..candidates.len() {
+            state.record_sweep_probe(candidates.len(), Duration::ZERO);
+        }
+        assert!(!state.sweep_allows_probe(Duration::ZERO));
+
+        let _ = state.observe_breaker_only(&s1, AttemptOutcome::Success, secs(5));
+        assert!(state.success_guard_active(secs(5)));
+        assert!(state.success_guard_active(secs(5) + super::SUCCESS_GUARD - secs(1)));
+        assert!(!state.success_guard_active(secs(5) + super::SUCCESS_GUARD));
+        assert!(state.sweep_allows_probe(secs(5)));
     }
 }

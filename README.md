@@ -1,162 +1,243 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="AdaptiveDPI logo" width="128" height="128" />
+<img src="docs/assets/logo.png" alt="AdaptiveDPI" width="112" />
 
-# AdaptiveDPI
+<h1>AdaptiveDPI</h1>
 
-[![CI](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml/badge.svg)](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/RomaFka28/AdaptiveDPI)](https://github.com/RomaFka28/AdaptiveDPI/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/RomaFka28/AdaptiveDPI/total)](https://github.com/RomaFka28/AdaptiveDPI/releases)
-[![License: MIT](https://img.shields.io/github/license/RomaFka28/AdaptiveDPI)](LICENSE)
+<p>
+  <strong>Локальный обход DPI-блокировок для Windows и macOS на Rust</strong><br />
+  YouTube, Discord, Roblox и X работают напрямую — без VPN, чужих серверов и подмены сертификатов.
+</p>
 
-[Быстрый старт](#быстрый-старт) · [Windows](#windows-1011-x64) · [macOS](#macos-apple-silicon-macos-140) · [Как это работает](#как-это-работает) · [English](#english)
+<p>
+  <a href="https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RomaFka28/AdaptiveDPI/ci.yml?style=for-the-badge&logo=githubactions&logoColor=white&label=CI" alt="CI" /></a>
+  <a href="https://github.com/RomaFka28/AdaptiveDPI/releases/latest"><img src="https://img.shields.io/github/v/release/RomaFka28/AdaptiveDPI?style=for-the-badge&logo=github&logoColor=white&color=0ea5e9&label=Release" alt="Release" /></a>
+  <a href="https://github.com/RomaFka28/AdaptiveDPI/releases"><img src="https://img.shields.io/github/downloads/RomaFka28/AdaptiveDPI/total?style=for-the-badge&color=10b981&label=Downloads" alt="Downloads" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/RomaFka28/AdaptiveDPI?style=for-the-badge&color=6366f1&label=License" alt="License: MIT" /></a>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
+  <img src="https://img.shields.io/badge/Rust-Native%20Service-F97316?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
+</p>
+
+<p>
+  <a href="#установка">Скачать</a> ·
+  <a href="#возможности">Возможности</a> ·
+  <a href="#windows-1011-x64">Windows</a> ·
+  <a href="#macos-apple-silicon-macos-140">macOS</a> ·
+  <a href="#как-подключить-clash-verge">Clash Verge</a> ·
+  <a href="#диагностика">Диагностика</a> ·
+  <a href="#english">English</a>
+</p>
 
 </div>
 
-**Что это.** AdaptiveDPI — обход DPI-блокировок для **Windows 10/11 x64** (служба на Rust + WinDivert 2.2.2) и **macOS 14+ на Apple Silicon** (нативное приложение + Rust-движки Tier 0/1). Без VPN, прокси-серверов и TLS MITM: перехватывает трафик на своей машине и маскирует или режет TLS ClientHello по SNI.
+---
 
-**Кому нужно.** Если провайдер режет YouTube, Discord, X (Twitter) или Roblox по SNI/DNS, а вручную собирать конфиги `zapret`/`zapret2` и `winws` не хочется.
+### Приложение для Windows
 
-**Чем отличается от ручных конфигов `zapret`/`zapret2`:** готовый установщик с проверенным WinDivert 2.2.2 и предустановленными правилами доменов и UDP-контурами; `doctor`/`diagnose`/`calibrate` для диагностики и подбора стратегий; подписанные OTA-обновления с откатом; fail-open при любой ошибке разбора или преобразования. Подробнее — [ниже](#зачем-это-если-есть-zapret--zapret2).
+<div align="center">
+  <img src="docs/assets/windows-overview.png" alt="AdaptiveDPI в Windows. Вкладка «Обзор» со статусом защиты сети, голоса и игр, DNS и Clash Verge и кнопкой «Проверить сайты»." width="860" />
+  <br />
+  <sub><em>Вкладка «Обзор» в приложении AdaptiveDPI для Windows.</em></sub>
+</div>
 
-> **Это не VPN и не инструмент анонимности.** Трафик не шифруется дополнительно и не проходит через чужие серверы. Доступность не гарантируется: обход рассчитан на конкретное поведение DPI и может перестать работать после его изменения. Используйте инструмент только там, где это законно и разрешено правилами провайдера или организации.
+<br />
 
-## Быстрый старт
+> [!IMPORTANT]
+> AdaptiveDPI — **не VPN** и не инструмент анонимности. Трафик обрабатывается локально на вашем устройстве, не проходит через чужие серверы и не скрывает ваш IP-адрес.
 
-| ОС | Скачать | Установка | Предупреждение |
-|----|---------|-----------|----------------|
-| **Windows 10/11 x64** | [AdaptiveDPI-Setup.exe](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-Setup.exe) + [checksums.txt](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/checksums.txt) | Запустить от администратора (UAC → «Да») | Сборка не подписана: SmartScreen → «Подробнее» → «Выполнить в любом случае» |
-| **macOS 14.0+ Apple Silicon** | [AdaptiveDPI-macOS-arm64.zip](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-macOS-arm64.zip) + [AdaptiveDPI-macOS-SHA256SUMS.txt](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-macOS-SHA256SUMS.txt) | [macos/scripts/install.sh](macos/scripts/install.sh) одной командой — см. [раздел ниже](#установка-одной-командой-в-терминале) | Сборка не подписана и не нотаризована; установщик сам снимает карантин (`xattr -cr`) |
+---
 
-- Все релизы: [Releases](https://github.com/RomaFka28/AdaptiveDPI/releases); актуальный тег — `v1.1.4`.
-- **Windows:** контрольные суммы — в `checksums.txt` (файла `SHA256SUMS.txt` для Windows нет). Сверьте `Get-FileHash .\AdaptiveDPI-Setup.exe -Algorithm SHA256` со строкой `AdaptiveDPI-Setup.exe` в `checksums.txt`.
-- **macOS:** установщик скачивает `AdaptiveDPI-macOS-arm64.zip` и `AdaptiveDPI-macOS-SHA256SUMS.txt`, проверяет SHA-256, обновляет `/Applications/AdaptiveDPI.app` и сохраняет настройки в `~/Library/Application Support/AdaptiveDPI`. Закрепить версию: `curl -fsSL .../install.sh | sh -s -- --version v1.1.4`.
-- **Предупреждение о выпуске v1.1.4:** в ассетах лежит `release-blocked.txt`; `release.json` содержит placeholder-подпись attestation, поэтому встроенный updater может отклонить этот релиз — ставьте `AdaptiveDPI-Setup.exe` вручную.
-- **QUIC (HTTP/3) по умолчанию не перехватывается:** `filter.quic = false` (как и `filter.ipv6 = false`); QUIC включается только opt-in секцией `[quic]` в `service.toml`, после чего `config apply` может запросить перезапуск службы (`capture.restart_required`).
+## Возможности
 
-## Зачем это, если есть zapret / zapret2
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🛡️ Локально и напрямую</strong><br />
+      Работает напрямую через WinDivert 2.2.2 на Windows и нативное приложение в строке меню на macOS. Без TLS MITM и чужих прокси.
+    </td>
+    <td width="50%" valign="top">
+      <strong>⚡ Автономная служба на Rust</strong><br />
+      Работает в фоне даже при закрытом окне, сама восстанавливается после сна и смены сети и уходит в fail-open при ошибке разбора или преобразования пакетов.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🧩 Совместная работа с Clash Verge</strong><br />
+      В 2 клика добавляет правила <code>DIRECT</code> для доменов AdaptiveDPI с резервной копией <code>.adpi-backup</code>, сохраняя ваши прокси и секреты.
+    </td>
+    <td width="50%" valign="top">
+      <strong>🎮 Голос, игры и защита DNS</strong><br />
+      Отдельная обработка UDP для Discord и Roblox, а также сверка системного DNS с DNS over HTTPS для доменов из <code>[dns_pin]</code>.
+    </td>
+  </tr>
+</table>
 
-| Критерий | AdaptiveDPI | Ручной `zapret` (`winws`) | GoodbyeDPI | ByeDPI |
-|----------|-------------|----------------------------|------------|--------|
-| **Движок / язык** | Rust + WinDivert 2.2.2 (служба Windows) | C + WinDivert | C + WinDivert | C (локальный SOCKS-прокси, без драйвера) |
-| **Установка** | Один установщик `AdaptiveDPI-Setup.exe` со встроенным проверенным WinDivert | Архив с бинарниками и скриптами / ручной подбор флагов | Архив с бинарниками и cmd-скриптами | Бинарник/приложение с настройкой прокси в системе или клиенте |
-| **Управление на Windows** | Служба Windows + консольное меню из ярлыка, `adpi-cli` (`diagnose`, `calibrate`, `status`, `config apply`) | CLI / bat-скрипты (установка службы скриптом) | CLI / cmd-скрипты (установка службы скриптом) | Процесс прокси или GUI-обёртки; нужна настройка прокси в приложениях |
-| **Голосовой и игровой UDP** | Из коробки (`19294-19344`, `49152-65535`: Discord + Roblox RakNet) | Поддерживается при ручной настройке UDP-фильтров и стратегий | Фокус на TCP (HTTP/TLS); без отдельного игрового UDP-контура | Через прокси-сокеты (TCP / UDP-ассоциации SOCKS5, зависит от приложения) |
-| **Автообновление** | Встроенное с GitHub (проверка ECDSA P-256 + автоматический откат; см. оговорку про v1.1.4 выше) | Вручную | Вручную | Вручную |
-| **Fail-open** | Встроен: при ошибке разбора или преобразования пакет уходит напрямую | Пакеты вне фильтра идут напрямую; поведение зависит от флагов | Пакеты вне фильтра идут напрямую | При сбое или остановке прокси-процесса трафик через прокси обрывается |
+---
 
-## Кейс «было / стало»
+## Установка
 
-**Сценарий (подтверждено комментариями в `config/service.toml` и `config/domains.toml`).** Провайдер подменяет DNS для `yt3.ggpht.com` (отдаёт кэш-ноду `*.ertelecom.ru`, браузер получает `ERR_CERT_COMMON_NAME_INVALID` на аватарках YouTube) и блокирует по DNS `tr.rbxcdn.com` (миниатюры и ассеты Roblox). На уровне пакетов это не лечится: соединение уже идёт на чужой адрес.
+| Система | Файлы | Инструкция |
+| --- | --- | --- |
+| **Windows 10/11 x64** | [AdaptiveDPI-Setup.exe][setup] · [SHA-256][checksums] | [Установить в Windows](#установка-и-первый-запуск) |
+| **macOS 14+ · Apple Silicon** | [ZIP для arm64][mac-zip] · [SHA-256][mac-sums] | [Установить на Mac](#установка-на-mac) |
 
-**Что делает AdaptiveDPI (подтверждено конфигом и кодом):**
-
-- `[dns_pin]` в `config/service.toml`: `enabled = true`, `hosts = ["yt3.ggpht.com", "tr.rbxcdn.com"]`, `refresh_seconds = 600`, `verify = true` — служба сверяет системный ответ с DoH (`dns.google`), пишет в `hosts` отличающийся ответ и при `verify = true` проверяет сертификат через этот блок, снимая нерабочий адрес.
-- `config/domains.toml`: `youtube.com` → `["tls_multidisorder", "tls_fake_sni"]`, `discord.com` и `x.com` → `["tls_fake_sni", "tls_multidisorder"]`, `github.com` → `["tls_split", "http_host_split"]`; для `*.c.youtube.com` первым идёт `tls_split`, чтобы не получить RST на служебных узлах.
-- UDP-контур `[voice]` (`enabled = true`): порты `19294-19344` и `49152-65535` (Discord voice/STUN и Roblox RakNet); `filter.quic = false` и `filter.ipv6 = false` по умолчанию (QUIC включается только opt-in секцией `[quic]`).
-- **Историческое живое подтверждение (Windows, `docs/testing/live-evidence-2026-12-01.md`, commit `7f02527`, не v1.1.4):** через фильтр `discord.com`, `www.youtube.com` и `x.com` ответили HTTP 200 на `curl`; рабочая формула — `tls_fake_sni`, decoy `www.google.com`, `ttl = 8`, `seq_offset = 1000`, `split_offset = 1`.
-
-**Метрики «было / стало»:**
-
-- До / после (Windows, ER-Telecom / АО «ЭР-Телеком Холдинг» (AS56981), Томск, Россия, UTC+07:00, 2026-12-29): при остановленной службе `adpi-cli diagnose --suite --json` дал `ok=2, blocked=3` (`youtube.com`, `discord.com`, `x.com` — `sni_blocked`; TLS-проба 7129 / 7760 / 6994 мс), а `curl --noproxy '*' --connect-timeout 10 --max-time 20` завершился ошибкой `curl: (28) Connection timed out after 10017 / 10037 / 10012 ms` (HTTP 000; 10.018 / 10.038 / 10.013 с). После запуска службы (`pipeline=attached`, WinDivert загружен): `ok=5, blocked=0`, TLS-проба 288 / 302 / 367 мс; `curl` — `youtube.com` HTTP 301 за 0.643 с, `discord.com` HTTP 200 за 0.640 с, `x.com` HTTP 200 за 0.913 с.
-- Скорость и задержка: прогон `diagnose --suite` ускорился с 26.4 с до 2.9 с, TLS/SNI-латентность упала с 7.0–7.8 с до 0.29–0.37 с, полный HTTP-ответ `curl` — с таймаута 10 с до 0.64–0.91 с; отдельный throughput-тест не выполнялся.
-- Стратегия и итог: калибровка `adpi-cli calibrate` на этом провайдере не запускалась; по `adpi-cli status --json` после запуска активны штатные стратегии из `config/domains.toml`: `youtube.com` → `tls_multidisorder`, `discord.com` и `x.com` → `tls_fake_sni`; итог — все 5 проверенных сервисов `ok`, HTTP 301/200/200.
-
-**Чего эти данные не доказывают:** браузерный baseline и A/B не снимались, HTTP-ответы получены через `curl`; `github.com` отвечает 200 и без обхода, поэтому доказательством преобразования не считается.
+---
 
 ## Windows 10/11 x64
 
-### Установка
+### Установка и первый запуск
 
-1. Скачайте [AdaptiveDPI-Setup.exe](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-Setup.exe) и сверьте SHA-256 с [checksums.txt](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/checksums.txt).
-2. Запустите установщик двойным щелчком и нажмите «Да» в запросе UAC.
-3. Если SmartScreen остановит запуск (сборка не подписана), нажмите «Подробнее» → «Выполнить в любом случае».
-4. Дождитесь сообщения об успешной установке — служба AdaptiveDPI будет установлена и запущена автоматически.
+1. Скачайте [AdaptiveDPI-Setup.exe][setup] и [checksums.txt][checksums] из одного выпуска. В папке загрузки откройте PowerShell и вычислите контрольную сумму установщика:
 
-Служба использует `%ProgramFiles%\AdaptiveDPI` для программ и `%ProgramData%\AdaptiveDPI` для конфигов; журнал аудита — `%ProgramData%\AdaptiveDPI\logs\adaptivedpi.log`.
+   ```powershell
+   Get-FileHash .\AdaptiveDPI-Setup.exe -Algorithm SHA256
+   ```
 
-### Главное меню
+2. Сравните значение `Hash` с контрольной суммой `AdaptiveDPI-Setup.exe` в `checksums.txt`. Если они совпали, запустите установщик и подтвердите запрос прав администратора.
+3. Установщик запустит службу и откроет окно AdaptiveDPI. Позже приложение можно открыть с рабочего стола или из меню «Пуск».
+4. На вкладке **«Обзор»** нажмите **«Проверить сайты»**. Если видите сообщение «Служба недоступна», [проверьте её в Windows](#если-служба-недоступна).
 
-Ярлык «AdaptiveDPI» на рабочем столе и в меню «Пуск» открывает главное меню:
+### Как пользоваться приложением
 
-| Пункт | Действие |
-|-------|----------|
-| `[1]` Включить службу | запуск службы |
-| `[2]` Выключить службу | остановка службы |
-| `[3]` Перезапустить службу | остановка и повторный запуск |
-| `[4]` Обновить с GitHub | проверка и установка подписанного релиза с GitHub |
-| `[5]` Переустановить (из встроенного) | переустановка из встроенного в установщик пакета, без сети |
-| `[6]` Открыть папку настроек | каталог `%ProgramData%\AdaptiveDPI` в проводнике |
-| `[7]` Удалить AdaptiveDPI | удаление программы и её настроек |
-| `[8]` Диагностика сервисов | read-only проверка `example.com` и ключевых сервисов (`adpi-cli diagnose --suite`) |
-| `[9]` Подобрать стратегии (калибровка) | однопроходная активная калибровка (`adpi-cli calibrate --ask-apply`) с запросом `[y/N]` |
-| `[S]` Настройки | автозапуск с Windows, голосовой/игровой UDP-контур и применение `domains.user.toml` |
-| `[0]` Закрыть | выход из меню |
+| Задача | Что нажать |
+| --- | --- |
+| **Проверить доступность сайтов** | **Обзор → Проверить сайты**. Внизу окна появятся результаты для каждого сервиса. |
+| **Сделать паузу** | На вкладке **«Обзор»** нажмите **«Приостановить защиту»**. Для продолжения нажмите **«Возобновить защиту»**. |
+| **Проверить настройки для сервиса** | На вкладке **«Подбор»** выберите сервис и нажмите **«Запустить подбор»**. Проверка занимает около минуты на один сервис. Результат появится на экране, настройки останутся прежними. |
+| **Проверить выбор стратегии** | На вкладке **«Для профи»** найдите нужный домен и посмотрите столбцы **«Стратегия»** и **«Причина»**. |
+| **Использовать вместе с Clash Verge** | Откройте **«Clash Verge»** и [проверьте активный профиль](#как-подключить-clash-verge). |
+
+> [!TIP]
+> Если при запуске подбора, приостановке или возобновлении защиты появляется ошибка доступа, откройте AdaptiveDPI от имени администратора.
+
+### Как подключить Clash Verge
+
+1. На вкладке **«Clash Verge»** нажмите **«Проверить»**. Сверьте имя найденного профиля. При необходимости нажмите **«Выбрать файл...»** и укажите нужный файл YAML.
+2. Нажмите **«Добавить правила в файл»**. При первой правке AdaptiveDPI создаст рядом с профилем резервную копию `.adpi-backup`, затем добавит правила `DIRECT` для своих доменов.
+3. В самом Clash Verge откройте **«Профили»** и обновите изменённый профиль.
+
+Чтобы убрать правила AdaptiveDPI, нажмите **«Отменить изменения»** и снова обновите профиль в Clash Verge.
+
+### Если служба недоступна
+
+1. Нажмите **Win + R**, введите `services.msc` и нажмите **Enter**.
+2. Найдите службу **AdaptiveDPI**. Если она остановлена, нажмите **«Запустить»**.
+3. Вернитесь на вкладку **«Обзор»** и нажмите **«Проверить службу»**. Эта кнопка обновляет статус.
+
+Чтобы служба запускалась после перезагрузки, откройте её свойства в Windows, выберите тип запуска **«Автоматически (отложенный запуск)»** и нажмите **«Применить»**.
 
 ### Обновление
 
-Для перехода с v1.0.6 на v1.1.4 запустите новый `AdaptiveDPI-Setup.exe`: он обновит бинарники и сохранит существующие TOML. На v1.1.0 и новее можно использовать пункт `[4]` «Обновить с GitHub» (`adpi-cli update`). Из-за placeholder-подписи `release.json` в v1.1.4 встроенный updater может отклонить этот релиз — тогда установите `AdaptiveDPI-Setup.exe` вручную.
+Чтобы обновить приложение и ярлыки, скачайте [новый установщик][setup], проверьте его контрольную сумму и запустите поверх существующей установки. Установщик сохраняет файлы TOML, поэтому новые правила из выпуска могут отсутствовать в старой конфигурации.
 
-Профиль `tls_fake_autottl` включён в поставляемом `strategies.toml` v1.1.1+, поэтому при переустановке поверх существующих TOML этот профиль сам не появится. Состояние выпуска описано в [заметках к релизу](docs/release-notes.md#114-2026-12-26).
-
-Обновлятор атомарно обновляет `domains.toml` и `strategies.toml` в `%ProgramData%\AdaptiveDPI` (с резервной копией в `.update-backup` и полным откатом при сбое), сохраняя пользовательский `service.toml` и приоритет `strategy_candidates[0]` для совпадающих allow-правил. Если вы вносили ручные правки в `domains.toml` или `strategies.toml`, сохраните их копию перед обновлением. При ошибке установки выполняется откат к предыдущей версии, понижение версии не выполняется. Установленную копию `adpi-setup.exe` обновлятор не заменяет — запустите новый `AdaptiveDPI-Setup.exe`.
+Если вы обновляете службу командой `adpi-cli update`, сохраните копии отредактированных `domains.toml` и `strategies.toml`. После проверки подписи программа обновит эти файлы и файлы службы. При сбое она откатит изменения. Если проверка подписи завершилась ошибкой, см. [заметки к релизу](docs/release-notes.md).
 
 ### Удаление
 
-- «Параметры» → «Приложения» → «AdaptiveDPI» → «Удалить»;
-- ярлык «Удалить AdaptiveDPI» в меню «Пуск»;
-- пункт `[7]` «Удалить AdaptiveDPI» в главном меню.
+Перед удалением сохраните копию нужных настроек из `%ProgramData%\AdaptiveDPI`. Программа удалит их вместе со службой.
 
-Удаление стирает настройки в `%ProgramData%\AdaptiveDPI` (`service.toml`, `domains.toml`, `strategies.toml`). Сохраните их копию заранее, если они могут понадобиться.
+Откройте **«Параметры» → «Приложения»**, найдите **AdaptiveDPI** и нажмите **«Удалить»**. В меню «Пуск» также есть ярлык **«Удалить AdaptiveDPI»**.
 
-### Логи и диагностика
+### Диагностика
 
-- `adpi-cli doctor --local --json` — пробы без службы; `adpi-cli doctor --json` — отчёт через службу (включая fail-open и активные стратегии).
-- `adpi-cli diagnose --suite` (или `--json`) — read-only проверка `example.com`, `youtube.com`, `discord.com`, `roblox.com`, `x.com`.
-- `adpi-cli log-tail 200` — хвост `adaptivedpi.log` через IPC.
-- `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\collect-diag.ps1` (из корня репозитория) — собирает отчёт doctor, `status --json`, `doctor --local --json`, `diagnose --suite --json` и `log-tail 200 --json` в один файл `%TEMP%\AdaptiveDPI-diag-<UTC>.txt` (`-Json` — `.json`). Маскирует IPv4/IPv6 в `<IP-N>` (loopback, link-local, multicast и unspecified `0.0.0.0`/`::` остаются читаемыми), токены, пароли из URL (`https://<REDACTED>@host/...`) и прочие секреты в `<REDACTED>`, имена пользователей в `/Users/<user>`, `\Users\<user>` и `%USERPROFILE%` в `<user>`, сервер и шару UNC-путей (`\\server\share\path`) в `\\<host>\<share>`. Самопроверка маскирования — `-SelfTest`. Перед публикацией файл всё равно нужно просмотреть глазами; правила — в [CONTRIBUTING.md](CONTRIBUTING.md#отправка-дампов).
+Если проблема сохраняется после проверки сайтов, выберите **«Для профи» → «Скопировать отчёт для Issue»**. Перед [отправкой отчёта](CONTRIBUTING.md#отправка-дампов) удалите из него личные данные.
 
-## Для опытных (Windows)
+Журнал службы находится в `%ProgramData%\AdaptiveDPI\logs\adaptivedpi.log`. Для подробной проверки откройте PowerShell и перейдите в каталог службы:
+
+```powershell
+Set-Location "$env:ProgramFiles\AdaptiveDPI\service"
+```
+
+| Команда PowerShell | Результат |
+| --- | --- |
+| `.\adpi-cli.exe status --json` | Версия службы, состояние обработки и счётчики |
+| `.\adpi-cli.exe doctor --local` | Состояние системы, даже если служба остановлена |
+| `.\adpi-cli.exe diagnose --suite` | Результаты проверки сайтов по отдельности |
+| `.\adpi-cli.exe log-tail 200` | Последние 200 строк журнала |
+| `.\adpi-cli.exe doctor --issue` | Краткий отчёт для GitHub Issue |
+
+Если у вас есть исходники, [скрипт диагностики](scripts/collect-diag.ps1) соберёт результаты проверок и последние 200 строк журнала в один файл в `%TEMP%`. Запустите скрипт из корня репозитория и проверьте файл перед публикацией:
+
+```powershell
+powershell -NoProfile -File .\scripts\collect-diag.ps1
+```
+
+### Пример проверки сайтов
+
+В Томске 29 декабря 2026 года в сети ЭР-Телеком (AS56981) на Windows сравнили результаты `diagnose --suite --json` при остановленной и запущенной службе:
+
+| Результат | Служба остановлена | Служба запущена |
+| --- | ---: | ---: |
+| **Успешные проверки** | 2 из 5 | **5 из 5** |
+| **Время всей проверки** | 26,4 с | **2,9 с** |
+| **Время TLS-проверки YouTube, Discord и X** | 7,0–7,8 с | **0,29–0,37 с** |
+
+*Результаты относятся к этой сети. Измеряли доступность сайтов и время установления соединения; скорость загрузки файлов не проверяли.*
+
+---
+
+## Для опытных пользователей Windows
+
+### Команды adpi-cli
+
+Откройте PowerShell от имени администратора и выполните команды ниже. Первая откроет каталог службы, вторая покажет справку:
+
+```powershell
+Set-Location "$env:ProgramFiles\AdaptiveDPI\service"
+.\adpi-cli.exe --help
+```
+
+Для запуска команды добавьте аргументы из таблицы после `.\adpi-cli.exe`. Проверки и сбор отчётов описаны в разделе [«Диагностика»](#диагностика).
+
+| Аргументы | Действие |
+| --- | --- |
+| `calibrate --service discord` | Пробный подбор для Discord. Доступны также `youtube`, `roblox`, `x` и `all` |
+| `clash status` / `clash patch` / `clash restore` | Проверка профиля Clash Verge, добавление или удаление правил AdaptiveDPI |
+| `domains list --selection` | Домены с данными о выборе стратегии |
+| `pause` / `resume` | Пауза и возобновление обработки |
+| `autostart status` / `autostart enable` / `autostart disable` | Проверка, включение и отключение отложенного запуска службы |
+| `update --check` / `update --recover` | Проверка версии или восстановление прерванного обновления |
+
+На вкладке **«Подбор»** можно посмотреть результат без изменения настроек. Чтобы применить настройки для Discord, запустите новую проверку в PowerShell — программа запросит подтверждение перед записью результата:
+
+```powershell
+.\adpi-cli.exe calibrate --service discord --ask-apply
+```
 
 ### Конфигурация
 
-Настраиваемые файлы лежат в `%ProgramData%\AdaptiveDPI`:
+Служба хранит настройки в `%ProgramData%\AdaptiveDPI`. В [папке config](config) лежат примеры файлов из комплекта поставки:
 
-- `service.toml` — фильтр трафика, очередь, лимиты, breaker, `[voice]`, `[dns_pin]`;
-- `domains.toml` — правила доменов: точное имя, `*.suffix` и IPv4 CIDR;
-- `domains.user.toml` — пользовательские правила доменов (сохраняются при обновлениях);
-- `strategies.toml` — каталог стратегий обхода и их параметры.
+| Файл | Назначение |
+| --- | --- |
+| `service.toml` | Фильтры трафика, параметры службы, голос и игры, DNS |
+| `domains.toml` | Правила для доменов и групп сервисов, исключения и порядок стратегий |
+| `domains.user.toml` | Пользовательские правила, которые сохраняются при обновлении |
+| `strategies.toml` | Параметры стратегий |
 
-Изменения политики применяются командой `adpi-cli config apply <dir>` (или через подменю `[S]` в `adpi-setup`). При остановленной службе `config apply` для `%ProgramData%\AdaptiveDPI` использует offline fallback. Если меняется фильтр WinDivert или длина очереди, служба попросит перезапуск (`capture.restart_required`).
-
-### Ручная установка без установщика
-
-Пакет должен лежать рядом с `adpi-service.exe`:
-
-```text
-adpi-service.exe
-adpi-cli.exe
-service.toml  domains.toml  strategies.toml
-WinDivert.dll  WinDivert64.sys
-verify-windivert-package.ps1
-```
+Сохраните копию файлов перед правкой. Затем в PowerShell из каталога службы выполните команды ниже — настройки применятся, если проверка пройдёт успешно:
 
 ```powershell
-# из каталога пакета, в консоли администратора
-$env:ADPI_WINDIVERT_PACKAGE = 'C:\path\to\WinDivert-2.2.2-A.zip'
-$env:ADPI_WINDIVERT_VERIFIER = 'C:\path\to\package\verify-windivert-package.ps1'
-.\adpi-cli.exe install --json
-.\adpi-cli.exe start --json
-.\adpi-cli.exe status --json
-.\adpi-cli.exe stop --json
-.\adpi-cli.exe uninstall --json
+$config = Join-Path $env:ProgramData 'AdaptiveDPI'
+.\adpi-cli.exe config validate $config
+if ($LASTEXITCODE -eq 0) {
+    .\adpi-cli.exe config apply $config
+}
 ```
 
-`status` показывает `pipeline=attached`, `applied=true` и счётчики, включая `pipeline.injected` — число реально применённых преобразований.
+Если служба вернёт `capture.restart_required`, перезапустите её через [«Службы» Windows](#если-служба-недоступна). Если после правки программа перестала запускаться, см. [инструкцию по восстановлению](docs/config-recovery.md).
+
+### Ручная установка службы
+
+Для установки службы без графического приложения см. [состав пакета и команды управления](installer/README.portable.md#команды-управления). Для установки с приложением и ярлыками используйте [AdaptiveDPI-Setup.exe][setup].
 
 ### Сборка из исходников
 
-Требования: Windows 10/11, Rust 1.89+ (MSRV; тулчейн также закреплён в `rust-toolchain.toml`), target `x86_64-pc-windows-gnu`.
+Установите набор инструментов из [rust-toolchain.toml](rust-toolchain.toml) с целевой платформой `x86_64-pc-windows-gnu`. Минимальная версия Rust указана в [Cargo.toml](Cargo.toml). Выполните команды из корня репозитория:
 
 ```powershell
 cargo fmt --all -- --check
@@ -165,77 +246,74 @@ cargo test --workspace --locked --target x86_64-pc-windows-gnu
 cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
-WinDivert в репозиторий не входит. Нужен официальный ZIP 2.2.2: путь передаётся через `ADPI_WINDIVERT_PACKAGE`, SHA-256 проверяется по закреплённому якорю (`installer/windivert-trust.json`).
+Для сборки установщика задайте в `ADPI_WINDIVERT_PACKAGE` путь к официальному ZIP-архиву WinDivert 2.2.2. [Скрипт сборки](scripts/release.ps1) проверит SHA-256 по [контрольной сумме из репозитория](installer/windivert-trust.json).
 
-### Команды adpi-cli
-
-Полный список выводит `adpi-cli --help`. Основные команды:
-
-| Команда | Что делает |
-|---------|------------|
-| `status` | состояние службы и pipeline |
-| `doctor` / `doctor --local` | отчёт о системе (с локальными пробами без службы — `--local`) |
-| `config validate <dir>` | проверка конфигурации из каталога |
-| `config apply <dir> [--expected-version <n>]` | проверка и применение конфигурации через службу (или offline fallback) |
-| `config preview <dir>` | ожидаемая версия и необходимость перезапуска |
-| `dns check <domain>` | сравнение системного резолвера с DoH |
-| `diagnose <domain>` | read-only диагностика DPI: DNS vs DoH, TCP/443, TLS/SNI |
-| `diagnose --suite [--json]` | пакетная read-only проверка `example.com`, `youtube.com`, `discord.com`, `roblox.com`, `x.com` + best-effort статус службы |
-| `calibrate [--service youtube\|discord\|roblox\|x\|all] [--domain <host>] [--apply\|--ask-apply]` | активная калибровка через изолированный `SetTestOverride` (нужны Administrator и запущенная служба); `--apply` и `--ask-apply` обновляют `domains.toml`, сохраняя комментарии |
-| `clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]` | идемпотентно вставляет `DIRECT`-правила для доменов AdaptiveDPI в начало `rules:` |
-| `domains list` / `domains list --selection [--offset N] [--limit N]` | список доменов; выборка с трафиком постранично (`limit 1..=64`) |
-| `domains add <domain>` / `domains remove <domain>` | установленная служба отклоняет изменения (`config_store_authoritative`) — правьте TOML и применяйте `config apply` |
-| `pause` / `resume` | приостановка и возобновление обработки |
-| `auto-switch enable` / `auto-switch disable` | явное включение и выключение активного подбора стратегий |
-| `log-tail [lines]` | хвост журнала службы (1..=10000 строк, по умолчанию 100) |
-| `shutdown` | запрос выключения службы |
-| `autostart status\|enable\|disable` | управление отложенным автозапуском (`Delayed Auto-Start` ↔ `Demand`, Administrator) |
-| `install` / `start` / `stop` / `uninstall` | ручное управление установкой (см. выше) |
-| `update` / `update --check` / `update --recover` | подписанное обновление с GitHub; `--check` — только проверка, `--recover` — восстановление прерванного обновления |
-| `--json` / `--help` | один JSON-документ на запуск / справка |
-
-Скрытая команда `probe <domain>` не входит в `--help` и возвращает ошибку `probe_unavailable`: живой per-domain проб в этой сборке не подключён; для диагностики используйте `diagnose`. Изменяющие команды требуют прав администратора.
+---
 
 ## macOS (Apple Silicon, macOS 14.0+)
 
-Нативное SwiftUI + Menu Bar приложение `AdaptiveDPI.app` на Rust-крейтах Tier 0 (`adpi-macos`) и Tier 1 (`adpi-macos-packet`). Без внешнего VPN и TLS MITM; политика `default direct`: неперечисленный трафик идёт напрямую.
+AdaptiveDPI работает из строки меню Mac. Для запуска нужен Mac с процессором Apple Silicon. Сборка пока без подписи и нотариального заверения Apple.
 
-### Матрица сервисов (по `DiagnosticsService.swift`)
+### Установка на Mac
+
+Откройте Терминал и скачайте [скрипт установки](macos/scripts/install.sh):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/RomaFka28/AdaptiveDPI/main/macos/scripts/install.sh -o AdaptiveDPI-install.sh
+```
+
+Просмотрите скачанный файл и запустите его для установки [последнего выпуска][latest]:
+
+```sh
+sh AdaptiveDPI-install.sh
+```
+
+Скрипт загружает архив, сверяет SHA-256 и обновляет `/Applications/AdaptiveDPI.app`. Он снимает карантин macOS (`xattr -cr`) и сохраняет настройки в `~/Library/Application Support/AdaptiveDPI`.
+
+Для ручной установки скачайте [ZIP][mac-zip] и [контрольные суммы][mac-sums] из одного выпуска. Сверьте SHA-256, распакуйте архив и перенесите **AdaptiveDPI.app** в папку «Программы». См. [первый запуск на Mac](#первый-запуск-на-mac).
+
+### Первый запуск на Mac
+
+Откройте **AdaptiveDPI** из папки «Программы». Если после ручной установки из ZIP macOS запросит подтверждение для неподписанного приложения, проверьте источник архива и его SHA-256. Для сборки, которой вы доверяете, следуйте [инструкции Apple по первому запуску](https://support.apple.com/ru-ru/102445) в разделе **«Системные настройки» → «Конфиденциальность и безопасность»**.
+
+**Самостоятельный режим**
+
+1. Нажмите значок AdaptiveDPI в строке меню и выберите **«Режим: Самостоятельно»**.
+2. Нажмите **«Включить прокси»**. Чтобы завершить работу, выберите **«Остановить прокси»**.
+
+**С Clash Verge**
+
+1. На вкладке **«Clash Verge»** нажмите **«Настроить мой конфиг (.yaml)...»** и выберите локальный YAML-файл своего профиля.
+2. Сохраните файл `ClashVerge-AdaptiveDPI.yaml`, импортируйте его в Clash Verge и выберите этот профиль.
+3. В AdaptiveDPI откройте **«Обзор»** и выберите режим **«С Clash Verge»**. Если прокси остановлен, нажмите **«Включить»**.
+
+### Диагностика на Mac
+
+Здесь перечислены возможности встроенной диагностики. Голосовую связь Discord и игровое соединение Roblox нужно проверять отдельно:
 
 | Сервис | TCP / Web | UDP |
-|--------|-----------|-----|
+| --- | --- | --- |
 | YouTube (`www.youtube.com`) | direct / passthrough | QUIC/UDP не модифицируется |
 | Discord (`discord.com`) | Web/TLS direct | голосовой UDP не поддерживается |
 | Roblox (`www.roblox.com`) | Web/API direct | игровой UDP не поддерживается |
 | Roblox Studio (`create.roblox.com`) | Web/API direct | не проверялось |
 | GitHub (`github.com`) | direct / passthrough | не требуется |
 
-Это текущая матрица встроенной диагностики приложения. Экспериментальные live-прогоны Tier 0/Tier 1 (`--proxy-fake`, passive BPF `voice_fake`) записаны в [docs/macos/STATUS.md](docs/macos/STATUS.md) как журнал прототипа и не отражены в матрице диагностики.
+К сообщению о проблеме приложите снимок экрана «Диагностика» или «Журнал», версию сборки из нижней части окна и вывод команд `sw_vers` и `uname -m`. Перед отправкой удалите личные данные. Журнал хранится в памяти приложения.
 
-### Режимы работы
+### Удаление на Mac
 
-- **«Самостоятельно»** — системный прокси в один клик (`127.0.0.1:10808` + Tier 1 `10810`) с обнаружением перехвата прокси другими приложениями.
-- **«С Clash Verge»** — встроенный локальный авто-патчер `.yaml`, сохраняющий секреты.
-
-### Установка (одной командой в Терминале)
+Если вы добавляли правила для `/etc/hosts`, откройте в приложении **«Правила» → «Очистить /etc/hosts»**. Затем запустите [скрипт удаления](macos/scripts/uninstall.sh) из корня репозитория:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/RomaFka28/AdaptiveDPI/main/macos/scripts/install.sh | sh
+sh macos/scripts/uninstall.sh --apply
 ```
 
-Скрипт проверяет `Darwin arm64`, скачивает последний релиз `AdaptiveDPI-macOS-arm64.zip` и `AdaptiveDPI-macOS-SHA256SUMS.txt`, сверяет SHA-256, обновляет `/Applications/AdaptiveDPI.app` с сохранением настроек в `~/Library/Application Support/AdaptiveDPI` и снимает карантин (`xattr -cr`). Для установки конкретной версии: `... | sh -s -- --version v1.1.4`.
+По умолчанию скрипт сохраняет пользовательские настройки. Чтобы удалить и их, добавьте `--purge-config`. Для предварительного просмотра списка файлов запустите скрипт без `--apply`.
 
-### Первый запуск (неподписанная сборка)
+### Сборка для macOS
 
-Установщик уже снимает карантин; при ручной установке из ZIP выполните:
-
-```sh
-xattr -cr /Applications/AdaptiveDPI.app
-```
-
-Альтернатива: «Системные настройки» → «Конфиденциальность и безопасность» → «Открыть всё равно».
-
-### Сборка из исходников
+Выполните эти команды из корня репозитория. Готовое приложение появится в `target/mac-app/AdaptiveDPI.app`:
 
 ```sh
 sh macos/check-offline.sh
@@ -243,107 +321,62 @@ sh macos/check-packet-offline.sh
 sh macos/scripts/build-app.sh
 ```
 
-### Логи и диагностика
+[Результаты проверок и ограничения macOS](docs/macos/STATUS.md) · [Сборка приложения](docs/macos/BUILD_AND_SIGN.md)
 
-В приложении есть экран «Диагностика» (read-only doctor) и журнал `RedactedLogEntry` в памяти приложения. Экспорта журнала в файл пока нет: для Issue приложите скриншот или копию экрана «Диагностика/Журнал» и вывод `sw_vers` и `uname -m`, а также версию сборки из футера (`vX.Y.Z (MMdd-HHmm)`).
-
-### Удаление
-
-```sh
-sh macos/scripts/uninstall.sh --apply
-```
-
-Скрипт сохраняет пользовательские настройки; добавьте `--purge-config`, чтобы удалить и их. Если `/etc/hosts` защищён, скрипт подскажет выполнить `sudo /Applications/AdaptiveDPI.app/Contents/MacOS/adpi-macos-packet --clean-hosts`; та же очистка доступна кнопкой «Очистить /etc/hosts» в разделе «Правила» приложения.
-
-### Известные ограничения
-
-- `NETransparentProxyProvider`, `.systemextension`, подписанный `.dmg` и нотаризация требуют Apple Developer Program Team (`BLOCKED`); сборка не подписана.
-- Встроенная диагностика не заявляет голосовой UDP Discord и игровой UDP Roblox; YouTube — direct/passthrough, QUIC/UDP не модифицируется.
-- Физический запуск на macOS 14 Sonoma, сон/пробуждение Mac и смена Wi-Fi не тестировались.
+---
 
 ## Как это работает
 
-```mermaid
-flowchart LR
-  APP["Трафик приложения<br/>IPv4: TCP 80/443,<br/>UDP 19294-19344 и 49152-65535"] --> WD["WinDivert 2.2.2<br/>захват исходящих пакетов"]
-  WD --> CLS{"Классификация"}
-  CLS -->|"TCP 80/443"| HOST["SNI из TLS ClientHello<br/>или Host из HTTP"]
-  CLS -->|"UDP [voice]"| VOICE["voice-контур: fake перед<br/>discovery/STUN/RakNet-хендшейком<br/>медиа и сам пакет не меняются"]
-  HOST --> RULE{"Правило в domains.toml /<br/>domains.user.toml?"}
-  RULE -->|"нет или exclude"| DIRECT["direct: вернуть пакет без изменений"]
-  RULE -->|"allow"| SELECT["Селектор стратегий<br/>strategy_candidates[0]<br/>пассивный failover или auto_switch"]
-  SELECT --> PLAN["План преобразования<br/>tls_fake_sni, tls_multidisorder,<br/>tls_split, http_host_split<br/>и составные профили strategies.toml"]
-  PLAN --> INJECT["WinDivert reinject"]
-  PLAN -->|"ошибка разбора или преобразования"| FAILOPEN["fail-open:<br/>исходный пакет напрямую"]
-  FAILOPEN --> INJECT
-  DIRECT --> INJECT
-  VOICE --> INJECT
+В Windows служба AdaptiveDPI перехватывает пакеты с помощью WinDivert. Она работает в фоне, даже когда окно закрыто. После выхода из сна или смены сети служба проверяет соединение заново.
 
-  CFG["service.toml · domains.toml<br/>domains.user.toml · strategies.toml"] --> APPLY["adpi-cli config apply"]
-  APPLY --> IPC["Локальный IPC<br/>named pipe + ACL"]
-  IPC --> SVC["Служба AdaptiveDPI<br/>SCM: demand start"]
-  SVC --> WD
-  SVC -->|"[dns_pin]"| DNS["DoH-сверка и verify сертификата"]
-  DNS -->|"запись пинов"| HOSTS["hosts-файл Windows"]
+- **Сеть.** Для доменов из конфигурации служба выбирает стратегию и отслеживает результат соединения. Если попытки подключения несколько раз подряд завершаются ошибкой, служба может перейти к следующей стратегии. По умолчанию активный подбор выключен.
+- **Голос и игры.** Для Discord и Roblox предусмотрена отдельная обработка UDP. Состояние видно на карточке «Голос и игры».
+- **DNS.** Для имён из `[dns_pin]` служба сравнивает системный ответ с DNS over HTTPS. При расхождении она добавляет адрес в свой блок файла `hosts` и проверяет сертификат. При остановке службы блок удаляется.
+- **VPN.** Служба может автоматически приостанавливать обработку при появлении стороннего VPN, через который проходит весь трафик. В файле `service.toml` параметр `vpn_auto_pause` по умолчанию выключен. Clash Verge и Mihomo обрабатываются отдельно.
 
-  DIAG["doctor · diagnose --suite"] -->|"read-only"| SVC
-  CAL["calibrate"] -->|"SetTestOverride:<br/>нужны администратор и служба"| SVC
-```
-
-Исходник схемы — [docs/assets/pipeline.mmd](docs/assets/pipeline.mmd), пример вывода CLI — [docs/assets/cli-demo.txt](docs/assets/cli-demo.txt); как рендерить и снимать скриншоты — [docs/assets/README.md](docs/assets/README.md).
-
-1. Служба перехватывает через WinDivert исходящий IPv4-трафик: TCP 80/443 и UDP-контуры `[voice]` (`19294-19344`, `49152-65535`). IPv6 и QUIC по умолчанию выключены (`filter.ipv6 = false`, `filter.quic = false`; QUIC включается opt-in секцией `[quic]`).
-2. Классификатор извлекает SNI из ClientHello или Host из HTTP и проверяет домен по правилам; неперечисленное и исключённое идёт `direct`.
-3. Для allow-домена селектор выбирает стратегию из `strategies.toml` и строит план: поддельный ClientHello с decoy-SNI, разрезы настоящего ClientHello (split, multidisorder), при необходимости — сдвиг sequence. Пассивный failover включён по умолчанию, активный `auto_switch` — только при явном включении.
-4. Пакеты возвращаются в стек. Подделки не попадают в TCP-поток: их sequence ниже текущего сегмента. Любая ошибка разбора или преобразования обрабатывается в режиме fail-open: исходный пакет уходит без изменений.
-5. `[dns_pin]` при старте и раз в `refresh_seconds` сверяет системный DNS с DoH, пишет в `hosts` отличающийся ответ и проверяет сертификат запиненного имени, снимая нерабочий адрес.
+[Схема обработки трафика в Windows](docs/assets/pipeline.mmd) · [Пример диагностики](docs/assets/cli-demo.txt)
 
 ## Архитектура
 
-| Крейт | Назначение |
-|-------|------------|
-| `adpi-model` | доменные типы, flow и метаданные пакетов |
-| `adpi-packet` | разбор IPv4/TCP/UDP, пересчёт контрольных сумм |
-| `adpi-core` | порты, классификатор, flow table, selector и breaker, pipeline |
-| `adpi-strategies` | чистые детерминированные преобразования и `TransformPlan` |
-| `adpi-config` | версионированный TOML и атомарное применение |
-| `adpi-win` | Windows-адаптер, WinDivert ABI, метрики, installer |
-| `adpi-ipc` | локальный IPC, framing и ACL |
-| `adpi-service` | жизненный цикл службы и entrypoint |
-| `adpi-cli` | install/start/stop/uninstall, status, doctor, config apply, clash patch |
-| `adpi-setup` | установщик: встроенный проверенный payload, главное меню, ярлыки, обновление с GitHub |
-| `adpi-window` | dev-only: контролируемое live-окно проверки (preflight, staging, evidence); в поставку не входит |
-| `adpi-macos` | macOS Tier 0: локальный прокси и интеграция с нативным приложением `AdaptiveDPI.app` |
-| `adpi-macos-packet` | macOS Tier 1: пакетный контур (`--proxy-fake`), passive BPF `voice_fake`, DoH/hosts pin |
+Установщик Windows регистрирует службу и создаёт ярлыки. Графическое приложение передаёт команды через `adpi-cli`, который обращается к службе по локальному каналу.
+
+| Компонент | Назначение |
+| --- | --- |
+| [adpi-gui](crates/adpi-gui) | Окно Windows, проверка сайтов, подбор и отчёты |
+| [adpi-setup](crates/adpi-setup) | Установка, обновление и удаление программы |
+| [adpi-cli](crates/adpi-cli) | Команды для управления службой и диагностики |
+| [adpi-service](crates/adpi-service) | Запуск службы Windows, обработка трафика и восстановление соединений |
+| [adpi-core](crates/adpi-core) | Классификация соединений и выбор стратегии |
+| [AdaptiveDPI.app](macos/Sources/AdaptiveDPIApp) | Приложение macOS в строке меню |
 
 ## Документация
 
-- [Спецификация](docs/spec.md)
-- [Принятые решения](docs/decisions.md) и [ADR по WinDivert](docs/adr/0001-windivert-binding.md)
-- [Обзор безопасности](docs/security-review.md)
-- [Чеклист релиза](docs/release-checklist.md)
-- [Состояние проекта](docs/status.md) и [заметки к релизам](docs/release-notes.md)
-- [Участие в разработке и отправка дампов](CONTRIBUTING.md)
-- [Инструкция установщика](installer/README.setup.txt)
-- [Состояние macOS-версии](docs/macos/STATUS.md)
-- [Архитектура macOS-версии](docs/macos/ARCHITECTURE.md)
-- [Визуалы и схемы](docs/assets/README.md)
+- **Для пользователей** · [Установка в Windows](installer/README.setup.txt) · [Что изменилось в выпусках](docs/release-notes.md) · [Как сообщить о проблеме](CONTRIBUTING.md#отправка-дампов)
+- **Для разработчиков** · [Спецификация](docs/spec.md) · [Принятые решения](docs/decisions.md) · [WinDivert](docs/adr/0001-windivert-binding.md) · [выбор графического интерфейса](docs/adr/0002-gui-framework.md)
+- **Для сборки и проверки** · [Состояние проекта](docs/status.md) · [Безопасность](docs/security-review.md) · [Чеклист релиза](docs/release-checklist.md) · [Участие в разработке](CONTRIBUTING.md)
+- **macOS** · [Архитектура](docs/macos/ARCHITECTURE.md) · [Результаты проверок](docs/macos/STATUS.md)
+- **Примеры** · [Схемы и образцы вывода команд](docs/assets/README.md)
+
+---
 
 ## English
 
-**AdaptiveDPI** is a DPI bypass tool for **Windows 10/11 x64** (Rust service + WinDivert 2.2.2) and **macOS 14+ on Apple Silicon** (native SwiftUI app + Rust Tier 0/1 engines), without a VPN, proxy servers, or TLS MITM. It is **not a VPN and provides no anonymity**.
+AdaptiveDPI processes traffic on your device to help you access services affected by DPI filtering. Results depend on your network. The app provides no additional encryption or anonymity.
 
-- **Quick start (Windows):** verify [AdaptiveDPI-Setup.exe](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-Setup.exe) against [checksums.txt](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/checksums.txt), run as administrator, and pass the unsigned-build SmartScreen prompt ("More info" → "Run anyway").
-- **Quick start (macOS, Apple Silicon):** use [macos/scripts/install.sh](macos/scripts/install.sh). The installer verifies `AdaptiveDPI-macOS-SHA256SUMS.txt` and clears quarantine; the app is unsigned and not notarized.
-- **Why not manual `zapret`/`zapret2`:** one installer with a pinned WinDivert 2.2.2 package, shipped domain rules and UDP voice/game contours, `doctor`/`diagnose`/`calibrate`, fail-open forwarding, and signed OTA updates with rollback (see the v1.1.4 `release.json` signing caveat above).
-- **Diagnostics:** `adpi-cli doctor --local --json`, `adpi-cli diagnose --suite --json`, `adpi-cli calibrate`, and `scripts/collect-diag.ps1` (masks IPv4/IPv6 as `<IP-N>` while keeping loopback, link-local, multicast and unspecified addresses readable; tokens and URL credentials as `<REDACTED>`; user names in paths as `<user>`; UNC server/share as `\\<host>\<share>`).
-- **QUIC is opt-in:** `filter.quic = false` and `filter.ipv6 = false` by default; QUIC capture requires the opt-in `[quic]` section in `service.toml` and may require a service restart after `config apply`.
-- **macOS scope (per `DiagnosticsService.swift`):** the built-in matrix reports YouTube direct/passthrough (QUIC/UDP not modified), Discord Web/TLS direct with voice UDP unsupported, Roblox Web/API direct with game UDP unsupported, and GitHub direct. `NETransparentProxyProvider`, `.systemextension`, `.dmg` and notarization are blocked without an Apple Developer Program Team.
-- **Before/after metrics (Windows, ER-Telecom/AS56981, Tomsk, Russia, 2026-12-29):** with the service stopped, `diagnose --suite --json` reported `ok=2, blocked=3` (`youtube.com`, `discord.com`, `x.com` — `sni_blocked`, 7.0–7.8 s TLS) and `curl` timed out at 10 s (HTTP 000); with the service running, `ok=5, blocked=0` (0.29–0.37 s TLS) and `curl` returned HTTP 301/200/200 in 0.64–0.91 s using `tls_multidisorder` for `youtube.com` and `tls_fake_sni` for `discord.com`/`x.com`. Calibration was not run; no browser baseline or dedicated throughput test was performed.
-- **License:** MIT ([LICENSE](LICENSE)). Bundled unmodified WinDivert 2.2.2 is LGPLv3 ([WinDivert-NOTICE.txt](installer/WinDivert-NOTICE.txt), [WinDivert-SOURCE-OFFER.txt](installer/WinDivert-SOURCE-OFFER.txt)).
+- **Windows 10/11 x64** — verify [AdaptiveDPI-Setup.exe][setup] against [checksums.txt][checksums] and run the installer as administrator. Use **Обзор → Проверить сайты** to check connectivity. Select **Приостановить защиту** to pause protection and **Возобновить защиту** to resume it.
+- **macOS 14+ on Apple Silicon** — use the [installer script](macos/scripts/install.sh) or verify the [arm64 ZIP][mac-zip] against the [SHA-256 checksums][mac-sums]. The app is unsigned. For standalone use, select **Самостоятельно** and click **Включить прокси**. To use Clash Verge, select your local YAML file under **Clash Verge → Настроить мой конфиг (.yaml)...**. Save the new profile, import and select it in Clash Verge, then choose **С Clash Verge** in AdaptiveDPI and start the proxy.
+- **Support** — on Windows, select **Для профи → Скопировать отчёт для Issue**. On macOS, take a screenshot of the diagnostics view. Remove personal information before [opening an issue](https://github.com/RomaFka28/AdaptiveDPI/issues/new/choose).
+
+[setup]: https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-Setup.exe
+[checksums]: https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/checksums.txt
+[mac-zip]: https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-macOS-arm64.zip
+[mac-sums]: https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-macOS-SHA256SUMS.txt
+[latest]: https://github.com/RomaFka28/AdaptiveDPI/releases/latest
+
+---
 
 ## Лицензия
 
-Проект распространяется по лицензии MIT. См. [LICENSE](LICENSE).
+AdaptiveDPI распространяется по [лицензии MIT](LICENSE).
 
 WinDivert распространяется по лицензии LGPL. Уведомления и предложение исходного кода WinDivert лежат в каталоге установки и в репозитории: [WinDivert-NOTICE.txt](installer/WinDivert-NOTICE.txt) и [WinDivert-SOURCE-OFFER.txt](installer/WinDivert-SOURCE-OFFER.txt).

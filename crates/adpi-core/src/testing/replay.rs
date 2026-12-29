@@ -206,10 +206,9 @@ pub fn run_replay_with_source<S: PacketSource>(
 /// The runner owns the clock and the metrics. A test supplies the source and
 /// the sink when it needs to inject a capture failure or a reinjection failure.
 ///
-/// A sink error during handling triggers fail-open: the runner writes the
-/// captured packet unchanged after the handler returns (unless the handler
-/// already did), counts the packet as forwarded, and keeps the sink error in the
-/// report so the run cannot pass the gate silently.
+/// On a sink error, the runner forwards the original only if no real output
+/// has been delivered. Synthetic impostor packets leave the capture pending.
+/// The report retains the sink error even if the fallback succeeds.
 ///
 /// Ingress is verified like in [`run_replay_with_source`]: every packet the
 /// source delivers must be the scenario packet at the same index.
@@ -275,17 +274,12 @@ pub fn run_replay_with_source_and_sink<S: PacketSource>(
 
         if sink_errors > 0 {
             metrics.increment("replay.sink_errors", sink_errors as u64);
-            let (already_forwarded, prior_emissions) = {
-                let emissions = sink.sent().get(first_emission..).unwrap_or(&[]);
-                (emissions.last() == Some(&packet), emissions.len())
-            };
-            // Writes that succeeded before the fault are real injections; the
-            // original packet that ends the packet's egress is the fail-open
-            // forward.
-            if already_forwarded {
-                report.injected += prior_emissions.saturating_sub(1);
-            } else {
-                report.injected += prior_emissions;
+            let emissions = sink.sent().get(first_emission..).unwrap_or(&[]);
+            let already_forwarded = emissions.last() == Some(&packet);
+            report.injected += emissions.len() - usize::from(already_forwarded);
+            // Match the adapter: the first real output retires this capture.
+            if !already_forwarded && emissions.iter().any(|output| !output.addr.impostor) {
+                continue;
             }
 
             let forwarded_ok = already_forwarded || sink.send(&packet).is_ok();

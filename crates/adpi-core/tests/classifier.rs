@@ -451,3 +451,43 @@ fn arbitrary_payloads_never_panic() {
         }
     }
 }
+
+#[test]
+fn udp_proto_class_separates_stun_discord_raknet_quic_and_unknown() {
+    use adpi_core::classify::{classify_udp_payload, UdpProtoClass};
+
+    let mut discord = vec![0u8; 74];
+    discord[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x46]);
+    assert_eq!(
+        classify_udp_payload(50_000, &discord),
+        UdpProtoClass::DiscordIpDiscovery
+    );
+    assert!(UdpProtoClass::DiscordIpDiscovery.is_voice_discovery());
+    assert!(UdpProtoClass::DiscordIpDiscovery.is_voice());
+
+    let mut stun = vec![0u8; 20];
+    stun[0..8].copy_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42]);
+    assert_eq!(classify_udp_payload(50_000, &stun), UdpProtoClass::Stun);
+    assert!(UdpProtoClass::Stun.is_voice_discovery());
+    assert!(UdpProtoClass::Stun.is_voice());
+
+    let mut raknet = vec![0u8; 18];
+    raknet[0] = 0x05;
+    raknet[1..17].copy_from_slice(&[
+        0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56,
+        0x78,
+    ]);
+    assert_eq!(classify_udp_payload(50_100, &raknet), UdpProtoClass::RakNet);
+    assert!(UdpProtoClass::RakNet.is_voice_discovery());
+    assert!(!UdpProtoClass::RakNet.is_voice());
+
+    let mut quic = vec![0u8; 1_200];
+    quic[0] = 0xc3;
+    quic[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+    assert_eq!(classify_udp_payload(443, &quic), UdpProtoClass::Quic);
+
+    assert_eq!(
+        classify_udp_payload(50_000, &[0x80, 0x78, 0x00, 0x01]),
+        UdpProtoClass::Unknown
+    );
+}

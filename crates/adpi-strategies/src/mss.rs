@@ -87,6 +87,14 @@ fn split_output(
         // decoy may keep a corrupted one. Fail closed instead of splitting it.
         return None;
     }
+    if is_valid_ipv4_fragment(&output.bytes, mss) {
+        if *remaining == 0 {
+            return None;
+        }
+        *remaining -= 1;
+        limited.push(output);
+        return Some(());
+    }
     let packet = PacketView::parse(&output.bytes, &output.address).ok()?;
     let tcp = packet.tcp()?;
     let payload = tcp.payload;
@@ -134,4 +142,23 @@ fn split_output(
         });
     }
     Some(())
+}
+
+/// Returns true when `bytes` is an already-fragmented IPv4 packet whose total
+/// length fits within `20 + 20 + mss`.
+fn is_valid_ipv4_fragment(bytes: &[u8], mss: usize) -> bool {
+    if bytes.len() < 20 || bytes[0] >> 4 != 4 {
+        return false;
+    }
+    let header_len = usize::from(bytes[0] & 0x0f) * 4;
+    if header_len < 20 || bytes.len() < header_len {
+        return false;
+    }
+    let total_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+    if total_len < header_len || bytes.len() < total_len {
+        return false;
+    }
+    let flags_fragment = u16::from_be_bytes([bytes[6], bytes[7]]);
+    let is_fragment = flags_fragment & 0x2000 != 0 || flags_fragment & 0x1fff != 0;
+    is_fragment && total_len <= 20usize.saturating_add(20).saturating_add(mss)
 }

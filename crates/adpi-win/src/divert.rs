@@ -98,7 +98,7 @@ use crate::watchdog::Watchdog;
 pub const RECV_BUFFER_LEN: usize = 65_535;
 
 /// Максимальный размер батча для `WinDivertRecvEx`.
-pub const MAX_BATCH_SIZE: usize = 64;
+pub const MAX_BATCH_SIZE: usize = adpi_config::QueueConfig::MAX_BATCH_SIZE as usize;
 
 /// Win32 `ERROR_INVALID_PARAMETER`: используется для сужения fallback-фильтра.
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -186,6 +186,8 @@ pub enum DivertError {
     },
     /// Handle уже закрыт.
     Closed,
+    /// После отказа настройки WinDivertClose не подтвердил освобождение handle.
+    CloseFailed,
     /// Очередь in-flight переполнена; источник уступает драйверу.
     Overloaded,
 }
@@ -252,6 +254,7 @@ impl fmt::Display for DivertError {
                 write_win32_code(f, *code)
             }
             Self::Closed => f.write_str("WinDivert handle is closed"),
+            Self::CloseFailed => f.write_str("WinDivertClose failed during adapter initialization"),
             Self::Overloaded => f.write_str("WinDivert adapter is overloaded"),
         }
     }
@@ -438,20 +441,16 @@ struct Channel {
     ffi: WinDivertBinding,
     /// Сырой handle; 0 означает «закрыт».
     handle: usize,
-    /// Handle закрыт и больше не используется.
+    /// Канал больше не используется. Результат закрытия хранится отдельно.
     closed: bool,
+    /// Ошибка WinDivertClose или тайм-аут, в том числе при закрытии watchdog.
+    sticky_close_failure: Arc<AtomicBool>,
     /// Закрытие уже началось: повторный `close` и новые `recv`/`send`
     /// не должны трогать handle.
     closing: bool,
     /// `WinDivertRecv` выполняется прямо сейчас (мьютекс при этом не
     /// удерживается). `close` ждёт снятия флага, прежде чем закрыть handle.
     recv_in_flight: bool,
-    /// Сторож потребовал закрыть handle из пути send.
-    ///
-    /// Закрытие выполняет вызывающий, уже отпустив мьютекс, чтобы применить
-    /// общий барьер recv: под мьютексом ждать возврата заблокированного
-    /// `WinDivertRecv` нельзя.
-    close_requested: bool,
     /// Закрытие сдалось по [`CLOSE_WAIT_TIMEOUT`].
     ///
     /// Handle в этом случае намеренно остаётся открытым: `WinDivertClose` под
@@ -463,8 +462,9 @@ struct Channel {
     pending: VecDeque<PacketRecord>,
     /// Остаток батча `WinDivertRecvEx`, ещё не переданный в `pipeline`.
     staged_batch: VecDeque<PacketRecord>,
-    /// Сторож систематических ошибок.
-    watchdog: Watchdog,
+    /// Успех в одном направлении не сбрасывает ошибки другого.
+    recv_watchdog: Watchdog,
+    send_watchdog: Watchdog,
     /// Счётчики.
     stats: AdapterStats,
     /// Opt-in приёмник настоящих потерь очереди.
@@ -485,10 +485,18 @@ struct Shared {
     /// когда recv всё-таки вернулся и довершил закрытие, этот флаг не
     /// сбрасывается никогда. Композиция обязана видеть отказ даже тогда, когда
     /// следующий `try_close` уже отвечает `AlreadyClosed`.
-    sticky_close_failure: AtomicBool,
+    sticky_close_failure: Arc<AtomicBool>,
 }
 
 impl Shared {
+    fn new(channel: Channel) -> Self {
+        Self {
+            sticky_close_failure: Arc::clone(&channel.sticky_close_failure),
+            inner: Mutex::new(channel),
+            settled: Condvar::new(),
+        }
+    }
+
     fn mark_close_failed_sticky(&self) {
         self.sticky_close_failure.store(true, Ordering::SeqCst);
     }
@@ -571,27 +579,27 @@ impl Shared {
             // Фаза 3: учёт результата под мьютексом.
             let mut channel = self.lock();
             let absorbed = match received {
-                Ok(mut packets) => {
-                    channel.watchdog.feed(true);
+                Ok(packets) => {
+                    channel.recv_watchdog.feed(true);
                     let count = packets.len() as u64;
                     channel.stats.captured += count;
-                    if packets.is_empty() {
-                        Absorbed::Again
-                    } else if channel.closed {
-                        channel.stats.lost_after_close += count;
-                        count_lost_packets(&channel, count);
-                        Absorbed::Done(Ok(None))
-                    } else if channel.closing || channel.close_failed {
-                        for pkt in packets {
-                            channel.pending.push_back(pkt);
+                    let mut packets = packets.into_iter();
+                    match packets.next() {
+                        None => Absorbed::Again,
+                        Some(_) if channel.closed => {
+                            channel.stats.lost_after_close += count;
+                            count_lost_packets(&channel, count);
+                            Absorbed::Done(Ok(None))
                         }
-                        Absorbed::Done(Ok(None))
-                    } else {
-                        let first = packets.remove(0);
-                        for pkt in packets {
-                            channel.staged_batch.push_back(pkt);
+                        Some(first) if channel.closing || channel.close_failed => {
+                            channel.pending.push_back(first);
+                            channel.pending.extend(packets);
+                            Absorbed::Done(Ok(None))
                         }
-                        absorb_packet(&mut channel, first, &mut drained)
+                        Some(first) => {
+                            channel.staged_batch.extend(packets);
+                            absorb_packet(&mut channel, first, &mut drained)
+                        }
                     }
                 }
                 Err(code) => {
@@ -599,7 +607,7 @@ impl Shared {
                         Absorbed::Done(Ok(None))
                     } else {
                         channel.stats.errors += 1;
-                        if channel.watchdog.feed(false) {
+                        if channel.recv_watchdog.feed(false) {
                             close_channel(&mut channel, false);
                         }
                         Absorbed::Done(Err(DivertError::Recv { code }))
@@ -655,6 +663,9 @@ impl Shared {
             let mut channel = self.lock();
             loop {
                 if channel.closed {
+                    if channel.handle != 0 {
+                        return CloseOutcome::Failed;
+                    }
                     return CloseOutcome::AlreadyClosed;
                 }
                 if channel.close_failed {
@@ -720,7 +731,11 @@ impl Shared {
         }
         finish_close(&mut channel, wake);
         self.settled.notify_all();
-        CloseOutcome::Closed
+        if channel.handle == 0 {
+            CloseOutcome::Closed
+        } else {
+            CloseOutcome::Failed
+        }
     }
 }
 
@@ -762,6 +777,8 @@ impl WindowsPacketSource {
     /// `DivertError::Open` — драйвер не открылся (с кодом Win32);
     /// `DivertError::Version` — версия отличается от 2.2;
     /// `DivertError::Param` — параметр не принят (с кодом Win32);
+    /// `DivertError::CloseFailed` — откат настройки не смог закрыть handle,
+    /// библиотека должна остаться загруженной до завершения процесса;
     /// `DivertError::FilterNul` — в фильтре есть NUL.
     pub fn open(ffi: WinDivertBinding, config: &ServiceConfig) -> Result<Self, DivertError> {
         Self::open_inner(ffi, config, build_filter(config), None)
@@ -823,18 +840,10 @@ impl WindowsPacketSource {
             }
             Err(error) => return Err(error),
         };
-        let batch_size = if config.queue.max_wait_micros == 0 {
-            1
-        } else {
-            (config.queue.batch_size as usize).clamp(1, MAX_BATCH_SIZE)
-        };
+        let batch_size = config.queue.effective_batch_size() as usize;
         let buffer_len = RECV_BUFFER_LEN.max(batch_size * 2048);
         Ok(Self {
-            shared: Arc::new(Shared {
-                inner: Mutex::new(channel),
-                settled: Condvar::new(),
-                sticky_close_failure: AtomicBool::new(false),
-            }),
+            shared: Arc::new(Shared::new(channel)),
             buffer: vec![0; buffer_len],
             addrs: vec![Address::default(); batch_size],
             filter,
@@ -952,7 +961,8 @@ impl WindowsPacketSink {
                 }
                 Err(error) => Err(error),
             };
-            let watchdog_close = std::mem::take(&mut channel.close_requested);
+            // Обе попытки — одна операция. Успех оригинала сбрасывает серию.
+            let watchdog_close = record_send_result(&mut channel, &result);
             // Разбудить close, который ждёт завершения чужого закрытия.
             self.shared.settled.notify_all();
             (result, watchdog_close)
@@ -1019,7 +1029,7 @@ impl PacketSink for WindowsPacketSink {
         let (result, watchdog_close) = {
             let mut channel = self.shared.lock();
             let result = send_one(&mut channel, packet);
-            let watchdog_close = std::mem::take(&mut channel.close_requested);
+            let watchdog_close = record_send_result(&mut channel, &result);
             self.shared.settled.notify_all();
             (result, watchdog_close)
         };
@@ -1034,7 +1044,7 @@ impl PacketSink for WindowsPacketSink {
         let (result, watchdog_close) = {
             let mut channel = self.shared.lock();
             let result = send_parts_one(&mut channel, bytes, addr);
-            let watchdog_close = std::mem::take(&mut channel.close_requested);
+            let watchdog_close = record_send_result(&mut channel, &result);
             self.shared.settled.notify_all();
             (result, watchdog_close)
         };
@@ -1077,25 +1087,25 @@ fn open_channel(
         });
     }
 
-    let mut channel = Channel {
+    let channel = Channel {
         ffi,
         handle: handle as usize,
         closed: false,
         closing: false,
         recv_in_flight: false,
-        close_requested: false,
         close_failed: false,
+        sticky_close_failure: Arc::new(AtomicBool::new(false)),
         capacity: config.queue.capacity.max(1) as usize,
         pending: VecDeque::new(),
         staged_batch: VecDeque::new(),
-        watchdog: Watchdog::default(),
+        recv_watchdog: Watchdog::default(),
+        send_watchdog: Watchdog::default(),
         stats: AdapterStats::default(),
         metrics,
     };
 
     if let Err(error) = verify_version(&channel) {
-        drop_handle(&mut channel, false);
-        return Err(error);
+        return Err(rollback_open(channel, error));
     }
 
     for (param, value) in [
@@ -1106,12 +1116,20 @@ fn open_channel(
         (binding::param::QUEUE_TIME, QUEUE_TIME_MS),
     ] {
         if let Err(error) = set_param(&channel, param, value) {
-            drop_handle(&mut channel, false);
-            return Err(error);
+            return Err(rollback_open(channel, error));
         }
     }
 
     Ok(channel)
+}
+
+fn rollback_open(mut channel: Channel, error: DivertError) -> DivertError {
+    drop_handle(&mut channel, false);
+    if channel.handle == 0 {
+        error
+    } else {
+        DivertError::CloseFailed
+    }
 }
 
 fn verify_version(channel: &Channel) -> Result<(), DivertError> {
@@ -1248,7 +1266,7 @@ fn absorb_recv(
                 return Absorbed::Done(Ok(None));
             }
             channel.stats.errors += 1;
-            if channel.watchdog.feed(false) {
+            if channel.recv_watchdog.feed(false) {
                 // Это поток recv: FFI уже вернулся, барьер не нужен.
                 close_channel(channel, false);
             }
@@ -1256,7 +1274,7 @@ fn absorb_recv(
         }
     };
 
-    channel.watchdog.feed(true);
+    channel.recv_watchdog.feed(true);
     channel.stats.captured += 1;
     let len = len.min(buffer.len());
     let packet = PacketRecord::new(&buffer[..len], addr::to_packet_addr(&address));
@@ -1302,13 +1320,14 @@ fn absorb_packet(channel: &mut Channel, packet: PacketRecord, drained: &mut usiz
     // остаться незамеченной: она попадает в stats и в opt-in
     // adapter.queue_drops. Успешный overflow-direct потерей не считается.
     // Пакет не изменялся — передаём passthrough=true без пересчёта чексумм.
-    if send_parts_one_with_mode(channel, &packet.bytes, &packet.addr, true).is_ok() {
+    let result = send_parts_one_with_mode(channel, &packet.bytes, &packet.addr, true);
+    if result.is_ok() {
         channel.stats.direct += 1;
     } else {
         channel.stats.lost_after_close += 1;
         count_lost_packet(channel);
     }
-    if std::mem::take(&mut channel.close_requested) {
+    if record_send_result(channel, &result) {
         // Сторож сработал на direct-отправке в потоке recv: FFI уже вернулся,
         // поэтому закрытие идёт на месте, без общего барьера (он бы ждал сам
         // себя).
@@ -1498,7 +1517,7 @@ fn send_one(channel: &mut Channel, packet: &PacketRecord) -> Result<(), DivertEr
 /// Снимать захват здесь не нужно: impostor-метка не совпадает с оригиналом ни
 /// по байтам, ни по `same_capture`, который сравнивает и флаг. Именно метка —
 /// защита; синтетический пакет без неё должен идти через `send`.
-/// Статистика и watchdog ведутся так же, как в `send`.
+/// Статистика ведётся по попыткам, сторож учитывает итог операции у вызывающего.
 fn send_parts_one(
     channel: &mut Channel,
     bytes: &[u8],
@@ -1519,19 +1538,22 @@ fn send_parts_one_with_mode(
 
     match transmit_with_mode(channel, bytes, addr, passthrough) {
         Ok(()) => {
-            channel.watchdog.feed(true);
             channel.stats.sent += 1;
             Ok(())
         }
         Err(error) => {
             channel.stats.errors += 1;
-            if channel.watchdog.feed(false) {
-                // Закрытие выполнит вызывающий, отпустив мьютекс: иначе
-                // WinDivertShutdown и барьер recv шли бы под ним.
-                channel.close_requested = true;
-            }
             Err(error)
         }
+    }
+}
+
+/// Возвращает запрос закрытия только по результату завершённой операции.
+fn record_send_result(channel: &mut Channel, result: &Result<(), DivertError>) -> bool {
+    match result {
+        Ok(()) => channel.send_watchdog.feed(true),
+        Err(DivertError::Send { .. }) => channel.send_watchdog.feed(false),
+        Err(_) => false,
     }
 }
 
@@ -1665,9 +1687,12 @@ fn drop_handle(channel: &mut Channel, already_shut_down: bool) {
             channel.stats.shutdown_failures += 1;
         }
     }
-    // SAFETY: handle закрывается ровно один раз; после вызова поле обнуляется.
-    let _ = unsafe { (ffi.close)(handle) };
-    channel.handle = 0;
+    // SAFETY: закрываем один раз. Обнуляем поле только при подтверждённом успехе.
+    if unsafe { (ffi.close)(handle) } == binding::TRUE {
+        channel.handle = 0;
+    } else {
+        channel.sticky_close_failure.store(true, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -1785,12 +1810,13 @@ mod tests {
             closed,
             closing: false,
             recv_in_flight: false,
-            close_requested: false,
             close_failed,
+            sticky_close_failure: Arc::new(AtomicBool::new(false)),
             capacity: 1,
             pending: VecDeque::new(),
             staged_batch: VecDeque::new(),
-            watchdog: Watchdog::default(),
+            recv_watchdog: Watchdog::default(),
+            send_watchdog: Watchdog::default(),
             stats: AdapterStats::default(),
             metrics,
         }
@@ -1862,6 +1888,43 @@ mod tests {
     }
 
     #[test]
+    fn recovery_detects_failed_native_close_during_open_rollback() {
+        extern "C" fn mock_open(
+            _: *const std::ffi::c_char,
+            _: binding::Layer,
+            _: i16,
+            _: u64,
+        ) -> Handle {
+            std::ptr::dangling_mut()
+        }
+
+        let ffi = WinDivertBinding {
+            open: mock_open,
+            ..unused_binding()
+        };
+        // The mock rejects GetParam and then rejects the rollback close.
+        let error = open_channel(ffi, "true", &ServiceConfig::default(), None)
+            .err()
+            .unwrap();
+        assert_eq!(error, DivertError::CloseFailed);
+    }
+
+    #[test]
+    fn a_failed_native_close_blocks_reopening_even_after_a_watchdog_close() {
+        for watchdog in [false, true] {
+            let mut channel = closed_channel(false, false);
+            channel.handle = 1;
+            let shared = Shared::new(channel);
+            if watchdog {
+                close_channel(&mut shared.lock(), false);
+            }
+            assert_eq!(shared.close_shared(), CloseOutcome::Failed);
+            assert!(shared.close_failed_sticky());
+            assert_eq!(shared.close_shared(), CloseOutcome::Failed);
+        }
+    }
+
+    #[test]
     fn a_failed_pending_reinject_on_close_counts_one_queue_drop() {
         let counter = Arc::new(CountingMetrics::default());
         let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
@@ -1894,11 +1957,7 @@ mod tests {
                 .pending
                 .push_back(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
         }
-        let shared = Shared {
-            inner: Mutex::new(channel),
-            settled: Condvar::new(),
-            sticky_close_failure: AtomicBool::new(false),
-        };
+        let shared = Shared::new(channel);
 
         let started = Instant::now();
         assert_eq!(shared.close_shared(), CloseOutcome::Failed);
@@ -1998,6 +2057,48 @@ mod tests {
         );
         assert_eq!(channel.stats.captured, 1);
         assert_eq!(channel.stats.lost_after_close, 1);
+    }
+
+    #[test]
+    fn queue_settings_limit_receive_slots_without_a_wait_deadline() {
+        extern "C" fn open(
+            _: *const std::ffi::c_char,
+            _: binding::Layer,
+            _: i16,
+            _: u64,
+        ) -> Handle {
+            std::ptr::dangling_mut::<u8>().cast()
+        }
+
+        extern "C" fn get_version(_: Handle, param: Param, value: *mut u64) -> binding::Bool {
+            let version = match param {
+                binding::param::VERSION_MAJOR => SUPPORTED_VERSION_MAJOR,
+                binding::param::VERSION_MINOR => SUPPORTED_VERSION_MINOR,
+                _ => return binding::FALSE,
+            };
+            // SAFETY: get_param supplies a writable u64 for this synchronous call.
+            unsafe { *value = version };
+            binding::TRUE
+        }
+
+        extern "C" fn set(_: Handle, _: Param, _: u64) -> binding::Bool {
+            binding::TRUE
+        }
+
+        let mut ffi = unused_binding();
+        ffi.open = open;
+        ffi.get_param = get_version;
+        ffi.set_param = set;
+        let mut config = ServiceConfig::default();
+        config.queue.capacity = 4096;
+        for (requested, expected) in [(1, 1), (64, 64), (65, 64)] {
+            config.queue.batch_size = requested;
+            for wait in [0, 1, 2000, 20_000] {
+                config.queue.max_wait_micros = wait;
+                let source = WindowsPacketSource::open(ffi, &config).unwrap();
+                assert_eq!(source.addrs.len(), if wait == 0 { 1 } else { expected });
+            }
+        }
     }
 
     #[test]

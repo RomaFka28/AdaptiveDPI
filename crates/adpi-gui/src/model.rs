@@ -1,0 +1,1165 @@
+//! Pure domain models and projection helpers for the AdaptiveDPI desktop GUI.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Primary sidebar navigation tab in the redesigned macOS-style window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavTab {
+    /// Simple user dashboard: big toggle, 4 status cards, quick site check.
+    #[default]
+    Overview,
+    /// Dedicated Clash Verge YAML setup screen.
+    ClashVerge,
+    /// Strategy calibration screen.
+    Calibrate,
+    /// Expert telemetry screen (Ladder + Verdict Board + Issue report).
+    Expert,
+}
+
+impl NavTab {
+    /// All tabs in sidebar display order.
+    pub const ALL: [Self; 4] = [
+        Self::Overview,
+        Self::ClashVerge,
+        Self::Calibrate,
+        Self::Expert,
+    ];
+
+    /// Short Russian label shown in the sidebar.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Обзор",
+            Self::ClashVerge => "Clash Verge",
+            Self::Calibrate => "Подбор",
+            Self::Expert => "Для профи",
+        }
+    }
+
+    /// Maps a sidebar tab to the legacy `GuiMode` enum for report compatibility.
+    #[must_use]
+    pub const fn to_gui_mode(self) -> GuiMode {
+        match self {
+            Self::Expert => GuiMode::Expert,
+            Self::Overview | Self::ClashVerge | Self::Calibrate => GuiMode::Simple,
+        }
+    }
+}
+
+/// Top-level presentation mode for the GUI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuiMode {
+    /// Minimal view: one primary control button and four status pills.
+    #[default]
+    Simple,
+    /// Diagnostic view: Verdict Board and strategy Ladder.
+    Expert,
+}
+
+impl GuiMode {
+    /// Returns the toggled mode.
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Simple => Self::Expert,
+            Self::Expert => Self::Simple,
+        }
+    }
+
+    /// Returns a compact human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Simple => "Simple",
+            Self::Expert => "Expert",
+        }
+    }
+}
+
+/// Visual severity of a status pill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PillStatus {
+    /// Healthy / active.
+    Healthy,
+    /// Degraded, paused, or partial.
+    Warning,
+    /// Unavailable, stopped, or fatal error.
+    Offline,
+    /// Not yet reported.
+    #[default]
+    Unknown,
+}
+
+impl PillStatus {
+    /// Returns a short text tag suitable for reports and accessibility.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Healthy => "OK",
+            Self::Warning => "WARN",
+            Self::Offline => "OFF",
+            Self::Unknown => "N/A",
+        }
+    }
+}
+
+/// One status pill shown in Simple mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusPill {
+    /// Pill title (`Pipeline`, `Voice/Game`, `DNS Pin`, `Clash Verge`).
+    pub label: &'static str,
+    /// Concise value text.
+    pub value: String,
+    /// Visual severity.
+    pub status: PillStatus,
+    /// Additional context shown on hover or in issue reports.
+    pub detail: String,
+}
+
+/// Parsed snapshot of the `status` IPC response payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceSnapshot {
+    /// Reported service version, if present.
+    pub version: Option<String>,
+    /// Reported service lifecycle state (`running`, `paused`, etc.).
+    pub state: Option<String>,
+    /// Whether maintenance pause mode is active.
+    pub paused: bool,
+    /// Reported uptime in seconds.
+    pub uptime_secs: Option<u64>,
+    /// Reported WinDivert state string.
+    pub windivert: Option<String>,
+    /// Reported pipeline state string.
+    pub pipeline: Option<String>,
+    /// Fatal error message reported by the service, if any.
+    pub fatal: Option<String>,
+    /// Number of configured domains.
+    pub domains_count: Option<u64>,
+    /// Whether automatic strategy switching is enabled.
+    pub auto_switch: Option<bool>,
+    /// Whether DNS pinning is enabled.
+    pub dns_pin_enabled: Option<bool>,
+    /// DNS pinning mode string.
+    pub dns_pin_mode: Option<String>,
+    /// Number of pinned hosts from the last DNS pin pass.
+    pub dns_pin_pinned: Option<u64>,
+    /// Number of failed hosts from the last DNS pin pass.
+    pub dns_pin_failed: Option<u64>,
+    /// Optional explicit voice/game status string reported by newer services.
+    pub voice_game_state: Option<String>,
+    /// Domain selection summaries embedded in the `status` payload.
+    pub embedded_selection: Vec<SelectionEntry>,
+    /// Redaction-ready JSON summary fields (kept as structured text).
+    pub raw_service_name: Option<String>,
+}
+
+/// Parsed Clash Verge integration snapshot (from `adpi-cli clash status --json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClashSnapshot {
+    /// Whether Clash Verge status has been checked.
+    pub checked: bool,
+    /// Whether a Clash Verge profile was detected.
+    pub detected: bool,
+    /// Whether AdaptiveDPI DIRECT rules are currently patched into the profile.
+    pub patched: bool,
+    /// Resolved profile path reported by `adpi-cli clash status --json`.
+    pub profile_path: Option<String>,
+    /// Number of managed AdaptiveDPI DIRECT rules currently present in the profile.
+    pub managed_rule_count: u64,
+    /// Whether an `.adpi-backup` file exists alongside the profile.
+    pub backup_exists: bool,
+    /// Human-readable status summary.
+    pub summary: String,
+}
+
+/// One domain row from `domains list-selection` or `status.selection.domains`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectionEntry {
+    /// Target domain name.
+    pub domain: String,
+    /// Latched strategy identifier, if any.
+    pub active_strategy: Option<String>,
+    /// Reason for the last strategy switch, if reported.
+    pub last_switch_reason: Option<String>,
+    /// Total number of recorded strategy switches.
+    pub switches: u64,
+    /// Observed server bytes after ClientHello (`None` means not measured).
+    pub server_bytes_after_hello: Option<u64>,
+    /// Observed client bytes after ClientHello (`None` means not measured).
+    pub client_bytes_after_hello: Option<u64>,
+    /// Attribution label for traffic counters (`None` if unavailable).
+    pub attribution: Option<String>,
+    /// Explicit verdict string if reported by the service.
+    pub verdict_hint: Option<String>,
+    /// Explicit score if reported by the service.
+    pub score_hint: Option<i64>,
+    /// Whether any strategy is currently quarantined for this domain.
+    pub quarantined: bool,
+    /// Last reported probe outcome string (e.g. `ok`, `timeout`, `rst`).
+    pub last_probe_outcome: Option<String>,
+}
+
+/// Normalized classification for the Expert Verdict Board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerdictKind {
+    /// Traffic or selection looks healthy and valid.
+    Valid,
+    /// Currently probing, switching, or awaiting measurements.
+    Testing,
+    /// Handshake/transport error observed.
+    Error,
+    /// Circuit breaker is open due to repeated failures.
+    BreakerOpen,
+}
+
+impl VerdictKind {
+    /// Returns the canonical wire-like tag used in the board and reports.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Testing => "testing",
+            Self::Error => "error",
+            Self::BreakerOpen => "breaker_open",
+        }
+    }
+}
+
+/// One row on the Expert Verdict Board.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerdictEntry {
+    /// Domain name.
+    pub domain: String,
+    /// Active strategy label (`-` when no strategy is latched).
+    pub active_strategy: String,
+    /// Normalized verdict classification.
+    pub kind: VerdictKind,
+    /// Last switch reason or fallback label.
+    pub last_switch_reason: String,
+    /// Recorded switch count.
+    pub switches: u64,
+    /// Observed server bytes after ClientHello (`None` when unmeasured).
+    pub server_bytes_after_hello: Option<u64>,
+    /// Observed client bytes after ClientHello (`None` when unmeasured).
+    pub client_bytes_after_hello: Option<u64>,
+    /// Attribution tag (`unknown` when absent).
+    pub attribution: String,
+    /// Explicit score hint if supplied by the service.
+    pub score_hint: Option<i64>,
+}
+
+/// One aggregated row in the Expert strategy Ladder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LadderEntry {
+    /// Strategy identifier.
+    pub strategy: String,
+    /// Number of domains currently assigned to this strategy.
+    pub domains_count: usize,
+    /// Composite score (higher is better).
+    pub score: i64,
+    /// Aggregated server-side goodput bytes after ClientHello.
+    pub goodput_bytes: u64,
+    /// Whether at least one domain currently uses this strategy as `valid`.
+    pub is_active: bool,
+    /// Dominant verdict tag for this strategy.
+    pub state_label: &'static str,
+}
+
+/// Parses the JSON `data` payload of an IPC `status` response.
+#[must_use]
+pub fn parse_status_snapshot(value: &Value) -> ServiceSnapshot {
+    let str_field =
+        |obj: &Value, key: &str| obj.get(key).and_then(Value::as_str).map(ToOwned::to_owned);
+
+    let mut snap = ServiceSnapshot {
+        raw_service_name: str_field(value, "service"),
+        version: str_field(value, "version"),
+        state: str_field(value, "state"),
+        paused: value
+            .get("paused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        uptime_secs: value.get("uptime_secs").and_then(Value::as_u64),
+        windivert: str_field(value, "windivert"),
+        pipeline: str_field(value, "pipeline"),
+        fatal: value
+            .get("fatal")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        domains_count: value.get("domains").and_then(Value::as_u64),
+        voice_game_state: str_field(value, "voice_game"),
+        ..ServiceSnapshot::default()
+    };
+
+    if let Some(pin) = value.get("dns_pin").filter(|v| v.is_object()) {
+        snap.dns_pin_enabled = pin.get("enabled").and_then(Value::as_bool);
+        snap.dns_pin_mode = str_field(pin, "mode");
+        if let Some(last) = pin.get("last").filter(|v| v.is_object()) {
+            snap.dns_pin_pinned = last.get("pinned").and_then(Value::as_u64);
+            snap.dns_pin_failed = last.get("failed").and_then(Value::as_u64);
+        }
+    }
+
+    if let Some(selection) = value.get("selection").filter(|v| v.is_object()) {
+        snap.auto_switch = selection.get("auto_switch").and_then(Value::as_bool);
+        if let Some(domains) = selection.get("domains").and_then(Value::as_array) {
+            snap.embedded_selection = domains.iter().map(parse_selection_item).collect();
+        }
+    }
+
+    snap
+}
+
+/// Parses the JSON `data` payload of an IPC `domains list-selection` response.
+#[must_use]
+pub fn parse_selection_entries(value: &Value) -> Vec<SelectionEntry> {
+    if let Some(entries) = value.get("entries").and_then(Value::as_array) {
+        return entries.iter().map(parse_selection_item).collect();
+    }
+    if let Some(domains) = value.get("domains").and_then(Value::as_array) {
+        return domains.iter().map(parse_selection_item).collect();
+    }
+    Vec::new()
+}
+
+/// Parses the JSON output of `adpi-cli clash status --json`.
+#[must_use]
+pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
+    let patched = value
+        .get("patched")
+        .and_then(Value::as_bool)
+        .or_else(|| value.get("rules_present").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let detected = value
+        .get("detected")
+        .and_then(Value::as_bool)
+        .or_else(|| value.get("profile_found").and_then(Value::as_bool))
+        .or_else(|| {
+            value
+                .get("profile")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(patched);
+    let summary = value
+        .get("status")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("state").and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if patched {
+                "DIRECT rules active".to_owned()
+            } else if detected {
+                "profile found (unpatched)".to_owned()
+            } else {
+                "not detected".to_owned()
+            }
+        });
+
+    let profile_path = value
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let managed_rule_count = value
+        .get("managed_rule_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let backup_exists = value
+        .get("backup_exists")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    ClashSnapshot {
+        checked: true,
+        detected,
+        patched,
+        profile_path,
+        managed_rule_count,
+        backup_exists,
+        summary,
+    }
+}
+
+fn parse_selection_item(item: &Value) -> SelectionEntry {
+    let domain = item
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let active_strategy = item
+        .get("active_strategy")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let last_switch_reason = item
+        .get("last_switch_reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let switches = item.get("switches").and_then(Value::as_u64).unwrap_or(0);
+    let verdict_hint = item
+        .get("verdict")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let score_hint = item.get("score").and_then(Value::as_i64);
+    let quarantined = match item.get("quarantined") {
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(Value::Bool(flag)) => *flag,
+        _ => false,
+    };
+    let last_probe_outcome = item
+        .get("last_probe_outcome")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let (server_bytes_after_hello, client_bytes_after_hello, attribution) =
+        match item.get("traffic").filter(|v| v.is_object()) {
+            Some(traffic) => (
+                traffic
+                    .get("server_bytes_after_hello")
+                    .and_then(Value::as_u64),
+                traffic
+                    .get("client_bytes_after_hello")
+                    .and_then(Value::as_u64),
+                traffic
+                    .get("attribution")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            ),
+            None => (None, None, None),
+        };
+
+    SelectionEntry {
+        domain,
+        active_strategy,
+        last_switch_reason,
+        switches,
+        server_bytes_after_hello,
+        client_bytes_after_hello,
+        attribution,
+        verdict_hint,
+        score_hint,
+        quarantined,
+        last_probe_outcome,
+    }
+}
+
+/// Builds the four Simple-mode status pills (`Pipeline`, `Voice/Game`, `DNS Pin`, `Clash Verge`).
+#[must_use]
+pub fn build_pills(
+    snapshot: &ServiceSnapshot,
+    clash: &ClashSnapshot,
+    service_available: bool,
+) -> [StatusPill; 4] {
+    let pipeline_pill = if !service_available {
+        StatusPill {
+            label: "Pipeline",
+            value: "Offline".to_owned(),
+            status: PillStatus::Offline,
+            detail: "Service IPC endpoint is unavailable".to_owned(),
+        }
+    } else if let Some(fatal) = &snapshot.fatal {
+        StatusPill {
+            label: "Pipeline",
+            value: "Fault".to_owned(),
+            status: PillStatus::Offline,
+            detail: fatal.clone(),
+        }
+    } else if snapshot.paused {
+        StatusPill {
+            label: "Pipeline",
+            value: "Paused".to_owned(),
+            status: PillStatus::Warning,
+            detail: "Maintenance direct mode is active".to_owned(),
+        }
+    } else {
+        let state = snapshot
+            .pipeline
+            .as_deref()
+            .or(snapshot.state.as_deref())
+            .unwrap_or("unknown");
+        let status = match state {
+            "attached" | "active" | "running" | "ready" | "ok" => PillStatus::Healthy,
+            "not_attached" | "control_only" | "closing" | "paused" | "degraded" | "starting" => {
+                PillStatus::Warning
+            }
+            "stopped" | "error" | "failed" | "fault" => PillStatus::Offline,
+            _ => PillStatus::Unknown,
+        };
+        StatusPill {
+            label: "Pipeline",
+            value: state.to_owned(),
+            status,
+            detail: snapshot
+                .windivert
+                .as_deref()
+                .map_or_else(String::new, |wd| format!("WinDivert: {wd}")),
+        }
+    };
+
+    let voice_game_pill = if !service_available {
+        StatusPill {
+            label: "Voice/Game",
+            value: "Offline".to_owned(),
+            status: PillStatus::Offline,
+            detail: "Service unavailable".to_owned(),
+        }
+    } else if let Some(explicit) = &snapshot.voice_game_state {
+        let status = match explicit.as_str() {
+            "ok" | "active" | "healthy" | "passthrough" => PillStatus::Healthy,
+            "paused" | "degraded" => PillStatus::Warning,
+            "error" | "failed" => PillStatus::Offline,
+            _ => PillStatus::Unknown,
+        };
+        StatusPill {
+            label: "Voice/Game",
+            value: explicit.clone(),
+            status,
+            detail: "Reported by service status".to_owned(),
+        }
+    } else if snapshot.paused {
+        StatusPill {
+            label: "Voice/Game",
+            value: "Direct".to_owned(),
+            status: PillStatus::Warning,
+            detail: "Service paused (direct passthrough)".to_owned(),
+        }
+    } else if snapshot.fatal.is_some() {
+        StatusPill {
+            label: "Voice/Game",
+            value: "Degraded".to_owned(),
+            status: PillStatus::Offline,
+            detail: "Pipeline reported a fatal error".to_owned(),
+        }
+    } else {
+        StatusPill {
+            label: "Voice/Game",
+            value: "Ready".to_owned(),
+            status: PillStatus::Healthy,
+            detail: "UDP/voice telemetry not reported separately; service is healthy".to_owned(),
+        }
+    };
+
+    let dns_pin_pill = if !service_available {
+        StatusPill {
+            label: "DNS Pin",
+            value: "Offline".to_owned(),
+            status: PillStatus::Offline,
+            detail: "Service unavailable".to_owned(),
+        }
+    } else {
+        match snapshot.dns_pin_enabled {
+            Some(true) => {
+                let failed = snapshot.dns_pin_failed.unwrap_or(0);
+                let pinned = snapshot.dns_pin_pinned.unwrap_or(0);
+                let mode = snapshot.dns_pin_mode.as_deref().unwrap_or("active");
+                let status = if failed > 0 {
+                    PillStatus::Warning
+                } else {
+                    PillStatus::Healthy
+                };
+                StatusPill {
+                    label: "DNS Pin",
+                    value: format!("{mode} ({pinned})"),
+                    status,
+                    detail: format!("pinned={pinned}, failed={failed}"),
+                }
+            }
+            Some(false) => StatusPill {
+                label: "DNS Pin",
+                value: "Off".to_owned(),
+                status: PillStatus::Unknown,
+                detail: "DNS pinning is disabled".to_owned(),
+            },
+            None => StatusPill {
+                label: "DNS Pin",
+                value: "N/A".to_owned(),
+                status: PillStatus::Unknown,
+                detail: "Service did not report dns_pin status".to_owned(),
+            },
+        }
+    };
+
+    let clash_pill = if !clash.checked {
+        StatusPill {
+            label: "Clash Verge",
+            value: "Unchecked".to_owned(),
+            status: PillStatus::Unknown,
+            detail: "Run Clash status or setup action".to_owned(),
+        }
+    } else if clash.patched {
+        StatusPill {
+            label: "Clash Verge",
+            value: "Patched".to_owned(),
+            status: PillStatus::Healthy,
+            detail: clash.summary.clone(),
+        }
+    } else if clash.detected {
+        StatusPill {
+            label: "Clash Verge",
+            value: "Needs patch".to_owned(),
+            status: PillStatus::Warning,
+            detail: clash.summary.clone(),
+        }
+    } else {
+        StatusPill {
+            label: "Clash Verge",
+            value: "Not found".to_owned(),
+            status: PillStatus::Unknown,
+            detail: clash.summary.clone(),
+        }
+    };
+
+    [pipeline_pill, voice_game_pill, dns_pin_pill, clash_pill]
+}
+
+/// Classifies one domain selection entry into a Verdict Board state.
+#[must_use]
+pub fn classify_verdict(entry: &SelectionEntry) -> VerdictKind {
+    if let Some(hint) = entry.verdict_hint.as_deref() {
+        let lower = hint.to_ascii_lowercase();
+        if lower.contains("breaker") || lower.contains("open") {
+            return VerdictKind::BreakerOpen;
+        }
+        if lower.contains("err") || lower.contains("fail") || lower.contains("fault") {
+            return VerdictKind::Error;
+        }
+        if lower.contains("test") || lower.contains("prob") || lower.contains("pend") {
+            return VerdictKind::Testing;
+        }
+        if lower.contains("valid") || lower.contains("ok") || lower.contains("health") {
+            return VerdictKind::Valid;
+        }
+    }
+
+    if let Some(probe) = entry.last_probe_outcome.as_deref() {
+        let lower = probe.to_ascii_lowercase();
+        if lower.contains("err")
+            || lower.contains("fail")
+            || lower.contains("timeout")
+            || lower.contains("rst")
+            || lower.contains("block")
+        {
+            return VerdictKind::Error;
+        }
+        if lower.contains("ok") || lower.contains("success") || lower.contains("health") {
+            return VerdictKind::Valid;
+        }
+    }
+
+    if entry.quarantined {
+        return VerdictKind::BreakerOpen;
+    }
+
+    let reason_lower = entry
+        .last_switch_reason
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if reason_lower.contains("recovery") || reason_lower.contains("recovered") {
+        return VerdictKind::Valid;
+    }
+    if reason_lower == "breaker_open"
+        || reason_lower == "breaker_failover"
+        || reason_lower.contains("cooldown")
+    {
+        return VerdictKind::BreakerOpen;
+    }
+    if reason_lower.contains("error")
+        || reason_lower.contains("fail")
+        || reason_lower.contains("rst")
+        || reason_lower.contains("timeout")
+        || reason_lower.contains("block")
+    {
+        return VerdictKind::Error;
+    }
+    if reason_lower.contains("test")
+        || reason_lower.contains("probe")
+        || reason_lower.contains("calibrat")
+        || entry.active_strategy.is_none()
+    {
+        return VerdictKind::Testing;
+    }
+
+    if let Some(server_bytes) = entry.server_bytes_after_hello {
+        if server_bytes > 0 {
+            return VerdictKind::Valid;
+        }
+        return VerdictKind::Testing;
+    }
+
+    VerdictKind::Valid
+}
+
+/// Builds the Expert Verdict Board from explicit selection data (falling back to embedded status data).
+#[must_use]
+pub fn build_verdict_board(
+    snapshot: &ServiceSnapshot,
+    selection: &[SelectionEntry],
+) -> Vec<VerdictEntry> {
+    let source = if selection.is_empty() {
+        &snapshot.embedded_selection
+    } else {
+        selection
+    };
+
+    let mut rows: Vec<VerdictEntry> = source
+        .iter()
+        .map(|entry| VerdictEntry {
+            domain: entry.domain.clone(),
+            active_strategy: entry
+                .active_strategy
+                .clone()
+                .unwrap_or_else(|| "-".to_owned()),
+            kind: classify_verdict(entry),
+            last_switch_reason: entry
+                .last_switch_reason
+                .clone()
+                .unwrap_or_else(|| "none".to_owned()),
+            switches: entry.switches,
+            server_bytes_after_hello: entry.server_bytes_after_hello,
+            client_bytes_after_hello: entry.client_bytes_after_hello,
+            attribution: entry
+                .attribution
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+            score_hint: entry.score_hint,
+        })
+        .collect();
+
+    rows.sort_by(|a, b| a.domain.cmp(&b.domain));
+    rows
+}
+
+/// Aggregates Verdict Board rows into a sorted strategy Ladder (highest score and goodput first).
+#[must_use]
+pub fn build_ladder(verdicts: &[VerdictEntry]) -> Vec<LadderEntry> {
+    struct Acc {
+        domains_count: usize,
+        score_sum: i64,
+        goodput_bytes: u64,
+        has_valid: bool,
+        has_testing: bool,
+        has_error: bool,
+        has_breaker: bool,
+    }
+
+    let mut map: BTreeMap<String, Acc> = BTreeMap::new();
+
+    for row in verdicts {
+        if row.active_strategy == "-" {
+            continue;
+        }
+        let acc = map.entry(row.active_strategy.clone()).or_insert(Acc {
+            domains_count: 0,
+            score_sum: 0,
+            goodput_bytes: 0,
+            has_valid: false,
+            has_testing: false,
+            has_error: false,
+            has_breaker: false,
+        });
+        acc.domains_count += 1;
+        let base_score = row.score_hint.unwrap_or(match row.kind {
+            VerdictKind::Valid => 100,
+            VerdictKind::Testing => 50,
+            VerdictKind::Error => 10,
+            VerdictKind::BreakerOpen => -50,
+        });
+        acc.score_sum = acc.score_sum.saturating_add(base_score);
+        acc.goodput_bytes = acc
+            .goodput_bytes
+            .saturating_add(row.server_bytes_after_hello.unwrap_or(0));
+        match row.kind {
+            VerdictKind::Valid => acc.has_valid = true,
+            VerdictKind::Testing => acc.has_testing = true,
+            VerdictKind::Error => acc.has_error = true,
+            VerdictKind::BreakerOpen => acc.has_breaker = true,
+        }
+    }
+
+    let mut ladder: Vec<LadderEntry> = map
+        .into_iter()
+        .map(|(strategy, acc)| {
+            let count = i64::try_from(acc.domains_count.max(1)).unwrap_or(1);
+            let avg_score = acc.score_sum / count;
+            let state_label = if acc.has_breaker {
+                VerdictKind::BreakerOpen.tag()
+            } else if acc.has_error {
+                VerdictKind::Error.tag()
+            } else if acc.has_valid {
+                VerdictKind::Valid.tag()
+            } else {
+                VerdictKind::Testing.tag()
+            };
+            LadderEntry {
+                strategy,
+                domains_count: acc.domains_count,
+                score: avg_score,
+                goodput_bytes: acc.goodput_bytes,
+                is_active: acc.has_valid,
+                state_label,
+            }
+        })
+        .collect();
+
+    ladder.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.goodput_bytes.cmp(&a.goodput_bytes))
+            .then_with(|| a.strategy.cmp(&b.strategy))
+    });
+
+    ladder
+}
+
+/// Discovers local Clash Verge `.yaml` profile files in standard user directories.
+/// Excludes index/helper files (`profiles.yaml`, `Merge.yaml`, `Script.yaml`) and skips symlinks.
+#[must_use]
+pub fn discover_clash_profiles() -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = std::path::PathBuf::from(appdata);
+        dirs.push(
+            base.join("io.github.clash-verge-rev.clash-verge-rev")
+                .join("profiles"),
+        );
+        dirs.push(base.join("clash-verge").join("profiles"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        dirs.push(
+            std::path::PathBuf::from(home)
+                .join(".config")
+                .join("clash-verge")
+                .join("profiles"),
+        );
+    }
+    discover_clash_profiles_in(&dirs)
+}
+
+/// Scans the given directories for candidate Clash Verge profile files (testable helper).
+#[must_use]
+pub fn discover_clash_profiles_in(dirs: &[std::path::PathBuf]) -> Vec<String> {
+    let mut found = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = file_name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "profiles.yaml"
+                    | "profiles.yml"
+                    | "merge.yaml"
+                    | "merge.yml"
+                    | "script.yaml"
+                    | "script.yml"
+            ) {
+                continue;
+            }
+            let is_yaml = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+            if !is_yaml {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_file() {
+                found.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Formats `adpi-cli diagnose --suite --json` into a readable Russian summary for users.
+#[must_use]
+pub fn format_diagnose_summary(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let entries = value.get("entries")?.as_array()?;
+
+    let mut lines = Vec::new();
+    if let Some(summary) = value.get("summary") {
+        let headline = summary
+            .get("headline")
+            .and_then(Value::as_str)
+            .unwrap_or("Проверка завершена");
+        let ok = summary.get("ok").and_then(Value::as_u64).unwrap_or(0);
+        let total = summary
+            .get("total")
+            .and_then(Value::as_u64)
+            .unwrap_or(entries.len() as u64);
+        let blocked = summary.get("blocked").and_then(Value::as_u64).unwrap_or(0);
+        lines.push(format!(
+            "Итог: {headline} ({ok}/{total} OK, заблокировано: {blocked})"
+        ));
+    }
+
+    for entry in entries {
+        let domain = entry.get("domain").and_then(Value::as_str).unwrap_or("?");
+        let verdict = entry.get("verdict").and_then(Value::as_str).unwrap_or("?");
+        let strategy = entry
+            .get("strategy")
+            .and_then(Value::as_str)
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
+        let tcp_ms = entry
+            .get("tcp")
+            .and_then(|t| t.get("latency_ms"))
+            .and_then(Value::as_u64);
+        let tls_ms = entry
+            .get("tls")
+            .and_then(|t| t.get("latency_ms"))
+            .and_then(Value::as_u64);
+        let latency = match (tcp_ms, tls_ms) {
+            (Some(tcp), Some(tls)) => format!(" (TCP {tcp} ms, TLS {tls} ms)"),
+            (Some(tcp), None) => format!(" (TCP {tcp} ms)"),
+            (None, Some(tls)) => format!(" (TLS {tls} ms)"),
+            (None, None) => String::new(),
+        };
+        let status_label = match verdict {
+            "ok" => "OK",
+            "blocked" => "БЛОКИРОВКА",
+            "inconclusive" => "НЕОПРЕДЕЛЕНО",
+            other => other,
+        };
+        lines.push(format!("• {domain} — {status_label}{strategy}{latency}"));
+    }
+
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Formats `adpi-cli calibrate --service all --json` into a readable Russian summary for users.
+#[must_use]
+pub fn format_calibrate_summary(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let targets = value.get("targets")?.as_array()?;
+
+    let mut lines = Vec::new();
+    if let Some(tally) = value.get("tally").and_then(Value::as_str) {
+        if !tally.trim().is_empty() {
+            lines.push(format!("Сводка: {tally}"));
+        }
+    }
+    if let Some(apply) = value.get("apply") {
+        let saved = apply.get("saved").and_then(Value::as_bool).unwrap_or(false);
+        let mode_note = if saved {
+            "изменения сохранены"
+        } else {
+            "пробный прогон (без записи в domains.toml)"
+        };
+        lines.push(format!("Режим: {mode_note}"));
+    }
+
+    for target in targets {
+        let service = target
+            .get("service")
+            .and_then(Value::as_str)
+            .or_else(|| target.get("domain").and_then(Value::as_str))
+            .unwrap_or("?");
+        let winner = target.get("winner").and_then(Value::as_str);
+        let median = target.get("winner_median_ms").and_then(Value::as_u64);
+        let completeness = target
+            .get("completeness")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let result = match (winner, median) {
+            (Some(w), Some(ms)) => format!("кандидат `{w}` ({ms} ms)"),
+            (Some(w), None) => format!("кандидат `{w}`"),
+            (None, _) => {
+                if completeness.is_empty() {
+                    "изменений не требуется / нет победителя".to_owned()
+                } else {
+                    format!("нет победителя ({completeness})")
+                }
+            }
+        };
+        lines.push(format!("• {service}: {result}"));
+    }
+
+    Some(lines.join("\n"))
+}
+
+/// Returns the first existing Clash Verge `profiles/` directory for the file picker dialog.
+#[must_use]
+pub fn default_clash_profiles_dir() -> Option<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = std::path::PathBuf::from(appdata);
+        dirs.push(
+            base.join("io.github.clash-verge-rev.clash-verge-rev")
+                .join("profiles"),
+        );
+        dirs.push(base.join("io.github.clash-verge-rev.clash-verge-rev"));
+        dirs.push(base.join("clash-verge").join("profiles"));
+    }
+    dirs.into_iter().find(|d| d.is_dir())
+}
+
+/// Formats structured CLI JSON errors (`{"code":...,"message":...,"status":"error"}`) for users.
+#[must_use]
+pub fn format_cli_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        let code = value.get("code").and_then(Value::as_str).unwrap_or("");
+        let message = value.get("message").and_then(Value::as_str);
+        return match code {
+            "clash_profile_not_found" => {
+                "Профиль Clash Verge не найден автоматически. Нажмите «Выбрать файл...» и укажите ваш .yaml профиль.".to_owned()
+            }
+            "control_unreachable" => {
+                let detail = message.unwrap_or("контрольный сайт недоступен");
+                format!("Калибровка прервана: {detail}")
+            }
+            _ => {
+                if let Some(msg) = message {
+                    if code.is_empty() {
+                        msg.to_owned()
+                    } else {
+                        format!("{msg} ({code})")
+                    }
+                } else {
+                    trimmed.to_owned()
+                }
+            }
+        };
+    }
+    trimmed.to_owned()
+}
+
+/// Formats `adpi-cli clash status --json` into a clear Russian summary.
+#[must_use]
+pub fn format_clash_status_summary(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let patched = value
+        .get("patched")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_rules = value
+        .get("has_rules_section")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let malformed = value
+        .get("malformed_markers")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rule_count = value
+        .get("managed_rule_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let backup = value
+        .get("backup_exists")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let profile = value.get("profile").and_then(Value::as_str).unwrap_or("?");
+
+    if malformed {
+        return Some(format!(
+            "В профиле `{profile}` повреждены маркеры AdaptiveDPI. Сначала восстановите из резервной копии."
+        ));
+    }
+    if !has_rules {
+        return Some(format!(
+            "В профиле `{profile}` нет секции `rules:` — патчер не сможет добавить DIRECT-правила."
+        ));
+    }
+    if patched {
+        let backup_note = if backup { ", бэкап есть" } else { "" };
+        Some(format!(
+            "Профиль уже настроен: добавлено {rule_count} DIRECT-правил{backup_note}."
+        ))
+    } else {
+        Some(
+            "Профиль найден, правила AdaptiveDPI ещё не добавлены. Нажмите «Добавить правила в файл»."
+                .to_owned(),
+        )
+    }
+}
+
+/// Formats `adpi-cli clash patch` or `clash restore` text output into a clear Russian summary.
+#[must_use]
+pub fn format_clash_action_summary(is_restore: bool, raw: &str) -> Option<String> {
+    let mut profile_path: Option<&str> = None;
+    let mut changed = None;
+    let mut rule_count = None;
+    let mut backup = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("profile:") {
+            let p = v.trim();
+            if !p.is_empty() {
+                profile_path = Some(p);
+            }
+        } else if let Some(v) = trimmed.strip_prefix("changed:") {
+            let val = v.trim();
+            if val.eq_ignore_ascii_case("true") {
+                changed = Some(true);
+            } else if val.eq_ignore_ascii_case("false") {
+                changed = Some(false);
+            }
+        } else if let Some(v) = if is_restore {
+            trimmed.strip_prefix("removed_rules:")
+        } else {
+            trimmed.strip_prefix("managed_rules:")
+        } {
+            rule_count = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = if is_restore {
+            trimmed.strip_prefix("restored_from_backup:")
+        } else {
+            trimmed.strip_prefix("backup_created:")
+        } {
+            backup = v.trim().eq_ignore_ascii_case("true");
+        }
+    }
+
+    let changed = changed?;
+    if is_restore {
+        if !changed {
+            Some(
+                "Откат не требуется: правил AdaptiveDPI в этом файле не было, файл не изменён."
+                    .to_owned(),
+            )
+        } else if backup {
+            Some("Профиль полностью восстановлен из резервной копии (.adpi-backup).".to_owned())
+        } else {
+            let n = rule_count.unwrap_or(0);
+            Some(format!("Откат выполнен: удалено {n} правил AdaptiveDPI."))
+        }
+    } else if changed {
+        let n = rule_count.unwrap_or(0);
+        let mut msg = format!(
+            "Файл обновлён прямо на месте (ничего не скачивалось): добавлено {n} DIRECT-правил."
+        );
+        if let Some(p) = profile_path {
+            msg.push_str(&format!("\nФайл: {p}"));
+            if backup {
+                msg.push_str(&format!("\nРезервная копия: {p}.adpi-backup"));
+            }
+        } else if backup {
+            msg.push_str("\nРезервная копия (.adpi-backup) создана рядом с файлом.");
+        }
+        msg.push_str("\nДальше: откройте Clash Verge и обновите этот профиль.");
+        Some(msg)
+    } else {
+        Some("Этот файл уже настроен — новых изменений не потребовалось.".to_owned())
+    }
+}

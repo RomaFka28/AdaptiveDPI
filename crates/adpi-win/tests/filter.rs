@@ -272,7 +272,11 @@ fn a_complete_voice_profile_adds_only_the_voice_ranges() {
     let mut config = ServiceConfig::default();
     config.filter.udp = true;
     config.voice.enabled = true;
-    config.voice.fake = Some(VoiceFakeConfig { ttl: 3, repeats: 6 });
+    config.voice.fake = Some(VoiceFakeConfig {
+        ttl: 3,
+        repeats: 6,
+        ..VoiceFakeConfig::default()
+    });
 
     let filter = build_filter(&config);
     assert!(filter.contains("udp.DstPort >= 19294"), "{filter}");
@@ -298,15 +302,24 @@ fn voice_enablement_requires_udp_and_a_valid_fake() {
     config.voice.fake = Some(VoiceFakeConfig {
         ttl: 256,
         repeats: 6,
+        ..VoiceFakeConfig::default()
     });
     assert_eq!(build_filter(&config), DEFAULT_FILTER, "invalid ttl");
 
-    config.voice.fake = Some(VoiceFakeConfig { ttl: 3, repeats: 9 });
+    config.voice.fake = Some(VoiceFakeConfig {
+        ttl: 3,
+        repeats: 9,
+        ..VoiceFakeConfig::default()
+    });
     assert_eq!(build_filter(&config), DEFAULT_FILTER, "invalid repeats");
 
     // ttl = 0 keeps the captured TTL and must enable capture, not disable it;
     // the old 1..=8 check silently turned the whole voice branch off.
-    config.voice.fake = Some(VoiceFakeConfig { ttl: 0, repeats: 6 });
+    config.voice.fake = Some(VoiceFakeConfig {
+        ttl: 0,
+        repeats: 6,
+        ..VoiceFakeConfig::default()
+    });
     assert!(
         build_filter(&config).contains("19294"),
         "ttl 0 must still enable voice capture"
@@ -314,11 +327,16 @@ fn voice_enablement_requires_udp_and_a_valid_fake() {
     config.voice.fake = Some(VoiceFakeConfig {
         ttl: 255,
         repeats: 6,
+        ..VoiceFakeConfig::default()
     });
     assert!(
         build_filter(&config).contains("19294"),
         "ttl 255 is the upper boundary"
     );
-    config.voice.fake = Some(VoiceFakeConfig { ttl: 3, repeats: 6 });
+    config.voice.fake = Some(VoiceFakeConfig {
+        ttl: 3,
+        repeats: 6,
+        ..VoiceFakeConfig::default()
+    });
     assert!(build_filter(&config).contains("19294"));
 }

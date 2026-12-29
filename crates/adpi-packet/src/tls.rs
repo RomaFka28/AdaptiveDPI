@@ -69,6 +69,9 @@ impl std::error::Error for TlsError {}
 /// ClientHello; разбор не выходит за объявленные длины записи и handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientHelloInfo {
+    /// Смещение данных расширения `server_name` (сразу после 4-байтового
+    /// заголовка `[0x00, 0x00, ext_len_hi, ext_len_lo]`).
+    pub sni_ext_offset: usize,
     /// Смещение первого байта имени хоста в расширении server_name.
     pub host_name_offset: usize,
     /// Длина имени хоста в байтах.
@@ -165,7 +168,7 @@ pub fn extract_sni_from_partial_handshake(message: &[u8]) -> Option<&str> {
     let declared_extensions = usize::from(hello.u16().ok()?);
     let available = declared_extensions.min(hello.remaining());
     let extensions = hello.take(available).ok()?;
-    let (name_offset, name_len) = parse_extensions_for_host(extensions).ok()?;
+    let (_, name_offset, name_len) = parse_extensions_for_host(extensions).ok()?;
     core::str::from_utf8(extensions.get(name_offset..name_offset.checked_add(name_len)?)?).ok()
 }
 
@@ -316,12 +319,14 @@ fn parse_client_hello_message(
     let extensions_offset = body_offset + hello.position();
     let extensions = hello.take(extensions_len)?;
 
-    let (host_relative, host_name_len) = parse_extensions_for_host(extensions)?;
+    let (sni_ext_relative, host_relative, host_name_len) = parse_extensions_for_host(extensions)?;
+    let sni_ext_offset = extensions_offset + sni_ext_relative;
     let host_name_offset = extensions_offset + host_relative;
     Ok((
         host_name_offset,
         host_name_len,
         ClientHelloInfo {
+            sni_ext_offset,
             host_name_offset,
             host_name_len,
             client_random_offset,
@@ -332,9 +337,10 @@ fn parse_client_hello_message(
     ))
 }
 
-/// Идёт по расширениям и возвращает первый host_name из server_name вместе со
-/// смещением относительно начала блока расширений.
-fn parse_extensions_for_host(extensions: &[u8]) -> Result<(usize, usize), TlsError> {
+/// Идёт по расширениям и возвращает смещение данных расширения `server_name`
+/// вместе со смещением и длиной первого `host_name` относительно начала блока
+/// расширений.
+fn parse_extensions_for_host(extensions: &[u8]) -> Result<(usize, usize, usize), TlsError> {
     let mut cursor = Cursor::new(extensions);
 
     while cursor.remaining() > 0 {
@@ -344,7 +350,8 @@ fn parse_extensions_for_host(extensions: &[u8]) -> Result<(usize, usize), TlsErr
         let data = cursor.take(extension_len)?;
 
         if extension_type == EXTENSION_SERVER_NAME {
-            return parse_server_name(data, data_offset);
+            let (name_offset, name_len) = parse_server_name(data, data_offset)?;
+            return Ok((data_offset, name_offset, name_len));
         }
     }
 
@@ -565,6 +572,7 @@ mod tests {
         assert_eq!(info.client_random_offset, 11);
         assert_eq!(info.session_id_offset, 44);
         assert_eq!(info.session_id_len, 0);
+        assert_eq!(info.sni_ext_offset, 56);
         assert_eq!(info.host_name_offset, 61);
         assert_eq!(info.host_name_len, "discord.com".len());
         assert_eq!(info.record_len, payload.len());
@@ -584,6 +592,7 @@ mod tests {
             &payload[info.session_id_offset..info.session_id_offset + info.session_id_len],
             &session_id
         );
+        assert_eq!(info.sni_ext_offset, 72);
         assert_eq!(info.host_name_offset, 77);
         assert_eq!(
             &payload[info.host_name_offset..info.host_name_offset + info.host_name_len],

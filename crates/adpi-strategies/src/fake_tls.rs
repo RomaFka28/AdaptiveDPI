@@ -11,7 +11,8 @@
 
 use adpi_model::DomainName;
 use adpi_packet::{
-    client_hello_info, fnv1a64, PacketView, TCP_FLAG_ACK, TCP_FLAG_PSH, TCP_MIN_HEADER_LEN,
+    client_hello_info, fnv1a64, rewrite_tcp_timestamp, PacketView, TCP_FLAG_ACK, TCP_FLAG_PSH,
+    TCP_MIN_HEADER_LEN,
 };
 
 use crate::plan::{self, OutPacket, TcpOverrides, TransformPlan};
@@ -90,6 +91,18 @@ pub struct FakeTlsOptions {
     pub badsum: bool,
     /// Настройки адаптивного TTL (`None` — использовать статический `ttl`).
     pub auto_ttl: Option<AutoTtl>,
+    /// Сдвиг TCP Timestamp (`TSval`) подделки; отрицательное значение сдвигает
+    /// метку времени назад. При `!= 0` отсутствие опции Timestamp или битая
+    /// область опций уводят план в fail-open Direct.
+    pub tcp_ts_offset: i32,
+    /// Явный знаковый сдвиг sequence number подделки (`wrapping_add_signed`).
+    /// Несовместим с `seq_offset > 0`. Значения `Some(delta)`, попадающие в
+    /// окно приёма сервера, должны сочетаться с другим механизмом отбрасывания
+    /// (`ttl`, `badsum`, `tcp_ts_offset`, `tcp_md5`), чтобы подделка не
+    /// попала в реальный TCP-поток.
+    pub tcp_seq_offset: Option<i32>,
+    /// Снять флаг `TCP_FLAG_ACK` с поддельного сегмента и пропустить `ack_offset`.
+    pub tcp_flags_unset_ack: bool,
 }
 
 /// Проверенные параметры fake TLS.
@@ -115,6 +128,9 @@ pub struct FakeTlsProfile {
     ip_id_zero: bool,
     badsum: bool,
     auto_ttl: Option<AutoTtl>,
+    tcp_ts_offset: i32,
+    tcp_seq_offset: Option<i32>,
+    tcp_flags_unset_ack: bool,
 }
 
 impl FakeTlsProfile {
@@ -218,6 +234,9 @@ impl FakeTlsProfile {
             ip_id_zero: false,
             badsum: false,
             auto_ttl: None,
+            tcp_ts_offset: 0,
+            tcp_seq_offset: None,
+            tcp_flags_unset_ack: false,
         })
     }
 
@@ -256,6 +275,9 @@ impl FakeTlsProfile {
             ip_id_zero: false,
             badsum: false,
             auto_ttl: None,
+            tcp_ts_offset: 0,
+            tcp_seq_offset: None,
+            tcp_flags_unset_ack: false,
         })
     }
 
@@ -282,6 +304,9 @@ impl FakeTlsProfile {
         }
         if options.seq_offset > Self::MAX_SEQ_OFFSET {
             return Err(ProfileError::SeqOffsetTooLarge);
+        }
+        if options.tcp_seq_offset.is_some() && options.seq_offset > 0 {
+            return Err(ProfileError::SeqOffsetConflict);
         }
         if options.split_at > TlsRecordSplitProfile::MAX_SPLIT_AT {
             return Err(ProfileError::SplitTooLarge);
@@ -333,6 +358,9 @@ impl FakeTlsProfile {
             ip_id_zero: options.ip_id_zero,
             badsum: options.badsum,
             auto_ttl: options.auto_ttl,
+            tcp_ts_offset: options.tcp_ts_offset,
+            tcp_seq_offset: options.tcp_seq_offset,
+            tcp_flags_unset_ack: options.tcp_flags_unset_ack,
         })
     }
 
@@ -357,6 +385,9 @@ impl FakeTlsProfile {
             ip_id_zero: false,
             badsum: false,
             auto_ttl: None,
+            tcp_ts_offset: 0,
+            tcp_seq_offset: None,
+            tcp_flags_unset_ack: false,
         }
     }
 
@@ -485,6 +516,24 @@ impl FakeTlsProfile {
         self.auto_ttl
     }
 
+    /// Возвращает сдвиг TCP Timestamp (`TSval`) подделки.
+    #[must_use]
+    pub const fn tcp_ts_offset(&self) -> i32 {
+        self.tcp_ts_offset
+    }
+
+    /// Возвращает явный знаковый сдвиг sequence number подделки.
+    #[must_use]
+    pub const fn tcp_seq_offset(&self) -> Option<i32> {
+        self.tcp_seq_offset
+    }
+
+    /// Возвращает true, когда флаг ACK снимается с поддельного сегмента.
+    #[must_use]
+    pub const fn tcp_flags_unset_ack(&self) -> bool {
+        self.tcp_flags_unset_ack
+    }
+
     /// Вычисляет эффективный TTL поддельного пакета для контекста потока.
     fn resolve_ttl(&self, ctx: ApplyContext) -> u8 {
         match (self.auto_ttl, ctx.server_hops) {
@@ -558,13 +607,26 @@ pub(crate) fn build_fakes_with_context(
         // earlier data is still unacknowledged is not covered by it. Placing the
         // fake in front of the data (an in-window hole) would be queued and
         // could replace real bytes.
-        let fake_len = u32::try_from(fake_payload.len()).ok()?;
-        let behind = fake_len.wrapping_add(1).wrapping_add(profile.seq_offset());
-        let seq = tcp.header.seq.wrapping_sub(behind);
-        let ack = if profile.ack_offset() != 0 && tcp.header.flags & TCP_FLAG_ACK != 0 {
+        let seq = match profile.tcp_seq_offset() {
+            Some(delta) => tcp.header.seq.wrapping_add_signed(delta),
+            None => {
+                let fake_len = u32::try_from(fake_payload.len()).ok()?;
+                let behind = fake_len.wrapping_add(1).wrapping_add(profile.seq_offset());
+                tcp.header.seq.wrapping_sub(behind)
+            }
+        };
+        let ack = if !profile.tcp_flags_unset_ack()
+            && profile.ack_offset() != 0
+            && tcp.header.flags & TCP_FLAG_ACK != 0
+        {
             Some(tcp.header.ack.wrapping_add_signed(profile.ack_offset()))
         } else {
             None
+        };
+        let flags = if profile.tcp_flags_unset_ack() {
+            TCP_FLAG_PSH
+        } else {
+            TCP_FLAG_PSH | TCP_FLAG_ACK
         };
         let options = match fake_tcp_options(packet, profile, copy, seed) {
             FakeTcpOptions::Unchanged => None,
@@ -578,13 +640,7 @@ pub(crate) fn build_fakes_with_context(
             ack,
             options: options.as_deref(),
         };
-        let bytes = plan::rebuild_tcp_with(
-            packet,
-            seq,
-            TCP_FLAG_PSH | TCP_FLAG_ACK,
-            &fake_payload,
-            overrides,
-        )?;
+        let bytes = plan::rebuild_tcp_with(packet, seq, flags, &fake_payload, overrides)?;
         fake_packets.push(plan::fake(
             bytes,
             packet
@@ -683,7 +739,11 @@ pub(crate) fn expand_random(mut state: u64) -> [u8; 32] {
 }
 
 /// Собирает минимальный корректный TLS ClientHello с указанным SNI.
-fn build_client_hello(sni: &DomainName, random: [u8; 32], session_id: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn build_client_hello(
+    sni: &DomainName,
+    random: [u8; 32],
+    session_id: &[u8],
+) -> Option<Vec<u8>> {
     let name = sni.as_str().as_bytes();
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
@@ -730,46 +790,62 @@ enum FakeTcpOptions {
     Unrepresentable,
 }
 
-/// Отсутствие области опций: для `tcp_md5` это невыполнимое требование.
-fn missing_md5_options(profile: &FakeTlsProfile) -> FakeTcpOptions {
-    if profile.tcp_md5() {
-        FakeTcpOptions::Unrepresentable
-    } else {
-        FakeTcpOptions::Unchanged
-    }
-}
-
 /// Возвращает опции TCP для подделки.
 ///
-/// Вызывается только при включённом `tcp_md5` или `tcp_ts_up`. При
-/// выключенных параметрах (и при отсутствии timestamp) заголовок копируется
-/// побайтово, как раньше. Если `tcp_md5` запрошен, но опция не помещается в
-/// 40-байтовую область, результат — [FakeTcpOptions::Unrepresentable].
+/// Вызывается только при включённом `tcp_md5`, `tcp_ts_up` или
+/// `tcp_ts_offset != 0`. При выключенных параметрах (и при отсутствии
+/// timestamp для `tcp_ts_up`) заголовок копируется побайтово, как раньше.
+/// Если `tcp_md5` не помещается в 40-байтовую область или `tcp_ts_offset != 0`
+/// не находит корректную опцию timestamp, результат —
+/// [FakeTcpOptions::Unrepresentable].
 fn fake_tcp_options(
     packet: &PacketView<'_>,
     profile: &FakeTlsProfile,
     copy: u8,
     seed: u64,
 ) -> FakeTcpOptions {
-    if !profile.tcp_md5() && !profile.tcp_ts_up() {
+    if !profile.tcp_md5() && !profile.tcp_ts_up() && profile.tcp_ts_offset() == 0 {
         return FakeTcpOptions::Unchanged;
     }
     let Some(tcp) = packet.tcp() else {
-        return missing_md5_options(profile);
+        return if profile.tcp_md5() || profile.tcp_ts_offset() != 0 {
+            FakeTcpOptions::Unrepresentable
+        } else {
+            FakeTcpOptions::Unchanged
+        };
     };
     let tcp_start = usize::from(packet.ipv4().header_len);
     let Some(options_start) = tcp_start.checked_add(TCP_MIN_HEADER_LEN) else {
-        return missing_md5_options(profile);
+        return if profile.tcp_md5() || profile.tcp_ts_offset() != 0 {
+            FakeTcpOptions::Unrepresentable
+        } else {
+            FakeTcpOptions::Unchanged
+        };
     };
     let Some(options_end) = tcp_start.checked_add(usize::from(tcp.header.header_len)) else {
-        return missing_md5_options(profile);
+        return if profile.tcp_md5() || profile.tcp_ts_offset() != 0 {
+            FakeTcpOptions::Unrepresentable
+        } else {
+            FakeTcpOptions::Unchanged
+        };
     };
     let Some(original) = packet.bytes().get(options_start..options_end) else {
-        return missing_md5_options(profile);
+        return if profile.tcp_md5() || profile.tcp_ts_offset() != 0 {
+            FakeTcpOptions::Unrepresentable
+        } else {
+            FakeTcpOptions::Unchanged
+        };
     };
 
     let mut options = original.to_vec();
     let mut changed = false;
+    if profile.tcp_ts_offset() != 0 {
+        let Some(rewritten) = rewrite_tcp_timestamp(&options, profile.tcp_ts_offset()) else {
+            return FakeTcpOptions::Unrepresentable;
+        };
+        options = rewritten;
+        changed = true;
+    }
     if profile.tcp_ts_up() {
         if let Some(reordered) = move_timestamp_first(&options) {
             if reordered != options {
@@ -963,6 +1039,9 @@ mod tests {
             ip_id_zero: false,
             badsum: false,
             auto_ttl,
+            tcp_ts_offset: 0,
+            tcp_seq_offset: None,
+            tcp_flags_unset_ack: false,
         }
     }
 

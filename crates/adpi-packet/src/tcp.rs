@@ -112,11 +112,103 @@ pub(crate) fn parse_tcp(segment: &[u8]) -> Result<TcpSegment<'_>, ParseError> {
 /// TCP option kind for the maximum segment size (RFC 9293).
 pub const TCP_OPTION_MSS: u8 = 2;
 
+/// TCP option kind for timestamps (RFC 7323).
+pub const TCP_OPTION_TIMESTAMP: u8 = 8;
+
 /// TCP option kind «end of option list».
 const TCP_OPTION_EOL: u8 = 0;
 
 /// TCP option kind «no operation», also used as padding.
 const TCP_OPTION_NOP: u8 = 1;
+
+/// Length in bytes of a TCP Timestamp option (kind, length, TSval, TSecr).
+const TCP_OPTION_TIMESTAMP_LEN: usize = 10;
+
+/// Decoded TCP Timestamp option (RFC 7323).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpTimestamp {
+    /// Timestamp value (`TSval`).
+    pub ts_val: u32,
+    /// Timestamp echo reply (`TSecr`).
+    pub ts_ecr: u32,
+}
+
+/// Reads the first TCP Timestamp option (kind 8, length 10) from a raw TCP option area.
+///
+/// NOP bytes and padding are skipped and EOL ends the list. Any malformed option
+/// length (below 2, not 10 for Timestamp, or past the end of the area) invalidates
+/// the area and returns `None`.
+#[must_use]
+pub fn tcp_timestamp_option(options: &[u8]) -> Option<TcpTimestamp> {
+    find_timestamp_option(options).map(|(_, timestamp)| timestamp)
+}
+
+/// Rewrites the first TCP Timestamp option's `TSval` by `ts_val_delta` using
+/// wrapping signed addition (`ts_val.wrapping_add_signed(ts_val_delta)`).
+///
+/// All other options and `TSecr` are preserved byte-for-byte. Returns `None`
+/// when no Timestamp option is present or the option area is malformed.
+#[must_use]
+pub fn rewrite_tcp_timestamp(options: &[u8], ts_val_delta: i32) -> Option<Vec<u8>> {
+    let (start, timestamp) = find_timestamp_option(options)?;
+    let mut rewritten = options.to_vec();
+    rewritten[start + 2..start + 6].copy_from_slice(
+        &timestamp
+            .ts_val
+            .wrapping_add_signed(ts_val_delta)
+            .to_be_bytes(),
+    );
+    Some(rewritten)
+}
+
+/// Validates the TCP option list and returns the byte offset and decoded value
+/// of the first Timestamp option, or `None` when absent or malformed.
+fn find_timestamp_option(options: &[u8]) -> Option<(usize, TcpTimestamp)> {
+    let mut offset = 0_usize;
+    let mut found = None;
+    while offset < options.len() {
+        match options[offset] {
+            TCP_OPTION_EOL => return found,
+            TCP_OPTION_NOP => offset += 1,
+            TCP_OPTION_TIMESTAMP => {
+                let length = usize::from(*options.get(offset + 1)?);
+                let end = offset.checked_add(TCP_OPTION_TIMESTAMP_LEN)?;
+                if length != TCP_OPTION_TIMESTAMP_LEN || end > options.len() {
+                    return None;
+                }
+                if found.is_none() {
+                    found = Some((
+                        offset,
+                        TcpTimestamp {
+                            ts_val: u32::from_be_bytes([
+                                options[offset + 2],
+                                options[offset + 3],
+                                options[offset + 4],
+                                options[offset + 5],
+                            ]),
+                            ts_ecr: u32::from_be_bytes([
+                                options[offset + 6],
+                                options[offset + 7],
+                                options[offset + 8],
+                                options[offset + 9],
+                            ]),
+                        },
+                    ));
+                }
+                offset = end;
+            }
+            _ => {
+                let length = usize::from(*options.get(offset + 1)?);
+                let end = offset.checked_add(length)?;
+                if length < 2 || end > options.len() {
+                    return None;
+                }
+                offset = end;
+            }
+        }
+    }
+    found
+}
 
 /// Reads the MSS option (kind 2, length 4) from a raw TCP option area.
 ///

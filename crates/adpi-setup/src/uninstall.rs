@@ -17,9 +17,10 @@ use crate::shortcuts;
 use crate::{install_root, service_dir, SetupFailure, CLI_EXE, SETUP_EXE};
 
 /// Files the setup stages below `service\` from the payload.
-const PACKAGE_FILES: [&str; 12] = [
+const PACKAGE_FILES: [&str; 13] = [
     "adpi-cli.exe",
     "adpi-service.exe",
+    "adpi-gui.exe",
     "service.toml",
     "domains.toml",
     "strategies.toml",
@@ -477,5 +478,20 @@ mod tests {
         assert!(!leftover_staging.exists());
 
         let _ = fs::remove_dir_all(&program_files);
+    }
+
+    #[test]
+    fn remove_parked_package_deletes_gui_binary_without_leftovers() {
+        let root = scratch("remove-parked-gui");
+        let parked = root.join("service");
+        fs::create_dir_all(&parked).expect("parked service dir");
+        for name in ["adpi-cli.exe", "adpi-service.exe", "adpi-gui.exe"] {
+            fs::write(parked.join(name), b"bin").expect("write stub");
+        }
+
+        super::remove_parked_package(&parked).expect("remove_parked_package");
+        assert!(!parked.exists(), "parked dir must be removed when empty");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

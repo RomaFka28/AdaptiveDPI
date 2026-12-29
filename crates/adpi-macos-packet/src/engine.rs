@@ -285,6 +285,9 @@ impl Tier1Adaptive {
                 ip_id_zero: false,
                 badsum: false,
                 auto_ttl: None,
+                tcp_ts_offset: 0,
+                tcp_seq_offset: None,
+                tcp_flags_unset_ack: false,
             },
         )
         .ok()
@@ -314,6 +317,9 @@ impl Tier1Adaptive {
                 ip_id_zero: false,
                 badsum: false,
                 auto_ttl: None,
+                tcp_ts_offset: 0,
+                tcp_seq_offset: None,
+                tcp_flags_unset_ack: false,
             },
         )
         .ok()
@@ -363,6 +369,9 @@ impl Tier1Adaptive {
                         ip_id_zero: false,
                         badsum: true,
                         auto_ttl: None,
+                        tcp_ts_offset: 0,
+                        tcp_seq_offset: None,
+                        tcp_flags_unset_ack: false,
                     },
                 )
                 .ok()
