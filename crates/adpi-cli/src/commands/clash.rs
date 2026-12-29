@@ -4,6 +4,7 @@
 //! touched. Secrets, proxies, proxy-groups and raw YAML lines are never logged
 //! or printed.
 
+#[cfg(test)]
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -18,8 +19,10 @@ use adpi_config::clash_verge::{
 use adpi_config::schema::MAX_CONFIG_FILE_BYTES;
 use adpi_config::{
     load_domains_file, parse_user_domains, read_user_domains, validate_local_config_path,
-    DomainsFile, RuleAction, DOMAINS_FILE,
+    DOMAINS_FILE,
 };
+#[cfg(test)]
+use adpi_config::{DomainsFile, RuleAction};
 use adpi_win::vpn::replace_file_atomic;
 use serde_json::json;
 
@@ -466,15 +469,18 @@ fn atomic_write_file(target: &Path, data: &[u8]) -> Result<(), (&'static str, St
 
 // Local, idempotent Clash Verge `.yaml` file-to-file patcher (`clash patch <in> -o <out>`).
 
-/// Start marker for the idempotent managed rule block.
-pub const MARKER_BEGIN: &str = "# BEGIN AdaptiveDPI DIRECT rules";
-/// End marker for the idempotent managed rule block.
-pub const MARKER_END: &str = "# END AdaptiveDPI DIRECT rules";
+/// Start marker for the idempotent managed rule block (unified with `adpi_config::clash_verge`).
+#[cfg(test)]
+pub const MARKER_BEGIN: &str = adpi_config::clash_verge::CLASH_BLOCK_BEGIN;
+/// End marker for the idempotent managed rule block (unified with `adpi_config::clash_verge`).
+#[cfg(test)]
+pub const MARKER_END: &str = adpi_config::clash_verge::CLASH_BLOCK_END;
 
 /// Maximum supported Clash Verge YAML file size (16 MiB).
 const MAX_YAML_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Summary returned after patching a Clash Verge YAML document.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatchReport {
     /// Patched YAML document ready to be written to disk.
@@ -486,6 +492,7 @@ pub struct PatchReport {
 }
 
 /// Errors that can occur while patching a Clash Verge YAML document.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PatchError {
     /// The YAML document does not contain a top-level `rules:` section.
@@ -496,33 +503,8 @@ pub enum PatchError {
     NoDomainRules,
 }
 
-impl PatchError {
-    /// Stable machine-readable error code.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::MissingRulesSection => "missing_rules_section",
-            Self::MalformedManagedBlock => "malformed_managed_block",
-            Self::NoDomainRules => "no_domain_rules",
-        }
-    }
-
-    /// Human-readable error message (never includes user YAML contents or secrets).
-    #[must_use]
-    pub const fn message(&self) -> &'static str {
-        match self {
-            Self::MissingRulesSection => {
-                "Clash Verge YAML does not contain a top-level 'rules:' section"
-            }
-            Self::MalformedManagedBlock => {
-                "Clash Verge YAML contains an unclosed or malformed AdaptiveDPI marker block"
-            }
-            Self::NoDomainRules => "no allow-listed domain rules found in domains.toml",
-        }
-    }
-}
-
 /// Builds deduplicated Clash `DIRECT` rule strings (`DOMAIN,...` / `DOMAIN-SUFFIX,...`)
+#[cfg(test)]
 /// from parsed `domains.toml` (and optional `domains.user.toml`) documents.
 ///
 /// Only `RuleAction::Allow` domain patterns are emitted; `Exclude` rules and
@@ -571,6 +553,7 @@ pub fn build_direct_rules(
 
 /// Patches a Clash Verge YAML document in memory, preserving all other
 /// sections, comments, line endings, and secrets verbatim.
+#[cfg(test)]
 pub fn patch_clash_yaml(yaml: &str, direct_rules: &[String]) -> Result<PatchReport, PatchError> {
     if direct_rules.is_empty() {
         return Err(PatchError::NoDomainRules);
@@ -673,11 +656,13 @@ pub fn patch_clash_yaml(yaml: &str, direct_rules: &[String]) -> Result<PatchRepo
     })
 }
 
+#[cfg(test)]
 fn leading_whitespace(line: &str) -> &str {
     let trimmed = line.trim_start();
     &line[..line.len() - trimmed.len()]
 }
 
+#[cfg(test)]
 fn is_top_level_rules(line: &str) -> bool {
     if line.starts_with(char::is_whitespace) || line.starts_with('#') {
         return false;
@@ -689,6 +674,7 @@ fn is_top_level_rules(line: &str) -> bool {
     rest.is_empty() || rest.starts_with('#')
 }
 
+#[cfg(test)]
 fn is_top_level_key(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -700,6 +686,7 @@ fn is_top_level_key(line: &str) -> bool {
     trimmed.contains(':')
 }
 
+#[cfg(test)]
 fn format_managed_block(indent: &str, direct_rules: &[String]) -> Vec<String> {
     let mut lines = Vec::with_capacity(direct_rules.len() + 2);
     lines.push(format!("{indent}{MARKER_BEGIN}"));
@@ -710,6 +697,7 @@ fn format_managed_block(indent: &str, direct_rules: &[String]) -> Vec<String> {
     lines
 }
 
+#[cfg(test)]
 fn join_lines(lines: &[String], line_ending: &str, trailing_newline: bool) -> String {
     let mut out = lines.join(line_ending);
     if trailing_newline {
@@ -781,7 +769,21 @@ pub fn run_patch(input: &str, output: &str, domains_path: Option<&str>, json: bo
             .and_then(|raw| parse_user_domains(&raw).ok())
     });
 
-    let direct_rules = build_direct_rules(&domains, user_domains.as_ref());
+    let mut rules = domains.rules.clone();
+    if let Some(extra) = user_domains.as_ref() {
+        rules.extend(extra.rules.iter().cloned());
+    }
+    let direct_rules = collect_direct_rules(&rules);
+    if direct_rules.is_empty() {
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(
+                json,
+                "no_domain_rules",
+                "no allow-listed domain rules found in domains.toml",
+            ),
+        );
+    }
 
     let input_path = Path::new(input);
     let meta = match fs::metadata(input_path) {
@@ -822,18 +824,22 @@ pub fn run_patch(input: &str, output: &str, domains_path: Option<&str>, json: bo
         }
     };
 
-    let report = match patch_clash_yaml(&raw_yaml, &direct_rules) {
-        Ok(report) => report,
-        Err(error) => {
-            return RunResult::failed(
-                ExitCode::Runtime,
-                error_output(json, error.code(), error.message()),
-            );
-        }
-    };
+    let had_existing_block = inspect_clash_profile(&raw_yaml)
+        .map(|status| status.patched)
+        .unwrap_or(false);
+    let (content, rule_count, updated_existing_block) =
+        match patch_clash_profile(&raw_yaml, &direct_rules) {
+            Ok(outcome) => (outcome.yaml, outcome.rule_count, had_existing_block),
+            Err(error) => {
+                return RunResult::failed(
+                    ExitCode::Runtime,
+                    error_output(json, "clash_patch_failed", &error.to_string()),
+                );
+            }
+        };
 
     let output_path = Path::new(output);
-    if let Err(error) = fs::write(output_path, &report.content) {
+    if let Err(error) = fs::write(output_path, &content) {
         return RunResult::failed(
             ExitCode::Runtime,
             error_output(
@@ -850,20 +856,17 @@ pub fn run_patch(input: &str, output: &str, domains_path: Option<&str>, json: bo
             "input": input,
             "output": output,
             "domains_source": domains_file_path.display().to_string(),
-            "rules_written": report.rule_count,
-            "updated_existing_block": report.updated_existing_block,
+            "rules_written": rule_count,
+            "updated_existing_block": updated_existing_block,
         })
         .to_string()
     } else {
-        let action = if report.updated_existing_block {
+        let action = if updated_existing_block {
             "Updated"
         } else {
             "Inserted"
         };
-        format!(
-            "{action} {} AdaptiveDPI DIRECT rules in {}",
-            report.rule_count, output
-        )
+        format!("{action} {rule_count} AdaptiveDPI DIRECT rules in {output}")
     };
 
     RunResult::ok(ExitCode::Ok, rendered)
@@ -1236,5 +1239,66 @@ rules:
             patch_clash_yaml(&broken_marker, &rules),
             Err(PatchError::MalformedManagedBlock)
         );
+    }
+
+    #[test]
+    fn file_patch_is_compatible_with_status_and_profile_patch() {
+        let dir = temp_dir("compat");
+        let cfg_dir = dir.join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let domains_path = cfg_dir.join(DOMAINS_FILE);
+        fs::write(&domains_path, SAMPLE_DOMAINS_TOML).unwrap();
+
+        let input_path = dir.join("in.yaml");
+        let output_path = dir.join("out.yaml");
+        fs::write(&input_path, SAMPLE_CLASH_YAML).unwrap();
+
+        let file_res = run_patch(
+            input_path.to_str().unwrap(),
+            output_path.to_str().unwrap(),
+            Some(domains_path.to_str().unwrap()),
+            true,
+        );
+        assert_eq!(file_res.code, ExitCode::Ok, "{}", file_res.stdout);
+        let file_json: serde_json::Value = serde_json::from_str(&file_res.stdout).unwrap();
+        let file_rules = file_json["rules_written"].as_u64().unwrap();
+        assert!(file_rules > 0);
+
+        let status_res = run(
+            &ClashAction::Status {
+                profile: Some(output_path.to_string_lossy().into_owned()),
+            },
+            true,
+        );
+        assert_eq!(status_res.code, ExitCode::Ok, "{}", status_res.stdout);
+        let status_json: serde_json::Value = serde_json::from_str(&status_res.stdout).unwrap();
+        assert_eq!(status_json["patched"], true);
+        assert_eq!(status_json["malformed_markers"], false);
+        assert_eq!(status_json["managed_rule_count"].as_u64(), Some(file_rules));
+
+        let repatch_res = run(
+            &ClashAction::Patch {
+                profile: Some(output_path.to_string_lossy().into_owned()),
+                config_dir: Some(cfg_dir.to_string_lossy().into_owned()),
+            },
+            true,
+        );
+        assert_eq!(repatch_res.code, ExitCode::Ok, "{}", repatch_res.stdout);
+        let final_yaml = fs::read_to_string(&output_path).unwrap();
+        assert_eq!(
+            final_yaml
+                .matches(adpi_config::clash_verge::CLASH_BLOCK_BEGIN)
+                .count(),
+            1,
+            "repatching with --profile must not create a duplicate managed block:\n{final_yaml}"
+        );
+        assert_eq!(
+            final_yaml
+                .matches(adpi_config::clash_verge::CLASH_BLOCK_END)
+                .count(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

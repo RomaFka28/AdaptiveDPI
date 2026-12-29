@@ -759,7 +759,7 @@ fn run_with_session(
                     super::error_output(false, "interactive_io_failed", &error.to_string()),
                 );
             }
-            return RunResult::ok(ExitCode::Ok, String::new());
+            return interactive_success(&preview_report.apply, apply_mode);
         }
         if !has_applicable_winners(&preview_report.targets) {
             if let Err(error) = write_and_flush(

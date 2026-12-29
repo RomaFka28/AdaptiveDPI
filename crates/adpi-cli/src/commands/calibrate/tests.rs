@@ -3747,3 +3747,39 @@ fn matches_rule_pattern_covers_all_shipped_service_allow_rules_and_excludes_othe
     assert!(CalibrateService::Roblox.matches_rule_pattern("roblox.net"));
     assert!(CalibrateService::Roblox.matches_rule_pattern("*.roblox.org"));
 }
+
+#[test]
+fn ask_setup_returns_valid_json_apply_summary_when_partial_blocked() {
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder", "tls_fake_sni"]));
+    let mut prober = MockProber::new().with_control_ok();
+    setup_two_stage1_winners(&mut prober, "youtube.com");
+    // Inconclusive stage2 forces Partial completeness without allow_partial.
+    prober.push_stage2_outcomes(vec![
+        HttpsBodyProbeOutcome::PreBodyError {
+            reason: "schannel handshake failed".to_owned(),
+        },
+        HttpsBodyProbeOutcome::PreBodyError {
+            reason: "schannel handshake failed".to_owned(),
+        },
+    ]);
+
+    let mut input = std::io::Cursor::new(b"y\n".as_slice());
+    let mut prompt_out = Vec::new();
+    let result = run_with_interactive_deps_opts(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        ApplyMode::AskSetup,
+        false,
+        OutputFormat::Text,
+        None,
+        &mut ipc,
+        &mut prober,
+        &mut input,
+        &mut prompt_out,
+    );
+    assert_eq!(result.code, ExitCode::Ok);
+    let doc: Value = serde_json::from_str(&result.stdout)
+        .expect("AskSetup partial-blocked branch must emit valid apply JSON on stdout");
+    assert_eq!(doc["requested"], false);
+    assert_eq!(doc["saved"], false);
+    assert_eq!(doc["applied"], false);
+}

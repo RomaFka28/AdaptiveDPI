@@ -298,6 +298,17 @@ fn report_writer_event(event: WriterEvent) {
     }
 }
 
+fn stop_vpn_watch(vpn_thread: &Mutex<Option<JoinHandle<()>>>, app: &Arc<ServiceApp>) {
+    app.shutdown_signal().request();
+    let handle = vpn_thread
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
 fn learned_event(level: EventLevel, message: &'static str) {
     // The lifecycle's event log handle belongs to the SCM thread. Open the
     // same source on the writer or cleanup thread only on state changes.
@@ -309,15 +320,7 @@ fn learned_event(level: EventLevel, message: &'static str) {
 impl WindowsLifecycle {
     /// Stops the VPN auto-pause watcher thread and joins it cleanly.
     fn stop_vpn_watch(&self, app: &Arc<ServiceApp>) {
-        app.shutdown_signal().request();
-        let handle = self
-            .vpn_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
-        }
+        stop_vpn_watch(&self.vpn_thread, app);
     }
     fn event(&mut self, level: EventLevel, event_id: u32, message: &str) {
         if let Some(log) = self.event_log.as_mut() {
@@ -537,7 +540,8 @@ impl WindowsLifecycle {
         let started = match start_data_path() {
             Ok(started) => started,
             Err(error) => {
-                // The data path start already applied the opt-in hosts pin.
+                // The data path start already applied the opt-in hosts pin and VPN watcher.
+                self.stop_vpn_watch(&app);
                 self.stop_dns_pin(&app);
                 self.stop_learned(&app);
                 return Err(error);
@@ -546,6 +550,7 @@ impl WindowsLifecycle {
         if let Some((data_path, snapshot_version)) = started {
             if let Err(error) = app.attach_owned_data_path_with_version(data_path, snapshot_version)
             {
+                self.stop_vpn_watch(&app);
                 self.stop_dns_pin(&app);
                 self.stop_learned(&app);
                 return Err(format!("data path attach: {error}"));
@@ -565,6 +570,7 @@ impl WindowsLifecycle {
         if let Err(error) = startup {
             app.shutdown_signal().request();
             let cleanup = app.service_stop();
+            self.stop_vpn_watch(&app);
             self.stop_dns_pin(&app);
             self.stop_learned(&app);
             return Err(match cleanup {
@@ -755,6 +761,7 @@ struct StartedService {
     thread: Option<JoinHandle<()>>,
     pin_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
     learned_thread: Arc<Mutex<Option<JoinHandle<WriterExit>>>>,
+    vpn_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl Drop for StartedService {
@@ -764,6 +771,7 @@ impl Drop for StartedService {
             if let Some(stop) = self.stop.take() {
                 stop.request();
             }
+            stop_vpn_watch(&self.vpn_thread, &app);
             let _ = app.service_stop();
             stop_dns_pin(&self.pin_thread, &app);
             stop_learned(&self.learned_thread, &app);
@@ -835,6 +843,7 @@ impl Lifecycle for WindowsLifecycle {
         let control = Arc::clone(&self.control);
         let pin = Arc::clone(&self.pin_thread);
         let learned = Arc::clone(&self.learned_thread);
+        let vpn = Arc::clone(&self.vpn_thread);
         let startup = supervise_startup(
             service::TRANSITION_TIMEOUT,
             completed,
@@ -843,6 +852,7 @@ impl Lifecycle for WindowsLifecycle {
                 worker.cancelled = cancelled;
                 worker.pin_thread = pin;
                 worker.learned_thread = learned;
+                worker.vpn_thread = vpn;
                 worker.start_inner(done)?;
                 Ok(StartedService {
                     app: worker.app,
@@ -850,6 +860,7 @@ impl Lifecycle for WindowsLifecycle {
                     thread: worker.thread,
                     pin_thread: worker.pin_thread,
                     learned_thread: worker.learned_thread,
+                    vpn_thread: worker.vpn_thread,
                 })
             },
         );
@@ -886,11 +897,13 @@ impl Lifecycle for WindowsLifecycle {
         completed: &mut dyn FnMut(),
     ) -> Result<(), String> {
         let app = self.app()?;
-        // Stop the VPN watcher first so it cannot issue a pause/resume while
-        // the data path, IPC server or host are shutting down.
-        self.stop_vpn_watch(&app);
         let stop = self.stop.clone();
         let server = self.thread.take();
+        let vpn = self
+            .vpn_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let pin = self
             .pin_thread
             .lock()
@@ -902,7 +915,17 @@ impl Lifecycle for WindowsLifecycle {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let signal = app.shutdown_signal();
+        // Signal the VPN watcher before entering the transition worker so it
+        // cannot issue a pause/resume while shutting down; join it inside the
+        // supervised timeout budget as the first step.
+        if vpn.is_some() {
+            signal.request();
+        }
         let result = supervise_transition(service::TRANSITION_TIMEOUT, completed, move |done| {
+            if let Some(thread) = vpn {
+                let _ = thread.join();
+                done();
+            }
             let data_path_error = app.close_data_path();
             done();
             if let Some(stop) = stop {
@@ -2309,5 +2332,71 @@ mod tests {
             "a fatal shutdown must not log a normal service-stopped event"
         );
         assert!(app.data_path_failed());
+    }
+
+    #[test]
+    fn started_service_drop_signals_and_joins_vpn_thread() {
+        let app = Arc::new(ServiceApp::new(None));
+        let signal = app.shutdown_signal();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = Arc::clone(&finished);
+        let vpn_handle = thread::spawn(move || {
+            while !signal.is_requested() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(15));
+            worker_finished.store(true, Ordering::SeqCst);
+        });
+        let started = StartedService {
+            app: Some(Arc::clone(&app)),
+            stop: None,
+            thread: None,
+            pin_thread: Arc::new(Mutex::new(None)),
+            learned_thread: Arc::new(Mutex::new(None)),
+            vpn_thread: Arc::new(Mutex::new(Some(vpn_handle))),
+        };
+        drop(started);
+        assert!(app.shutdown_signal().is_requested());
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "StartedService::drop must join vpn_thread before returning"
+        );
+    }
+
+    #[test]
+    fn stop_with_progress_joins_vpn_thread_before_returning() {
+        let app = Arc::new(ServiceApp::new(None));
+        app.service_start().expect("service starts");
+        let signal = app.shutdown_signal();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = Arc::clone(&finished);
+        let vpn_handle = thread::spawn(move || {
+            while !signal.is_requested() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(15));
+            worker_finished.store(true, Ordering::SeqCst);
+        });
+        let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+        lifecycle.app = Some(Arc::clone(&app));
+        *lifecycle.vpn_thread.lock().unwrap() = Some(vpn_handle);
+
+        let mut progress_steps = 0_usize;
+        lifecycle
+            .stop_with_progress(false, &mut || progress_steps += 1)
+            .expect("stop succeeds");
+        assert!(app.shutdown_signal().is_requested());
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "stop_with_progress must join vpn_thread inside supervise_transition"
+        );
+        assert!(
+            lifecycle.vpn_thread.lock().unwrap().is_none(),
+            "vpn_thread handle must be taken"
+        );
+        assert!(
+            progress_steps >= 2,
+            "joining vpn_thread must report progress before closing data path"
+        );
     }
 }
