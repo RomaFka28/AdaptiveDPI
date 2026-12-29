@@ -30,6 +30,8 @@ allow = [
     "CC0-1.0",
     "BSL-1.0",
     "0BSD",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
 ]
 confidence-threshold = 0.8
 exceptions = []
