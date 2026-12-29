@@ -860,6 +860,8 @@ mod tests {
                     });
             });
             assert!(!output.shapes.is_empty(), "empty shapes for {tab:?}");
+            let mut found_title_badge = false;
+            let mut hero_title_min_y: Option<f32> = None;
             for clipped in &output.shapes {
                 let raw = clipped.shape.visual_bounding_rect();
                 if raw.is_positive() && tab != crate::model::NavTab::Expert {
@@ -868,15 +870,46 @@ mod tests {
                         "unclipped right-edge overflow on {tab:?}: {raw:?} > {w}"
                     );
                 }
-                // Titlebar pill `"Активна"` must stay compact and never overlap the left title.
                 if let eframe::egui::Shape::Text(t) = &clipped.shape {
                     if t.galley.text() == "Активна" {
+                        found_title_badge = true;
                         assert!(
                             raw.min.x > w * 0.6_f32 && raw.max.x <= w,
                             "titlebar status badge misplaced on {tab:?}: {raw:?}"
                         );
                     }
+                    if tab == crate::model::NavTab::Overview && t.galley.text() == "Защита активна"
+                    {
+                        hero_title_min_y =
+                            Some(hero_title_min_y.map_or(raw.min.y, |prev| prev.min(raw.min.y)));
+                    }
+                    if tab == crate::model::NavTab::Overview
+                        && matches!(t.galley.text(), "Приостановить защиту" | "Проверить сайты")
+                    {
+                        assert!(
+                            raw.max.x > w - 70.0_f32 && raw.max.x <= w,
+                            "right-aligned button drifted left on Overview: {} {:?}",
+                            t.galley.text(),
+                            raw
+                        );
+                    }
+                    if tab == crate::model::NavTab::ClashVerge
+                        && t.galley.text() == "Выбрать файл..."
+                    {
+                        assert!(
+                            raw.max.x > w - 80.0_f32 && raw.max.x <= w,
+                            "right-aligned picker button drifted left on ClashVerge: {raw:?}"
+                        );
+                    }
                 }
+            }
+            assert!(found_title_badge, "titlebar badge not rendered on {tab:?}");
+            if tab == crate::model::NavTab::Overview {
+                let y = hero_title_min_y.expect("hero title rendered on Overview");
+                assert!(
+                    y < 105.0_f32,
+                    "hero title shifted downward below orb midpoint: min.y={y}"
+                );
             }
         }
     }
