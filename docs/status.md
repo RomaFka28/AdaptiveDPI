@@ -1,8 +1,19 @@
-# Состояние проекта — v1.1.3
+# Состояние проекта — v1.1.4
 
-Релиз v1.1.3 подготовлен к выпуску (2026-12-22); отдельное живое WinDivert-окно
-для v1.1.3 не выполнялось. Изменения описаны в
-[заметках к релизу](release-notes.md#113-2026-12-22).
+Релиз v1.1.4 выпущен 2026-12-26 для Windows и macOS (единый тег `v1.1.4`).
+Отдельное живое WinDivert-окно для v1.1.4 не выполнялось; последние
+зафиксированные живые проверки Windows относятся к v1.1.3 и ранее. Изменения
+описаны в [заметках к релизу](release-notes.md#114-2026-12-26).
+
+Ассеты `v1.1.4`: Windows — `AdaptiveDPI-Setup.exe`, `checksums.txt`,
+`adpi-cli.exe`, `adpi-service.exe`, `domains.toml`, `service.toml`,
+`strategies.toml`, `verify-windivert-package.ps1`, `release.json`,
+`release-blocked.txt`; macOS — `AdaptiveDPI-macOS-arm64.zip`,
+`AdaptiveDPI-macOS-SHA256SUMS.txt`. Windows-файла `SHA256SUMS.txt` нет.
+`release-blocked.txt` перечисляет незакрытые гейты выпуска, включая
+placeholder-подпись `release.json`: встроенный updater может отклонить
+неподписанный манифест v1.1.4, поэтому установка выполняется через
+`AdaptiveDPI-Setup.exe`.
 
 AdaptiveDPI выпускается как готовый продукт с установкой в один клик:
 пользователь скачивает `AdaptiveDPI-Setup.exe`, запускает его и подтверждает
@@ -53,10 +64,44 @@ AdaptiveDPI выпускается как готовый продукт с ус�
   обновляется она только повторным запуском нового `AdaptiveDPI-Setup.exe`
   (при переустановке поле `product_version` в `install.json` теперь также
   актуализируется).
-- Команда `probe <domain>` помечена как `[experimental]` и возвращает
-  `probe_unavailable`; для read-only диагностики DPI используется
-  `adpi-cli diagnose <domain>` или `adpi-cli diagnose --suite`, а для активного
-  подбора стратегий — `adpi-cli calibrate [--apply|--ask-apply]`.
+- Команда `probe <domain>` скрыта из `adpi-cli --help` и возвращает
+  `probe_unavailable` (живой per-domain проб в сборке не подключён); для
+  read-only диагностики DPI используется `adpi-cli diagnose <domain>` или
+  `adpi-cli diagnose --suite`, а для активного подбора стратегий —
+  `adpi-cli calibrate [--apply|--ask-apply]`.
+- macOS-приложение не подписано и не нотаризовано; встроенная диагностика
+  (`DiagnosticsService.swift`) не заявляет поддержку голосового UDP Discord и
+  игрового UDP Roblox, а YouTube относит к direct/passthrough. Live-результаты
+  Tier 1 в [docs/macos/STATUS.md](macos/STATUS.md) — журнал прототипа, а не
+  текущая матрица сервисов приложения.
+- В `v1.1.4` в ассетах остаётся `release-blocked.txt` (placeholder-подпись
+  `release.json`, ручная подпись `scripts/release-sign.ps1`, не закрыты
+  clean-machine admin/live driver и loopback/soak-гейты).
+
+## Новое в 1.1.4
+
+- **Единый релиз Windows и macOS:** Windows-ассеты (установщик, `checksums.txt`,
+  CLI/служба, конфиги, verifier) и macOS-ассеты
+  (`AdaptiveDPI-macOS-arm64.zip`, `AdaptiveDPI-macOS-SHA256SUMS.txt`) в одном
+  теге `v1.1.4`.
+- **macOS (Apple Silicon, macOS 14.0+):** нативное SwiftUI + Menu Bar приложение
+  `AdaptiveDPI.app` на Rust-крейтах Tier 0 (`adpi-macos`) и Tier 1
+  (`adpi-macos-packet`); установка одной командой
+  `macos/scripts/install.sh` с проверкой `AdaptiveDPI-macOS-SHA256SUMS.txt`,
+  снятием карантина и сохранением настроек; режимы «Самостоятельно» (локальный
+  прокси) и «С Clash Verge» (локальный авто-патчер YAML). Подпись
+  `NETransparentProxyProvider`, `.systemextension`, `.dmg` и нотаризация
+  остаются `BLOCKED` без Apple Developer Program Team.
+- **Clash Verge:** `adpi-cli clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]`
+  — локальный идемпотентный патчер `DIRECT`-правил.
+- **Сборка и релиз:** MSRV поднят до Rust 1.89; lifecycle/doctor/observation
+  tooling; синхронизация `DisplayVersion` после обновления службы; исправлена
+  загрузка macOS-ассетов в CI (`--repo`).
+- **Честная матрица macOS-диагностики:** `DiagnosticsService.swift` показывает
+  YouTube как direct/passthrough (QUIC/UDP не модифицируется), Discord Web/TLS —
+  direct и голосовой UDP — не поддерживается, Roblox Web/API — direct и игровой
+  UDP — не поддерживается, GitHub — direct. Экспериментальные live-прогоны
+  Tier 1 описаны в [docs/macos/STATUS.md](macos/STATUS.md).
 
 ## Новое в 1.1.3
 
