@@ -53,6 +53,210 @@ pub const STALL_RETRANSMIT_WINDOW: Duration = Duration::from_secs(10);
 /// Максимум потоков, которые помнят свой Hello для detect.late_event.
 pub const RECENT_HELLOS_CAPACITY: usize = 8_192;
 
+/// Окно оценки goodput для стриминговых соединений.
+pub const GOODPUT_WINDOW: Duration = Duration::from_secs(3);
+
+/// Минимальный объём серверных байт за окно для TCP, чтобы зафиксировать goodput.
+pub const GOODPUT_MIN_BYTES_TCP: u64 = 200 * 1024;
+
+/// Минимальный объём серверных байт за окно для QUIC, чтобы зафиксировать goodput.
+pub const GOODPUT_MIN_BYTES_QUIC: u64 = 16 * 1024;
+
+/// Доля от пикового goodput, ниже которой считается обвал (`own_collapse`).
+pub const GOODPUT_COLLAPSE_RATIO: f64 = 0.25;
+
+/// Абсолютный порог скорости (байт/с), ниже которого возможен `own_collapse`.
+pub const GOODPUT_COLLAPSE_BYTES_PER_SEC: u64 = 100 * 1024;
+
+/// Машинная метка вердикта DPI-редиректа HTTP 302/307.
+pub const DPI_REDIRECT_LABEL: &str = "dpi_redirect";
+
+/// Транспорт для выбора порога байт в goodput-судье.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoodputTransport {
+    /// TCP-поток (порог 200 КБ за окно).
+    Tcp,
+    /// QUIC-поток (порог 16 КБ за окно).
+    Quic,
+}
+
+impl GoodputTransport {
+    /// Минимальное число серверных байт за окно для обновления пика goodput.
+    #[must_use]
+    pub const fn min_bytes(self) -> u64 {
+        match self {
+            Self::Tcp => GOODPUT_MIN_BYTES_TCP,
+            Self::Quic => GOODPUT_MIN_BYTES_QUIC,
+        }
+    }
+}
+
+/// Результат оценки окна goodput.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoodputOutcome {
+    /// Окно ещё не набрало [`GOODPUT_WINDOW`].
+    InsufficientWindow,
+    /// Клиент ничего не отправлял в окне: пауза пользователя, не троттлинг.
+    ClientPaused,
+    /// В окне набрано достаточно байт, обвала нет.
+    Healthy {
+        /// Скорость сервера за окно, байт/с.
+        bps: u64,
+    },
+    /// Данных меньше порога транспорта, но обвала относительно пика нет.
+    BelowThreshold {
+        /// Скорость сервера за окно, байт/с.
+        bps: u64,
+    },
+    /// Зафиксирован обвал скорости (`< 25%` от пика и `< 100 КБ/с`).
+    OwnCollapse {
+        /// Текущая скорость за окно, байт/с.
+        current_bps: u64,
+        /// Исторический пик скорости потока, байт/с.
+        peak_bps: u64,
+        /// Последняя известная скорость альтернативы, если есть.
+        alternative_bps: Option<u64>,
+        /// true, если нужен decisive-переход на альтернативу.
+        decisive: bool,
+    },
+}
+
+/// Чистый goodput-судья для одного стримингового соединения.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoodputJudge {
+    transport: GoodputTransport,
+    window_start: Duration,
+    server_bytes: u64,
+    client_bytes: u64,
+    peak_bps: u64,
+    last_rate_bps: u64,
+}
+
+impl GoodputJudge {
+    /// Создаёт судью для указанного транспорта в момент `now`.
+    #[must_use]
+    pub const fn new(transport: GoodputTransport, now: Duration) -> Self {
+        Self {
+            transport,
+            window_start: now,
+            server_bytes: 0,
+            client_bytes: 0,
+            peak_bps: 0,
+            last_rate_bps: 0,
+        }
+    }
+
+    /// Возвращает транспорт судьи.
+    #[must_use]
+    pub const fn transport(&self) -> GoodputTransport {
+        self.transport
+    }
+
+    /// Возвращает наибольшую зафиксированную скорость (байт/с).
+    #[must_use]
+    pub const fn peak_bps(&self) -> u64 {
+        self.peak_bps
+    }
+
+    /// Возвращает скорость последнего завершённого активного окна (байт/с).
+    #[must_use]
+    pub const fn last_rate_bps(&self) -> u64 {
+        self.last_rate_bps
+    }
+
+    /// Добавляет серверные и клиентские байты текущего окна.
+    pub fn add_bytes(&mut self, server_bytes: u64, client_bytes: u64) {
+        self.server_bytes = self.server_bytes.saturating_add(server_bytes);
+        self.client_bytes = self.client_bytes.saturating_add(client_bytes);
+    }
+
+    /// Оценивает окно к моменту `now`, при необходимости сравнивая с альтернативой.
+    pub fn evaluate(
+        &mut self,
+        now: Duration,
+        alternative_last_rate: Option<u64>,
+    ) -> GoodputOutcome {
+        let elapsed = now.saturating_sub(self.window_start);
+        if elapsed < GOODPUT_WINDOW {
+            return GoodputOutcome::InsufficientWindow;
+        }
+
+        let server_bytes = self.server_bytes;
+        let client_bytes = self.client_bytes;
+        self.window_start = now;
+        self.server_bytes = 0;
+        self.client_bytes = 0;
+
+        // Пауза пользователя: клиент не отправлял байт в этом окне.
+        if client_bytes == 0 {
+            return GoodputOutcome::ClientPaused;
+        }
+
+        let elapsed_secs = elapsed.as_secs_f64();
+        let bps = if elapsed_secs > 0.0 {
+            (server_bytes as f64 / elapsed_secs) as u64
+        } else {
+            0
+        };
+        self.last_rate_bps = bps;
+
+        if server_bytes >= self.transport.min_bytes() {
+            self.peak_bps = self.peak_bps.max(bps);
+        }
+
+        let collapsed = self.peak_bps > 0
+            && (bps as f64) < (self.peak_bps as f64) * GOODPUT_COLLAPSE_RATIO
+            && bps < GOODPUT_COLLAPSE_BYTES_PER_SEC;
+        if collapsed {
+            let decisive = alternative_last_rate.is_none_or(|alt| alt > bps);
+            return GoodputOutcome::OwnCollapse {
+                current_bps: bps,
+                peak_bps: self.peak_bps,
+                alternative_bps: alternative_last_rate,
+                decisive,
+            };
+        }
+
+        if server_bytes >= self.transport.min_bytes() {
+            GoodputOutcome::Healthy { bps }
+        } else {
+            GoodputOutcome::BelowThreshold { bps }
+        }
+    }
+}
+
+/// Запись о DPI-подмене через HTTP-редирект 302/307.
+///
+/// Выделена в отдельный тип до интеграционной склейки с `enum Verdict` в `pipeline.rs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DpiRedirect {
+    /// HTTP-статус ответа (`302` или `307`).
+    pub status: u16,
+    /// Значение заголовка `Location`.
+    pub location: String,
+}
+
+impl DpiRedirect {
+    /// Создаёт запись о DPI-редиректе, проверяя статус `302`/`307` и непустой `Location`.
+    #[must_use]
+    pub fn new(status: u16, location: impl Into<String>) -> Option<Self> {
+        if !matches!(status, 302 | 307) {
+            return None;
+        }
+        let location = location.into();
+        if location.trim().is_empty() || location.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        Some(Self { status, location })
+    }
+
+    /// Возвращает машинную метку вердикта для selector/status.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        DPI_REDIRECT_LABEL
+    }
+}
+
 /// Вердикт, выданный по свидетельствам.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -2918,5 +3122,88 @@ mod tests {
         let outcome = span.add_client_app_data(940, 150, Duration::from_secs(2));
         assert!(!outcome.retransmit);
         assert_eq!(span.client_app_bytes, 150);
+    }
+
+    #[test]
+    fn goodput_judge_respects_window_thresholds_and_client_pause() {
+        let mut tcp = GoodputJudge::new(GoodputTransport::Tcp, Duration::ZERO);
+        tcp.add_bytes(300 * 1024, 1_000);
+        // Окно ещё не набрало 3 s.
+        assert_eq!(
+            tcp.evaluate(Duration::from_secs(2), None),
+            GoodputOutcome::InsufficientWindow
+        );
+        // На 3 s набран пик >= 200 KB (100 KB/s * 3 s = 300 KB).
+        let healthy = tcp.evaluate(Duration::from_secs(3), None);
+        assert_eq!(healthy, GoodputOutcome::Healthy { bps: 100 * 1024 });
+        assert_eq!(tcp.peak_bps(), 100 * 1024);
+
+        // Пауза пользователя: client_bytes == 0 не вызывает троттлинг или обвал.
+        tcp.add_bytes(0, 0);
+        assert_eq!(
+            tcp.evaluate(Duration::from_secs(6), Some(500 * 1024)),
+            GoodputOutcome::ClientPaused
+        );
+
+        // Малый порог QUIC: 16 KB достаточно для Healthy.
+        let mut quic = GoodputJudge::new(GoodputTransport::Quic, Duration::ZERO);
+        quic.add_bytes(16 * 1024, 64);
+        assert!(matches!(
+            quic.evaluate(Duration::from_secs(3), None),
+            GoodputOutcome::Healthy { .. }
+        ));
+    }
+
+    #[test]
+    fn goodput_judge_detects_own_collapse_and_compares_alternative_rate() {
+        let mut judge = GoodputJudge::new(GoodputTransport::Tcp, Duration::ZERO);
+        // Пик: 1.5 MB / 3 s = 512 KB/s.
+        judge.add_bytes(1_536 * 1024, 2_048);
+        assert!(matches!(
+            judge.evaluate(Duration::from_secs(3), None),
+            GoodputOutcome::Healthy { bps } if bps == 512 * 1024
+        ));
+
+        // Падение до 30 KB / 3 s = 10 KB/s (< 25% от 512 KB/s и < 100 KB/s).
+        judge.add_bytes(30 * 1024, 512);
+        let collapse_better_alt = judge.evaluate(Duration::from_secs(6), Some(200 * 1024));
+        assert_eq!(
+            collapse_better_alt,
+            GoodputOutcome::OwnCollapse {
+                current_bps: 10 * 1024,
+                peak_bps: 512 * 1024,
+                alternative_bps: Some(200 * 1024),
+                decisive: true,
+            }
+        );
+
+        // Альтернатива хуже текущей: decisive == false.
+        judge.add_bytes(30 * 1024, 512);
+        let collapse_worse_alt = judge.evaluate(Duration::from_secs(9), Some(5 * 1024));
+        assert_eq!(
+            collapse_worse_alt,
+            GoodputOutcome::OwnCollapse {
+                current_bps: 10 * 1024,
+                peak_bps: 512 * 1024,
+                alternative_bps: Some(5 * 1024),
+                decisive: false,
+            }
+        );
+    }
+
+    #[test]
+    fn dpi_redirect_validates_status_and_location() {
+        assert!(DpiRedirect::new(200, "http://block.local").is_none());
+        assert!(DpiRedirect::new(301, "http://block.local").is_none());
+        assert!(DpiRedirect::new(302, "   ").is_none());
+        assert!(DpiRedirect::new(302, "http://block.local\r\nInjected: 1").is_none());
+        assert!(DpiRedirect::new(307, "http://block.local\0x").is_none());
+
+        let r302 = DpiRedirect::new(302, "http://block.isp/deny").unwrap();
+        assert_eq!(r302.status, 302);
+        assert_eq!(r302.label(), DPI_REDIRECT_LABEL);
+
+        let r307 = DpiRedirect::new(307, "https://stub.isp/").unwrap();
+        assert_eq!(r307.status, 307);
     }
 }

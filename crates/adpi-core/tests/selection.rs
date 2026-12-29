@@ -3333,7 +3333,8 @@ fn compare_selection_modes_on_identical_handshake_timelines() {
         (
             "all fail",
             &[[Failed, Failed]; 10][..],
-            [(0, 0, 0, None), (0, 4, 1, None), (0, 3, 0, None)],
+            // Adaptive holds off extra failing sweeps once sweep backoff activates.
+            [(0, 0, 0, None), (0, 4, 1, None), (0, 4, 0, None)],
         ),
     ] {
         for ((passive, adaptive), (successes, direct, switches, recovery)) in
@@ -3353,4 +3354,263 @@ fn compare_selection_modes_on_identical_handshake_timelines() {
             );
         }
     }
+}
+
+#[test]
+fn t32_auto_upgrade_requires_auto_switch_ratio_and_cooldown() {
+    use adpi_core::domain_state::{DomainState, AUTO_UPGRADE_COOLDOWN, SUCCESS_GUARD};
+
+    let secs = Duration::from_secs;
+    let key = adpi_core::rules::RuleKey::Domain(domain("stream.example"));
+    let s1 = strategy("s1");
+    let s2 = strategy("s2");
+    let s3 = strategy("s3");
+    let candidates = vec![s1.clone(), s2.clone(), s3.clone()];
+    let mut state = DomainState::new(key, &candidates, SelectionPolicy::default(), Duration::ZERO);
+
+    state.record_goodput(&s1, 100_000, Duration::ZERO);
+    state.record_goodput(&s2, 129_000, Duration::ZERO);
+    // Ниже 1.3x: перехода нет даже при auto_switch = true.
+    assert_eq!(state.maybe_auto_upgrade(&candidates, true, secs(20)), None);
+
+    state.record_goodput(&s2, 130_000, secs(20));
+    // При auto_switch = false переход строго запрещён.
+    assert_eq!(state.maybe_auto_upgrade(&candidates, false, secs(20)), None);
+    assert_eq!(state.current(), Some(&s1));
+
+    // При auto_switch = true и >= 1.3x: переход на s2.
+    assert_eq!(
+        state.maybe_auto_upgrade(&candidates, true, secs(20)),
+        Some(s2.clone())
+    );
+    assert_eq!(state.current(), Some(&s2));
+
+    // Внутри cooldown 60 s повторный upgrade заблокирован.
+    state.record_goodput(&s3, 300_000, secs(25));
+    assert_eq!(
+        state.maybe_auto_upgrade(
+            &candidates,
+            true,
+            secs(20) + AUTO_UPGRADE_COOLDOWN - secs(1)
+        ),
+        None
+    );
+    // После cooldown переход разрешён.
+    assert_eq!(
+        state.maybe_auto_upgrade(&candidates, true, secs(20) + AUTO_UPGRADE_COOLDOWN),
+        Some(s3.clone())
+    );
+
+    // Проверка success_guard = 12 s.
+    let _ = state.observe(
+        &s3,
+        adpi_core::scoring::AttemptOutcome::Success,
+        millis(5),
+        secs(100),
+    );
+    assert!(state.success_guard_active(secs(100)));
+    assert!(state.success_guard_active(secs(100) + SUCCESS_GUARD - secs(1)));
+    assert!(!state.success_guard_active(secs(100) + SUCCESS_GUARD));
+    state.record_goodput(&s1, 1_000_000, secs(105));
+    assert_eq!(state.maybe_auto_upgrade(&candidates, true, secs(105)), None);
+}
+
+#[test]
+fn t32_sweep_cap_and_backoff_with_one_full_sweep() {
+    use adpi_core::domain_state::{
+        DomainState, SWEEP_BACKOFF_INITIAL, SWEEP_BACKOFF_MAX, SWEEP_CAP,
+    };
+
+    let key = adpi_core::rules::RuleKey::Domain(domain("sweep.example"));
+    let candidates: Vec<_> = (0..6).map(|i| strategy(&format!("s{i}"))).collect();
+    let mut state = DomainState::new(key, &candidates, SelectionPolicy::default(), Duration::ZERO);
+
+    // Первый полный свип нового хоста: 6 проб без backoff.
+    for i in 0..candidates.len() {
+        assert!(state.sweep_allows_probe(Duration::ZERO), "probe {i}");
+        state.record_sweep_probe(candidates.len(), Duration::ZERO);
+    }
+    assert!(!state.sweep_allows_probe(Duration::ZERO));
+    assert_eq!(
+        state.sweep_backoff_remaining(Duration::ZERO),
+        Some(SWEEP_BACKOFF_INITIAL)
+    );
+
+    // После 120 s включается sweep_cap = 4 и backoff удваивается до 240 s.
+    let mut now = SWEEP_BACKOFF_INITIAL;
+    for _ in 0..SWEEP_CAP {
+        assert!(state.sweep_allows_probe(now));
+        state.record_sweep_probe(candidates.len(), now);
+    }
+    assert!(!state.sweep_allows_probe(now));
+    assert_eq!(
+        state.sweep_backoff_remaining(now),
+        Some(SWEEP_BACKOFF_INITIAL * 2)
+    );
+
+    // Доводим backoff до потолка 1800 s.
+    for _ in 0..6 {
+        now += SWEEP_BACKOFF_MAX;
+        for _ in 0..SWEEP_CAP {
+            state.record_sweep_probe(candidates.len(), now);
+        }
+    }
+    assert_eq!(state.sweep_backoff_remaining(now), Some(SWEEP_BACKOFF_MAX));
+
+    // Успех сбрасывает backoff.
+    state.reset_sweep_backoff();
+    assert!(state.sweep_allows_probe(now));
+    assert_eq!(state.sweep_backoff_remaining(now), None);
+}
+
+#[test]
+fn t32_plan_wide_penalty_and_dpi_redirect_ban() {
+    use adpi_core::rules::RuleKey;
+    use adpi_core::verdicts::{DpiRedirect, DPI_REDIRECT_LABEL};
+    use std::net::Ipv4Addr;
+
+    let secs = Duration::from_secs;
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        min_samples: 0,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let s1 = strategy("s1");
+    let s2 = strategy("s2");
+    let d1 = domain("one.example");
+    let r1 = RuleKey::Domain(d1.clone());
+    let r2 = RuleKey::Domain(domain("two.example"));
+    let ip1 = Ipv4Addr::new(198, 51, 100, 1);
+    let ip2 = Ipv4Addr::new(198, 51, 100, 2);
+    let blocked_ip = Ipv4Addr::new(198, 51, 100, 99);
+
+    // Недоступный IP (tcp_failing) не должен засчитываться в план-широкий штраф.
+    selector.note_ip_state(blocked_ip, true, false, secs(1));
+    assert!(!selector.note_reachable_host_failure(&r1, blocked_ip, &s1, secs(1)));
+    assert!(!selector.note_reachable_host_failure(&r2, blocked_ip, &s1, secs(1)));
+    assert!(!selector.is_plan_wide_penalized(&s1));
+
+    // 1 достижимый хост (даже повторно) ещё не включает план-широкий штраф.
+    assert!(!selector.note_reachable_host_failure(&r1, ip1, &s1, secs(2)));
+    assert!(!selector.note_reachable_host_failure(&r1, ip1, &s1, secs(3)));
+    assert!(!selector.is_plan_wide_penalized(&s1));
+
+    // 2-й разный достижимый хост включает штраф.
+    assert!(selector.note_reachable_host_failure(&r2, ip2, &s1, secs(4)));
+    assert!(selector.is_plan_wide_penalized(&s1));
+
+    selector.clear_plan_wide_penalty(&s1);
+    assert!(!selector.is_plan_wide_penalized(&s1));
+
+    // DPI-редирект 302 банит стратегию на существующем домене с меткой dpi_redirect.
+    let mut f = flow(40_001);
+    f.dst_ip = std::net::IpAddr::V4(ip1);
+    let _ = selector.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(5));
+    let redirect = DpiRedirect::new(302, "http://block.isp.local/").unwrap();
+    selector.note_dpi_redirect(&r1, ip1, &s1, &redirect, secs(600), secs(6));
+    let state = selector.rule_state(&r1).unwrap();
+    let would = state
+        .would_switch
+        .as_ref()
+        .expect("would_switch should be populated");
+    assert_eq!(
+        would.reason,
+        adpi_core::domain_state::WouldSwitchReason::Verdict
+    );
+    assert_eq!(would.evidence, DPI_REDIRECT_LABEL);
+    assert_eq!(would.candidate, s2);
+}
+
+#[test]
+fn t32_selector_applies_plan_wide_penalty_and_handles_collapse_and_upgrade() {
+    use adpi_core::rules::RuleKey;
+    use adpi_core::verdicts::{DpiRedirect, DPI_REDIRECT_LABEL};
+    use std::net::Ipv4Addr;
+
+    let secs = Duration::from_secs;
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        min_samples: 0,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let s1 = strategy("s1");
+    let s2 = strategy("s2");
+    let d1 = domain("alpha.example");
+    let r1 = RuleKey::Domain(d1.clone());
+    let r2 = RuleKey::Domain(domain("beta.example"));
+    let ip1 = Ipv4Addr::new(198, 51, 100, 10);
+    let ip2 = Ipv4Addr::new(198, 51, 100, 11);
+
+    // После 2 разных достижимых хостов s1 штрафуется и выбор падает на s2,
+    // при этом state.candidates сохраняет полный список.
+    assert!(!selector.note_reachable_host_failure(&r1, ip1, &s1, secs(1)));
+    assert!(selector.note_reachable_host_failure(&r2, ip2, &s1, secs(2)));
+    let mut f = flow(41_001);
+    f.dst_ip = std::net::IpAddr::V4(ip1);
+    assert_eq!(
+        selector.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(3)),
+        adpi_model::Decision::Apply(s2.clone())
+    );
+    assert_eq!(
+        selector.rule_state(&r1).unwrap().candidates().len(),
+        2,
+        "plan-wide penalty must not shrink state.candidates"
+    );
+    // В ветке stable (adaptive = false) штраф также применяется без урезания списка.
+    let mut f_stable = flow(41_002);
+    f_stable.dst_ip = std::net::IpAddr::V4(ip1);
+    assert_eq!(
+        selector.decide_adaptive(&f_stable, &d1, &[s1.clone(), s2.clone()], secs(4), false),
+        adpi_model::Decision::Apply(s2.clone())
+    );
+    assert_eq!(selector.rule_state(&r1).unwrap().candidates().len(), 2);
+
+    // Если альтернатива находится в HalfOpen, override не должен обходить single-flight через Apply.
+    let short_policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        min_samples: 0,
+        breaker: adpi_core::breaker::BreakerConfig {
+            failures: 1,
+            cooldown: secs(10),
+            ..adpi_core::breaker::BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut sel_ho = Selector::new(short_policy);
+    let _ = sel_ho.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(1));
+    sel_ho.record_failure(&d1, &s2, millis(5), secs(1));
+    assert!(!sel_ho.note_reachable_host_failure(&r1, ip1, &s1, secs(2)));
+    assert!(sel_ho.note_reachable_host_failure(&r2, ip2, &s1, secs(2)));
+    // После cooldown s2 переходит в HalfOpen; override не должен возвращать Apply(s2).
+    let mut f_ho = flow(41_003);
+    f_ho.dst_ip = std::net::IpAddr::V4(ip1);
+    assert_ne!(
+        sel_ho.decide(&f_ho, &d1, &[s1.clone(), s2.clone()], secs(12)),
+        adpi_model::Decision::Apply(s2.clone())
+    );
+
+    // handle_goodput_collapse переключает домен и очищает устаревший would_switch.
+    let mut sel2 = Selector::new(policy);
+    let _ = sel2.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(1));
+    let redirect = DpiRedirect::new(307, "http://block.isp.local/").unwrap();
+    sel2.note_dpi_redirect(&r1, ip1, &s1, &redirect, secs(600), secs(2));
+    assert_eq!(
+        sel2.rule_state(&r1)
+            .unwrap()
+            .would_switch
+            .as_ref()
+            .unwrap()
+            .evidence,
+        DPI_REDIRECT_LABEL
+    );
+    assert_eq!(
+        sel2.handle_goodput_collapse(&r1, 5_000, secs(3)),
+        Some(s2.clone())
+    );
+    assert!(sel2.rule_state(&r1).unwrap().would_switch.is_none());
+
+    // try_auto_upgrade строго требует auto_switch = true.
+    assert_eq!(sel2.try_auto_upgrade(&r1, false, secs(10)), None);
 }
