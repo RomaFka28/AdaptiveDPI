@@ -274,6 +274,8 @@ pub enum Verdict {
     /// возвращается только в момент перехода и читается через
     /// VerdictState::intercepted.
     Intercepted,
+    /// DPI-подмена через HTTP-редирект 302/307.
+    DpiRedirect,
 }
 
 impl Verdict {
@@ -554,6 +556,8 @@ pub struct StrategyEvidence {
     injector_fail_ports: BTreeMap<u16, Duration>,
     /// Порты stall-провалов в окне.
     throttle_fail_ports: BTreeMap<u16, Duration>,
+    /// Порты DPI-редиректов HTTP 302/307 в окне.
+    dpi_redirect_fail_ports: BTreeMap<u16, Duration>,
     /// Вид последнего провала.
     pub last_fail_kind: Option<Verdict>,
     /// Выданный вердикт стратегии.
@@ -600,6 +604,7 @@ impl StrategyEvidence {
             Verdict::TlsFailing => &mut self.tls_fail_ports,
             Verdict::InjectedReset => &mut self.injector_fail_ports,
             Verdict::Throttled => &mut self.throttle_fail_ports,
+            Verdict::DpiRedirect => &mut self.dpi_redirect_fail_ports,
             // IP-вердикт не является свидетельством стратегии.
             Verdict::Intercepted | Verdict::Healthy => return None,
         };
@@ -645,6 +650,7 @@ impl StrategyEvidence {
             &self.tls_fail_ports,
             &self.injector_fail_ports,
             &self.throttle_fail_ports,
+            &self.dpi_redirect_fail_ports,
         ]
         .into_iter()
         .flat_map(|ports| ports.values())
@@ -663,6 +669,7 @@ impl StrategyEvidence {
             &mut self.tls_fail_ports,
             &mut self.injector_fail_ports,
             &mut self.throttle_fail_ports,
+            &mut self.dpi_redirect_fail_ports,
         ] {
             ports.retain(|_, at| now.saturating_sub(*at) < DEFAULT_VERDICT_WINDOW);
             while ports.len() > 4 {
@@ -3205,5 +3212,22 @@ mod tests {
 
         let r307 = DpiRedirect::new(307, "https://stub.isp/").unwrap();
         assert_eq!(r307.status, 307);
+    }
+
+    #[test]
+    fn dpi_redirect_verdict_records_failure_and_ban() {
+        assert!(Verdict::DpiRedirect.is_negative());
+        let mut ev = StrategyEvidence::default();
+        assert_eq!(
+            ev.record_failure(40_100, Verdict::DpiRedirect, Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(ev.failed_ports(Duration::from_secs(1)), 1);
+        assert_eq!(
+            ev.record_failure(40_101, Verdict::DpiRedirect, Duration::from_secs(2)),
+            Some(Verdict::DpiRedirect)
+        );
+        assert_eq!(ev.ban_reason, Some(Verdict::DpiRedirect));
+        assert!(ev.is_banned(Duration::from_secs(2)));
     }
 }

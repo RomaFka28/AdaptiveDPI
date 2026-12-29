@@ -75,7 +75,7 @@ use crate::learned::{
     LearnedApplyReport, LearnedSeed, RankObservation, RankSnapshot, LEARNED_CLOCK_SKEW,
 };
 use crate::scoring::{AttemptOutcome, MIN_SCORE_SAMPLES};
-use crate::verdicts::{DpiRedirect, Verdict, DEFAULT_VERDICT_WINDOW};
+use crate::verdicts::{DpiRedirect, Verdict, DEFAULT_VERDICT_WINDOW, DPI_REDIRECT_LABEL};
 
 /// Число разных достижимых хостов, после которого накладывается план-широкий штраф.
 pub const PLAN_WIDE_HOST_THRESHOLD: usize = 2;
@@ -2215,6 +2215,7 @@ const fn verdict_label(verdict: Verdict) -> &'static str {
         Verdict::InjectedReset => "injected_reset",
         Verdict::Throttled => "throttled",
         Verdict::Intercepted => "intercepted",
+        Verdict::DpiRedirect => DPI_REDIRECT_LABEL,
     }
 }
 
@@ -4230,6 +4231,14 @@ mod tests {
                 .expect("selector lock")
                 .status_generation(),
             before_gen
+        );
+    }
+
+    #[test]
+    fn verdict_label_maps_dpi_redirect() {
+        assert_eq!(
+            super::verdict_label(Verdict::DpiRedirect),
+            super::DPI_REDIRECT_LABEL
         );
     }
 }

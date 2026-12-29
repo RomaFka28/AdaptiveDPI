@@ -4330,8 +4330,8 @@ where
     /// Публикует вердикт P2 в его счётчик `detect.*` и уведомляет controller.
     ///
     /// Уведомление получает только стратегический негатив: TlsFailing,
-    /// InjectedReset и Throttled. Healthy бан не создаёт, а Intercepted —
-    /// свойство IP, которое стратегию не банит.
+    /// InjectedReset, Throttled и DpiRedirect. Healthy бан не создаёт,
+    /// а Intercepted — свойство IP, которое стратегию не банит.
     fn count_verdict(&mut self, flow: &FlowKey, verdict: Option<Verdict>, now: Duration) {
         let Some(verdict) = verdict else {
             return;
@@ -4342,10 +4342,14 @@ where
             Verdict::InjectedReset => self.increment("detect.injected_reset", 1),
             Verdict::Throttled => self.increment("detect.throttled", 1),
             Verdict::Intercepted => self.increment("detect.intercepted", 1),
+            Verdict::DpiRedirect => self.increment("detect.dpi_redirect", 1),
         }
         if matches!(
             verdict,
-            Verdict::TlsFailing | Verdict::InjectedReset | Verdict::Throttled
+            Verdict::TlsFailing
+                | Verdict::InjectedReset
+                | Verdict::Throttled
+                | Verdict::DpiRedirect
         ) {
             self.note_verdict_ban(flow, verdict, now);
         }
