@@ -1632,22 +1632,44 @@ impl Selector {
             .filter(|strategy| !self.is_plan_wide_penalized(strategy))
             .cloned()
             .collect();
-        let effective = if unpenalized.is_empty() {
-            candidates
-        } else {
-            unpenalized.as_slice()
-        };
+        let has_penalty_override = !unpenalized.is_empty() && unpenalized.len() < candidates.len();
         let (decision, domain_probe) = {
             let state = self.ensure_key(key.clone(), candidates, now);
+            state.ensure_candidates(candidates, now);
             let ip = match flow.dst_ip {
                 std::net::IpAddr::V4(ip) => Some(ip),
                 std::net::IpAddr::V6(_) => None,
             };
             state.set_last_ip(ip);
-            let decision = if adaptive {
-                state.choose_decision(effective, &policy, now)
+            let raw_decision = if adaptive {
+                state.choose_decision(candidates, &policy, now)
             } else {
-                state.stable_decision(effective, &policy, ip, ip_blocked, now)
+                state.stable_decision(candidates, &policy, ip, ip_blocked, now)
+            };
+            // Если текущее решение попало в стратегию под план-широким штрафом,
+            // переключаем выбор на не-оштрафованного кандидата без урезания
+            // `state.candidates` (для обеих веток: adaptive и stable).
+            let decision = if has_penalty_override {
+                let chosen_penalized = match &raw_decision {
+                    Decision::Apply(strategy) | Decision::Probe(strategy) => {
+                        !unpenalized.contains(strategy)
+                    }
+                    Decision::Direct | Decision::Quarantine(_) => false,
+                };
+                if chosen_penalized {
+                    if let Some(alt) = unpenalized
+                        .iter()
+                        .find(|candidate| !state.strategy_blocked(candidate, now))
+                    {
+                        Decision::Apply(alt.clone())
+                    } else {
+                        raw_decision
+                    }
+                } else {
+                    raw_decision
+                }
+            } else {
+                raw_decision
             };
             // Shadow-измерение идёт после настоящего решения и не меняет его:
             // would-switch описывает только failover из-за вердикта/breaker'а.

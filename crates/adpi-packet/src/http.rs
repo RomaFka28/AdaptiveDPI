@@ -285,9 +285,7 @@ pub struct HttpRedirect<'a> {
 pub fn parse_http_redirect(payload: &[u8]) -> Result<HttpRedirect<'_>, HttpError> {
     // Минимальная строка статуса: "HTTP/1.1 302\n"
     if payload.len() < 8 {
-        if payload.len() < HTTP_VERSION_PREFIX.len()
-            || payload.starts_with(&HTTP_VERSION_PREFIX[..payload.len()])
-        {
+        if b"HTTP/1.0 ".starts_with(payload) || b"HTTP/1.1 ".starts_with(payload) {
             return Err(HttpError::Truncated);
         }
         return Err(HttpError::NotHttp);
@@ -400,6 +398,10 @@ mod tests {
     fn rejects_non_redirect_truncated_and_malformed_responses() {
         assert_eq!(parse_http_redirect(b""), Err(HttpError::Truncated));
         assert_eq!(parse_http_redirect(b"HTT"), Err(HttpError::Truncated));
+        assert_eq!(parse_http_redirect(b"HTTP/1"), Err(HttpError::Truncated));
+        assert_eq!(parse_http_redirect(b"HTTP/1."), Err(HttpError::Truncated));
+        assert_eq!(parse_http_redirect(b"XY"), Err(HttpError::NotHttp));
+        assert_eq!(parse_http_redirect(b"HTTP/2."), Err(HttpError::NotHttp));
         assert_eq!(
             parse_http_redirect(b"GET / HTTP/1.1\r\n\r\n"),
             Err(HttpError::NotHttp)

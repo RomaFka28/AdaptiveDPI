@@ -3543,7 +3543,8 @@ fn t32_selector_applies_plan_wide_penalty_and_handles_collapse_and_upgrade() {
     let ip1 = Ipv4Addr::new(198, 51, 100, 10);
     let ip2 = Ipv4Addr::new(198, 51, 100, 11);
 
-    // После 2 разных достижимых хостов s1 штрафуется и выбор падает на s2.
+    // После 2 разных достижимых хостов s1 штрафуется и выбор падает на s2,
+    // при этом state.candidates сохраняет полный список.
     assert!(!selector.note_reachable_host_failure(&r1, ip1, &s1, secs(1)));
     assert!(selector.note_reachable_host_failure(&r2, ip2, &s1, secs(2)));
     let mut f = flow(41_001);
@@ -3551,6 +3552,11 @@ fn t32_selector_applies_plan_wide_penalty_and_handles_collapse_and_upgrade() {
     assert_eq!(
         selector.decide(&f, &d1, &[s1.clone(), s2.clone()], secs(3)),
         adpi_model::Decision::Apply(s2.clone())
+    );
+    assert_eq!(
+        selector.rule_state(&r1).unwrap().candidates().len(),
+        2,
+        "plan-wide penalty must not shrink state.candidates"
     );
 
     // handle_goodput_collapse переключает домен и очищает устаревший would_switch.
