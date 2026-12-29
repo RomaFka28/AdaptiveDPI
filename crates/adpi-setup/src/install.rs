@@ -722,16 +722,15 @@ fn copy_package(payload_dir: &Path, service_dir: &Path) -> Result<(), SetupFailu
         if !source.is_file() {
             continue;
         }
-        let destination = service_dir.join(entry.file_name());
         if entry
             .file_name()
             .to_string_lossy()
             .eq_ignore_ascii_case(GUI_EXE)
-            && destination.exists()
         {
             replace_binary_in_dir(payload_dir, service_dir, GUI_EXE)?;
             continue;
         }
+        let destination = service_dir.join(entry.file_name());
         fs::copy(&source, &destination).map_err(|error| copy_error(&destination, &error))?;
     }
     Ok(())
@@ -1111,8 +1110,13 @@ fn validate_gui_launch_target(gui_exe: &Path) -> Result<(), String> {
     if !gui_exe.is_absolute() {
         return Err("path must be absolute".to_owned());
     }
-    if gui_exe.to_string_lossy().contains('\0') {
+    let text = gui_exe.to_string_lossy();
+    if text.contains('\0') {
         return Err("path contains NUL".to_owned());
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        return Err("UNC or extended path prefixes are not allowed".to_owned());
     }
     let is_gui_name = gui_exe
         .file_name()
@@ -1135,22 +1139,25 @@ fn launch_gui_non_elevated(gui_exe: &Path) {
     }
     #[cfg(windows)]
     {
-        let Some(sys_root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"))
-        else {
+        let Ok(sys) = adpi_win::installer_windows::system_powershell() else {
             println!("Не удалось автоматически открыть окно AdaptiveDPI; запустите ярлык на рабочем столе.");
             return;
         };
-        let sys_root_path = PathBuf::from(sys_root);
-        if !sys_root_path.is_absolute() {
+        let explorer = sys.windows_directory.join("explorer.exe");
+        let valid_explorer = fs::symlink_metadata(&explorer)
+            .is_ok_and(|meta| meta.is_file() && !is_reparse_point(&meta));
+        if !valid_explorer {
             println!("Не удалось автоматически открыть окно AdaptiveDPI; запустите ярлык на рабочем столе.");
             return;
         }
-        let explorer = sys_root_path.join("explorer.exe");
-        if !explorer.is_file() {
-            println!("Не удалось автоматически открыть окно AdaptiveDPI; запустите ярлык на рабочем столе.");
-            return;
-        }
-        if Command::new(explorer).arg(gui_exe).spawn().is_err() {
+        if Command::new(explorer)
+            .arg(gui_exe)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_err()
+        {
             println!("Не удалось автоматически открыть окно AdaptiveDPI; запустите ярлык на рабочем столе.");
         }
     }
