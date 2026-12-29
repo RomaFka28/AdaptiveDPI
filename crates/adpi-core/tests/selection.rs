@@ -3204,7 +3204,10 @@ fn replay(rows: &[[Handshake; 2]], passive: bool, adaptive: bool) -> Replay {
         // Passive feedback updates only breakers. Fixed mode has both gates off.
         let count = if adaptive { count } else { 0 };
         assert_eq!(score.attempts(), count);
-        assert_eq!(score.is_eligible(policy.min_samples), count >= policy.min_samples);
+        assert_eq!(
+            score.is_eligible(policy.min_samples),
+            count >= policy.min_samples
+        );
         if count == 0 {
             assert_eq!(score.score(), 0.0);
         }
