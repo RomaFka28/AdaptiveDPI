@@ -297,3 +297,21 @@ impl Default for StrategyScore {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::StrategyScore;
+    use std::time::Duration;
+
+    #[test]
+    fn active_selection_requires_min_samples_from_live_observations() {
+        let mut score = StrategyScore::new();
+        for attempts in 1..=3 {
+            score.record_success(Duration::ZERO, Duration::ZERO);
+            assert_eq!(score.is_eligible(2), attempts >= 2);
+        }
+
+        score.seed(3, 3, Duration::ZERO, Duration::ZERO, Some(1));
+        assert!(!score.is_eligible(2));
+    }
+}

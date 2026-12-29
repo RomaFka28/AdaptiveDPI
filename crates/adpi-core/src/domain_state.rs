@@ -1507,6 +1507,12 @@ mod tests {
             "an advantage just above hysteresis must switch"
         );
 
+        let above_boundary = SelectionPolicy {
+            hysteresis: exact_advantage + 1e-12,
+            ..SelectionPolicy::default()
+        };
+        assert!(!state.is_sustained_advantage(candidate_score, &above_boundary));
+
         // Guard against a silent change of the default threshold.
         assert_eq!(SelectionPolicy::default().hysteresis, 0.05);
     }
@@ -1711,6 +1717,107 @@ mod tests {
     ) {
         for _ in 0..policy.breaker.failures {
             state.observe(strategy, AttemptOutcome::Failure, Duration::ZERO, now);
+        }
+    }
+
+    fn record_successes(state: &mut DomainState, strategy: &StrategyId, attempts: u64) {
+        for _ in 0..attempts {
+            state.observe(
+                strategy,
+                AttemptOutcome::Success,
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+        }
+    }
+
+    #[test]
+    fn active_selection_probes_until_the_candidate_has_enough_samples() {
+        let candidates = [StrategyId::new("a"), StrategyId::new("b")];
+        let [current, candidate] = &candidates;
+        let policy = SelectionPolicy {
+            min_samples: 3,
+            ..shadow_policy()
+        };
+        for attempts in 2..=4 {
+            let mut state = shadow_state(&candidates, policy);
+            record_successes(&mut state, candidate, attempts);
+            let decision = state.choose_decision(&candidates, &policy, Duration::ZERO);
+            if attempts < policy.min_samples {
+                assert_eq!(decision, Decision::Probe(candidate.clone()));
+                assert_eq!(state.current(), Some(current));
+            } else {
+                assert_eq!(decision, Decision::Apply(candidate.clone()));
+                assert_eq!(state.current(), Some(candidate));
+            }
+        }
+    }
+
+    #[test]
+    fn active_selection_compares_the_live_current_even_below_min_samples() {
+        let candidates = [StrategyId::new("a"), StrategyId::new("b")];
+        let [current, candidate] = &candidates;
+        let policy = SelectionPolicy {
+            min_samples: 10,
+            ..shadow_policy()
+        };
+        let mut state = shadow_state(&candidates, policy);
+        record_successes(&mut state, current, policy.min_samples - 1);
+        record_successes(&mut state, candidate, policy.min_samples);
+        let score = state.scores[candidate].score();
+        assert!(score > policy.hysteresis);
+        assert!(score > state.scores[current].score());
+        assert!(score < state.scores[current].score() + policy.hysteresis);
+        assert_eq!(
+            state.choose_decision(&candidates, &policy, Duration::ZERO),
+            Decision::Apply(current.clone())
+        );
+        assert_eq!(state.current(), Some(current));
+    }
+
+    #[test]
+    fn active_selection_respects_dwell_budget_and_breaker_deadlines() {
+        let candidates = [StrategyId::new("a"), StrategyId::new("b")];
+        let [current, candidate] = &candidates;
+        let deadline = Duration::from_secs(10);
+        let tick = Duration::from_nanos(1);
+        let policy = SelectionPolicy {
+            min_dwell: Duration::from_secs(1),
+            max_switches_per_domain_per_hour: 1,
+            switch_window: deadline,
+            breaker: BreakerConfig {
+                cooldown: deadline,
+                ..BreakerConfig::default()
+            },
+            ..SelectionPolicy::default()
+        };
+        for (boundary, spent_budget) in [(policy.min_dwell, false), (deadline, true)] {
+            for now in [boundary - tick, boundary, boundary + tick] {
+                let mut state = shadow_state(&candidates, policy);
+                if spent_budget {
+                    assert!(state.budget.record(Duration::ZERO));
+                }
+                record_successes(&mut state, candidate, policy.min_samples);
+                let expected = if now < boundary { current } else { candidate };
+                assert_eq!(
+                    state.choose_decision(&candidates, &policy, now),
+                    Decision::Apply(expected.clone()),
+                    "boundary={boundary:?}, now={now:?}"
+                );
+                assert_eq!(state.current(), Some(expected));
+            }
+        }
+
+        for now in [deadline - tick, deadline, deadline + tick] {
+            let mut state = shadow_state(&candidates, policy);
+            open_breaker(&mut state, candidate, &policy, Duration::ZERO);
+            let expected = if now < deadline {
+                Decision::Apply(current.clone())
+            } else {
+                Decision::Probe(candidate.clone())
+            };
+            assert_eq!(state.choose_decision(&candidates, &policy, now), expected);
+            assert_eq!(state.current(), Some(current));
         }
     }
 
