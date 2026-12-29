@@ -32,7 +32,9 @@ use adpi_win::{Scm, ServiceControlError, ServiceState};
 use crate::payload::{embedded_payload, extract_and_verify_in, TempPayload};
 use crate::shortcuts;
 use crate::status::{service_state, status_document, STATUS_TIMEOUT};
-use crate::{data_root, install_root, service_dir, SetupFailure, CLI_EXE, SERVICE_EXE, SETUP_EXE};
+use crate::{
+    data_root, install_root, service_dir, SetupFailure, CLI_EXE, GUI_EXE, SERVICE_EXE, SETUP_EXE,
+};
 
 /// Configuration documents the installer copies into the data root.
 const CONFIG_FILES: [&str; 3] = ["service.toml", "domains.toml", "strategies.toml"];
@@ -53,7 +55,7 @@ const LOCK_VIOLATION: i32 = 33;
 pub(crate) const STAGING_DIR: &str = ".adpi-setup-staging";
 
 /// Installs or refreshes AdaptiveDPI.
-pub fn run_install() -> Result<(), SetupFailure> {
+pub fn run_install(launch_gui: bool) -> Result<(), SetupFailure> {
     let install_root = install_root()?;
     let service_dir = service_dir()?;
     let data_root = data_root()?;
@@ -73,9 +75,16 @@ pub fn run_install() -> Result<(), SetupFailure> {
             &install_root,
             &service_dir,
             &data_root,
+            launch_gui,
         )
     } else {
-        fresh_install(&payload, &running_exe, &install_root, &service_dir)
+        fresh_install(
+            &payload,
+            &running_exe,
+            &install_root,
+            &service_dir,
+            launch_gui,
+        )
     }
 }
 
@@ -110,6 +119,7 @@ fn fresh_install(
     running_exe: &Path,
     install_root: &Path,
     service_dir: &Path,
+    launch_gui: bool,
 ) -> Result<(), SetupFailure> {
     // The installer creates both product roots itself and refuses to run when
     // either already exists, so nothing is staged below them. The payload is
@@ -140,8 +150,12 @@ fn fresh_install(
     let cli = service_dir.join(CLI_EXE);
     start_and_check_mode(None, || run_cli(&cli, &["start"]), registered_start_mode)?;
     let attached = wait_for_pipeline(&cli)?;
-    register_front_end(&setup_exe)?;
+    let launch_exe = front_end_launch_exe(service_dir, &setup_exe);
+    register_front_end(&setup_exe, &launch_exe)?;
     print_summary(attached);
+    if launch_gui {
+        launch_gui_non_elevated(&launch_exe);
+    }
     Ok(())
 }
 
@@ -183,6 +197,7 @@ fn reinstall(
     install_root: &Path,
     service_dir: &Path,
     data_root: &Path,
+    launch_gui: bool,
 ) -> Result<(), SetupFailure> {
     prepare_directory(install_root)?;
     let _lock = adpi_win::update_lock::UpdateLock::acquire(install_root).map_err(|error| {
@@ -252,13 +267,17 @@ fn reinstall(
         synchronize_legacy_version(install_root)?;
         transaction.mark_frontend_pending()?;
         frontend_started = true;
-        register_front_end(&setup_exe)?;
-        Ok(())
+        let launch_exe = front_end_launch_exe(service_dir, &setup_exe);
+        register_front_end(&setup_exe, &launch_exe)?;
+        Ok(launch_exe)
     })();
     match result {
-        Ok(()) => {
+        Ok(launch_exe) => {
             transaction.commit()?;
             print_summary(true);
+            if launch_gui {
+                launch_gui_non_elevated(&launch_exe);
+            }
             Ok(())
         }
         Err(cause) => match transaction.restore(service_dir, &previous_state) {
@@ -703,6 +722,14 @@ fn copy_package(payload_dir: &Path, service_dir: &Path) -> Result<(), SetupFailu
         if !source.is_file() {
             continue;
         }
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(GUI_EXE)
+        {
+            replace_binary_in_dir(payload_dir, service_dir, GUI_EXE)?;
+            continue;
+        }
         let destination = service_dir.join(entry.file_name());
         fs::copy(&source, &destination).map_err(|error| copy_error(&destination, &error))?;
     }
@@ -1069,10 +1096,77 @@ fn wait_for_version(cli: &Path, version: &str) -> Result<bool, SetupFailure> {
     Ok(false)
 }
 
-fn register_front_end(setup_exe: &Path) -> Result<(), SetupFailure> {
+fn front_end_launch_exe(service_dir: &Path, setup_exe: &Path) -> PathBuf {
+    let candidate = service_dir.join(GUI_EXE);
+    if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_file() && !is_reparse_point(&meta))
+    {
+        candidate
+    } else {
+        setup_exe.to_path_buf()
+    }
+}
+
+fn validate_gui_launch_target(gui_exe: &Path) -> Result<(), String> {
+    if !gui_exe.is_absolute() {
+        return Err("path must be absolute".to_owned());
+    }
+    let text = gui_exe.to_string_lossy();
+    if text.contains('\0') {
+        return Err("path contains NUL".to_owned());
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        return Err("UNC or extended path prefixes are not allowed".to_owned());
+    }
+    let is_gui_name = gui_exe
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(GUI_EXE));
+    if !is_gui_name {
+        return Err("target is not adpi-gui.exe".to_owned());
+    }
+    let meta = fs::symlink_metadata(gui_exe).map_err(|err| format!("stat failed: {err}"))?;
+    if !meta.is_file() || is_reparse_point(&meta) {
+        return Err("target is not a regular file".to_owned());
+    }
+    Ok(())
+}
+
+/// Launches `adpi-gui.exe` via Windows Explorer so it runs de-elevated (Medium Integrity)
+/// in the interactive user's session even though `adpi-setup.exe` is elevated.
+fn launch_gui_non_elevated(gui_exe: &Path) {
+    if validate_gui_launch_target(gui_exe).is_err() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let Ok(sys) = adpi_win::installer_windows::system_powershell() else {
+            println!("Не удалось автоматически открыть окно AdaptiveDPI; запустите ярлык на рабочем столе.");
+            return;
+        };
+        let explorer = sys.windows_directory.join("explorer.exe");
+        let valid_explorer = fs::symlink_metadata(&explorer)
+            .is_ok_and(|meta| meta.is_file() && !is_reparse_point(&meta));
+        if !valid_explorer {
+            println!("Не удалось автоматически открыть окно AdaptiveDPI; запустите ярлык на рабочем столе.");
+            return;
+        }
+        if Command::new(explorer)
+            .arg(gui_exe)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_err()
+        {
+            println!("Не удалось автоматически открыть окно AdaptiveDPI; запустите ярлык на рабочем столе.");
+        }
+    }
+}
+
+fn register_front_end(setup_exe: &Path, launch_exe: &Path) -> Result<(), SetupFailure> {
     let start_menu = shortcuts::start_menu_dir()?;
-    shortcuts::create_shortcuts(&start_menu, setup_exe)?;
-    shortcuts::create_desktop_shortcut(setup_exe)?;
+    shortcuts::create_shortcuts(&start_menu, launch_exe, setup_exe)?;
+    shortcuts::create_desktop_shortcut(launch_exe)?;
     shortcuts::register_uninstall(setup_exe, env!("CARGO_PKG_VERSION"))
 }
 
@@ -1082,7 +1176,7 @@ fn print_summary(attached: bool) {
         println!("Перезапустите браузер и Discord, чтобы изменения заработали.");
     } else {
         println!("Установка завершена, но обход ещё не подключился.");
-        println!("Откройте «AdaptiveDPI» в меню Пуск и посмотрите статус.");
+        println!("Откройте «AdaptiveDPI» на рабочем столе или в меню Пуск и посмотрите статус.");
     }
 }
 
@@ -1381,5 +1475,63 @@ mod tests {
 
         let _ = fs::remove_dir_all(&regular_dir);
         let _ = fs::remove_dir_all(&payload);
+    }
+
+    #[test]
+    fn front_end_launch_exe_prefers_gui_binary_and_falls_back_to_setup() {
+        let root = scratch("front-end-launch");
+        let service = root.join("service");
+        fs::create_dir_all(&service).expect("service dir");
+        let setup_exe = root.join(crate::SETUP_EXE);
+        fs::write(&setup_exe, b"setup").expect("setup stub");
+
+        assert_eq!(
+            super::front_end_launch_exe(&service, &setup_exe),
+            setup_exe,
+            "must fall back to setup when adpi-gui.exe is absent"
+        );
+
+        let gui_exe = service.join(crate::GUI_EXE);
+        fs::write(&gui_exe, b"gui").expect("gui stub");
+        assert_eq!(super::front_end_launch_exe(&service, &setup_exe), gui_exe);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_package_replaces_existing_gui_binary() {
+        let root = scratch("copy-package-gui");
+        let payload = root.join("payload");
+        let service = root.join("service");
+        fs::create_dir_all(&payload).expect("payload dir");
+        fs::create_dir_all(&service).expect("service dir");
+        fs::write(payload.join(crate::GUI_EXE), b"new-gui").expect("new gui");
+        fs::write(service.join(crate::GUI_EXE), b"old-gui").expect("old gui");
+
+        super::copy_package(&payload, &service).expect("copy_package succeeds");
+        assert_eq!(
+            fs::read(service.join(crate::GUI_EXE)).expect("read gui"),
+            b"new-gui"
+        );
+        assert!(!service.join(format!("{}.new", crate::GUI_EXE)).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_gui_launch_target_rejects_non_gui_relative_and_missing() {
+        assert!(super::validate_gui_launch_target(std::path::Path::new("adpi-gui.exe")).is_err());
+
+        let root = scratch("validate-gui");
+        let setup_exe = root.join(crate::SETUP_EXE);
+        fs::write(&setup_exe, b"setup").expect("setup stub");
+        assert!(super::validate_gui_launch_target(&setup_exe).is_err());
+        assert!(super::validate_gui_launch_target(&root.join(crate::GUI_EXE)).is_err());
+
+        let gui_exe = root.join(crate::GUI_EXE);
+        fs::write(&gui_exe, b"gui").expect("gui stub");
+        assert!(super::validate_gui_launch_target(&gui_exe).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -709,7 +709,7 @@ pub fn run_menu() -> Result<(), SetupFailure> {
                 std::thread::sleep(MENU_ACTION_DELAY);
                 pause_before_redraw();
             }
-            Some(MenuChoice::Reinstall) => return crate::install::run_install(),
+            Some(MenuChoice::Reinstall) => return crate::install::run_install(false),
             Some(MenuChoice::OpenSettings) => open_settings_folder(),
             Some(MenuChoice::Uninstall) => return crate::uninstall::run_uninstall(),
             Some(MenuChoice::DiagnoseSuite) => {

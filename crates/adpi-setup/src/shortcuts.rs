@@ -94,23 +94,37 @@ pub struct ShortcutSpec {
 }
 
 /// Shortcut specs that create the Start-menu links.
-pub fn shortcut_specs(start_menu_dir: &Path, setup_exe: &Path) -> Vec<ShortcutSpec> {
-    let working_directory = setup_exe
+///
+/// `AdaptiveDPI.lnk` launches `launch_exe` (the native GUI when bundled, or
+/// `setup_exe` as fallback), while `Удалить AdaptiveDPI.lnk` always targets
+/// `setup_exe --uninstall`.
+pub fn shortcut_specs(
+    start_menu_dir: &Path,
+    launch_exe: &Path,
+    setup_exe: &Path,
+) -> Vec<ShortcutSpec> {
+    let launch_dir = launch_exe
         .parent()
         .unwrap_or_else(|| Path::new(""))
         .to_path_buf();
-    [
-        (start_menu_dir.join(SHORTCUT_FILES[0]), ""),
-        (start_menu_dir.join(SHORTCUT_FILES[1]), "--uninstall"),
+    let setup_dir = setup_exe
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .to_path_buf();
+    vec![
+        ShortcutSpec {
+            link: start_menu_dir.join(SHORTCUT_FILES[0]),
+            target: launch_exe.to_path_buf(),
+            arguments: String::new(),
+            working_directory: launch_dir,
+        },
+        ShortcutSpec {
+            link: start_menu_dir.join(SHORTCUT_FILES[1]),
+            target: setup_exe.to_path_buf(),
+            arguments: "--uninstall".to_owned(),
+            working_directory: setup_dir,
+        },
     ]
-    .into_iter()
-    .map(|(link, arguments)| ShortcutSpec {
-        link,
-        target: setup_exe.to_path_buf(),
-        arguments: arguments.to_owned(),
-        working_directory: working_directory.clone(),
-    })
-    .collect()
 }
 
 #[cfg(windows)]
@@ -192,14 +206,18 @@ pub fn start_menu_dir() -> Result<PathBuf, SetupFailure> {
 }
 
 /// Creates both Start-menu links.
-pub fn create_shortcuts(start_menu_dir: &Path, setup_exe: &Path) -> Result<(), SetupFailure> {
+pub fn create_shortcuts(
+    start_menu_dir: &Path,
+    launch_exe: &Path,
+    setup_exe: &Path,
+) -> Result<(), SetupFailure> {
     fs::create_dir_all(start_menu_dir).map_err(|error| {
         SetupFailure::plain(format!(
             "Не удалось создать папку ярлыков {}: {error}",
             start_menu_dir.display()
         ))
     })?;
-    for spec in shortcut_specs(start_menu_dir, setup_exe) {
+    for spec in shortcut_specs(start_menu_dir, launch_exe, setup_exe) {
         create_shortcut(&spec)?;
     }
     Ok(())
@@ -225,23 +243,23 @@ pub fn desktop_shortcut_path() -> Result<PathBuf, SetupFailure> {
 }
 
 /// Pure part of [create_desktop_shortcut] with the link path given.
-pub fn desktop_shortcut_spec_in(setup_exe: &Path, link: &Path) -> ShortcutSpec {
-    let working_directory = setup_exe
+pub fn desktop_shortcut_spec_in(launch_exe: &Path, link: &Path) -> ShortcutSpec {
+    let working_directory = launch_exe
         .parent()
         .unwrap_or_else(|| Path::new(""))
         .to_path_buf();
     ShortcutSpec {
         link: link.to_path_buf(),
-        target: setup_exe.to_path_buf(),
+        target: launch_exe.to_path_buf(),
         arguments: String::new(),
         working_directory,
     }
 }
 
-/// Creates the Desktop shortcut.
-pub fn create_desktop_shortcut(setup_exe: &Path) -> Result<(), SetupFailure> {
+/// Creates the Desktop shortcut pointing to `launch_exe`.
+pub fn create_desktop_shortcut(launch_exe: &Path) -> Result<(), SetupFailure> {
     let link = desktop_shortcut_path()?;
-    let spec = desktop_shortcut_spec_in(setup_exe, &link);
+    let spec = desktop_shortcut_spec_in(launch_exe, &link);
     create_shortcut(&spec)
 }
 
@@ -798,24 +816,36 @@ mod tests {
 
     #[test]
     fn shortcut_specs_match_start_menu_and_desktop_targets() {
+        let gui = Path::new(r"C:\Program Files\AdaptiveDPI\service\adpi-gui.exe");
+        let setup = Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe");
         let specs = shortcut_specs(
             Path::new(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\AdaptiveDPI"),
-            Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
+            gui,
+            setup,
         );
         assert_eq!(specs.len(), 2);
         assert!(specs[0].link.ends_with("AdaptiveDPI.lnk"));
+        assert_eq!(specs[0].target, gui);
         assert_eq!(specs[0].arguments, "");
-        assert!(specs[1].link.ends_with("Удалить AdaptiveDPI.lnk"));
-        assert_eq!(specs[1].arguments, "--uninstall");
-
-        let desktop = desktop_shortcut_spec_in(
-            Path::new(r"C:\Program Files\AdaptiveDPI\adpi-setup.exe"),
-            Path::new(r"C:\Users\TestUser\Desktop\AdaptiveDPI.lnk"),
+        assert_eq!(
+            specs[0].working_directory,
+            Path::new(r"C:\Program Files\AdaptiveDPI\service")
         );
+        assert!(specs[1].link.ends_with("Удалить AdaptiveDPI.lnk"));
+        assert_eq!(specs[1].target, setup);
+        assert_eq!(specs[1].arguments, "--uninstall");
+        assert_eq!(
+            specs[1].working_directory,
+            Path::new(r"C:\Program Files\AdaptiveDPI")
+        );
+
+        let desktop =
+            desktop_shortcut_spec_in(gui, Path::new(r"C:\Users\TestUser\Desktop\AdaptiveDPI.lnk"));
+        assert_eq!(desktop.target, gui);
         assert_eq!(desktop.arguments, "");
         assert_eq!(
             desktop.working_directory,
-            Path::new(r"C:\Program Files\AdaptiveDPI")
+            Path::new(r"C:\Program Files\AdaptiveDPI\service")
         );
     }
 
@@ -844,8 +874,11 @@ mod tests {
         std::fs::create_dir_all(&target_dir).expect("create target dir");
         let fake_exe = target_dir.join("adpi-setup.exe");
         std::fs::write(&fake_exe, b"stub").expect("write stub exe");
+        let fake_gui = target_dir.join("adpi-gui.exe");
+        std::fs::write(&fake_gui, b"gui-stub").expect("write stub gui exe");
 
-        super::create_shortcuts(&start_menu, &fake_exe).expect("create start-menu shortcuts");
+        super::create_shortcuts(&start_menu, &fake_gui, &fake_exe)
+            .expect("create start-menu shortcuts");
 
         let main_lnk = start_menu.join("AdaptiveDPI.lnk");
         let uninstall_lnk = start_menu.join("Удалить AdaptiveDPI.lnk");
@@ -856,7 +889,20 @@ mod tests {
         );
 
         let expected_exe = std::fs::canonicalize(&fake_exe).expect("canonicalize fake_exe");
+        let expected_gui = std::fs::canonicalize(&fake_gui).expect("canonicalize fake_gui");
         let expected_dir = std::fs::canonicalize(&target_dir).expect("canonicalize target_dir");
+
+        let (main_target, main_args, main_workdir) =
+            super::com_shortcut::read_shortcut_com(&main_lnk).expect("read main .lnk");
+        assert_eq!(
+            std::fs::canonicalize(Path::new(&main_target)).expect("canonicalize main target"),
+            expected_gui
+        );
+        assert_eq!(main_args, "");
+        assert_eq!(
+            std::fs::canonicalize(Path::new(&main_workdir)).expect("canonicalize main workdir"),
+            expected_dir
+        );
 
         let (target, args, workdir) =
             super::com_shortcut::read_shortcut_com(&uninstall_lnk).expect("read uninstall .lnk");
