@@ -3496,7 +3496,8 @@ mod tests {
         let domain = DomainName::parse("example.com").unwrap();
         let first = StrategyId::new("first");
         let second = StrategyId::new("second");
-        let candidates = BTreeMap::from([(domain.clone(), vec![first.clone(), second.clone()])]);
+        let allowed = vec![first.clone(), second.clone()];
+        let candidates = BTreeMap::from([(domain.clone(), allowed.clone())]);
         let runtime = Arc::new(SelectionRuntime::new());
         runtime.set_auto_switch(true);
         let mut controller = SelectorController::with_runtime(
@@ -3538,6 +3539,13 @@ mod tests {
         assert_eq!(
             controller.decide_at(&shadow_flow(42_002), Some(&domain), now),
             Decision::Apply(first)
+        );
+        assert_eq!(
+            controller
+                .domain_state(&domain)
+                .expect("domain")
+                .candidates(),
+            allowed
         );
     }
 

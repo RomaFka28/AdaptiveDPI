@@ -1074,6 +1074,51 @@ mod tests {
     }
 
     #[test]
+    fn only_compatible_ranks_within_ttl_are_available_during_selection() {
+        let ttl = u64::try_from(LEARNED_RANK_TTL.as_millis()).expect("fits");
+        let wall = ttl * 2;
+        let policy = SelectionPolicy::default();
+        let candidates = [
+            StrategyId::new("first"),
+            StrategyId::new("probe"),
+            StrategyId::new("saved"),
+        ];
+        for (case, fingerprint, profile, age, expected_attempts) in [
+            ("fingerprint", FINGERPRINT + 1, PROFILE_VERSION, 0, 0),
+            ("profile", FINGERPRINT, PROFILE_VERSION + 1, 0, 0),
+            ("at TTL", FINGERPRINT, PROFILE_VERSION, ttl, 100),
+            ("past TTL", FINGERPRINT, PROFILE_VERSION, ttl + 1, 0),
+        ] {
+            let (mut selector, name) = selector_with(&candidates, Duration::ZERO);
+            let mut state = learned(
+                wall,
+                vec![rank_entry(
+                    RuleKey::domain(name.clone()),
+                    Ipv4Addr::UNSPECIFIED,
+                    "saved",
+                    100,
+                    100,
+                    wall - age,
+                )],
+            );
+            state.profile = profile;
+            state.apply(&mut selector, fingerprint, Duration::ZERO, wall);
+            let domain = selector.ensure_domain(&name, &candidates, Duration::ZERO);
+            assert_eq!(
+                domain.choose_decision(&candidates, &policy, policy.min_dwell),
+                adpi_model::Decision::Probe(candidates[1].clone()),
+                "{case}"
+            );
+            assert_eq!(domain.current(), Some(&candidates[0]), "{case}");
+            assert_eq!(
+                domain.score(&candidates[2]).expect("score").attempts(),
+                expected_attempts,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn seeding_does_not_switch_the_current_strategy() {
         let a = StrategyId::new("a");
         let b = StrategyId::new("b");
