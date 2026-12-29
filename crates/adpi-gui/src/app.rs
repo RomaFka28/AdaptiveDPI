@@ -337,10 +337,7 @@ impl eframe::App for AdaptiveDpiApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        crate::theme::handle_window_resize(ctx);
-
-        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let outer_radius = if is_maximized { 0.0_f32 } else { 18.0_f32 };
+        let outer_radius = 18.0_f32;
         let mood = if !self.state.service_available || self.state.snapshot.fatal.is_some() {
             crate::theme::BackdropMood::Offline
         } else if self.state.snapshot.paused {

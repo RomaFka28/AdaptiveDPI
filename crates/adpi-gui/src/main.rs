@@ -11,8 +11,9 @@ fn main() -> eframe::Result<()> {
             .with_title("AdaptiveDPI")
             .with_decorations(false)
             .with_transparent(true)
-            .with_inner_size([1040.0, 700.0])
-            .with_min_inner_size([800.0, 560.0]),
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_inner_size([1040.0, 680.0]),
         ..eframe::NativeOptions::default()
     };
 

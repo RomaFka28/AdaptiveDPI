@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use eframe::egui::epaint::{RectShape, Vertex};
 use eframe::egui::{
     self, pos2, vec2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
-    Mesh, Pos2, Rect, ResizeDirection, Sense, Shape, Stroke, StrokeKind, Vec2, ViewportCommand,
+    Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2, ViewportCommand,
 };
 
 use crate::model::NavTab;
@@ -386,34 +386,76 @@ pub fn paint_rounded_vertical_gradient(
     painter.add(rounded_rect_gradient_shape(rect, radius, top, bottom, 7));
 }
 
-fn soft_radial_orb_shapes(
-    out: &mut Vec<Shape>,
+fn smooth_radial_glow_shape(
     center: Pos2,
     max_radius: f32,
     color: Color32,
     peak_alpha: u8,
-    rings: usize,
-) {
-    if max_radius <= 1.0_f32 || rings == 0 || peak_alpha == 0 {
-        return;
+    segments: usize,
+) -> Shape {
+    if max_radius <= 1.0_f32 || peak_alpha == 0 {
+        return Shape::Noop;
     }
-    let peak = f32::from(peak_alpha);
-    for i in (0..rings).rev() {
-        let t = (i + 1) as f32 / rings as f32;
-        let radius = max_radius * t;
-        let falloff = (1.0_f32 - t * 0.88_f32).powi(2);
-        let alpha = (peak * falloff / (rings as f32 * 0.28_f32))
-            .round()
-            .clamp(1.0_f32, 255.0_f32) as u8;
-        out.push(Shape::circle_filled(
-            center,
-            radius,
-            with_alpha(color, alpha),
-        ));
+    let segs = segments.max(12);
+    let mid_r = max_radius * 0.42_f32;
+    let mid_alpha = (f32::from(peak_alpha) * 0.34_f32)
+        .round()
+        .clamp(0.0_f32, 255.0_f32) as u8;
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(1 + segs * 2);
+    mesh.indices.reserve(segs * 9);
+
+    mesh.vertices.push(Vertex {
+        pos: center,
+        uv: egui::epaint::WHITE_UV,
+        color: with_alpha(color, peak_alpha),
+    });
+
+    let tau = PI * 2.0_f32;
+    for i in 0..segs {
+        let angle = tau * (i as f32 / segs as f32);
+        let dir = vec2(angle.cos(), angle.sin());
+        mesh.vertices.push(Vertex {
+            pos: center + dir * mid_r,
+            uv: egui::epaint::WHITE_UV,
+            color: with_alpha(color, mid_alpha),
+        });
     }
+    for i in 0..segs {
+        let angle = tau * (i as f32 / segs as f32);
+        let dir = vec2(angle.cos(), angle.sin());
+        mesh.vertices.push(Vertex {
+            pos: center + dir * max_radius,
+            uv: egui::epaint::WHITE_UV,
+            color: with_alpha(color, 0),
+        });
+    }
+
+    let segs_u32 = segs as u32;
+    for i in 0..segs_u32 {
+        let next = (i + 1) % segs_u32;
+        let inner_a = 1 + i;
+        let inner_b = 1 + next;
+        let outer_a = 1 + segs_u32 + i;
+        let outer_b = 1 + segs_u32 + next;
+
+        mesh.indices.push(0);
+        mesh.indices.push(inner_a);
+        mesh.indices.push(inner_b);
+
+        mesh.indices.push(inner_a);
+        mesh.indices.push(outer_a);
+        mesh.indices.push(outer_b);
+
+        mesh.indices.push(inner_a);
+        mesh.indices.push(outer_b);
+        mesh.indices.push(inner_b);
+    }
+
+    Shape::mesh(mesh)
 }
 
-/// Paints concentric translucent circles with quadratic falloff to simulate an ambient glow orb.
+/// Paints a smooth GPU-interpolated radial ambient glow orb without concentric rings.
 pub fn paint_soft_radial_orb(
     painter: &egui::Painter,
     center: Pos2,
@@ -422,9 +464,13 @@ pub fn paint_soft_radial_orb(
     peak_alpha: u8,
     rings: usize,
 ) {
-    let mut shapes = Vec::with_capacity(rings);
-    soft_radial_orb_shapes(&mut shapes, center, max_radius, color, peak_alpha, rings);
-    painter.add(Shape::Vec(shapes));
+    painter.add(smooth_radial_glow_shape(
+        center,
+        max_radius,
+        color,
+        peak_alpha,
+        rings.max(16),
+    ));
 }
 
 fn clamped_orb_radius(rect: Rect, center: Pos2, desired: f32, margin: f32) -> f32 {
@@ -453,28 +499,46 @@ pub fn paint_window_backdrop(
         8,
     ));
 
-    // Bounded ambient aurora orbs so zero pixels bleed outside the rounded corners.
+    // Bounded smooth GPU-interpolated ambient aurora orbs (zero banding, zero corner bleed).
     let margin = (corner_radius * 0.55_f32).max(6.0_f32);
     let orb1_center = pos2(
         rect.left() + rect.width() * 0.24_f32,
         rect.top() + rect.height() * 0.30_f32,
     );
     let orb1_r = clamped_orb_radius(rect, orb1_center, rect.height() * 0.42_f32, margin);
-    soft_radial_orb_shapes(&mut shapes, orb1_center, orb1_r, ACCENT_INDIGO, 62, 12);
+    shapes.push(smooth_radial_glow_shape(
+        orb1_center,
+        orb1_r,
+        ACCENT_INDIGO,
+        48,
+        28,
+    ));
 
     let orb2_center = pos2(
         rect.left() + rect.width() * 0.72_f32,
         rect.top() + rect.height() * 0.30_f32,
     );
     let orb2_r = clamped_orb_radius(rect, orb2_center, rect.height() * 0.44_f32, margin);
-    soft_radial_orb_shapes(&mut shapes, orb2_center, orb2_r, mood_accent(mood), 54, 12);
+    shapes.push(smooth_radial_glow_shape(
+        orb2_center,
+        orb2_r,
+        mood_accent(mood),
+        38,
+        28,
+    ));
 
     let orb3_center = pos2(
         rect.left() + rect.width() * 0.68_f32,
         rect.top() + rect.height() * 0.72_f32,
     );
     let orb3_r = clamped_orb_radius(rect, orb3_center, rect.height() * 0.38_f32, margin);
-    soft_radial_orb_shapes(&mut shapes, orb3_center, orb3_r, ACCENT_BLUE, 46, 10);
+    shapes.push(smooth_radial_glow_shape(
+        orb3_center,
+        orb3_r,
+        ACCENT_BLUE,
+        34,
+        28,
+    ));
 
     // Crisp outer glass bezel + top specular highlight hairline.
     shapes.push(Shape::Rect(RectShape::stroke(
@@ -552,15 +616,14 @@ fn glass_surface_shapes(
         let cx = pos.x.clamp(rect.left() + pad, rect.right() - pad);
         let cy = pos.y.clamp(rect.top() + pad, rect.bottom() - pad);
         let center = pos2(cx, cy);
-        let max_r = clamped_orb_radius(rect, center, 86.0_f32, 4.0_f32);
-        soft_radial_orb_shapes(
-            &mut shapes,
+        let max_r = clamped_orb_radius(rect, center, 92.0_f32, 4.0_f32);
+        shapes.push(smooth_radial_glow_shape(
             center,
             max_r,
             Color32::from_rgb(190, 225, 255),
             24,
-            5,
-        );
+            20,
+        ));
     }
 
     // Perimeter 1px glass edge highlight.
@@ -622,7 +685,12 @@ pub fn glass_card<R>(
     let inner = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .inner_margin(egui::Margin::same(18))
-        .show(ui, add_contents);
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+            add_contents(ui)
+        });
     let pointer = if ui.rect_contains_pointer(inner.response.rect) {
         ui.ctx().pointer_hover_pos()
     } else {
@@ -649,7 +717,12 @@ pub fn glass_subpanel<R>(
     let inner = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
         .inner_margin(egui::Margin::symmetric(14, 11))
-        .show(ui, add_contents);
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+            add_contents(ui)
+        });
     let rect = inner.response.rect;
     let cr = CornerRadius::same(SUBPANEL_RADIUS as u8);
     let mut shapes = Vec::with_capacity(4);
@@ -694,7 +767,7 @@ pub fn status_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
         .corner_radius(CornerRadius::same(99))
         .inner_margin(egui::Margin::symmetric(11, 5))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                 let (rect, _) = ui.allocate_exact_size(vec2(8.0_f32, 8.0_f32), Sense::hover());
                 ui.painter()
@@ -1210,7 +1283,13 @@ pub fn paint_metric_icon(painter: &egui::Painter, center: Pos2, icon: MetricIcon
 pub fn paint_hero_orb(painter: &egui::Painter, center: Pos2, radius: f32, mood: BackdropMood) {
     let accent = mood_accent(mood);
     let mut shapes = Vec::with_capacity(18);
-    soft_radial_orb_shapes(&mut shapes, center, radius * 1.48_f32, accent, 84, 8);
+    shapes.push(smooth_radial_glow_shape(
+        center,
+        radius * 1.65_f32,
+        accent,
+        66,
+        24,
+    ));
     shapes.push(Shape::circle_filled(
         center,
         radius,
@@ -1301,7 +1380,7 @@ pub fn paint_hero_orb(painter: &egui::Painter, center: Pos2, radius: f32, mood: 
     painter.add(Shape::Vec(shapes));
 }
 
-/// Renders authentic macOS traffic-light window controls (Close, Minimize, Maximize/Restore).
+/// Renders macOS traffic-light controls for a fixed-size window (Close, Minimize, inactive Maximize).
 pub fn render_traffic_lights(ui: &mut egui::Ui) {
     let diameter = 12.0_f32;
     let spacing = 8.0_f32;
@@ -1311,16 +1390,11 @@ pub fn render_traffic_lights(ui: &mut egui::Ui) {
         .ctx()
         .pointer_hover_pos()
         .is_some_and(|p| group_rect.expand(4.0_f32).contains(p));
-    let is_maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
 
-    let specs = [
-        (0, TRAFFIC_RED, "Закрыть"),
-        (1, TRAFFIC_YELLOW, "Свернуть"),
-        (2, TRAFFIC_GREEN, "Развернуть"),
-    ];
     let glyph_stroke = Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(45, 25, 10, 210));
+    let active_specs = [(0, TRAFFIC_RED, "Закрыть"), (1, TRAFFIC_YELLOW, "Свернуть")];
 
-    for (idx, color, tooltip) in specs {
+    for (idx, color, tooltip) in active_specs {
         let x = group_rect.left() + diameter * 0.5_f32 + idx as f32 * (diameter + spacing);
         let center = pos2(x, group_rect.center().y);
         let hit_rect = Rect::from_center_size(center, vec2(diameter + 4.0_f32, diameter + 4.0_f32));
@@ -1337,49 +1411,30 @@ pub fn render_traffic_lights(ui: &mut egui::Ui) {
             Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 68)),
         );
         if group_hovered {
-            match idx {
-                0 => {
-                    let s = 2.6_f32;
-                    ui.painter().line_segment(
-                        [
-                            pos2(center.x - s, center.y - s),
-                            pos2(center.x + s, center.y + s),
-                        ],
-                        glyph_stroke,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            pos2(center.x + s, center.y - s),
-                            pos2(center.x - s, center.y + s),
-                        ],
-                        glyph_stroke,
-                    );
-                }
-                1 => {
-                    ui.painter().line_segment(
-                        [
-                            pos2(center.x - 3.0_f32, center.y),
-                            pos2(center.x + 3.0_f32, center.y),
-                        ],
-                        glyph_stroke,
-                    );
-                }
-                _ => {
-                    ui.painter().line_segment(
-                        [
-                            pos2(center.x - 2.8_f32, center.y),
-                            pos2(center.x + 2.8_f32, center.y),
-                        ],
-                        glyph_stroke,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            pos2(center.x, center.y - 2.8_f32),
-                            pos2(center.x, center.y + 2.8_f32),
-                        ],
-                        glyph_stroke,
-                    );
-                }
+            if idx == 0 {
+                let s = 2.6_f32;
+                ui.painter().line_segment(
+                    [
+                        pos2(center.x - s, center.y - s),
+                        pos2(center.x + s, center.y + s),
+                    ],
+                    glyph_stroke,
+                );
+                ui.painter().line_segment(
+                    [
+                        pos2(center.x + s, center.y - s),
+                        pos2(center.x - s, center.y + s),
+                    ],
+                    glyph_stroke,
+                );
+            } else {
+                ui.painter().line_segment(
+                    [
+                        pos2(center.x - 3.0_f32, center.y),
+                        pos2(center.x + 3.0_f32, center.y),
+                    ],
+                    glyph_stroke,
+                );
             }
         }
         if resp
@@ -1387,68 +1442,27 @@ pub fn render_traffic_lights(ui: &mut egui::Ui) {
             .on_hover_text(tooltip)
             .clicked()
         {
-            match idx {
-                0 => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
-                1 => ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true)),
-                _ => ui
-                    .ctx()
-                    .send_viewport_cmd(ViewportCommand::Maximized(!is_maximized)),
+            if idx == 0 {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            } else {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
             }
         }
     }
-}
 
-/// Handles frameless window edge and corner resizing via `ViewportCommand::BeginResize`.
-pub fn handle_window_resize(ctx: &egui::Context) {
-    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    if is_maximized || ctx.is_using_pointer() {
-        return;
-    }
-    let rect = ctx.screen_rect();
-    if !rect.is_positive() {
-        return;
-    }
-    let (hover_pos, pressed) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
-    let Some(pos) = hover_pos else {
-        return;
-    };
-    let edge = 6.0_f32;
-    let corner = 14.0_f32;
-    let left = pos.x - rect.left() <= edge;
-    let right = rect.right() - pos.x <= edge;
-    let top = pos.y - rect.top() <= edge;
-    let bottom = rect.bottom() - pos.y <= edge;
-    let left_c = pos.x - rect.left() <= corner;
-    let right_c = rect.right() - pos.x <= corner;
-    let top_c = pos.y - rect.top() <= corner;
-    let bottom_c = rect.bottom() - pos.y <= corner;
-
-    let dir = if (top_c && left) || (top && left_c) {
-        Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe))
-    } else if (top_c && right) || (top && right_c) {
-        Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw))
-    } else if (bottom_c && left) || (bottom && left_c) {
-        Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw))
-    } else if (bottom_c && right) || (bottom && right_c) {
-        Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe))
-    } else if left {
-        Some((ResizeDirection::West, CursorIcon::ResizeHorizontal))
-    } else if right {
-        Some((ResizeDirection::East, CursorIcon::ResizeHorizontal))
-    } else if top {
-        Some((ResizeDirection::North, CursorIcon::ResizeVertical))
-    } else if bottom {
-        Some((ResizeDirection::South, CursorIcon::ResizeVertical))
-    } else {
-        None
-    };
-
-    if let Some((resize_dir, cursor)) = dir {
-        ctx.set_cursor_icon(cursor);
-        if pressed {
-            ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
-        }
-    }
+    // Fixed-size window: render inactive muted green macOS glass dot.
+    let gx = group_rect.left() + diameter * 0.5_f32 + 2.0_f32 * (diameter + spacing);
+    let gcenter = pos2(gx, group_rect.center().y);
+    ui.painter().circle_filled(
+        gcenter,
+        diameter * 0.5_f32,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+    );
+    ui.painter().circle_stroke(
+        gcenter,
+        diameter * 0.5_f32,
+        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+    );
 }
 
 /// Renders a drag-enabled frameless header strip with title and optional status pill.
@@ -1457,17 +1471,12 @@ pub fn render_titlebar_drag_strip(
     title: &str,
     status_pill: Option<(&str, Color32)>,
 ) {
-    let is_maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), 38.0_f32),
         Sense::click_and_drag(),
     );
     if response.drag_started_by(egui::PointerButton::Primary) {
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-    }
-    if response.double_clicked() {
-        ui.ctx()
-            .send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
     }
 
     let galley = ui.painter().layout_no_wrap(
