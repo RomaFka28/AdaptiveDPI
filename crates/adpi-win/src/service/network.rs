@@ -1,6 +1,6 @@
 //! Сигналы Windows и общее окно стабилизации сети.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
@@ -19,6 +19,41 @@ pub enum NetworkEvent {
 }
 
 use NetworkEvent::NetworkChanged;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservationAction {
+    CancelPending,
+    NewNetwork,
+}
+
+/// Одному packet worker достаточно знать самый сильный из ожидающих сигналов.
+/// Немедленная отмена не может затереть уже подтверждённую границу окна.
+#[derive(Debug, Default)]
+pub(crate) struct ObservationInterrupt(AtomicU8);
+
+impl ObservationInterrupt {
+    const CANCEL: u8 = 1;
+    const CHANGE: u8 = 2;
+
+    fn cancel(&self) {
+        self.0.fetch_max(Self::CANCEL, Ordering::Release);
+    }
+
+    fn change(&self) {
+        self.0.store(Self::CHANGE, Ordering::Release);
+    }
+
+    pub(crate) fn take(&self) -> Option<ObservationAction> {
+        if self.0.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        match self.0.swap(0, Ordering::AcqRel) {
+            Self::CHANGE => Some(ObservationAction::NewNetwork),
+            Self::CANCEL => Some(ObservationAction::CancelPending),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Window {
@@ -42,14 +77,14 @@ pub struct NetworkEvents {
 #[derive(Debug, Default)]
 struct Pending {
     window: Option<Window>,
-    interrupted: Option<Arc<AtomicBool>>,
+    interrupted: Option<Arc<ObservationInterrupt>>,
 }
 
 impl NetworkEvents {
-    pub(super) fn watch(&self, interrupted: Arc<AtomicBool>) {
+    pub(crate) fn watch(&self, interrupted: Arc<ObservationInterrupt>) {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if pending.window.is_some() {
-            interrupted.store(true, Ordering::Release);
+            interrupted.cancel();
         }
         pending.interrupted = Some(interrupted);
     }
@@ -58,7 +93,7 @@ impl NetworkEvents {
     pub fn signal(&self, event: NetworkEvent, now: Instant) {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(flag) = &pending.interrupted {
-            flag.store(true, Ordering::Release);
+            flag.cancel();
         }
         let window = pending.window.get_or_insert(Window {
             first: now,
@@ -72,12 +107,20 @@ impl NetworkEvents {
         }
     }
 
-    pub(super) fn take_due(&self, now: Instant) -> Option<NetworkEvent> {
+    pub(crate) fn take_due(&self, now: Instant) -> Option<NetworkEvent> {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        pending
+        let reason = pending
             .window
             .take_if(|window| now >= window.deadline())
-            .map(|window| window.reason)
+            .map(|window| window.reason);
+        // Уведомление об IP-интерфейсе не идентифицирует сеть. Одно окно
+        // может содержать несколько изменений или лишь обновление параметров.
+        if matches!(reason, Some(NetworkChanged)) {
+            if let Some(flag) = &pending.interrupted {
+                flag.change();
+            }
+        }
+        reason
     }
 }
 
@@ -160,19 +203,27 @@ mod tests {
     #[test]
     fn a_network_signal_interrupts_observations_before_the_delayed_check() {
         let events = NetworkEvents::default();
-        let interrupted = Arc::new(AtomicBool::new(false));
+        let interrupted = Arc::new(ObservationInterrupt::default());
         events.watch(Arc::clone(&interrupted));
         let now = Instant::now();
         events.signal(NetworkChanged, now);
-        assert!(interrupted.swap(false, Ordering::AcqRel));
+        assert_eq!(interrupted.take(), Some(ObservationAction::CancelPending));
         assert!(events.take_due(now).is_none());
         events.signal(ResumeFromSleep, now);
-        assert!(interrupted.load(Ordering::Acquire));
+        assert_eq!(interrupted.take(), Some(ObservationAction::CancelPending));
         assert_eq!(
             events.take_due(now + Duration::from_secs(2)),
             Some(NetworkChanged)
         );
         assert!(events.take_due(now + Duration::from_secs(10)).is_none());
+        events.signal(ResumeFromSleep, now + Duration::from_secs(11));
+        assert_eq!(interrupted.take(), Some(ObservationAction::NewNetwork));
+        assert_eq!(interrupted.take(), None);
+        assert_eq!(
+            events.take_due(now + Duration::from_secs(13)),
+            Some(ResumeFromSleep)
+        );
+        assert_eq!(interrupted.take(), None);
     }
 
     #[test]

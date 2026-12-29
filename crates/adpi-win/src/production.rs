@@ -111,6 +111,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::service::{ObservationAction, ObservationInterrupt};
 use adpi_config::{
     quic_capture_enabled, voice_capture_enabled, ConfigBundle, DomainRule, QuicMode, RuleAction,
     ServiceConfig, StrategyConfig, StrategyStep, SystemClock,
@@ -580,7 +581,7 @@ pub trait DataPathFactory {
 /// Shared state between [DataPath] and the packet thread.
 #[derive(Debug)]
 struct DataPathState {
-    observation_interrupt: Arc<AtomicBool>,
+    observation_interrupt: Arc<ObservationInterrupt>,
     handle: Arc<dyn AdapterHandle>,
     metrics: LocalMetrics,
     paused: AtomicBool,
@@ -604,7 +605,7 @@ struct DataPathState {
 impl DataPathState {
     fn new(handle: Arc<dyn AdapterHandle>, metrics: LocalMetrics) -> Self {
         Self {
-            observation_interrupt: Arc::new(AtomicBool::new(false)),
+            observation_interrupt: Arc::new(ObservationInterrupt::default()),
             handle,
             metrics,
             paused: AtomicBool::new(false),
@@ -622,13 +623,6 @@ impl DataPathState {
 
     fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
-    }
-
-    fn take_observation_interrupt(&self) -> bool {
-        // The packet thread is the sole consumer. Avoid a read-modify-write
-        // for every packet when there is no network transition.
-        self.observation_interrupt.load(Ordering::Acquire)
-            && self.observation_interrupt.swap(false, Ordering::AcqRel)
     }
 
     fn is_stopping(&self) -> bool {
@@ -925,7 +919,7 @@ pub struct DataPathControl {
 }
 
 impl DataPathControl {
-    pub(crate) fn observation_interrupt(&self) -> Arc<AtomicBool> {
+    pub(crate) fn observation_interrupt(&self) -> Arc<ObservationInterrupt> {
         Arc::clone(&self.state.observation_interrupt)
     }
 
@@ -1858,6 +1852,21 @@ fn release_after_rollback<L>(
     error
 }
 
+fn handle_network_signal<
+    Source: PacketSource,
+    Sink: PacketSink,
+    Policy: adpi_core::traits::Controller,
+>(
+    state: &DataPathState,
+    pipeline: &mut Pipeline<Source, Sink, SystemClock, LocalMetrics, SharedDnsCache, Policy>,
+) {
+    match state.observation_interrupt.take() {
+        Some(ObservationAction::NewNetwork) => pipeline.network_changed(),
+        Some(ObservationAction::CancelPending) => pipeline.cancel_pending_observations(),
+        None => {}
+    }
+}
+
 /// Body of the packet thread.
 fn run_packet_loop<Source, Sink, E>(
     pipeline: &mut Pipeline<
@@ -1887,9 +1896,7 @@ fn run_packet_loop<Source, Sink, E>(
             // Periodic maintenance on a bounded cadence: expired handshakes
             // and abandoned reassemblies are accounted independently of the
             // per-packet work, and a panic here is a fatal loop panic.
-            if state.take_observation_interrupt() {
-                pipeline.cancel_pending_observations();
-            }
+            handle_network_signal(state, pipeline);
             pipeline.prune_pending_handshakes_if_due(HANDSHAKE_PRUNE_INTERVAL);
             if state.is_paused() {
                 pipeline.pause();
@@ -1901,9 +1908,7 @@ fn run_packet_loop<Source, Sink, E>(
             pipeline.run_next_with(|pipeline| {
                 // A sleep or network change may have happened during recv.
                 // Discard the old context before classifying its first reply.
-                if state.take_observation_interrupt() {
-                    pipeline.cancel_pending_observations();
-                }
+                handle_network_signal(state, pipeline);
                 apply_pending_policy(pipeline, live)
             })
         }));
@@ -2385,10 +2390,25 @@ mod test_override_tests {
     fn a_network_signal_is_consumed_once_by_the_packet_loop() {
         let (control, _) = control_with_policy(policy_with_strategy("tls_split"));
         let signal = control.observation_interrupt();
-        assert!(!control.state.take_observation_interrupt());
-        signal.store(true, Ordering::Release);
-        assert!(control.state.take_observation_interrupt());
-        assert!(!control.state.take_observation_interrupt());
+        use crate::service::NetworkEvent;
+        let events = crate::service::NetworkEvents::default();
+        events.watch(signal);
+        let now = Instant::now();
+        assert_eq!(control.state.observation_interrupt.take(), None);
+        events.signal(NetworkEvent::NetworkChanged, now);
+        assert_eq!(
+            control.state.observation_interrupt.take(),
+            Some(ObservationAction::CancelPending)
+        );
+        assert_eq!(
+            events.take_due(now + Duration::from_secs(2)),
+            Some(NetworkEvent::NetworkChanged)
+        );
+        assert_eq!(
+            control.state.observation_interrupt.take(),
+            Some(ObservationAction::NewNetwork)
+        );
+        assert_eq!(control.state.observation_interrupt.take(), None);
         assert!(control.is_open());
     }
 

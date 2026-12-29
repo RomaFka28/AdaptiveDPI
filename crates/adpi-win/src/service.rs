@@ -10,6 +10,7 @@ mod network;
 
 use network::Subscription;
 pub use network::{NetworkEvent, NetworkEvents};
+pub(crate) use network::{ObservationAction, ObservationInterrupt};
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};

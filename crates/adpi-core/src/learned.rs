@@ -788,6 +788,7 @@ mod tests {
         let mut score = crate::scoring::StrategyScore::new();
         score.seed(5, 4, Duration::ZERO, Duration::ZERO, Some(123));
         assert_eq!(score.evidence_wall_ms(), Some(123));
+        assert!(!score.is_eligible(1));
         score.record(
             crate::scoring::AttemptOutcome::Success,
             Duration::from_millis(10),
@@ -798,6 +799,7 @@ mod tests {
             None,
             "fresh evidence is timed by the monotonic clock"
         );
+        assert_eq!((score.attempts(), score.successes()), (1, 1));
     }
 
     #[test]
@@ -1097,5 +1099,15 @@ mod tests {
             100,
             "the prior is stored as rank"
         );
+        // Даже при совместимом профиле и отпечатке файл не подтверждает сеть.
+        // Кандидат должен получить свежую пробу до сравнения.
+        let policy = SelectionPolicy::default();
+        let domain_state =
+            selector.ensure_domain(&domain_name, &[a.clone(), b.clone()], Duration::ZERO);
+        assert_eq!(
+            domain_state.choose_decision(&[a.clone(), b.clone()], &policy, policy.min_dwell),
+            adpi_model::Decision::Probe(b)
+        );
+        assert_eq!(domain_state.current(), Some(&a));
     }
 }

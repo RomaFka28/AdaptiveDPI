@@ -1311,7 +1311,7 @@ impl DomainState {
             let attempts = self
                 .scores
                 .get(candidate)
-                .map_or(0, StrategyScore::attempts);
+                .map_or(0, StrategyScore::live_attempts);
             if attempts < policy.min_samples {
                 return Some(candidate.clone());
             }
@@ -1435,6 +1435,7 @@ impl DomainState {
             .current
             .as_ref()
             .and_then(|current| self.scores.get(current))
+            .filter(|score| score.evidence_wall_ms().is_none())
             .map_or(0.0, StrategyScore::score);
 
         candidate_score > current_score + policy.hysteresis

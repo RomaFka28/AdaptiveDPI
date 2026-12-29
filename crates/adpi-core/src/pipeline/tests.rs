@@ -2112,6 +2112,7 @@ fn outbound_fin_while_pending_records_a_client_abort() {
             true,
             None,
             crate::traits::FlowProbeOwnership::default(),
+            pipeline.network_generation,
         ),
     );
     let fin = with_source_port(
@@ -2144,6 +2145,7 @@ fn an_http_fin_is_not_a_client_abort() {
             false,
             None,
             crate::traits::FlowProbeOwnership::default(),
+            pipeline.network_generation,
         ),
     );
     let fin = with_source_port(
@@ -2343,6 +2345,57 @@ fn a_syn_on_a_held_flow_still_resets_the_ledger_binding() {
     );
 }
 #[test]
+fn late_outcome_from_previous_network_cannot_rank_the_same_rule() {
+    let domain = adpi_model::DomainName::parse("example.com").unwrap();
+    let strategy = StrategyId::new("tls_split");
+    let mut controller = crate::selection::SelectorController::new(
+        crate::selection::SelectionPolicy::default(),
+        std::collections::BTreeMap::from([(domain.clone(), vec![strategy.clone()])]),
+    );
+    controller.set_auto_switch(true);
+    let mut pipeline = empty_pipeline().with_controller(controller);
+    let flow = key_with_client_port(41_001);
+    let pending = |generation| {
+        PendingHandshake::new(
+            Duration::ZERO,
+            crate::RuleKey::domain(domain.clone()),
+            strategy.clone(),
+            true,
+            None,
+            crate::traits::FlowProbeOwnership::default(),
+            generation,
+        )
+    };
+    let late = pending(pipeline.network_generation);
+    pipeline
+        .pending_handshakes
+        .insert(flow, pending(pipeline.network_generation));
+    pipeline.network_changed();
+    assert!(pipeline.pending_handshakes.is_empty());
+    let now = Duration::from_secs(1);
+    assert_eq!(
+        pipeline
+            .controller_mut()
+            .decide_at(&flow, Some(&domain), now),
+        Decision::Apply(strategy.clone())
+    );
+    pipeline.finish_pending_handshake(flow, late, HandshakeOutcome::Timeout, now);
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow),
+        Some(strategy.clone())
+    );
+    pipeline.finish_pending_handshake(
+        flow,
+        pending(pipeline.network_generation),
+        HandshakeOutcome::Success,
+        now,
+    );
+    let state = pipeline.controller().domain_state(&domain).unwrap();
+    let score = state.score(&strategy).unwrap();
+    assert_eq!((score.attempts(), score.successes()), (1, 1));
+}
+
+#[test]
 fn an_expired_pending_handshake_records_a_timeout() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
@@ -2363,6 +2416,7 @@ fn an_expired_pending_handshake_records_a_timeout() {
             true,
             None,
             crate::traits::FlowProbeOwnership::default(),
+            pipeline.network_generation,
         ),
     );
     pipeline.prune_at(Duration::from_secs(1_000_000), true);

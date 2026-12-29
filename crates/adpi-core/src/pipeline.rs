@@ -437,6 +437,7 @@ struct PendingHandshake {
     retransmits: u8,
     /// Владение пробами, зафиксированное при создании handshake.
     probe_ownership: FlowProbeOwnership,
+    network_generation: u64,
 }
 
 impl PendingHandshake {
@@ -447,6 +448,7 @@ impl PendingHandshake {
         observes: bool,
         client_hello: Option<ClientHelloId>,
         probe_ownership: FlowProbeOwnership,
+        network_generation: u64,
     ) -> Self {
         Self {
             first_seen: now,
@@ -457,6 +459,7 @@ impl PendingHandshake {
             client_hello,
             retransmits: 0,
             probe_ownership,
+            network_generation,
         }
     }
 
@@ -985,6 +988,7 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     last_late_events: u64,
     direct_flows: HashMap<FlowKey, DirectFlow>,
     pending_handshakes: HashMap<FlowKey, PendingHandshake>,
+    network_generation: u64,
     /// Exact strategy profile captured for each active flow pin.
     ///
     /// A same-id strategy reconfiguration must not change the transform of a
@@ -1078,6 +1082,7 @@ where
             last_late_events: 0,
             direct_flows: HashMap::new(),
             pending_handshakes: HashMap::new(),
+            network_generation: 0,
             pinned_strategies: HashMap::new(),
             retained_strategies: HashSet::new(),
             segmented_client_hellos: HashMap::new(),
@@ -1141,6 +1146,7 @@ where
             last_late_events: self.last_late_events,
             direct_flows: self.direct_flows,
             pending_handshakes: self.pending_handshakes,
+            network_generation: self.network_generation,
             pinned_strategies: self.pinned_strategies,
             retained_strategies: self.retained_strategies,
             segmented_client_hellos: self.segmented_client_hellos,
@@ -1508,6 +1514,10 @@ where
         outcome: HandshakeOutcome,
         now: Duration,
     ) {
+        // Запоздалый исход не должен даже снять новый pin того же FlowKey.
+        if pending.network_generation != self.network_generation {
+            return;
+        }
         let latency = now.saturating_sub(pending.first_seen);
         if outcome.is_success() {
             self.increment(HANDSHAKE_SUCCESS_METRIC, 1);
@@ -2162,6 +2172,16 @@ where
             self.complete_handshake(&flow);
             self.flows.remove(&flow);
         }
+    }
+
+    /// Начинает новое поколение после сгруппированного изменения интерфейсов.
+    /// Номер существует только в памяти и не идентифицирует сеть между запусками.
+    pub fn network_changed(&mut self) {
+        self.network_generation = self.network_generation.wrapping_add(1);
+        self.cancel_pending_observations();
+        self.health = HealthLedger::new();
+        self.verdicts = VerdictState::new();
+        self.controller.network_changed();
     }
 
     /// Завершает handshake потока и снимает pin.
@@ -3319,6 +3339,7 @@ where
                 key.dst_port == TLS_PORT && !is_override,
                 client_hello,
                 probe_ownership,
+                self.network_generation,
             ),
         );
         let held_release = held_complete;
