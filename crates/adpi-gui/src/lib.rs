@@ -126,7 +126,7 @@ mod tests {
         state.apply_selection_response(&sel_resp);
 
         assert!(state.service_available);
-        assert_eq!(state.primary_button_label(), "Пауза");
+        assert_eq!(state.primary_button_label(), "Приостановить защиту");
         assert_eq!(state.primary_action(), CliAction::Pause);
         assert_eq!(state.tray.status, TrayStatusKind::Active);
 
@@ -278,7 +278,7 @@ mod tests {
         let mut state = GuiState::new();
         state.mark_unavailable(err.to_string());
         assert!(!state.service_available);
-        assert_eq!(state.primary_button_label(), "Старт");
+        assert_eq!(state.primary_button_label(), "Проверить службу");
         assert_eq!(state.primary_action(), CliAction::Resume);
         assert_eq!(state.status_pills()[0].status, PillStatus::Offline);
         assert_eq!(state.tray.status, TrayStatusKind::Offline);
@@ -495,5 +495,91 @@ mod tests {
         assert_eq!(app.state().status_pills()[3].status, PillStatus::Healthy);
         assert_eq!(app.state().verdicts.len(), 1);
         assert_eq!(app.state().verdicts[0].kind, VerdictKind::Valid);
+    }
+
+    #[test]
+    fn format_diagnose_and_calibrate_summaries_are_human_readable() {
+        let diag = serde_json::json!({
+            "summary": {
+                "headline": "все проверенные сервисы доступны без признаков блокировки",
+                "ok": 2,
+                "total": 2,
+                "blocked": 0
+            },
+            "entries": [
+                {
+                    "domain": "youtube.com",
+                    "verdict": "ok",
+                    "strategy": null,
+                    "tcp": { "latency_ms": 68 },
+                    "tls": { "latency_ms": 239 }
+                },
+                {
+                    "domain": "discord.com",
+                    "verdict": "ok",
+                    "strategy": "tls_fake_sni",
+                    "tcp": { "latency_ms": 80 },
+                    "tls": { "latency_ms": 246 }
+                }
+            ]
+        })
+        .to_string();
+        let diag_text = crate::model::format_diagnose_summary(&diag).expect("diagnose summary");
+        assert!(diag_text.contains("2/2 OK"));
+        assert!(diag_text.contains("youtube.com — OK (TCP 68 ms, TLS 239 ms)"));
+        assert!(diag_text.contains("discord.com — OK [tls_fake_sni] (TCP 80 ms, TLS 246 ms)"));
+
+        let cal = serde_json::json!({
+            "tally": "1/1 ok",
+            "apply": { "requested": false, "saved": false },
+            "targets": [
+                {
+                    "service": "youtube",
+                    "domain": "youtube.com",
+                    "winner": "tls_fake_sni",
+                    "winner_median_ms": 140,
+                    "completeness": "complete"
+                }
+            ]
+        })
+        .to_string();
+        let cal_text = crate::model::format_calibrate_summary(&cal).expect("calibrate summary");
+        assert!(cal_text.contains("пробный прогон"));
+        assert!(cal_text.contains("youtube: кандидат `tls_fake_sni` (140 ms)"));
+    }
+
+    #[test]
+    fn clash_args_append_profile_path_when_provided() {
+        assert_eq!(
+            CliAction::ClashSetup.args_with_profile(Some(r"C:\profiles\my.yaml")),
+            vec!["clash", "patch", "--profile", r"C:\profiles\my.yaml"]
+        );
+        assert_eq!(
+            CliAction::ClashStatus.args_with_profile(Some("   ")),
+            vec!["clash", "status", "--json"]
+        );
+        assert_eq!(
+            CliAction::ClashRestore.args_with_profile(Some(r"C:\profiles\my.yaml")),
+            vec!["clash", "restore", "--profile", r"C:\profiles\my.yaml"]
+        );
+        assert_eq!(
+            CliAction::Diagnose.args_with_profile(Some(r"C:\profiles\my.yaml")),
+            vec!["diagnose", "--suite", "--json"]
+        );
+    }
+
+    #[test]
+    fn simple_status_headline_matches_service_state() {
+        let mut state = GuiState::new();
+        assert_eq!(state.service_status_headline(), "Служба недоступна");
+        assert_eq!(state.primary_button_label(), "Проверить службу");
+
+        state.apply_status_json(&serde_json::json!({ "paused": false }));
+        assert_eq!(state.service_status_headline(), "Защита активна");
+        assert_eq!(state.primary_button_label(), "Приостановить защиту");
+
+        state.apply_status_json(&serde_json::json!({ "paused": true }));
+        assert_eq!(state.service_status_headline(), "Служба на паузе");
+        assert_eq!(state.primary_button_label(), "Возобновить защиту");
     }
 }

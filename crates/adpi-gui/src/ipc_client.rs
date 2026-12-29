@@ -188,7 +188,7 @@ pub fn send_doctor(client: &mut dyn IpcClient) -> Result<Response, IpcClientErro
 pub enum CliAction {
     /// Query current service status (`status --json`).
     Status,
-    /// Query domain selection entries (`domains list-selection --json`).
+    /// Query domain selection entries (`domains list --selection --json`).
     ListSelection,
     /// Pause DPI processing (`pause --json`).
     Pause,
@@ -198,11 +198,13 @@ pub enum CliAction {
     ClashStatus,
     /// Patch Clash Verge profile with DIRECT rules (`clash patch`).
     ClashSetup,
-    /// Run read-only DPI diagnostic suite (`diagnose-suite --json`).
+    /// Restore Clash Verge profile from AdaptiveDPI backup (`clash restore`).
+    ClashRestore,
+    /// Run read-only DPI diagnostic suite (`diagnose --suite --json`).
     Diagnose,
-    /// Run non-destructive calibration dry-run (`calibrate --service all --dry-run --json`).
+    /// Run non-destructive calibration dry-run (`calibrate --service all --json`).
     Calibrate,
-    /// Collect redacted doctor output for an issue (`doctor-issue`).
+    /// Collect redacted doctor output for an issue (`doctor --issue`).
     DoctorIssue,
 }
 
@@ -217,6 +219,7 @@ impl CliAction {
             Self::Resume => &["resume", "--json"],
             Self::ClashStatus => &["clash", "status", "--json"],
             Self::ClashSetup => &["clash", "patch"],
+            Self::ClashRestore => &["clash", "restore"],
             Self::Diagnose => &["diagnose", "--suite", "--json"],
             Self::Calibrate => &["calibrate", "--service", "all", "--json"],
             Self::DoctorIssue => &["doctor", "--issue"],
@@ -233,10 +236,27 @@ impl CliAction {
             Self::Resume => "Возобновить",
             Self::ClashStatus => "Статус Clash Verge",
             Self::ClashSetup => "Настроить с Clash Verge",
+            Self::ClashRestore => "Откатить Clash Verge",
             Self::Diagnose => "Диагностика",
             Self::Calibrate => "Калибровка",
             Self::DoctorIssue => "Отчёт для Issue",
         }
+    }
+
+    /// Builds argv with optional `--profile <path>` appended for Clash actions.
+    #[must_use]
+    pub fn args_with_profile(self, profile_path: Option<&str>) -> Vec<String> {
+        let mut args: Vec<String> = self.args().iter().map(|s| (*s).to_owned()).collect();
+        if matches!(
+            self,
+            Self::ClashStatus | Self::ClashSetup | Self::ClashRestore
+        ) {
+            if let Some(path) = profile_path.map(str::trim).filter(|p| !p.is_empty()) {
+                args.push("--profile".to_owned());
+                args.push(path.to_owned());
+            }
+        }
+        args
     }
 }
 
@@ -255,6 +275,15 @@ pub struct CliOutput {
 pub trait CliRunner: Send {
     /// Runs the given action without shell interpolation.
     fn run(&self, action: CliAction) -> Result<CliOutput, String>;
+
+    /// Runs the given action with optional `--profile` argument (for Clash actions).
+    fn run_with_profile(
+        &self,
+        action: CliAction,
+        _profile_path: Option<&str>,
+    ) -> Result<CliOutput, String> {
+        self.run(action)
+    }
 }
 
 /// Production `CliRunner` that invokes `adpi-cli` directly via `std::process::Command`.
@@ -298,8 +327,17 @@ impl ProcessCliRunner {
 
 impl CliRunner for ProcessCliRunner {
     fn run(&self, action: CliAction) -> Result<CliOutput, String> {
+        self.run_with_profile(action, None)
+    }
+
+    fn run_with_profile(
+        &self,
+        action: CliAction,
+        profile_path: Option<&str>,
+    ) -> Result<CliOutput, String> {
+        let args = action.args_with_profile(profile_path);
         let output = ProcessCommand::new(&self.executable)
-            .args(action.args())
+            .args(&args)
             .output()
             .map_err(|err| format!("failed to launch {}: {err}", self.executable.display()))?;
         Ok(CliOutput {
