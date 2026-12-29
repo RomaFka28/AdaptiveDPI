@@ -794,7 +794,12 @@ pub fn discover_clash_profiles_in(dirs: &[std::path::PathBuf]) -> Vec<String> {
             let lower = file_name.to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
-                "profiles.yaml" | "profiles.yml" | "merge.yaml" | "merge.yml" | "script.yaml"
+                "profiles.yaml"
+                    | "profiles.yml"
+                    | "merge.yaml"
+                    | "merge.yml"
+                    | "script.yaml"
+                    | "script.yml"
             ) {
                 continue;
             }
@@ -924,4 +929,51 @@ pub fn format_calibrate_summary(raw: &str) -> Option<String> {
     }
 
     Some(lines.join("\n"))
+}
+
+/// Returns the first existing Clash Verge `profiles/` directory for the file picker dialog.
+#[must_use]
+pub fn default_clash_profiles_dir() -> Option<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = std::path::PathBuf::from(appdata);
+        dirs.push(
+            base.join("io.github.clash-verge-rev.clash-verge-rev")
+                .join("profiles"),
+        );
+        dirs.push(base.join("io.github.clash-verge-rev.clash-verge-rev"));
+        dirs.push(base.join("clash-verge").join("profiles"));
+    }
+    dirs.into_iter().find(|d| d.is_dir())
+}
+
+/// Formats structured CLI JSON errors (`{"code":...,"message":...,"status":"error"}`) for users.
+#[must_use]
+pub fn format_cli_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        let code = value.get("code").and_then(Value::as_str).unwrap_or("");
+        let message = value.get("message").and_then(Value::as_str);
+        return match code {
+            "clash_profile_not_found" => {
+                "Профиль Clash Verge не найден автоматически. Нажмите «Выбрать файл...» и укажите ваш .yaml профиль.".to_owned()
+            }
+            "control_unreachable" => {
+                let detail = message.unwrap_or("контрольный сайт недоступен");
+                format!("Калибровка прервана: {detail}")
+            }
+            _ => {
+                if let Some(msg) = message {
+                    if code.is_empty() {
+                        msg.to_owned()
+                    } else {
+                        format!("{msg} ({code})")
+                    }
+                } else {
+                    trimmed.to_owned()
+                }
+            }
+        };
+    }
+    trimmed.to_owned()
 }

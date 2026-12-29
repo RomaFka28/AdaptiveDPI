@@ -1,9 +1,11 @@
 //! Pure GUI state container and state transitions (headless-testable).
 
+use std::time::Instant;
+
 use adpi_ipc::proto::Response;
 use serde_json::Value;
 
-use crate::ipc_client::CliAction;
+use crate::ipc_client::{CalibrateTarget, CliAction};
 use crate::model::{
     build_ladder, build_pills, build_verdict_board, parse_clash_status, parse_selection_entries,
     parse_status_snapshot, ClashSnapshot, GuiMode, LadderEntry, SelectionEntry, ServiceSnapshot,
@@ -43,6 +45,10 @@ pub struct GuiState {
     pub clash_profile_path: String,
     /// Discovered local Clash Verge `.yaml` profile candidates.
     pub detected_clash_profiles: Vec<String>,
+    /// Selected service target for calibration.
+    pub calibrate_target: CalibrateTarget,
+    /// Timestamp when the active background action started (for elapsed timer).
+    pub action_started_at: Option<Instant>,
     /// True after "Скопировать отчёт для Issue" writes to clipboard.
     pub issue_report_copied: bool,
     /// True while a background command is in flight.
@@ -68,6 +74,8 @@ impl Default for GuiState {
             active_action: None,
             clash_profile_path: String::new(),
             detected_clash_profiles: Vec::new(),
+            calibrate_target: CalibrateTarget::All,
+            action_started_at: None,
             issue_report_copied: false,
             busy: false,
             tray: TrayState::default(),

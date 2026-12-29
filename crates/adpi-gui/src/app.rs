@@ -1,14 +1,19 @@
 //! `eframe::App` shell coordinating background `adpi-cli` calls and UI rendering.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use eframe::egui;
 use serde_json::Value;
 
-use crate::ipc_client::{CliAction, CliRunner, ProcessCliRunner};
-use crate::model::{discover_clash_profiles, format_calibrate_summary, format_diagnose_summary};
+use crate::ipc_client::{pick_yaml_file_dialog, CliAction, CliRunner, ProcessCliRunner};
+use crate::model::{
+    default_clash_profiles_dir, discover_clash_profiles, format_calibrate_summary,
+    format_cli_error, format_diagnose_summary,
+};
 use crate::redact::format_issue_report;
 use crate::state::GuiState;
 use crate::tray::{NoopTrayController, TrayController};
@@ -24,6 +29,7 @@ enum WorkerEvent {
         action: CliAction,
         result: Result<String, String>,
     },
+    FilePicked(Result<Option<String>, String>),
 }
 
 /// Top-level `eframe` application struct for AdaptiveDPI.
@@ -32,6 +38,7 @@ pub struct AdaptiveDpiApp {
     runner: Arc<dyn CliRunner + Sync>,
     tray: Box<dyn TrayController>,
     rx: Option<Receiver<WorkerEvent>>,
+    cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl AdaptiveDpiApp {
@@ -46,6 +53,7 @@ impl AdaptiveDpiApp {
             runner: Arc::new(ProcessCliRunner::discover()),
             tray: Box::new(NoopTrayController::new()),
             rx: None,
+            cancel_flag: None,
         };
         app.start_refresh();
         app
@@ -59,6 +67,7 @@ impl AdaptiveDpiApp {
             runner,
             tray: Box::new(NoopTrayController::new()),
             rx: None,
+            cancel_flag: None,
         }
     }
 
@@ -75,6 +84,8 @@ impl AdaptiveDpiApp {
         }
         self.state.busy = true;
         self.state.active_action = Some("Обновление статуса".to_owned());
+        self.state.action_started_at = Some(Instant::now());
+        self.cancel_flag = None;
         let runner = Arc::clone(&self.runner);
         let profile = optional_profile(&self.state.clash_profile_path);
         let (tx, rx) = mpsc::channel();
@@ -96,35 +107,72 @@ impl AdaptiveDpiApp {
         if self.state.busy {
             return;
         }
+        let cancel = Arc::new(AtomicBool::new(false));
         self.state.busy = true;
         self.state.active_action = Some(action.label().to_owned());
+        self.state.action_started_at = Some(Instant::now());
+        self.cancel_flag = Some(Arc::clone(&cancel));
         let runner = Arc::clone(&self.runner);
         let profile = optional_profile(&self.state.clash_profile_path);
+        let calibrate_target = self.state.calibrate_target;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
         thread::spawn(move || {
-            let result = match runner.run_with_profile(action, profile.as_deref()) {
-                Ok(output) if output.success => {
-                    let body = if output.stdout.trim().is_empty() {
-                        "OK".to_owned()
-                    } else {
-                        output.stdout
-                    };
-                    Ok(body)
-                }
-                Ok(output) => {
-                    let msg = if output.stderr.trim().is_empty() {
-                        output.stdout
-                    } else {
-                        output.stderr
-                    };
-                    Err(msg.trim().to_owned())
-                }
-                Err(err) => Err(err),
-            };
+            let result =
+                match runner.run_cancellable(action, profile.as_deref(), calibrate_target, &cancel)
+                {
+                    Ok(output) if output.success => {
+                        let body = if output.stdout.trim().is_empty() {
+                            "OK".to_owned()
+                        } else {
+                            output.stdout
+                        };
+                        Ok(body)
+                    }
+                    Ok(output) => {
+                        let msg = if output.stderr.trim().is_empty() {
+                            output.stdout
+                        } else {
+                            output.stderr
+                        };
+                        Err(format_cli_error(&msg))
+                    }
+                    Err(err) => Err(format_cli_error(&err)),
+                };
             let _ = tx.send(WorkerEvent::ActionDone { action, result });
         });
+    }
+
+    fn start_file_picker(&mut self) {
+        if self.state.busy {
+            return;
+        }
+        self.state.busy = true;
+        self.state.active_action = Some("Выбор файла профиля".to_owned());
+        self.state.action_started_at = Some(Instant::now());
+        self.cancel_flag = None;
+        let initial_dir = optional_profile(&self.state.clash_profile_path)
+            .and_then(|p| {
+                std::path::PathBuf::from(p)
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+            })
+            .or_else(default_clash_profiles_dir);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let result = pick_yaml_file_dialog(initial_dir.as_deref());
+            let _ = tx.send(WorkerEvent::FilePicked(result));
+        });
+    }
+
+    fn cancel_active_action(&mut self) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+            self.state.active_action = Some("Отмена операции".to_owned());
+        }
     }
 
     /// Drains any completed background worker event into `GuiState`.
@@ -142,6 +190,8 @@ impl AdaptiveDpiApp {
                 }) => {
                     self.state.busy = false;
                     self.state.active_action = None;
+                    self.state.action_started_at = None;
+                    self.cancel_flag = None;
                     keep = None;
                     match status {
                         Ok(val) => self.state.apply_status_json(&val),
@@ -158,6 +208,8 @@ impl AdaptiveDpiApp {
                 Ok(WorkerEvent::ActionDone { action, result }) => {
                     self.state.busy = false;
                     self.state.active_action = None;
+                    self.state.action_started_at = None;
+                    self.cancel_flag = None;
                     keep = None;
                     match result {
                         Ok(out) => {
@@ -192,10 +244,29 @@ impl AdaptiveDpiApp {
                         self.start_refresh();
                     }
                 }
+                Ok(WorkerEvent::FilePicked(result)) => {
+                    self.state.busy = false;
+                    self.state.active_action = None;
+                    self.state.action_started_at = None;
+                    self.cancel_flag = None;
+                    keep = None;
+                    match result {
+                        Ok(Some(path)) => {
+                            self.state.clash_profile_path = path.clone();
+                            self.state
+                                .apply_action_result("Выбран профиль Clash Verge", path);
+                            self.start_refresh();
+                        }
+                        Ok(None) => {}
+                        Err(err) => self.state.apply_action_result("Выбор файла (ошибка)", err),
+                    }
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.state.busy = false;
                     self.state.active_action = None;
+                    self.state.action_started_at = None;
+                    self.cancel_flag = None;
                     keep = None;
                 }
             }
@@ -215,6 +286,8 @@ impl AdaptiveDpiApp {
                 }
             }
             UiAction::Refresh => self.start_refresh(),
+            UiAction::PickClashProfile => self.start_file_picker(),
+            UiAction::CancelAction => self.cancel_active_action(),
             UiAction::CheckClashVerge => self.start_action(CliAction::ClashStatus),
             UiAction::SetupClashVerge => self.start_action(CliAction::ClashSetup),
             UiAction::RestoreClashVerge => self.start_action(CliAction::ClashRestore),
@@ -258,7 +331,9 @@ impl eframe::App for AdaptiveDpiApp {
                         }
                     }
 
-                    if let Some(a) = views::render_actions_bar(ui, &self.state) {
+                    if let Some(a) =
+                        views::render_actions_bar(ui, &mut self.state, self.cancel_flag.is_some())
+                    {
                         pending = Some(a);
                     }
                 });
