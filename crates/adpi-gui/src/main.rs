@@ -2,18 +2,25 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::Arc;
+
 use adpi_gui::AdaptiveDpiApp;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("AdaptiveDPI")
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_resizable(false)
+        .with_maximize_button(false)
+        .with_inner_size([1040.0, 680.0]);
+    if let Some(icon) = adpi_gui::icon::load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("AdaptiveDPI")
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_maximize_button(false)
-            .with_inner_size([1040.0, 680.0]),
+        viewport,
         ..eframe::NativeOptions::default()
     };
 
