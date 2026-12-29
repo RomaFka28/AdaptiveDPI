@@ -82,11 +82,11 @@
 
 **Метрики «было / стало»:**
 
-- До / после: `[TODO: провайдер и регион, дата, ошибка/таймаут до включения, результат после]`
-- Скорость и задержка: `[TODO: throughput и latency до/после]`
-- Стратегия, подтверждённая калибровкой на этом провайдере, и итог: `[TODO: стратегия и результат]`
+- До / после (Windows, ER-Telecom / АО «ЭР-Телеком Холдинг» (AS56981), Томск, Россия, UTC+07:00, 2026-12-29): при остановленной службе `adpi-cli diagnose --suite --json` дал `ok=2, blocked=3` (`youtube.com`, `discord.com`, `x.com` — `sni_blocked`; TLS-проба 7129 / 7760 / 6994 мс), а `curl --noproxy '*' --connect-timeout 10 --max-time 20` завершился ошибкой `curl: (28) Connection timed out after 10017 / 10037 / 10012 ms` (HTTP 000; 10.018 / 10.038 / 10.013 с). После запуска службы (`pipeline=attached`, WinDivert загружен): `ok=5, blocked=0`, TLS-проба 288 / 302 / 367 мс; `curl` — `youtube.com` HTTP 301 за 0.643 с, `discord.com` HTTP 200 за 0.640 с, `x.com` HTTP 200 за 0.913 с.
+- Скорость и задержка: прогон `diagnose --suite` ускорился с 26.4 с до 2.9 с, TLS/SNI-латентность упала с 7.0–7.8 с до 0.29–0.37 с, полный HTTP-ответ `curl` — с таймаута 10 с до 0.64–0.91 с; отдельный throughput-тест не выполнялся.
+- Стратегия и итог: калибровка `adpi-cli calibrate` на этом провайдере не запускалась; по `adpi-cli status --json` после запуска активны штатные стратегии из `config/domains.toml`: `youtube.com` → `tls_multidisorder`, `discord.com` и `x.com` → `tls_fake_sni`; итог — все 5 проверенных сервисов `ok`, HTTP 301/200/200.
 
-**Чего эти данные не доказывают:** браузерный baseline и A/B не снимались, 200 получены через `curl`; `github.com` отвечает 200 и без обхода, поэтому доказательством преобразования не считается.
+**Чего эти данные не доказывают:** браузерный baseline и A/B не снимались, HTTP-ответы получены через `curl`; `github.com` отвечает 200 и без обхода, поэтому доказательством преобразования не считается.
 
 ## Windows 10/11 x64
 
@@ -371,12 +371,12 @@ flowchart LR
 **AdaptiveDPI** is a DPI bypass tool for **Windows 10/11 x64** (Rust service + WinDivert 2.2.2) and **macOS 14+ on Apple Silicon** (native SwiftUI app + Rust Tier 0/1 engines), without a VPN, proxy servers, or TLS MITM. It is **not a VPN and provides no anonymity**.
 
 - **Quick start (Windows):** verify [AdaptiveDPI-Setup.exe](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/AdaptiveDPI-Setup.exe) against [checksums.txt](https://github.com/RomaFka28/AdaptiveDPI/releases/latest/download/checksums.txt), run as administrator, and pass the unsigned-build SmartScreen prompt ("More info" → "Run anyway").
-- **Quick start (macOS, Apple Silicon):** `curl -fsSL https://raw.githubusercontent.com/RomaFka28/AdaptiveDPI/main/macos/scripts/install.sh | sh`. The installer verifies `AdaptiveDPI-macOS-SHA256SUMS.txt` and clears quarantine; the app is unsigned and not notarized.
+- **Quick start (macOS, Apple Silicon):** use [macos/scripts/install.sh](macos/scripts/install.sh). The installer verifies `AdaptiveDPI-macOS-SHA256SUMS.txt` and clears quarantine; the app is unsigned and not notarized.
 - **Why not manual `zapret`/`zapret2`:** one installer with a pinned WinDivert 2.2.2 package, shipped domain rules and UDP voice/game contours, `doctor`/`diagnose`/`calibrate`, fail-open forwarding, and signed OTA updates with rollback (see the v1.1.4 `release.json` signing caveat above).
 - **Diagnostics:** `adpi-cli doctor --local --json`, `adpi-cli diagnose --suite --json`, `adpi-cli calibrate`, and `scripts/collect-diag.ps1` (masks IPv4/IPv6 as `<IP-N>` while keeping loopback, link-local, multicast and unspecified addresses readable; tokens and URL credentials as `<REDACTED>`; user names in paths as `<user>`; UNC server/share as `\\<host>\<share>`).
 - **QUIC is opt-in:** `filter.quic = false` and `filter.ipv6 = false` by default; QUIC capture requires the opt-in `[quic]` section in `service.toml` and may require a service restart after `config apply`.
 - **macOS scope (per `DiagnosticsService.swift`):** the built-in matrix reports YouTube direct/passthrough (QUIC/UDP not modified), Discord Web/TLS direct with voice UDP unsupported, Roblox Web/API direct with game UDP unsupported, and GitHub direct. `NETransparentProxyProvider`, `.systemextension`, `.dmg` and notarization are blocked without an Apple Developer Program Team.
-- **No verified before/after metrics yet:** the real `curl` HTTP 200 evidence (2026-12-01) has no browser baseline or speed measurements; the README case marks those fields `[TODO: ...]`.
+- **Before/after metrics (Windows, ER-Telecom/AS56981, Tomsk, Russia, 2026-12-29):** with the service stopped, `diagnose --suite --json` reported `ok=2, blocked=3` (`youtube.com`, `discord.com`, `x.com` — `sni_blocked`, 7.0–7.8 s TLS) and `curl` timed out at 10 s (HTTP 000); with the service running, `ok=5, blocked=0` (0.29–0.37 s TLS) and `curl` returned HTTP 301/200/200 in 0.64–0.91 s using `tls_multidisorder` for `youtube.com` and `tls_fake_sni` for `discord.com`/`x.com`. Calibration was not run; no browser baseline or dedicated throughput test was performed.
 - **License:** MIT ([LICENSE](LICENSE)). Bundled unmodified WinDivert 2.2.2 is LGPLv3 ([WinDivert-NOTICE.txt](installer/WinDivert-NOTICE.txt), [WinDivert-SOURCE-OFFER.txt](installer/WinDivert-SOURCE-OFFER.txt)).
 
 ## Лицензия
