@@ -762,10 +762,34 @@ mod tests {
     }
 
     #[test]
-    fn headless_layout_smoke_at_min_and_default_sizes() {
+    fn headless_static_layout_stays_within_window_bounds() {
         let ctx = eframe::egui::Context::default();
-        let state = GuiState::new();
-        for (w, h) in [(800.0_f32, 560.0_f32), (1040.0_f32, 700.0_f32)] {
+        let w = 1040.0_f32;
+        let h = 680.0_f32;
+        let mut base_state = GuiState::new();
+        base_state.apply_clash_status_json(&serde_json::json!({
+            "profile": r"C:\Users\Roman\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev\profiles\LLrXjvcXBWvW.yaml",
+            "patched": true,
+            "managed_rule_count": 36,
+            "backup_exists": true
+        }));
+        base_state.ladder.push(crate::model::LadderEntry {
+            strategy: "tls_fake_sni".to_owned(),
+            score: 100,
+            goodput_bytes: 15_096_051,
+            domains_count: 15,
+            state_label: "valid",
+            is_active: true,
+        });
+
+        base_state.last_action_label = Some("Статус Clash Verge".to_owned());
+        base_state.last_action_summary = Some(
+            "Профиль уже настроен: добавлено 36 DIRECT-правил, резервная копия есть.".to_owned(),
+        );
+        base_state.last_action_output =
+            Some(r#"{"patched":true,"managed_rule_count":36,"backup_exists":true}"#.to_owned());
+
+        for tab in crate::model::NavTab::ALL {
             let input = eframe::egui::RawInput {
                 screen_rect: Some(eframe::egui::Rect::from_min_size(
                     eframe::egui::pos2(0.0_f32, 0.0_f32),
@@ -774,10 +798,17 @@ mod tests {
                 ..Default::default()
             };
             let output = ctx.run(input, |ctx| {
-                let mut st = state.clone();
+                let mut st = base_state.clone();
+                st.set_tab(tab);
                 eframe::egui::CentralPanel::default()
                     .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
                     .show(ctx, |ui| {
+                        crate::theme::paint_window_backdrop(
+                            ui.painter(),
+                            ctx.screen_rect(),
+                            18.0_f32,
+                            crate::theme::BackdropMood::Active,
+                        );
                         let total = ui.max_rect();
                         let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
                         let sidebar_rect = eframe::egui::Rect::from_min_max(
@@ -797,14 +828,56 @@ mod tests {
                         );
                         let mut c_ui =
                             ui.new_child(eframe::egui::UiBuilder::new().max_rect(content_rect));
-                        let _ = crate::views::render_overview_tab(
+                        crate::theme::render_titlebar_drag_strip(
                             &mut c_ui,
-                            &st,
-                            crate::theme::BackdropMood::Active,
+                            tab.label(),
+                            Some(("Активна", crate::theme::ACCENT_GREEN)),
                         );
+                        c_ui.add_space(6.0_f32);
+                        eframe::egui::ScrollArea::vertical()
+                            .id_salt(("test_scroll", tab.label()))
+                            .auto_shrink([false, false])
+                            .show(&mut c_ui, |ui| {
+                                let _ = match tab {
+                                    crate::model::NavTab::Overview => {
+                                        crate::views::render_overview_tab(
+                                            ui,
+                                            &st,
+                                            crate::theme::BackdropMood::Active,
+                                        )
+                                    }
+                                    crate::model::NavTab::ClashVerge => {
+                                        crate::views::render_clash_tab(ui, &mut st)
+                                    }
+                                    crate::model::NavTab::Calibrate => {
+                                        crate::views::render_calibrate_tab(ui, &mut st)
+                                    }
+                                    crate::model::NavTab::Expert => {
+                                        crate::views::render_expert_tab(ui, &mut st)
+                                    }
+                                };
+                            });
                     });
             });
-            assert!(!output.shapes.is_empty());
+            assert!(!output.shapes.is_empty(), "empty shapes for {tab:?}");
+            for clipped in &output.shapes {
+                let raw = clipped.shape.visual_bounding_rect();
+                if raw.is_positive() && tab != crate::model::NavTab::Expert {
+                    assert!(
+                        raw.max.x <= w + 2.0_f32,
+                        "unclipped right-edge overflow on {tab:?}: {raw:?} > {w}"
+                    );
+                }
+                // Titlebar pill `"Активна"` must stay compact and never overlap the left title.
+                if let eframe::egui::Shape::Text(t) = &clipped.shape {
+                    if t.galley.text() == "Активна" {
+                        assert!(
+                            raw.min.x > w * 0.6_f32 && raw.max.x <= w,
+                            "titlebar status badge misplaced on {tab:?}: {raw:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

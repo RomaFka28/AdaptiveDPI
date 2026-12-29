@@ -84,10 +84,6 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut GuiState, mood: BackdropMood) -> 
         if drag_resp.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        if drag_resp.double_clicked() {
-            let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!max));
-        }
     });
 
     child.add_space(16.0_f32);
@@ -307,7 +303,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             let text_max_w = if stack_button {
                 (ui.available_width() - 4.0_f32).max(120.0_f32)
             } else {
-                (ui.available_width() - 210.0_f32).max(180.0_f32)
+                (ui.available_width() - 232.0_f32).max(180.0_f32)
             };
             ui.allocate_ui_with_layout(
                 vec2(text_max_w, 0.0_f32),
@@ -321,10 +317,15 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
                             .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
-                    ui.label(
-                        RichText::new("Локальный обход блокировок без VPN и подмены сертификатов")
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Локальный обход блокировок без VPN и подмены сертификатов",
+                            )
                             .size(12.5_f32)
                             .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap(),
                     );
                     ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
@@ -432,15 +433,26 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
 
     // Quick site check glass card.
     glass_card(ui, |ui| {
+        let text_w = (ui.available_width() - 180.0_f32).max(180.0_f32);
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Проверка сайтов").size(16.0_f32).strong());
-                ui.label(
-                    RichText::new("Быстро проверяет, открываются ли YouTube, Discord, Roblox и X.")
-                        .size(12.5_f32)
-                        .color(theme::TEXT_SECONDARY),
-                );
-            });
+            ui.allocate_ui_with_layout(
+                vec2(text_w, 0.0_f32),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(text_w);
+                    ui.label(RichText::new("Проверка сайтов").size(16.0_f32).strong());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Быстро проверяет, открываются ли YouTube, Discord, Roblox и X.",
+                            )
+                            .size(12.5_f32)
+                            .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if accent_button(
                     ui,
@@ -516,7 +528,6 @@ fn render_simple_card(
 ) -> egui::Response {
     let color = pill_color(status);
     let inner = glass_card(ui, |ui| {
-        ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0_f32;
             let (icon_rect, _) = ui.allocate_exact_size(vec2(34.0_f32, 34.0_f32), Sense::hover());
@@ -638,15 +649,27 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
         };
 
         glass_subpanel(ui, |ui| {
+            let text_w = (ui.available_width() - 152.0_f32).max(180.0_f32);
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(display_name).size(14.0_f32).strong());
-                    ui.label(
-                        RichText::new(display_path)
-                            .size(11.5_f32)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(text_w, 0.0_f32),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(text_w);
+                        ui.add(
+                            egui::Label::new(RichText::new(display_name).size(14.0_f32).strong())
+                                .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(display_path)
+                                    .size(11.5_f32)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if secondary_button(ui, !state.busy, "Выбрать файл...").clicked() {
                         action = Some(UiAction::PickClashProfile);
@@ -758,7 +781,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
 }
 
 fn render_step_row(ui: &mut Ui, num: &str, text: &str) {
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0_f32;
         let (rect, _) = ui.allocate_exact_size(vec2(22.0_f32, 22.0_f32), Sense::hover());
         ui.painter().circle_filled(
@@ -789,10 +812,21 @@ fn render_step_row(ui: &mut Ui, num: &str, text: &str) {
             galley,
             Color32::WHITE,
         );
-        ui.label(
-            RichText::new(text)
-                .size(13.0_f32)
-                .color(theme::TEXT_SECONDARY),
+        let text_w = (ui.available_width() - 4.0_f32).max(120.0_f32);
+        ui.allocate_ui_with_layout(
+            vec2(text_w, 0.0_f32),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(text_w);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text)
+                            .size(13.0_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            },
         );
     });
 }
@@ -808,12 +842,15 @@ pub fn render_calibrate_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiActio
                 .strong(),
         );
         ui.add_space(4.0_f32);
-        ui.label(
-            RichText::new(
-                "Проверяет рабочие стратегии для выбранного сервиса в пробном режиме (конфиг не перезаписывается). Обычно занимает 40–60 секунд на один сервис и 2–3 минуты для всех сразу.",
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Проверяет рабочие стратегии для выбранного сервиса в пробном режиме (конфиг не перезаписывается). Обычно занимает 40–60 секунд на один сервис и 2–3 минуты для всех сразу.",
+                )
+                .size(13.0_f32)
+                .color(theme::TEXT_SECONDARY),
             )
-            .size(13.0_f32)
-            .color(theme::TEXT_SECONDARY),
+            .wrap(),
         );
         ui.add_space(14.0_f32);
         ui.horizontal_wrapped(|ui| {
@@ -985,7 +1022,7 @@ fn render_action_feedback(ui: &mut Ui, state: &GuiState) {
             ui.add_space(3.0_f32);
         }
         if let Some(summary) = &state.last_action_summary {
-            ui.label(RichText::new(summary).size(13.0_f32));
+            ui.add(egui::Label::new(RichText::new(summary).size(13.0_f32)).wrap());
             ui.add_space(4.0_f32);
             ui.collapsing("Подробности (JSON)", |ui| {
                 egui::ScrollArea::vertical()
