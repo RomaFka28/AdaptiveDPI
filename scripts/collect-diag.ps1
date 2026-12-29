@@ -130,7 +130,13 @@ function Protect-DiagnosticText {
     $value = [regex]::Replace($value, '(?i)%USERPROFILE%', '<user>')
 
     # UNC paths: hide server and share names while keeping the trailing path.
-    $value = [regex]::Replace($value, '(?<![\w\\])\\\\([A-Za-z0-9_][^\\\s"''<>|:;]*)\\([^\\\s"''<>|:;]+)', '\\<host>\<share>')
+    # Match both plain \\server\share and JSON-escaped \\\\server\\share forms,
+    # preserving the original backslash run lengths so JSON stays valid.
+    $value = [regex]::Replace(
+        $value,
+        '(?<![\w\\])(\\{4}|\\{2})([A-Za-z0-9_][^\\\s"''<>|:;]*)(\\{2}|\\{1})([^\\\s"''<>|:;]+)',
+        '$1<host>$3<share>'
+    )
 
     # IPv4 addresses; expect 4 octets so versions like 1.1.4 stay intact.
     $ipv4Pattern = '(?<![\d.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])'
@@ -377,7 +383,10 @@ function Invoke-CollectDiagBundle {
     }
 
     if ($Json) {
-        $output = Protect-DiagnosticText (New-DiagnosticJson -GeneratedUtc $generatedUtc -Items $items -MaskingNote $maskingNote)
+        # All sections/documents are already sanitized before this point.
+        # Re-running the text regexes over ConvertTo-Json output corrupts
+        # PS 5.1 \u003c/\u003e escapes and can produce invalid JSON.
+        $output = New-DiagnosticJson -GeneratedUtc $generatedUtc -Items $items -MaskingNote $maskingNote
         $extension = '.json'
     } else {
         $output = Protect-DiagnosticText (New-DiagnosticText -GeneratedUtc $generatedUtc -Items $items -MaskingNote $maskingNote)

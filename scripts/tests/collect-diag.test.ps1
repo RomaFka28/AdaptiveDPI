@@ -189,7 +189,7 @@ Basic information should stay intact
                 return (New-CaptureResult -ErrorCode 'cli_missing')
             }
             if ($Arguments -like '*Invoke-AdaptiveDPIDoctor.ps1*') {
-                return (New-CaptureResult -ExitCode 0 -StdOut '{"outcome":"ok","path":"C:\\Users\\Alice\\AppData\\Roaming","peer":"203.0.113.10","note":"Authorization: Bearer doctor-secret-token-1","version":"1.1.4"}')
+                return (New-CaptureResult -ExitCode 0 -StdOut '{"outcome":"ok","path":"C:\\Users\\Alice\\AppData\\Roaming","unc":"\\\\fileserver\\teamshare\\Users\\Alice\\AppData","peer":"203.0.113.10","note":"Authorization: Bearer doctor-secret-token-1","version":"1.1.4"}')
             }
             if ($Arguments -eq 'status --json') {
                 return (New-CaptureResult -ExitCode 0 -StdOut '{"state":"running","pipeline":"attached","peer":"203.0.113.10","ipv6":"2001:db8::1","version":"1.1.4"}')
@@ -233,6 +233,9 @@ Basic information should stay intact
         Assert-True (-not $text.Contains('Alice')) 'raw user name must not reach the bundle'
         Assert-True (-not $text.Contains('doctor-secret-token-1')) 'raw doctor token must not reach the bundle'
         Assert-True (-not $text.Contains('tail-secret-token')) 'raw log token must not reach the bundle'
+        Assert-True (-not $text.Contains('fileserver')) 'raw UNC server must not reach the bundle'
+        Assert-True (-not $text.Contains('teamshare')) 'raw UNC share must not reach the bundle'
+        Assert-True ($text.Contains('\\\\<host>\\<share>\\Users\\<user>\\AppData')) 'JSON-escaped UNC path must be masked without hiding its trailing path'
 
         $jsonFile = Join-Path $root 'diag.json'
         $global:collectDiagCalls.Clear()
@@ -242,11 +245,15 @@ Basic information should stay intact
         Assert-True (-not $rawJson.Contains('203.0.113.10')) 'raw IPv4 must not reach JSON'
         Assert-True (-not $rawJson.Contains('Alice')) 'raw user name must not reach JSON'
         Assert-True (-not $rawJson.Contains('doctor-secret-token-1')) 'raw token must not reach JSON'
+        Assert-True (-not $rawJson.Contains('fileserver')) 'raw UNC server must not reach JSON'
+        Assert-True (-not $rawJson.Contains('teamshare')) 'raw UNC share must not reach JSON'
+        Assert-True (-not $rawJson.Contains('\<')) 'JSON bundle must not contain invalid \< escape'
         $document = ConvertFrom-Json -InputObject $rawJson
         Assert-Equal 1 $document.schema_version 'JSON bundle must carry schema_version 1'
         Assert-Equal 0 $document.sections.doctor.exit_code 'doctor exit code must be numeric'
         Assert-Equal '<IP-1>' $document.sections.status.document.peer 'sanitized JSON document must keep its alias'
         Assert-Equal '1.1.4' $document.sections.status.document.version 'version must survive JSON serialization'
+        Assert-Equal '\\<host>\<share>\Users\<user>\AppData' $document.sections.doctor.document.unc 'JSON UNC must be masked while keeping its trailing path'
         Assert-Equal 1 $document.sections.doctor_local.exit_code 'doctor --local exit code must be kept'
         Assert-True ($null -ne $document.sections.log_tail.document) 'log-tail JSON must be parsed into a document'
 
