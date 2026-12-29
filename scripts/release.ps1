@@ -441,7 +441,28 @@ try {
         foreach ($name in $assetNames) {
             Copy-Item -LiteralPath (Join-Path $dist $name) -Destination (Join-Path $payloadStageDir $name)
         }
+        # Build the native desktop GUI specifically for the setup payload (not a
+        # release.json updater asset).
+        $guiBuildStdout = Join-Path ([System.IO.Path]::GetTempPath()) "adpi-gui-build-$PID.out"
+        $guiBuildStderr = Join-Path ([System.IO.Path]::GetTempPath()) "adpi-gui-build-$PID.err"
+        try {
+            $guiBuild = Start-Process -FilePath $cargo -ArgumentList @('build', '--release', '-p', 'adpi-gui', '--locked', '--target', $target) -WorkingDirectory $root -NoNewWindow -Wait -PassThru -RedirectStandardOutput $guiBuildStdout -RedirectStandardError $guiBuildStderr
+            if ($guiBuild.ExitCode -ne 0) {
+                $tail = @(Get-Content -LiteralPath $guiBuildStderr -Tail 40 -ErrorAction SilentlyContinue)
+                $detail = if ($tail.Count -gt 0) { ($tail -join [Environment]::NewLine) } else { 'no compiler output captured' }
+                throw ("adpi-gui build failed (exit $($guiBuild.ExitCode))" + [Environment]::NewLine + $detail)
+            }
+        }
+        finally {
+            Remove-Item -LiteralPath $guiBuildStdout -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $guiBuildStderr -Force -ErrorAction SilentlyContinue
+        }
+        $guiSource = Join-Path $releaseDir 'adpi-gui.exe'
+        if (-not (Test-Path -LiteralPath $guiSource -PathType Leaf)) {
+            throw "adpi-gui build did not produce $guiSource"
+        }
         $extraPayload = [ordered]@{
+            'adpi-gui.exe' = $guiSource
             'WinDivert-2.2.2-A.zip' = $WinDivertPackage
             'WinDivert-NOTICE.txt' = Join-Path $root 'installer/WinDivert-NOTICE.txt'
             'WinDivert-SOURCE-OFFER.txt' = Join-Path $root 'installer/WinDivert-SOURCE-OFFER.txt'

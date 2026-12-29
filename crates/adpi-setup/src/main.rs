@@ -33,6 +33,8 @@ pub(crate) const SETUP_EXE: &str = "adpi-setup.exe";
 pub(crate) const CLI_EXE: &str = "adpi-cli.exe";
 /// Name of the service binary in the payload and the install root.
 pub(crate) const SERVICE_EXE: &str = "adpi-service.exe";
+/// Name of the native desktop GUI binary bundled in the payload.
+pub(crate) const GUI_EXE: &str = "adpi-gui.exe";
 
 const HELP_TEXT: &str = "AdaptiveDPI setup
 
@@ -201,7 +203,7 @@ fn main() -> ExitCode {
 
     let menu = matches!(mode, Mode::Menu);
     let outcome = match mode {
-        Mode::Install => install::run_install(),
+        Mode::Install => install::run_install(!no_pause),
         Mode::Menu => status::run_menu(),
         Mode::Status => status::run_status(),
         Mode::Uninstall => uninstall::run_uninstall(),

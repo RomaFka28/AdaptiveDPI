@@ -224,6 +224,12 @@ Assert-Case 'non-packaged executables warn instead of failing the build' {
     Assert-True ($sourceText -match 'Stale build output') 'stale copies of the packaged names must still fail hard'
 }
 
+Assert-Case 'setup payload builds and bundles adpi-gui.exe separately from release.json' {
+    Assert-True ($sourceText -match "'-p',\s*'adpi-gui'") 'release.ps1 must explicitly build adpi-gui for the setup payload'
+    Assert-True ($sourceText -match '''adpi-gui\.exe''\s*=\s*\$guiSource') 'release.ps1 must add adpi-gui.exe to $extraPayload'
+    Assert-True (-not ($allowedBinaries -ccontains 'adpi-gui.exe')) 'adpi-gui.exe must stay outside release.json allowedBinaries'
+}
+
 Write-Output "release blocked-notice tests: $($script:passed) passed, $($script:failed) failed"
 if ($script:failed -gt 0) {
     exit 1
