@@ -2,7 +2,7 @@
 # One-line installer/updater for AdaptiveDPI on macOS (Apple Silicon, macOS 14.0+).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/RomaFka28/AdaptiveDPI/main/macos/scripts/install.sh | sh
-#   sh macos/scripts/install.sh [--version v1.1.4] [--dry-run] [--help]
+#   sh macos/scripts/install.sh [--version v1.2.0] [--dry-run] [--help]
 set -eu
 
 REPO="RomaFka28/AdaptiveDPI"
@@ -23,7 +23,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --version)
       if [ "$#" -lt 2 ]; then
-        echo "ERROR: --version requires a tag argument (e.g. v1.1.4)" >&2
+        echo "ERROR: --version requires a tag argument (e.g. v1.2.0)" >&2
         exit 2
       fi
       REQ_VERSION="$2"
@@ -37,7 +37,7 @@ Usage:
   install.sh [--version <tag>] [--dry-run] [--help]
 
 Options:
-  --version <tag>  Install a specific release tag (e.g. v1.1.4)
+  --version <tag>  Install a specific release tag (e.g. v1.2.0)
   --dry-run        Resolve release URLs and print actions without modifying /Applications
   --help           Show this help message
 EOF
