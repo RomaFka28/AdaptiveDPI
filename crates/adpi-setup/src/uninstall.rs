@@ -202,10 +202,13 @@ fn remove_service_with(
     if service_parked {
         remove_parked_package(&parked_service)?;
     }
-    if let Some(parked) = parked_shortcut {
-        let _ = fs::remove_file(&parked);
-    }
     let mut parked_scheduled = false;
+    if let Some(parked) = parked_shortcut {
+        if fs::remove_file(&parked).is_err() {
+            let _ = schedule_delete_on_reboot(&parked);
+            parked_scheduled = true;
+        }
+    }
     if let Some(parked) = parked_setup {
         if fs::remove_file(&parked).is_err() {
             let _ = schedule_delete_on_reboot(&parked);

@@ -1130,28 +1130,46 @@ pub fn parse_update_check(raw: &str) -> Option<UpdateCheckSnapshot> {
 /// Formats `adpi-cli update --json` output into a clear Russian summary.
 #[must_use]
 pub fn format_update_apply_summary(raw: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("OK") {
+        return Some(
+            "Обновление службы выполнено. Если в релизе обновлялся интерфейс (GUI) или драйвер WinDivert — скачайте новый AdaptiveDPI-Setup.exe."
+                .to_owned(),
+        );
+    }
+    let value: Value = serde_json::from_str(trimmed).ok()?;
+    if value.get("status").and_then(Value::as_str) == Some("ok")
+        && value.get("elevated").and_then(Value::as_bool) == Some(true)
+    {
+        return Some(
+            "Обновление службы выполнено. Если в релизе обновлялся интерфейс (GUI) или драйвер WinDivert — скачайте новый AdaptiveDPI-Setup.exe."
+                .to_owned(),
+        );
+    }
     let update = value.get("update")?;
     let status = update.get("status").and_then(Value::as_str)?;
-    let installed = update
-        .get("installed_version")
-        .and_then(Value::as_str)
-        .unwrap_or("?");
-    let previous = update
-        .get("previous_version")
-        .and_then(Value::as_str)
-        .unwrap_or("?");
+    let installed = update.get("installed_version").and_then(Value::as_str);
+    let previous = update.get("previous_version").and_then(Value::as_str);
     let text = match status {
-        "up_to_date" => format!("Служба уже обновлена до актуальной версии v{installed}."),
+        "up_to_date" => match installed {
+            Some(ver) => format!("Служба уже обновлена до актуальной версии v{ver}."),
+            None => "Уже установлена актуальная версия.".to_owned(),
+        },
         "installed" => format!(
-            "Служба обновлена: v{previous} → v{installed}. Если в релизе обновлялся интерфейс или WinDivert, запустите новый AdaptiveDPI-Setup.exe."
+            "Служба обновлена: v{} → v{}. Если в релизе обновлялся интерфейс или WinDivert, запустите новый AdaptiveDPI-Setup.exe.",
+            previous.unwrap_or("?"),
+            installed.unwrap_or("?"),
         ),
-        "rolled_back" => format!(
-            "Обновление не удалось, выполнен откат на v{installed}."
-        ),
-        "rollback_failed" => format!(
-            "Обновление и откат завершились с ошибкой. Проверьте установку (v{installed})."
-        ),
+        "rolled_back" => match installed {
+            Some(ver) => format!("Обновление не удалось, выполнен откат на v{ver}."),
+            None => "Обновление не удалось и было безопасно отменено (выполнен откат).".to_owned(),
+        },
+        "rollback_failed" => match installed {
+            Some(ver) => format!(
+                "Обновление и откат завершились с ошибкой. Проверьте установку (v{ver})."
+            ),
+            None => "Ошибка обновления и неполный откат — проверьте состояние службы или переустановите AdaptiveDPI-Setup.exe.".to_owned(),
+        },
         _ => return None,
     };
     Some(text)

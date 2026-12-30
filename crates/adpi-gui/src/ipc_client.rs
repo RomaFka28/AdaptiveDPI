@@ -423,6 +423,19 @@ pub fn output_requires_admin(output: &CliOutput) -> bool {
                 if matches!(code, "admin_required" | "access_denied") {
                     return true;
                 }
+                if code == "update_failed" {
+                    let message = value
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if message.contains("access is denied")
+                        || message.contains("os error 5")
+                        || message.contains("win32 error 5")
+                    {
+                        return true;
+                    }
+                }
             }
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -449,6 +462,244 @@ pub fn parse_elevated_action_args(args: &[String]) -> Result<Option<CliAction>, 
     Err("unexpected command-line arguments".to_owned())
 }
 
+/// Maps the output of an elevated `adpi-cli` invocation into a compact, deterministic exit code.
+///
+/// This avoids writing temp files from an elevated helper while preserving actionable status codes
+/// for the non-elevated GUI parent process.
+#[must_use]
+pub fn classify_elevated_helper_exit_code(
+    action: CliAction,
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> i32 {
+    if success {
+        if action == CliAction::UpdateApply {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+                let status = value
+                    .get("update")
+                    .and_then(|u| u.get("status"))
+                    .and_then(serde_json::Value::as_str);
+                if status == Some("up_to_date") {
+                    return 10;
+                }
+            }
+        }
+        return 0;
+    }
+
+    for raw in [stderr, stdout] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut code = String::new();
+        let mut message = String::new();
+        let mut update_status = String::new();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            code = value
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            message = value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            update_status = value
+                .get("update")
+                .and_then(|u| u.get("status"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+        }
+        let haystack = format!("{code} {message} {}", trimmed.to_ascii_lowercase());
+
+        if update_status == "rolled_back" {
+            return 25;
+        }
+        if update_status == "rollback_failed" {
+            return 26;
+        }
+        if matches!(code.as_str(), "service_not_installed" | "not_found") {
+            return 20;
+        }
+        if matches!(code.as_str(), "admin_required" | "access_denied") {
+            return 21;
+        }
+        if code == "transport_closed" {
+            return 22;
+        }
+        if code.contains("timeout") {
+            return 23;
+        }
+        if matches!(code.as_str(), "invalid_state" | "service_state") {
+            return 24;
+        }
+        if haystack.contains("attestation") || haystack.contains("signature") {
+            return 27;
+        }
+        if haystack.contains("network")
+            || haystack.contains("http")
+            || haystack.contains("download")
+            || haystack.contains("connect")
+        {
+            return 28;
+        }
+        if matches!(code.as_str(), "update_failed" | "update_unavailable") {
+            return 29;
+        }
+    }
+    1
+}
+
+/// Converts a compact exit code from the elevated helper back into a `CliOutput`.
+#[must_use]
+pub fn elevated_exit_code_to_output(action: CliAction, code: i32, raw_stderr: &str) -> CliOutput {
+    let err_json = |err_code: &str, message: &str| {
+        serde_json::json!({
+            "code": err_code,
+            "message": message,
+            "status": "error",
+        })
+        .to_string()
+    };
+
+    match code {
+        0 => CliOutput {
+            success: true,
+            stdout: if action == CliAction::UpdateApply {
+                r#"{"status":"ok","elevated":true}"#.to_owned()
+            } else {
+                r#"{"status":"ok"}"#.to_owned()
+            },
+            stderr: String::new(),
+        },
+        10 => CliOutput {
+            success: true,
+            stdout: r#"{"check_only":false,"update":{"status":"up_to_date"}}"#.to_owned(),
+            stderr: String::new(),
+        },
+        1223 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "uac_cancelled",
+                "Запрос прав администратора отменён пользователем",
+            ),
+        },
+        2 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json("invalid_action", "Недопустимая привилегированная команда."),
+        },
+        3 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "cli_not_found",
+                "Не найден безопасный adpi-cli.exe рядом с интерфейсом.",
+            ),
+        },
+        20 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "service_not_installed",
+                "Служба AdaptiveDPI не установлена. Запустите установщик AdaptiveDPI-Setup.exe.",
+            ),
+        },
+        21 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "admin_required",
+                "Требуются права администратора. Подтвердите запрос UAC и повторите попытку.",
+            ),
+        },
+        22 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "transport_closed",
+                "Служба AdaptiveDPI остановлена. Нажмите «Включить службу», чтобы запустить защиту.",
+            ),
+        },
+        23 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "timeout",
+                "Служба AdaptiveDPI не ответила вовремя. Повторите попытку.",
+            ),
+        },
+        24 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "invalid_state",
+                "Некорректное состояние службы для этой операции.",
+            ),
+        },
+        25 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "rolled_back",
+                "Обновление не удалось и было безопасно отменено (выполнен откат).",
+            ),
+        },
+        26 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "rollback_failed",
+                "Ошибка обновления и неполный откат — проверьте состояние службы или переустановите AdaptiveDPI-Setup.exe.",
+            ),
+        },
+        27 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "signature_invalid",
+                "Проверка цифровой подписи релиза не пройдена.",
+            ),
+        },
+        28 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "network_error",
+                "Не удалось загрузить обновление с GitHub (ошибка сети).",
+            ),
+        },
+        29 => CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: err_json(
+                "update_failed",
+                "Ошибка обновления службы. Проверьте журнал или установите новый AdaptiveDPI-Setup.exe.",
+            ),
+        },
+        other => {
+            let trimmed = raw_stderr.trim();
+            let stderr = if trimmed.is_empty() {
+                format!(
+                    "не удалось выполнить действие с правами администратора (код выхода: {other})"
+                )
+            } else {
+                trimmed.to_owned()
+            };
+            CliOutput {
+                success: false,
+                stdout: String::new(),
+                stderr,
+            }
+        }
+    }
+}
+
 /// Executes one allowlisted privileged `adpi-cli` action without spawning any console window.
 ///
 /// Resolves `adpi-cli.exe` strictly beside the current executable (never via `PATH`).
@@ -472,14 +723,14 @@ pub fn run_elevated_helper(action: CliAction) -> i32 {
         return 3;
     }
     let mut cmd = ProcessCommand::new(&cli_exe);
-    cmd.args(action.args())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args(action.args()).stdin(Stdio::null());
     hide_console_window(&mut cmd);
-    match cmd.status() {
-        Ok(status) if status.success() => 0,
-        Ok(status) => status.code().map_or(1, |code| code.clamp(1, 125)),
+    match cmd.output() {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            classify_elevated_helper_exit_code(action, output.status.success(), &stdout, &stderr)
+        }
         Err(_) => 1,
     }
 }
@@ -502,6 +753,31 @@ fn is_unc_or_nul(raw: &str) -> bool {
     bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
 }
 
+fn has_reparse_point_ancestor(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        for ancestor in path.ancestors() {
+            if ancestor.parent().is_none() {
+                // Skip filesystem root (e.g. `C:\`).
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
+                return true;
+            };
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    false
+}
+
 fn is_safe_local_file(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     if raw.is_empty() || is_unc_or_nul(&raw) || !path.is_absolute() {
@@ -513,19 +789,18 @@ fn is_safe_local_file(path: &Path) -> bool {
     if !meta.is_file() {
         return false;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
+    if has_reparse_point_ancestor(path) {
+        return false;
     }
     true
 }
 
 #[cfg(windows)]
-fn run_elevated_self_action(verb: &str, cancel: &AtomicBool) -> Result<CliOutput, String> {
+fn run_elevated_self_action(
+    action: CliAction,
+    verb: &str,
+    cancel: &AtomicBool,
+) -> Result<CliOutput, String> {
     const SCRIPT: &str = "\
 try {\
 $p = Start-Process -FilePath $env:ADPI_ELEVATE_EXE -ArgumentList @('--elevated-action', $env:ADPI_ELEVATE_ACTION) -Verb RunAs -Wait -PassThru;\
@@ -635,33 +910,10 @@ throw\
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
 
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes);
     match status.code() {
-        Some(0) => Ok(CliOutput {
-            success: true,
-            stdout: String::new(),
-            stderr: String::new(),
-        }),
-        Some(1223) => Ok(CliOutput {
-            success: false,
-            stdout: String::new(),
-            stderr: r#"{"code":"uac_cancelled","message":"Запрос прав администратора отменён пользователем","status":"error"}"#.to_owned(),
-        }),
-        other => {
-            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
-            let msg = if stderr.is_empty() {
-                format!(
-                    "не удалось выполнить действие с правами администратора (код выхода: {})",
-                    other.map_or_else(|| "unknown".to_owned(), |c| c.to_string())
-                )
-            } else {
-                stderr
-            };
-            Ok(CliOutput {
-                success: false,
-                stdout: String::new(),
-                stderr: msg,
-            })
-        }
+        Some(code) => Ok(elevated_exit_code_to_output(action, code, &stderr_str)),
+        None => Ok(elevated_exit_code_to_output(action, 1, &stderr_str)),
     }
 }
 
@@ -830,7 +1082,7 @@ impl CliRunner for ProcessCliRunner {
             if let Some(verb) = action.elevated_verb() {
                 if output_requires_admin(&output) && !cancel.load(Ordering::Relaxed) {
                     #[cfg(windows)]
-                    return run_elevated_self_action(verb, cancel);
+                    return run_elevated_self_action(action, verb, cancel);
                     #[cfg(not(windows))]
                     let _ = verb;
                 }
@@ -983,7 +1235,11 @@ pub fn open_settings_folder() -> Result<(), String> {
         .ok_or_else(|| "переменная ProgramData не задана".to_owned())?;
     let folder = PathBuf::from(program_data).join("AdaptiveDPI");
     let raw = folder.to_string_lossy();
-    if is_unc_or_nul(&raw) || !folder.is_absolute() || !folder.is_dir() {
+    if is_unc_or_nul(&raw)
+        || !folder.is_absolute()
+        || !folder.is_dir()
+        || has_reparse_point_ancestor(&folder)
+    {
         return Err(format!("папка настроек не найдена: {}", folder.display()));
     }
     let explorer = system_explorer_path()?;
@@ -1009,20 +1265,20 @@ pub fn open_releases_page() -> Result<(), String> {
 
 /// Launches the installed `adpi-setup.exe --uninstall` from the install root.
 ///
-/// Looks strictly at `<current_exe>/../../adpi-setup.exe` with fallback to
-/// `%ProgramFiles%\AdaptiveDPI\adpi-setup.exe` and rejects UNC/reparse-point paths.
+/// Prefers the authoritative `%ProgramFiles%\AdaptiveDPI\adpi-setup.exe`, falling back to
+/// `<current_exe>/../../adpi-setup.exe` only when `ProgramFiles` is unset. Rejects UNC and
+/// reparse-point paths (including ancestors).
 pub fn launch_installed_uninstaller() -> Result<(), String> {
     if !cfg!(windows) {
         return Err("удаление поддерживается только на Windows".to_owned());
     }
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(pf).join("AdaptiveDPI").join("adpi-setup.exe"));
+    } else if let Ok(exe) = std::env::current_exe() {
         if let Some(root) = exe.parent().and_then(Path::parent) {
             candidates.push(root.join("adpi-setup.exe"));
         }
-    }
-    if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(pf).join("AdaptiveDPI").join("adpi-setup.exe"));
     }
 
     let setup_exe = candidates

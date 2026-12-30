@@ -225,6 +225,9 @@ impl AdaptiveDpiApp {
                     }
                     if let Some(auto_val) = autostart {
                         self.state.apply_autostart_status_json(&auto_val);
+                    } else {
+                        self.state.autostart_enabled = None;
+                        self.state.autostart_start_mode = None;
                     }
                     self.tray.update(&self.state.tray);
                 }
@@ -336,6 +339,11 @@ impl AdaptiveDpiApp {
         if self.rx.is_none() {
             self.rx = keep;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_ui_action(&mut self, ctx: &egui::Context, action: UiAction) {
+        self.handle_action(ctx, action);
     }
 
     fn handle_action(&mut self, ctx: &egui::Context, action: UiAction) {

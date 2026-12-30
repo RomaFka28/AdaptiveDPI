@@ -1124,6 +1124,10 @@ mod tests {
             "",
             r#"{"code":"transport_closed","message":"pipe closed","status":"error"}"#
         )));
+        assert!(output_requires_admin(&make(
+            "",
+            r#"{"code":"update_failed","message":"Access is denied. (os error 5)","status":"error"}"#
+        )));
         assert!(!output_requires_admin(&make("all ok", "")));
     }
 
@@ -1263,32 +1267,17 @@ mod tests {
             .is_some_and(|e| e.contains("Включить службу")));
         assert_eq!(app.state().autostart_enabled, Some(false));
 
-        // Verify clicking PrimaryToggle when offline renders and maps to StartService.
+        // Simulate clicking the «Включить службу» button through handle_action.
         let ctx = eframe::egui::Context::default();
-        let input = eframe::egui::RawInput {
-            screen_rect: Some(eframe::egui::Rect::from_min_size(
-                eframe::egui::pos2(0.0_f32, 0.0_f32),
-                eframe::egui::vec2(1040.0_f32, 680.0_f32),
-            )),
-            ..Default::default()
-        };
+        let screen = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(0.0_f32, 0.0_f32),
+            eframe::egui::vec2(1040.0_f32, 680.0_f32),
+        );
+        let mut button_pos = None;
         let mut seen_enable_service = false;
-        let _ = ctx.run(input, |ctx| {
-            eframe::egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = crate::views::render_overview_tab(
-                    ui,
-                    app.state(),
-                    crate::theme::BackdropMood::Offline,
-                );
-            });
-        });
-        // Check button text via a second layout pass inspecting shapes.
         let output = ctx.run(
             eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(
-                    eframe::egui::pos2(0.0_f32, 0.0_f32),
-                    eframe::egui::vec2(1040.0_f32, 680.0_f32),
-                )),
+                screen_rect: Some(screen),
                 ..Default::default()
             },
             |ctx| {
@@ -1305,10 +1294,188 @@ mod tests {
             if let eframe::egui::Shape::Text(t) = &clipped.shape {
                 if t.galley.text() == "Включить службу" {
                     seen_enable_service = true;
+                    button_pos = Some(clipped.shape.visual_bounding_rect().center());
                 }
             }
         }
         assert!(seen_enable_service);
+        let click_pos = button_pos.expect("button position");
+
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    eframe::egui::Event::PointerMoved(click_pos),
+                    eframe::egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: eframe::egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: eframe::egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = crate::views::render_overview_tab(
+                        ui,
+                        app.state(),
+                        crate::theme::BackdropMood::Offline,
+                    );
+                });
+            },
+        );
+        let mut triggered = None;
+        let _ = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![eframe::egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: eframe::egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: eframe::egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    triggered = crate::views::render_overview_tab(
+                        ui,
+                        app.state(),
+                        crate::theme::BackdropMood::Offline,
+                    );
+                });
+            },
+        );
+        assert_eq!(triggered, Some(crate::views::UiAction::PrimaryToggle));
+
+        app.trigger_ui_action(&ctx, crate::views::UiAction::PrimaryToggle);
+        for _ in 0..100 {
+            app.drain_events();
+            if !app.state().busy
+                && runner
+                    .calls
+                    .lock()
+                    .expect("lock")
+                    .iter()
+                    .filter(|c| **c == CliAction::Status)
+                    .count()
+                    >= 2
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let calls = runner.calls.lock().expect("lock").clone();
+        assert!(
+            calls.contains(&CliAction::StartService),
+            "expected StartService call, got {calls:?}"
+        );
+        assert!(
+            app.state().service_available,
+            "service should become available after StartService + refresh"
+        );
+    }
+
+    #[test]
+    fn elevated_exit_code_classification_and_mapping() {
+        use crate::ipc_client::{classify_elevated_helper_exit_code, elevated_exit_code_to_output};
+
+        assert_eq!(
+            classify_elevated_helper_exit_code(CliAction::StartService, true, "{}", ""),
+            0
+        );
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::UpdateApply,
+                true,
+                r#"{"update":{"status":"up_to_date"}}"#,
+                ""
+            ),
+            10
+        );
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::StartService,
+                false,
+                "",
+                r#"{"code":"service_not_installed","message":"missing"}"#
+            ),
+            20
+        );
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::StartService,
+                false,
+                "",
+                r#"{"code":"admin_required","message":"denied"}"#
+            ),
+            21
+        );
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::UpdateApply,
+                false,
+                r#"{"update":{"status":"rolled_back"}}"#,
+                ""
+            ),
+            25
+        );
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::UpdateApply,
+                false,
+                r#"{"update":{"status":"rollback_failed"}}"#,
+                ""
+            ),
+            26
+        );
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::UpdateApply,
+                false,
+                "",
+                r#"{"code":"update_failed","message":"signature attestation failed"}"#
+            ),
+            27
+        );
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::UpdateApply,
+                false,
+                "",
+                r#"{"code":"update_failed","message":"network download error"}"#
+            ),
+            28
+        );
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::UpdateApply,
+                false,
+                "",
+                r#"{"code":"update_failed","message":"unexpected error"}"#
+            ),
+            29
+        );
+
+        let ok_update = elevated_exit_code_to_output(CliAction::UpdateApply, 0, "");
+        assert!(ok_update.success);
+        assert!(crate::model::format_update_apply_summary(&ok_update.stdout)
+            .is_some_and(|s| s.contains("Обновление службы выполнено")));
+
+        let up_to_date = elevated_exit_code_to_output(CliAction::UpdateApply, 10, "");
+        assert!(up_to_date.success);
+        assert!(crate::model::format_update_apply_summary(&up_to_date.stdout)
+            .is_some_and(|s| s.contains("актуальная")));
+
+        let rolled_back = elevated_exit_code_to_output(CliAction::UpdateApply, 25, "");
+        assert!(!rolled_back.success);
+        assert!(crate::model::format_cli_error(&rolled_back.stderr).contains("откат"));
+
+        let cancelled = elevated_exit_code_to_output(CliAction::StartService, 1223, "");
+        assert!(!cancelled.success);
+        assert!(crate::model::format_cli_error(&cancelled.stderr).contains("UAC"));
     }
 
     #[test]

@@ -45,3 +45,6 @@ strip = "symbols"
 lto = "thin"
 codegen-units = 1
 opt-level = "s"
+
+[profile.release.package.adpi-service]
+opt-level = 3
