@@ -925,3 +925,50 @@ fn validate_rules_rejects_line_separators_and_inline_proxies_extract() {
     let status2 = inspect_clash_profile(&bad_first).expect("inspect skips bad scalar");
     assert_eq!(status2.fallback_group.as_deref(), Some("GoodFallback"));
 }
+
+#[test]
+fn inline_comments_and_apostrophes_in_flow_mappings_and_fallback() {
+    // a) multiline flow-mapping with # comment and no apostrophe
+    let multiline_comment = "\
+proxy-groups:
+  - { name: Bob Proxy # main
+    # full-line comment inside flow mapping
+    , type: select, proxies: [Node1] }
+rules:
+  - MATCH,DIRECT
+";
+    assert_eq!(
+        detect_fallback_group(multiline_comment).as_deref(),
+        Some("Bob Proxy")
+    );
+
+    // b) single-line flow-mapping with apostrophe in plain scalar and trailing comment
+    let trailing_comment = "\
+proxy-groups:
+  - { name: Bob's Proxy, type: select } # trailing
+rules:
+  - MATCH,DIRECT
+";
+    assert_eq!(
+        detect_fallback_group(trailing_comment).as_deref(),
+        Some("Bob's Proxy")
+    );
+
+    // c) proxies flow list with apostrophe in plain scalar and trailing comment
+    let managed_fallback = format!(
+        "proxy-groups:\n  {CLASH_GROUP_BLOCK_BEGIN}\n  - name: '{CLASH_ADAPTIVE_GROUP_NAME}'\n    type: fallback\n    proxies: [DIRECT, Bob's] # comment\n  {CLASH_GROUP_BLOCK_END}\nrules:\n  - MATCH,DIRECT\n"
+    );
+    let status =
+        inspect_clash_profile(&managed_fallback).expect("inspect fallback with apostrophe");
+    assert!(status.has_adaptive_group);
+    assert_eq!(status.fallback_group.as_deref(), Some("Bob's"));
+
+    // d) unmanaged AdaptiveDPI group inside multiline flow-mapping with # comment must be rejected
+    let dup_flow = format!(
+        "proxy-groups:\n  - {{ name: {CLASH_ADAPTIVE_GROUP_NAME} # unmanaged\n    # inside\n    , type: select, proxies: [Proxy] }}\n  - name: Proxy\n    type: select\nrules:\n  - MATCH,Proxy\n"
+    );
+    let rules = vec![allow_rule("discord.com", &[])];
+    let err = patch_clash_profile_with_fallback(&dup_flow, &rules, &[ClashServiceGroup::Discord])
+        .expect_err("duplicate unmanaged adaptive group in multiline flow mapping must fail");
+    assert!(matches!(err, ClashPatchError::MalformedMarkers(_)));
+}

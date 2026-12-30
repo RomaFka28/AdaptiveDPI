@@ -648,7 +648,7 @@ fn is_yaml_block_scalar_indicator(value: &str) -> bool {
         match ch {
             '-' | '+' if !seen_chomp => seen_chomp = true,
             '1'..='9' if !seen_indent => seen_indent = true,
-            ' ' | '\t' | '#' => return true,
+            ' ' | '\t' => return true,
             _ => return false,
         }
     }
@@ -1032,9 +1032,14 @@ fn parse_unmanaged_proxy_groups(
             continue;
         }
         if let Some((mut buf, mut depth)) = flow_buf.take() {
+            let clean = strip_inline_comment(trimmed).trim();
+            if clean.is_empty() {
+                flow_buf = Some((buf, depth));
+                continue;
+            }
             buf.push(' ');
-            buf.push_str(trimmed);
-            depth += flow_brace_delta(trimmed);
+            buf.push_str(clean);
+            depth += flow_brace_delta(clean);
             if depth <= 0 {
                 if let Some(parsed) = parse_flow_group_mapping(&buf) {
                     groups.push(parsed);
@@ -1060,13 +1065,14 @@ fn parse_unmanaged_proxy_groups(
                 let after_dash_ws = after_dash_raw.len() - after_dash_raw.trim_start().len();
                 let after_dash = after_dash_raw.trim_start();
                 if after_dash.starts_with('{') {
-                    let depth = flow_brace_delta(after_dash);
+                    let clean_after = strip_inline_comment(after_dash).trim();
+                    let depth = flow_brace_delta(clean_after);
                     if depth <= 0 {
-                        if let Some(parsed) = parse_flow_group_mapping(after_dash) {
+                        if let Some(parsed) = parse_flow_group_mapping(clean_after) {
                             groups.push(parsed);
                         }
                     } else {
-                        flow_buf = Some((after_dash.to_owned(), depth));
+                        flow_buf = Some((clean_after.to_owned(), depth));
                     }
                     continue;
                 }
@@ -1323,6 +1329,7 @@ fn strip_inline_comment(value: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut can_open_quote = true;
     let bytes = value.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1334,6 +1341,7 @@ fn strip_inline_comment(value: &str) -> &str {
                 escaped = true;
             } else if b == b'"' {
                 in_double = false;
+                can_open_quote = false;
             }
         } else if in_single {
             if b == b'\'' {
@@ -1341,12 +1349,14 @@ fn strip_inline_comment(value: &str) -> &str {
                     i += 1;
                 } else {
                     in_single = false;
+                    can_open_quote = false;
                 }
             }
         } else {
             match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                b'"' if can_open_quote => in_double = true,
+                b'\'' if can_open_quote => in_single = true,
                 b'#' if i == 0
                     || bytes[i - 1] == b' '
                     || bytes[i - 1] == b'\t'
@@ -1354,7 +1364,12 @@ fn strip_inline_comment(value: &str) -> &str {
                 {
                     return &value[..i];
                 }
-                _ => {}
+                b':' | b',' | b'[' | b'{' => {
+                    can_open_quote = true;
+                }
+                _ => {
+                    can_open_quote = false;
+                }
             }
         }
         i += 1;
