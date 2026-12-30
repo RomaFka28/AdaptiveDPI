@@ -105,6 +105,9 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 `
             -Version "${{ steps.meta.outputs.version }}" `
             -WinDivertPackage "${{ steps.windivert.outputs.path }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "scripts/release.ps1 failed with exit code $LASTEXITCODE"
+          }
 
       - name: Sign release manifest
         shell: pwsh
@@ -120,6 +123,9 @@ jobs:
             powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-sign.ps1 `
               -DistDirectory "dist/${{ steps.meta.outputs.version }}" `
               -KeyPath $keyPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "scripts/release-sign.ps1 failed with exit code $LASTEXITCODE"
+            }
           }
           finally {
             Remove-Item -LiteralPath $keyPath -Force -ErrorAction SilentlyContinue

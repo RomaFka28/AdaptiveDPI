@@ -138,6 +138,18 @@ fn setup_release_metadata_round_trip_and_verification() {
         .unwrap();
     assert_eq!(path, dest.join("AdaptiveDPI-Setup-v1.3.0.exe"));
     assert_eq!(fs::read(&path).unwrap(), setup_bytes);
+    // 1b. Re-running with an already-verified file returns immediately without re-downloading.
+    let mut reuse_responses = responses.clone();
+    reuse_responses.remove(setup_api_url);
+    let mut reuse_client = ReleaseClient::new(MapTransport {
+        responses: reuse_responses,
+        calls: Vec::new(),
+    });
+    let reused = reuse_client
+        .download_verified_setup(&metadata, &ExpectedSigTrust("valid-sig"), &dest)
+        .unwrap();
+    assert_eq!(reused, path);
+    assert!(reuse_client.transport.calls.is_empty());
     let _ = fs::remove_dir_all(&dest);
 
     // 2. Bad signature fails BEFORE downloading setup binary

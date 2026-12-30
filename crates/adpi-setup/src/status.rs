@@ -1526,25 +1526,27 @@ impl CliSource {
     }
 }
 
-/// Copies the updater-installed root binaries over the package copies the
-/// menu runs. Missing root sources are skipped; copy or rename failures are
-/// returned to the caller instead of being silently ignored.
+/// Copies the updater-installed root CLI binary over the package copy the
+/// menu runs, and removes any stale duplicate `service\adpi-service.exe`.
+/// Missing root source is skipped; copy or rename failures are returned to the
+/// caller instead of being silently ignored.
 fn sync_root_binaries(install_root: &Path) -> Result<(), SetupFailure> {
     let service_dir = install_root.join(crate::SERVICE_SUBDIR);
-    for name in [CLI_EXE, SERVICE_EXE] {
-        let source = install_root.join(name);
-        match fs::symlink_metadata(&source) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(SetupFailure::plain(format!(
-                    "Не удалось проверить {}: {error}",
-                    source.display()
-                )));
-            }
-            Ok(_) => {}
+    let source = install_root.join(CLI_EXE);
+    match fs::symlink_metadata(&source) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(SetupFailure::plain(format!(
+                "Не удалось проверить {}: {error}",
+                source.display()
+            )));
         }
-        crate::install::replace_binary_in_dir(install_root, &service_dir, name)?;
+        Ok(_) => {
+            crate::install::replace_binary_in_dir(install_root, &service_dir, CLI_EXE)?;
+        }
     }
+    let stale_service = service_dir.join(SERVICE_EXE);
+    let _ = fs::remove_file(&stale_service);
     Ok(())
 }
 
@@ -2374,7 +2376,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_root_binaries_replaces_package_copies() {
+    fn sync_root_binaries_replaces_cli_and_removes_stale_service_copy() {
         let root = scratch("sync-root");
         let service = root.join(crate::SERVICE_SUBDIR);
         fs::create_dir_all(&service).expect("service dir");
@@ -2387,14 +2389,21 @@ mod tests {
             fs::read(service.join(crate::CLI_EXE)).expect("cli"),
             b"new cli"
         );
-        assert_eq!(
-            fs::read(service.join(crate::SERVICE_EXE)).expect("service"),
-            b"new service"
+        assert!(
+            !service.join(crate::SERVICE_EXE).exists(),
+            "stale service\\adpi-service.exe duplicate must be removed"
         );
-        assert!(!service.join(format!("{}.new", crate::CLI_EXE)).exists());
-        assert!(!service
-            .join(format!("{}.old-{}", crate::CLI_EXE, std::process::id()))
-            .exists());
+        assert!(
+            !service
+                .read_dir()
+                .expect("read service dir")
+                .flatten()
+                .any(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.contains(".new-") || name.contains(".old-")
+                }),
+            "no leftover .new-* or .old-* files"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2416,18 +2425,13 @@ mod tests {
     fn sync_root_binaries_returns_error_when_replacement_fails() {
         let root = scratch("sync-root-fail");
         let service = root.join(crate::SERVICE_SUBDIR);
-        fs::create_dir_all(&service).expect("service dir");
+        // Make `service` a regular file so staging into `service\<cli>.new-*` fails deterministically.
+        fs::create_dir_all(&root).expect("root dir");
+        fs::write(&service, b"not a directory").expect("blocking file");
         fs::write(root.join(crate::CLI_EXE), b"new cli").expect("root cli");
-        fs::write(service.join(crate::CLI_EXE), b"old cli").expect("existing cli");
-        // Block the staging `.new` path with a directory so replacement fails.
-        fs::create_dir_all(service.join(format!("{}.new", crate::CLI_EXE)))
-            .expect("blocking directory");
         let err = sync_root_binaries(&root).expect_err("replacement failure must be returned");
         assert!(!err.to_string().is_empty());
-        assert_eq!(
-            fs::read(service.join(crate::CLI_EXE)).expect("existing cli intact"),
-            b"old cli"
-        );
+        assert!(service.is_file());
         let _ = fs::remove_dir_all(&root);
     }
 

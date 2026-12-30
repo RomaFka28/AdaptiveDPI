@@ -19,8 +19,8 @@ use adpi_config::clash_verge::{
 };
 use adpi_config::schema::{DomainRule, MAX_CONFIG_FILE_BYTES};
 use adpi_config::{
-    load_domains_file, parse_user_domains, read_user_domains, validate_local_config_path,
-    DOMAINS_FILE,
+    load_domains_file, parse_domains_file, parse_user_domains, read_user_domains,
+    validate_local_config_path, DOMAINS_FILE,
 };
 #[cfg(test)]
 use adpi_config::{DomainsFile, RuleAction};
@@ -73,6 +73,9 @@ pub fn parse_args(rest: &[String]) -> Result<ClashAction, String> {
     while i < flags.len() {
         match flags[i].as_str() {
             "--profile" if i + 1 < flags.len() => {
+                if flags[i + 1].starts_with("--") {
+                    return Err("--profile requires a value".to_owned());
+                }
                 if profile.is_some() {
                     return Err("duplicate --profile flag".to_owned());
                 }
@@ -80,6 +83,9 @@ pub fn parse_args(rest: &[String]) -> Result<ClashAction, String> {
                 i += 2;
             }
             "--config-dir" if sub == "patch" && i + 1 < flags.len() => {
+                if flags[i + 1].starts_with("--") {
+                    return Err("--config-dir requires a value".to_owned());
+                }
                 if config_dir.is_some() {
                     return Err("duplicate --config-dir flag".to_owned());
                 }
@@ -87,6 +93,9 @@ pub fn parse_args(rest: &[String]) -> Result<ClashAction, String> {
                 i += 2;
             }
             "--services" if sub == "patch" && i + 1 < flags.len() => {
+                if flags[i + 1].starts_with("--") {
+                    return Err("--services requires a value".to_owned());
+                }
                 if services.is_some() {
                     return Err("duplicate --services flag".to_owned());
                 }
@@ -461,12 +470,18 @@ fn load_domain_rules_from_dir(dir: &Path) -> Result<Vec<DomainRule>, (&'static s
             "domains.toml is not valid UTF-8".to_owned(),
         )
     })?;
-    let mut rules = parse_user_domains(&raw)
+    let mut rules = parse_domains_file(&raw)
         .map_err(|e| ("config_invalid", e.to_string()))?
         .rules;
     if let Some(user_raw) = read_user_domains(dir).map_err(|e| ("config_invalid", e.to_string()))? {
         let user_rules =
             parse_user_domains(&user_raw).map_err(|e| ("config_invalid", e.to_string()))?;
+        let overridden: std::collections::BTreeSet<_> = user_rules
+            .rules
+            .iter()
+            .map(|rule| rule.pattern.as_str())
+            .collect();
+        rules.retain(|rule| !overridden.contains(rule.pattern.as_str()));
         rules.extend(user_rules.rules);
     }
     Ok(rules)
@@ -870,6 +885,12 @@ pub fn run_patch(input: &str, output: &str, domains_path: Option<&str>, json: bo
 
     let mut rules = domains.rules.clone();
     if let Some(extra) = user_domains.as_ref() {
+        let overridden: std::collections::BTreeSet<_> = extra
+            .rules
+            .iter()
+            .map(|rule| rule.pattern.as_str())
+            .collect();
+        rules.retain(|rule| !overridden.contains(rule.pattern.as_str()));
         rules.extend(extra.rules.iter().cloned());
     }
     let direct_rules = collect_direct_rules(&rules);
@@ -885,31 +906,23 @@ pub fn run_patch(input: &str, output: &str, domains_path: Option<&str>, json: bo
     }
 
     let input_path = Path::new(input);
-    let meta = match fs::metadata(input_path) {
-        Ok(meta) => meta,
-        Err(error) => {
-            return RunResult::failed(
-                ExitCode::Runtime,
-                error_output(
-                    json,
-                    "input_read_failed",
-                    &format!("failed to read {}: {error}", input_path.display()),
-                ),
-            );
+    let raw_bytes = match read_safe_bytes_limited(input_path, MAX_YAML_BYTES) {
+        Ok(bytes) => bytes,
+        Err((code, message)) => {
+            return RunResult::failed(ExitCode::Runtime, error_output(json, code, &message));
         }
     };
-    if meta.len() > MAX_YAML_BYTES {
+    if raw_bytes.contains(&0) {
         return RunResult::failed(
             ExitCode::Runtime,
             error_output(
                 json,
-                "input_too_large",
-                &format!("input YAML exceeds {MAX_YAML_BYTES} bytes"),
+                "input_read_failed",
+                "input YAML contains unexpected NUL bytes",
             ),
         );
     }
-
-    let raw_yaml = match fs::read_to_string(input_path) {
+    let raw_yaml = match String::from_utf8(raw_bytes) {
         Ok(content) => content,
         Err(error) => {
             return RunResult::failed(
@@ -917,7 +930,7 @@ pub fn run_patch(input: &str, output: &str, domains_path: Option<&str>, json: bo
                 error_output(
                     json,
                     "input_read_failed",
-                    &format!("failed to read {}: {error}", input_path.display()),
+                    &format!("input YAML is not valid UTF-8: {error}"),
                 ),
             );
         }
@@ -938,15 +951,8 @@ pub fn run_patch(input: &str, output: &str, domains_path: Option<&str>, json: bo
         };
 
     let output_path = Path::new(output);
-    if let Err(error) = fs::write(output_path, &content) {
-        return RunResult::failed(
-            ExitCode::Runtime,
-            error_output(
-                json,
-                "output_write_failed",
-                &format!("failed to write {}: {error}", output_path.display()),
-            ),
-        );
+    if let Err((code, message)) = atomic_write_file(output_path, content.as_bytes()) {
+        return RunResult::failed(ExitCode::Runtime, error_output(json, code, &message));
     }
 
     let rendered = if json {
@@ -1134,6 +1140,76 @@ mod tests {
         );
         assert_eq!(restored.code, ExitCode::Ok);
         assert_eq!(fs::read_to_string(&profile).unwrap(), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_args_rejects_flag_as_value() {
+        assert!(parse_args(&[
+            "status".to_owned(),
+            "--profile".to_owned(),
+            "--json".to_owned(),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            "patch".to_owned(),
+            "--config-dir".to_owned(),
+            "--services".to_owned(),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            "patch".to_owned(),
+            "--services".to_owned(),
+            "--profile".to_owned(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn load_domain_rules_overrides_base_pattern_with_user_rule() {
+        let dir = temp_dir("domain-override");
+        fs::write(
+            dir.join(DOMAINS_FILE),
+            "version = 1\n[[rules]]\npattern = \"example.com\"\naction = \"allow\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("domains.user.toml"),
+            "version = 1\n[[rules]]\npattern = \"example.com\"\naction = \"exclude\"\n",
+        )
+        .unwrap();
+        let rules = load_domain_rules_from_dir(&dir).expect("loads merged rules");
+        assert_eq!(rules.len(), 1, "overridden pattern must not duplicate");
+        assert_eq!(rules[0].action, RuleAction::Exclude);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_patch_rejects_nul_bytes_in_input_yaml() {
+        let dir = temp_dir("patch-nul");
+        let domains = dir.join(DOMAINS_FILE);
+        fs::write(
+            &domains,
+            "version = 1\n[[rules]]\npattern = \"discord.com\"\naction = \"allow\"\n",
+        )
+        .unwrap();
+        let input = dir.join("in.yaml");
+        let output = dir.join("out.yaml");
+        fs::write(&input, b"rules:\n  - MATCH,PROXY\0\n").unwrap();
+        let result = run_patch(
+            &input.display().to_string(),
+            &output.display().to_string(),
+            Some(&domains.display().to_string()),
+            true,
+        );
+        assert_eq!(result.code, ExitCode::Runtime);
+        assert!(
+            result.stdout.contains("NUL") || result.stderr.contains("NUL"),
+            "stdout={}, stderr={}",
+            result.stdout,
+            result.stderr
+        );
+        assert!(!output.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

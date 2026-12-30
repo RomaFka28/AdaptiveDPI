@@ -613,7 +613,13 @@ mod tests {
                 crate::ipc_client::CalibrateTarget::All,
                 Some("discord"),
             ),
-            vec!["clash", "status", "--json", "--profile", r"C:\profiles\my.yaml"]
+            vec![
+                "clash",
+                "status",
+                "--json",
+                "--profile",
+                r"C:\profiles\my.yaml"
+            ]
         );
     }
 
@@ -756,10 +762,7 @@ mod tests {
         let no_groups_status = r#"{"backup_exists":true,"has_rules_section":true,"has_proxy_groups_section":false,"malformed_markers":false,"managed_rule_count":12,"patched":true,"profile":"C:\\p.yaml","has_adaptive_group":false,"fallback_group":null}"#;
         let ngtext =
             crate::model::format_clash_status_summary(no_groups_status).expect("no-groups summary");
-        assert!(
-            ngtext.contains("нет секции proxy-groups"),
-            "got: {ngtext}"
-        );
+        assert!(ngtext.contains("нет секции proxy-groups"), "got: {ngtext}");
         assert!(
             !ngtext.contains("старый DIRECT-патч"),
             "must not warn legacy when no proxy-groups: {ngtext}"
@@ -1266,9 +1269,7 @@ mod tests {
             "clash-patch".to_owned(),
         ])
         .is_err());
-        assert!(
-            parse_elevated_action_args(&["--unknown".to_owned(), "start".to_owned()]).is_err()
-        );
+        assert!(parse_elevated_action_args(&["--unknown".to_owned(), "start".to_owned()]).is_err());
     }
 
     #[test]
@@ -1641,8 +1642,10 @@ mod tests {
 
         let up_to_date = elevated_exit_code_to_output(CliAction::UpdateApply, 10, "");
         assert!(up_to_date.success);
-        assert!(crate::model::format_update_apply_summary(&up_to_date.stdout)
-            .is_some_and(|s| s.contains("актуальная")));
+        assert!(
+            crate::model::format_update_apply_summary(&up_to_date.stdout)
+                .is_some_and(|s| s.contains("актуальная"))
+        );
 
         let rolled_back = elevated_exit_code_to_output(CliAction::UpdateApply, 25, "");
         assert!(!rolled_back.success);
@@ -1722,7 +1725,10 @@ mod tests {
         let mut state = GuiState::new();
         assert_eq!(state.version_mismatch(), None);
         state.apply_status_json(&json!({ "version": "9.9.9", "paused": false }));
-        assert_eq!(state.version_mismatch(), Some((state.gui_version(), "9.9.9")));
+        assert_eq!(
+            state.version_mismatch(),
+            Some((state.gui_version(), "9.9.9"))
+        );
         state.apply_status_json(&json!({ "version": state.gui_version(), "paused": false }));
         assert_eq!(state.version_mismatch(), None);
     }
@@ -1750,10 +1756,7 @@ mod tests {
         snap.up_to_date = false;
         assert_eq!(snap.available_update_version("1.3.0", Some("1.3.0")), None);
         assert_eq!(snap.available_update_version("1.4.0", Some("1.4.0")), None);
-        assert_eq!(
-            snap.available_update_version("1.3.0", None),
-            Some("1.3.0")
-        );
+        assert_eq!(snap.available_update_version("1.3.0", None), Some("1.3.0"));
 
         // Uppercase 'V' prefix is recognized as newer.
         snap.available_version = Some("V1.4.0".to_owned());
@@ -1768,7 +1771,9 @@ mod tests {
             ),
             Some(SetupUpdateResult::Downloaded {
                 version: "1.3.0".to_owned(),
-                setup_path: r"C:\Users\a\AppData\Local\AdaptiveDPI\updates\AdaptiveDPI-Setup-v1.3.0.exe".to_owned(),
+                setup_path:
+                    r"C:\Users\a\AppData\Local\AdaptiveDPI\updates\AdaptiveDPI-Setup-v1.3.0.exe"
+                        .to_owned(),
             })
         );
         assert_eq!(
@@ -1784,10 +1789,8 @@ mod tests {
     fn validate_downloaded_setup_path_enforces_directory_and_filename() {
         use crate::ipc_client::validate_downloaded_setup_path;
 
-        let base = std::env::temp_dir().join(format!(
-            "adpi-gui-setup-guard-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("adpi-gui-setup-guard-{}", std::process::id()));
         let updates_dir = base.join("updates");
         let other_dir = base.join("other");
         let _ = std::fs::remove_dir_all(&base);
@@ -1873,9 +1876,9 @@ mod tests {
 
     #[test]
     fn silent_refresh_on_tab_switch_does_not_set_busy() {
-        use std::sync::Arc;
         use crate::app::AdaptiveDpiApp;
         use crate::ipc_client::{CliOutput, CliRunner};
+        use std::sync::Arc;
 
         struct SilentMockRunner;
         impl CliRunner for SilentMockRunner {
@@ -1903,7 +1906,10 @@ mod tests {
 
         let mut app = AdaptiveDpiApp::with_runner(Arc::new(SilentMockRunner));
         let ctx = eframe::egui::Context::default();
-        app.trigger_ui_action(&ctx, crate::views::UiAction::SelectTab(crate::model::NavTab::Expert));
+        app.trigger_ui_action(
+            &ctx,
+            crate::views::UiAction::SelectTab(crate::model::NavTab::Expert),
+        );
         assert!(!app.state().busy, "silent refresh must not set busy flag");
         // Wait briefly for the spawned mock thread to complete.
         for _ in 0..50 {
@@ -1923,9 +1929,7 @@ mod tests {
         let w = 1040.0_f32;
         let h = 680.0_f32;
         let mut st = GuiState::new();
-        st.apply_update_check_json(
-            r#"{"check_only":true,"available":"9.9.9","up_to_date":false}"#,
-        );
+        st.apply_update_check_json(r#"{"check_only":true,"available":"9.9.9","up_to_date":false}"#);
         assert_eq!(st.available_update_version(), Some("9.9.9"));
 
         let input = eframe::egui::RawInput {
@@ -2050,7 +2054,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("adpi_elev_root_{}_{stamp}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("adpi_elev_root_{}_{stamp}", std::process::id()));
         let service_dir = root.join("service");
         std::fs::create_dir_all(&service_dir).expect("create temp service dir");
 
@@ -2075,5 +2080,145 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_status_snapshot_handles_boolean_fatal_and_detached_pill() {
+        use crate::model::{build_pills, parse_status_snapshot, ClashSnapshot, PillStatus};
+
+        let fatal_bool = parse_status_snapshot(&serde_json::json!({
+            "state": "running",
+            "fatal": true,
+            "pipeline": "detached"
+        }));
+        assert!(fatal_bool.fatal.is_some());
+        let pills = build_pills(&fatal_bool, &ClashSnapshot::default(), true);
+        assert_eq!(pills[0].status, PillStatus::Offline);
+        assert_eq!(pills[0].value, "Fault");
+
+        let detached = parse_status_snapshot(&serde_json::json!({
+            "state": "running",
+            "fatal": false,
+            "pipeline": "detached"
+        }));
+        assert!(detached.fatal.is_none());
+        let pills = build_pills(&detached, &ClashSnapshot::default(), true);
+        assert_eq!(pills[0].status, PillStatus::Warning);
+        assert_eq!(pills[0].value, "detached");
+    }
+
+    #[test]
+    fn not_installed_code_is_classified_and_formatted() {
+        use crate::ipc_client::classify_elevated_helper_exit_code;
+        use crate::model::format_cli_error;
+
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::StartService,
+                false,
+                "",
+                r#"{"code":"not_installed","message":"missing"}"#
+            ),
+            20
+        );
+        assert!(
+            format_cli_error(r#"{"code":"not_installed","message":"missing"}"#)
+                .contains("не установлена")
+        );
+    }
+
+    #[test]
+    fn sanitize_ui_emoji_converts_flags_and_strips_zwj_modifiers() {
+        use crate::model::sanitize_ui_emoji;
+
+        let raw = "🇺🇸\u{FE0F} US\u{200D}Node \u{1F3FB}\u{FE0E}\u{20E3}";
+        assert_eq!(sanitize_ui_emoji(raw), "[US] USNode");
+    }
+
+    #[test]
+    fn clash_status_distinguishes_no_groups_from_no_fallback_and_keeps_malformed_flag() {
+        use crate::model::{format_clash_status_summary, parse_clash_status};
+
+        let no_fallback = serde_json::json!({
+            "profile": "C:\\p.yaml",
+            "has_rules_section": true,
+            "has_proxy_groups_section": true,
+            "has_adaptive_group": false,
+            "patched": true,
+            "managed_rule_count": 3,
+            "backup_exists": true,
+            "malformed_markers": false
+        });
+        let summary = format_clash_status_summary(&no_fallback.to_string()).unwrap();
+        assert!(summary.contains("не найдена подходящая резервная группа"));
+
+        let no_section = serde_json::json!({
+            "profile": "C:\\p.yaml",
+            "has_rules_section": true,
+            "has_proxy_groups_section": false,
+            "has_adaptive_group": false,
+            "patched": true,
+            "managed_rule_count": 3,
+            "backup_exists": true,
+            "malformed_markers": true
+        });
+        let parsed = parse_clash_status(&no_section);
+        assert!(parsed.malformed_markers);
+        assert!(parsed.backup_exists);
+        assert_eq!(
+            CliAction::ClashRestoreFromBackup.args(),
+            &["clash", "restore", "--from-backup"]
+        );
+    }
+
+    #[test]
+    fn full_app_update_switches_to_settings_tab() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use crate::model::NavTab;
+        use crate::views::UiAction;
+        use std::sync::Arc;
+
+        struct NoopRunner;
+        impl CliRunner for NoopRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: r#"{"status":"up_to_date","version":"1.0.0"}"#.to_owned(),
+                    stderr: String::new(),
+                })
+            }
+            fn run_with_profile(
+                &self,
+                action: CliAction,
+                _profile_path: Option<&str>,
+            ) -> Result<CliOutput, String> {
+                self.run(action)
+            }
+        }
+
+        let ctx = eframe::egui::Context::default();
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(NoopRunner));
+        app.trigger_ui_action(&ctx, UiAction::SelectTab(NavTab::Overview));
+        app.trigger_ui_action(&ctx, UiAction::FullAppUpdate);
+        assert_eq!(app.state().active_tab, NavTab::Settings);
+    }
+
+    #[test]
+    fn cli_action_timeout_disables_kill_for_update_apply_and_extends_update_setup() {
+        use std::time::Duration;
+
+        assert_eq!(
+            crate::ipc_client::cli_action_timeout(CliAction::UpdateApply),
+            None,
+            "UpdateApply must never be killed mid-replacement or rollback"
+        );
+        let setup_timeout = crate::ipc_client::cli_action_timeout(CliAction::UpdateSetup)
+            .expect("UpdateSetup should keep a finite timeout");
+        assert!(
+            setup_timeout >= Duration::from_secs(300),
+            "UpdateSetup timeout must cover sequential manifest and download requests: {setup_timeout:?}"
+        );
+        assert_eq!(setup_timeout, Duration::from_secs(360));
     }
 }

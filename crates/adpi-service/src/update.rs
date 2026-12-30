@@ -1125,6 +1125,30 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         metadata.validate()?;
         metadata.verify_attestation(trust)?;
 
+        validate_plain_local_dir(dest_dir, "setup update directory", DirPresence::MayBeCreated)?;
+        fs::create_dir_all(dest_dir).map_err(|error| io_error(dest_dir, error))?;
+        let final_path = dest_dir.join(format!("AdaptiveDPI-Setup-v{}.exe", metadata.version));
+        match fs::symlink_metadata(&final_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || is_reparse_point_meta(&meta) || !meta.is_file()
+                {
+                    return Err(UpdateError::Host(format!(
+                        "setup destination {} must be a regular file",
+                        final_path.display()
+                    )));
+                }
+                let size_matches = metadata.asset.size == 0 || meta.len() == metadata.asset.size;
+                if size_matches
+                    && streaming_sha256_file(&final_path)
+                        .is_ok_and(|digest| digest == metadata.sha256)
+                {
+                    return Ok(final_path);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&final_path, error)),
+        }
+
         if metadata.asset.size > MAX_SETUP_ASSET_BYTES {
             return Err(UpdateError::ResponseTooLarge {
                 url: metadata.asset.url.clone(),
@@ -1150,21 +1174,24 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             });
         }
 
-        validate_plain_local_dir(dest_dir, "setup update directory", DirPresence::MayBeCreated)?;
-        fs::create_dir_all(dest_dir).map_err(|error| io_error(dest_dir, error))?;
-        let final_path = dest_dir.join(format!("AdaptiveDPI-Setup-v{}.exe", metadata.version));
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let temp_path = dest_dir.join(format!(
-            ".AdaptiveDPI-Setup-v{}.{}.{sequence}.tmp",
+            ".AdaptiveDPI-Setup-v{}.{}.{nanos}.{sequence}.tmp",
             metadata.version,
             std::process::id()
         ));
+        let mut temp_created = false;
         let write_result = (|| -> Result<(), UpdateError> {
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temp_path)
                 .map_err(|error| io_error(&temp_path, error))?;
+            temp_created = true;
             file.write_all(&bytes)
                 .map_err(|error| io_error(&temp_path, error))?;
             file.sync_all()
@@ -1174,7 +1201,9 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             Ok(())
         })();
         if let Err(err) = write_result {
-            let _ = fs::remove_file(&temp_path);
+            if temp_created {
+                let _ = fs::remove_file(&temp_path);
+            }
             return Err(err);
         }
         Ok(final_path)
@@ -3662,6 +3691,35 @@ struct PreparedDataRootUpdate {
 enum DirPresence {
     MustExist,
     MayBeCreated,
+}
+
+fn is_reparse_point_meta(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn streaming_sha256_file(path: &Path) -> Result<Sha256Digest, io::Error> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(Sha256Digest(hasher.finalize().into()))
 }
 
 fn ensure_plain_dir_metadata(

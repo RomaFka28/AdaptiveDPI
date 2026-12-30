@@ -273,6 +273,8 @@ pub struct ClashSnapshot {
     pub managed_rule_count: u64,
     /// Whether an `.adpi-backup` file exists alongside the profile.
     pub backup_exists: bool,
+    /// Whether the managed AdaptiveDPI marker block is malformed/corrupted.
+    pub malformed_markers: bool,
     /// Whether the profile contains a top-level `proxy-groups:` section.
     pub has_proxy_groups_section: bool,
     /// Whether the managed `🛡️ AdaptiveDPI` fallback proxy-group is present.
@@ -395,11 +397,11 @@ pub fn parse_status_snapshot(value: &Value) -> ServiceSnapshot {
         uptime_secs: value.get("uptime_secs").and_then(Value::as_u64),
         windivert: str_field(value, "windivert"),
         pipeline: str_field(value, "pipeline"),
-        fatal: value
-            .get("fatal")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
+        fatal: match value.get("fatal") {
+            Some(Value::Bool(true)) => Some("Фатальная ошибка pipeline".to_owned()),
+            Some(Value::String(s)) if !s.is_empty() => Some(s.to_owned()),
+            _ => None,
+        },
         domains_count: value.get("domains").and_then(Value::as_u64),
         voice_game_state: str_field(value, "voice_game"),
         ..ServiceSnapshot::default()
@@ -496,6 +498,10 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
         .get("backup_exists")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let malformed_markers = value
+        .get("malformed_markers")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let fallback_group = value
         .get("fallback_group")
         .and_then(Value::as_str)
@@ -521,6 +527,7 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
         profile_path,
         managed_rule_count,
         backup_exists,
+        malformed_markers,
         has_proxy_groups_section,
         has_adaptive_group,
         fallback_group,
@@ -631,9 +638,8 @@ pub fn build_pills(
             .unwrap_or("unknown");
         let status = match state {
             "attached" | "active" | "running" | "ready" | "ok" => PillStatus::Healthy,
-            "not_attached" | "control_only" | "closing" | "paused" | "degraded" | "starting" => {
-                PillStatus::Warning
-            }
+            "not_attached" | "detached" | "control_only" | "closing" | "paused" | "degraded"
+            | "starting" => PillStatus::Warning,
             "stopped" | "error" | "failed" | "fault" => PillStatus::Offline,
             _ => PillStatus::Unknown,
         };
@@ -1239,7 +1245,8 @@ impl UpdateCheckSnapshot {
     }
 }
 
-fn is_version_newer(candidate: &str, current: &str) -> bool {
+/// Returns `true` when `candidate` is a valid semver triple strictly newer than `current`.
+pub fn is_version_newer(candidate: &str, current: &str) -> bool {
     let parse = |s: &str| -> Option<(u64, u64, u64)> {
         let stripped = s.trim().trim_start_matches(['v', 'V']);
         let mut parts = stripped.split('.');
@@ -1422,7 +1429,7 @@ pub fn format_cli_error(raw: &str) -> String {
                 "Требуются права администратора. Подтвердите запрос UAC и повторите попытку."
                     .to_owned()
             }
-            "service_not_installed" => {
+            "service_not_installed" | "not_installed" => {
                 "Служба AdaptiveDPI не установлена. Запустите установщик AdaptiveDPI-Setup.exe."
                     .to_owned()
             }
@@ -1465,11 +1472,44 @@ pub fn format_cli_error(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-/// Removes variation selector-16 (`U+FE0F`) and collapses double spaces for clean `egui` text rendering.
+/// Removes variation selectors, zero-width joiners, combining keycaps, skin-tone
+/// modifiers, and tag characters, and converts regional-indicator flag pairs into
+/// ASCII country codes (e.g. `[US]`) for clean `egui` text rendering.
 #[must_use]
 pub fn sanitize_ui_emoji(text: &str) -> String {
-    let stripped: String = text.chars().filter(|&c| c != '\u{FE0F}').collect();
-    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+            && i + 1 < chars.len()
+            && ('\u{1F1E6}'..='\u{1F1FF}').contains(&chars[i + 1])
+        {
+            let a = ((c as u32) - 0x1F1E6 + b'A' as u32) as u8 as char;
+            let b = ((chars[i + 1] as u32) - 0x1F1E6 + b'A' as u32) as u8 as char;
+            out.push('[');
+            out.push(a);
+            out.push(b);
+            out.push(']');
+            i += 2;
+            continue;
+        }
+        let skip = matches!(
+            c,
+            '\u{FE0F}'
+                | '\u{FE0E}'
+                | '\u{200D}'
+                | '\u{20E3}'
+                | '\u{1F3FB}'..='\u{1F3FF}'
+                | '\u{E0020}'..='\u{E007F}'
+        );
+        if !skip {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Formats `adpi-cli clash status --json` into a clear Russian summary.
@@ -1498,6 +1538,10 @@ pub fn format_clash_status_summary(raw: &str) -> Option<String> {
         .unwrap_or(false);
     let profile = value.get("profile").and_then(Value::as_str).unwrap_or("?");
 
+    let has_proxy_groups_section = value
+        .get("has_proxy_groups_section")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let has_adaptive_group = value
         .get("has_adaptive_group")
         .and_then(Value::as_bool)
@@ -1530,6 +1574,10 @@ pub fn format_clash_status_summary(raw: &str) -> Option<String> {
         } else if fallback_group.is_some() {
             Some(format!(
                 "Обнаружен старый DIRECT-патч ({rule_count} правил) без авторезерва{backup_note}. Нажмите «Обновить правила в файле», чтобы перейти на AdaptiveDPI."
+            ))
+        } else if has_proxy_groups_section {
+            Some(format!(
+                "В секции proxy-groups не найдена подходящая резервная группа — {rule_count} правил работают в прямом режиме DIRECT{backup_note}."
             ))
         } else {
             Some(format!(

@@ -264,6 +264,8 @@ pub enum CliAction {
     ClashSetup,
     /// Restore Clash Verge profile from AdaptiveDPI backup (`clash restore`).
     ClashRestore,
+    /// Restore Clash Verge profile strictly from `.adpi-backup` (`clash restore --from-backup`).
+    ClashRestoreFromBackup,
     /// Run read-only DPI diagnostic suite (`diagnose --suite --json`).
     Diagnose,
     /// Run non-destructive calibration dry-run (`calibrate --service all --json`).
@@ -295,6 +297,7 @@ impl CliAction {
             Self::ClashStatus => &["clash", "status", "--json"],
             Self::ClashSetup => &["clash", "patch"],
             Self::ClashRestore => &["clash", "restore"],
+            Self::ClashRestoreFromBackup => &["clash", "restore", "--from-backup"],
             Self::Diagnose => &["diagnose", "--suite", "--json"],
             Self::Calibrate => &["calibrate", "--service", "all", "--json"],
             Self::DoctorIssue => &["doctor", "--issue"],
@@ -319,7 +322,7 @@ impl CliAction {
             Self::AutostartDisable => "Отключение автозапуска",
             Self::ClashStatus => "Статус Clash Verge",
             Self::ClashSetup => "Настроить с Clash Verge",
-            Self::ClashRestore => "Откатить Clash Verge",
+            Self::ClashRestore | Self::ClashRestoreFromBackup => "Откатить Clash Verge",
             Self::Diagnose => "Диагностика",
             Self::Calibrate => "Калибровка",
             Self::DoctorIssue => "Отчёт для Issue",
@@ -346,6 +349,7 @@ impl CliAction {
             | Self::ClashStatus
             | Self::ClashSetup
             | Self::ClashRestore
+            | Self::ClashRestoreFromBackup
             | Self::Diagnose
             | Self::Calibrate
             | Self::DoctorIssue
@@ -404,7 +408,10 @@ impl CliAction {
         let mut args: Vec<String> = self.args().iter().map(|s| (*s).to_owned()).collect();
         if matches!(
             self,
-            Self::ClashStatus | Self::ClashSetup | Self::ClashRestore
+            Self::ClashStatus
+                | Self::ClashSetup
+                | Self::ClashRestore
+                | Self::ClashRestoreFromBackup
         ) {
             if let Some(path) = profile_path.map(str::trim).filter(|p| !p.is_empty()) {
                 args.push("--profile".to_owned());
@@ -544,7 +551,10 @@ pub fn classify_elevated_helper_exit_code(
         if update_status == "rollback_failed" {
             return 26;
         }
-        if matches!(code.as_str(), "service_not_installed" | "not_found") {
+        if matches!(
+            code.as_str(),
+            "service_not_installed" | "not_installed" | "not_found"
+        ) {
             return 20;
         }
         if matches!(code.as_str(), "admin_required" | "access_denied") {
@@ -1144,6 +1154,7 @@ impl CliRunner for ProcessCliRunner {
         cmd.args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        cmd.env_remove("ADPI_INSTALL_ROOT");
         if matches!(
             action,
             CliAction::UpdateCheck | CliAction::UpdateApply | CliAction::UpdateSetup
@@ -1157,6 +1168,8 @@ impl CliRunner for ProcessCliRunner {
             }
         }
         hide_console_window(&mut cmd);
+        let timeout = cli_action_timeout(action);
+        let started = Instant::now();
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("failed to launch {}: {err}", self.executable.display()))?;
@@ -1187,6 +1200,23 @@ impl CliRunner for ProcessCliRunner {
                     let _ = h.join();
                 }
                 return Err("Операция отменена пользователем".to_owned());
+            }
+            if let Some(timeout) = timeout {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "Превышено время ожидания операции «{}» ({} с).",
+                        action.label(),
+                        timeout.as_secs()
+                    ));
+                }
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -1259,26 +1289,9 @@ if ($env:ADPI_PICKER_DIR -and (Test-Path -LiteralPath $env:ADPI_PICKER_DIR)) { $
 if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }\
 } finally { if ($d) { $d.Dispose() }; $owner.Dispose() }";
 
-    let sys_root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .ok_or_else(|| "переменная SystemRoot не задана".to_owned())?;
-    let sys_root_path = PathBuf::from(sys_root);
-    if !sys_root_path.is_absolute() {
-        return Err("переменная SystemRoot должна быть абсолютным путём".to_owned());
-    }
-    let ps_exe = sys_root_path
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    if !ps_exe.is_file() {
-        return Err(format!(
-            "системный PowerShell не найден: {}",
-            ps_exe.display()
-        ));
-    }
+    let ps_exe = system_powershell_path()?;
     let mut cmd = ProcessCommand::new(ps_exe);
-    cmd.args([
+    cmd.stdin(Stdio::null()).args([
         "-NoProfile",
         "-NonInteractive",
         "-STA",
@@ -1309,33 +1322,88 @@ if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Consol
 }
 
 /// Reveals an existing local file in Windows Explorer without shell interpolation.
-/// Rejects UNC paths, NUL bytes, and missing files; resolves `explorer.exe` strictly from `SystemRoot`.
+/// Rejects UNC paths, NUL bytes, quotes, reparse points, and missing files; resolves `explorer.exe` strictly from `SystemRoot`.
 pub fn reveal_file_in_explorer(raw_path: &str) -> Result<(), String> {
     let trimmed = raw_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err("путь к файлу не указан".to_owned());
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('"') {
+        return Err("путь к файлу не указан или небезопасен".to_owned());
     }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+    if is_unc_or_nul(trimmed) {
         return Err("сетевые UNC-пути не поддерживаются".to_owned());
     }
     let target = PathBuf::from(trimmed);
     if !target.is_absolute() {
         return Err("путь к файлу должен быть абсолютным".to_owned());
     }
-    if !target.is_file() {
-        return Err(format!("файл не найден: {trimmed}"));
+    if !is_safe_local_file(&target) {
+        return Err(format!("файл не найден или недоступен: {trimmed}"));
     }
     if !cfg!(windows) {
         return Err("открытие папки поддерживается только на Windows".to_owned());
     }
     let explorer = system_explorer_path()?;
-    let select_arg = format!("/select,{trimmed}");
-    ProcessCommand::new(explorer)
-        .arg(select_arg)
-        .spawn()
+    let mut cmd = ProcessCommand::new(explorer);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(format!("/select,\"{trimmed}\""));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.arg(format!("/select,{trimmed}"));
+    }
+    cmd.spawn()
         .map_err(|err| format!("не удалось открыть папку: {err}"))?;
     Ok(())
+}
+
+pub(crate) fn cli_action_timeout(action: CliAction) -> Option<Duration> {
+    match action {
+        CliAction::Status
+        | CliAction::ListSelection
+        | CliAction::AutostartStatus
+        | CliAction::ClashStatus
+        | CliAction::ClashSetup
+        | CliAction::ClashRestore
+        | CliAction::ClashRestoreFromBackup => Some(Duration::from_secs(15)),
+        CliAction::StartService
+        | CliAction::StopService
+        | CliAction::Pause
+        | CliAction::Resume
+        | CliAction::AutostartEnable
+        | CliAction::AutostartDisable
+        | CliAction::UpdateCheck
+        | CliAction::DoctorIssue => Some(Duration::from_secs(60)),
+        CliAction::Diagnose | CliAction::Calibrate => Some(Duration::from_secs(180)),
+        CliAction::UpdateSetup => Some(Duration::from_secs(360)),
+        CliAction::UpdateApply => None,
+    }
+}
+
+fn system_powershell_path() -> Result<PathBuf, String> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .ok_or_else(|| "переменная SystemRoot не задана".to_owned())?;
+    let sys_root_str = sys_root.to_string_lossy();
+    if sys_root_str.is_empty() || is_unc_or_nul(&sys_root_str) {
+        return Err("переменная SystemRoot содержит небезопасный путь".to_owned());
+    }
+    let sys_root_path = PathBuf::from(sys_root);
+    if !sys_root_path.is_absolute() {
+        return Err("переменная SystemRoot должна быть абсолютным путём".to_owned());
+    }
+    let ps_exe = sys_root_path
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !is_safe_local_file(&ps_exe) {
+        return Err(format!(
+            "системный PowerShell не найден: {}",
+            ps_exe.display()
+        ));
+    }
+    Ok(ps_exe)
 }
 
 /// Official GitHub releases page for downloading `AdaptiveDPI-Setup.exe`.
@@ -1391,7 +1459,10 @@ pub fn updates_download_dir() -> Option<PathBuf> {
 }
 
 /// Validates that `raw_path` is a safe local `AdaptiveDPI-Setup-*.exe` strictly inside `updates_dir`.
-pub fn validate_downloaded_setup_path(raw_path: &str, updates_dir: &Path) -> Result<PathBuf, String> {
+pub fn validate_downloaded_setup_path(
+    raw_path: &str,
+    updates_dir: &Path,
+) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || is_unc_or_nul(trimmed) {
         return Err("некорректный путь к файлу установщика".to_owned());
@@ -1403,19 +1474,14 @@ pub fn validate_downloaded_setup_path(raw_path: &str, updates_dir: &Path) -> Res
     if !is_safe_local_file(&candidate) {
         return Err("файл установщика не найден или содержит небезопасные ссылки".to_owned());
     }
-    let file_name = candidate
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
+    let file_name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if !file_name.starts_with("AdaptiveDPI-Setup-")
         || !file_name.to_ascii_lowercase().ends_with(".exe")
     {
         return Err("неожиданное имя файла установщика".to_owned());
     }
     if has_reparse_point_ancestor(updates_dir) {
-        return Err(
-            "каталог обновлений содержит ссылку или точку повторной обработки".to_owned(),
-        );
+        return Err("каталог обновлений содержит ссылку или точку повторной обработки".to_owned());
     }
     let canon_dir = std::fs::canonicalize(updates_dir)
         .map_err(|err| format!("папка обновлений недоступна: {err}"))?;
@@ -1432,8 +1498,8 @@ pub fn launch_downloaded_setup(raw_path: &str) -> Result<(), String> {
     if !cfg!(windows) {
         return Err("запуск установщика поддерживается только на Windows".to_owned());
     }
-    let updates_dir = updates_download_dir()
-        .ok_or_else(|| "переменная LOCALAPPDATA не задана".to_owned())?;
+    let updates_dir =
+        updates_download_dir().ok_or_else(|| "переменная LOCALAPPDATA не задана".to_owned())?;
     let validated = validate_downloaded_setup_path(raw_path, &updates_dir)?;
     ProcessCommand::new(&validated)
         .spawn()
