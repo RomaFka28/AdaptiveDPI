@@ -600,6 +600,9 @@ fn doctor_issue_flag_and_redaction_work() {
 
 #[test]
 fn clash_patch_accepts_services_without_profile_and_with_profile() {
+    use adpi_cli::ClashAction;
+    use adpi_config::clash_verge::ClashServiceGroup;
+
     let without_profile = parse([
         "adpi",
         "clash",
@@ -608,7 +611,20 @@ fn clash_patch_accepts_services_without_profile_and_with_profile() {
         "discord,roblox,x,github,other",
     ])
     .expect("clash patch --services without --profile must parse");
-    assert!(matches!(without_profile.command, CliCommand::Clash(_)));
+    assert_eq!(
+        without_profile.command,
+        CliCommand::Clash(ClashAction::Patch {
+            profile: None,
+            config_dir: None,
+            services: Some(vec![
+                ClashServiceGroup::Discord,
+                ClashServiceGroup::Roblox,
+                ClashServiceGroup::X,
+                ClashServiceGroup::Github,
+                ClashServiceGroup::Other,
+            ]),
+        })
+    );
 
     let with_profile = parse([
         "adpi",
@@ -620,5 +636,15 @@ fn clash_patch_accepts_services_without_profile_and_with_profile() {
         "discord,roblox",
     ])
     .expect("clash patch --profile --services must parse");
-    assert!(matches!(with_profile.command, CliCommand::Clash(_)));
+    assert_eq!(
+        with_profile.command,
+        CliCommand::Clash(ClashAction::Patch {
+            profile: Some("profile.yaml".to_owned()),
+            config_dir: None,
+            services: Some(vec![
+                ClashServiceGroup::Discord,
+                ClashServiceGroup::Roblox,
+            ]),
+        })
+    );
 }

@@ -6,6 +6,7 @@ mod commands;
 #[cfg(windows)]
 mod pipe_transport;
 
+pub use commands::clash::ClashAction;
 pub use commands::doctor;
 #[cfg(windows)]
 pub use commands::service::resolve_windivert_package_path;

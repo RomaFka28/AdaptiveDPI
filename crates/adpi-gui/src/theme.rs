@@ -732,20 +732,27 @@ pub fn glass_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egu
     let box_size = 18.0_f32;
     let gap = 8.0_f32;
     let font_id = egui::FontId::proportional(13.0_f32);
-    let text_color = if ui.is_enabled() {
+    let enabled = ui.is_enabled();
+    let text_color = if enabled {
         TEXT_PRIMARY
     } else {
         TEXT_SECONDARY
     };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font_id, text_color);
+    let text_max_w = (ui.available_width() - box_size - gap).max(40.0_f32);
+    let galley = ui
+        .painter()
+        .layout(label.to_owned(), font_id, text_color, text_max_w);
     let row_h = box_size.max(galley.size().y + 4.0_f32);
-    let desired_w = (box_size + gap + galley.size().x + 2.0_f32).min(ui.available_width().max(box_size));
+    let desired_w =
+        (box_size + gap + galley.size().x + 2.0_f32).min(ui.available_width().max(box_size));
     let (row_rect, mut resp) = ui.allocate_exact_size(vec2(desired_w, row_h), Sense::click());
-    if resp.clicked() {
+    if enabled && resp.clicked() {
         *checked = !*checked;
         resp.mark_changed();
     }
-    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if enabled {
+        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
 
     let box_rect = Rect::from_min_size(
         pos2(row_rect.left(), row_rect.center().y - box_size * 0.5_f32),

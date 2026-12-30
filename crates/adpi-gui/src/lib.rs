@@ -1065,9 +1065,9 @@ mod tests {
                     });
             });
             assert!(
-                max_content_y <= h - 12.0_f32,
+                max_content_y <= h - 22.0_f32,
                 "vertical overflow (would show scrollbar) on {tab:?}: max_y={max_content_y} > {}",
-                h - 12.0_f32
+                h - 22.0_f32
             );
         }
     }
@@ -2030,5 +2030,50 @@ mod tests {
             ),
             None
         );
+
+        // 5. Rejects relative/UNC/NUL env overrides and falls back to service parent.
+        assert_eq!(
+            crate::ipc_client::resolve_install_root_for_cli(
+                service_cli,
+                Some(OsStr::new(r"\\attacker\share")),
+                Some(program_files),
+            ),
+            Some(PathBuf::from(r"C:\Program Files\AdaptiveDPI"))
+        );
+    }
+
+    #[test]
+    fn resolve_elevated_install_root_requires_existing_service_parent() {
+        use std::path::PathBuf;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("adpi_elev_root_{}_{stamp}", std::process::id()));
+        let service_dir = root.join("service");
+        std::fs::create_dir_all(&service_dir).expect("create temp service dir");
+
+        let cli_in_service = service_dir.join("adpi-cli.exe");
+        assert_eq!(
+            crate::ipc_client::resolve_elevated_install_root(&cli_in_service),
+            Some(root.clone())
+        );
+
+        // Non-service parent directory must be rejected.
+        let cli_elsewhere = root.join("adpi-cli.exe");
+        assert_eq!(
+            crate::ipc_client::resolve_elevated_install_root(&cli_elsewhere),
+            None
+        );
+
+        // Non-existent install root must be rejected.
+        let missing = PathBuf::from(r"C:\__nonexistent_adpi_root__\service\adpi-cli.exe");
+        assert_eq!(
+            crate::ipc_client::resolve_elevated_install_root(&missing),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
