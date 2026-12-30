@@ -8,10 +8,12 @@ use eframe::egui::{
 };
 
 use crate::ipc_client::CalibrateTarget;
-use crate::model::{NavTab, PillStatus, StatusPill, VerdictKind};
+use crate::model::{sanitize_ui_emoji, NavTab, PillStatus, StatusPill, VerdictKind};
 use crate::state::GuiState;
 use crate::theme::{
-    self, accent_button, format_bytes_human, glass_card, glass_subpanel, secondary_button, status_badge, BackdropMood, MetricIcon,
+    self, accent_button, format_bytes_human, glass_card, glass_card_compact,
+    glass_card_with_margin, glass_checkbox, glass_subpanel, secondary_button, status_badge,
+    BackdropMood, MetricIcon,
 };
 
 /// User action emitted by rendering controls.
@@ -327,7 +329,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
     let mut action = None;
 
     // Hero Liquid Glass card with luminous protection orb.
-    glass_card(ui, |ui| {
+    glass_card_compact(ui, |ui| {
         let btn_color = if !state.service_available || state.snapshot.paused {
             theme::ACCENT_GREEN
         } else {
@@ -337,10 +339,10 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0_f32;
             ui.vertical(|ui| {
-                ui.add_space(6.0_f32);
+                ui.add_space(4.0_f32);
                 let (orb_rect, _) =
-                    ui.allocate_exact_size(vec2(64.0_f32, 64.0_f32), Sense::hover());
-                theme::paint_hero_orb(ui.painter(), orb_rect.center(), 26.0_f32, mood);
+                    ui.allocate_exact_size(vec2(54.0_f32, 54.0_f32), Sense::hover());
+                theme::paint_hero_orb(ui.painter(), orb_rect.center(), 22.0_f32, mood);
             });
 
             let text_max_w = if stack_button {
@@ -391,13 +393,13 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
 
             if !stack_button {
                 ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                    ui.add_space(16.0_f32);
+                    ui.add_space(12.0_f32);
                     if accent_button(
                         ui,
                         !state.busy,
                         state.primary_button_label(),
                         btn_color,
-                        vec2(178.0_f32, 42.0_f32),
+                        vec2(178.0_f32, 38.0_f32),
                     )
                     .clicked()
                     {
@@ -408,13 +410,13 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
         });
 
         if stack_button {
-            ui.add_space(12.0_f32);
+            ui.add_space(10.0_f32);
             if accent_button(
                 ui,
                 !state.busy,
                 state.primary_button_label(),
                 btn_color,
-                vec2(ui.available_width().min(220.0_f32), 40.0_f32),
+                vec2(ui.available_width().min(220.0_f32), 36.0_f32),
             )
             .clicked()
             {
@@ -444,7 +446,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
         }
     });
 
-    ui.add_space(14.0_f32);
+    ui.add_space(10.0_f32);
 
     // 2x2 Liquid Glass status tiles with vector icons.
     let pills = state.status_pills();
@@ -457,7 +459,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             pills[0].status,
             false,
         );
-        cols[0].add_space(12.0_f32);
+        cols[0].add_space(8.0_f32);
         render_simple_card(
             &mut cols[0],
             MetricIcon::DnsLock,
@@ -475,7 +477,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             pills[1].status,
             false,
         );
-        cols[1].add_space(12.0_f32);
+        cols[1].add_space(8.0_f32);
         let resp = render_simple_card(
             &mut cols[1],
             MetricIcon::ClashLayers,
@@ -489,10 +491,10 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
         }
     });
 
-    ui.add_space(14.0_f32);
+    ui.add_space(10.0_f32);
 
     // Windows autostart glass card.
-    glass_card(ui, |ui| {
+    glass_card_compact(ui, |ui| {
         let text_w = (ui.available_width() - 180.0_f32).max(180.0_f32);
         let (badge_text, badge_color, desc) = match state.autostart_enabled {
             Some(true) => (
@@ -538,7 +540,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                 ui.add_space(2.0_f32);
                 let clicked = if matches!(state.autostart_enabled, Some(true)) {
-                    ui.add_sized(vec2(154.0_f32, 36.0_f32), |ui: &mut Ui| {
+                    ui.add_sized(vec2(154.0_f32, 34.0_f32), |ui: &mut Ui| {
                         secondary_button(ui, !state.busy, "Выключить")
                     })
                     .clicked()
@@ -548,7 +550,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
                         !state.busy,
                         "Включить",
                         theme::ACCENT_GREEN,
-                        vec2(154.0_f32, 36.0_f32),
+                        vec2(154.0_f32, 34.0_f32),
                     )
                     .clicked()
                 };
@@ -570,10 +572,10 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
         }
     });
 
-    ui.add_space(14.0_f32);
+    ui.add_space(10.0_f32);
 
     // Quick site check glass card.
-    glass_card(ui, |ui| {
+    glass_card_compact(ui, |ui| {
         let text_w = (ui.available_width() - 180.0_f32).max(180.0_f32);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -601,7 +603,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
                     !state.busy,
                     "Проверить сайты",
                     theme::ACCENT_BLUE,
-                    vec2(154.0_f32, 36.0_f32),
+                    vec2(154.0_f32, 34.0_f32),
                 )
                 .clicked()
                 {
@@ -660,7 +662,7 @@ fn friendly_dns_value(pill: &StatusPill) -> (&'static str, &str) {
 
 fn friendly_clash_value(pill: &StatusPill, has_adaptive_group: bool) -> (&'static str, &'static str) {
     match pill.status {
-        PillStatus::Healthy if has_adaptive_group => ("Настроен", "Группа 🛡️ AdaptiveDPI"),
+        PillStatus::Healthy if has_adaptive_group => ("Настроен", "Группа AdaptiveDPI"),
         PillStatus::Healthy => ("Настроен", "DIRECT-правила добавлены"),
         PillStatus::Warning => ("Нужна настройка", "Нажмите, чтобы открыть"),
         _ => ("Не проверен", "Нажмите, чтобы выбрать .yaml"),
@@ -676,7 +678,7 @@ fn render_simple_card(
     show_chevron: bool,
 ) -> egui::Response {
     let color = pill_color(status);
-    let inner = glass_card(ui, |ui| {
+    let inner = glass_card_with_margin(ui, egui::Margin::symmetric(16, 10), |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0_f32;
             let (icon_rect, _) = ui.allocate_exact_size(vec2(34.0_f32, 34.0_f32), Sense::hover());
@@ -728,31 +730,24 @@ fn render_simple_card(
 pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
     let mut action = None;
 
-    glass_card(ui, |ui| {
-        ui.label(RichText::new("Как это работает").size(16.0_f32).strong());
-        ui.add_space(8.0_f32);
-        render_step_row(
-            ui,
-            "1",
-            "Выберите профиль Clash Verge (автопоиск profiles.yaml → current или вручную) и отметьте сервисы, которые должны идти через AdaptiveDPI.",
-        );
-        ui.add_space(6.0_f32);
-        render_step_row(
-            ui,
-            "2",
-            "Патчер создаст группу 🛡️ AdaptiveDPI (fallback): при работе обход идёт через DIRECT, при сбое службы — автоматически переключается на ваш прокси.",
-        );
-        ui.add_space(6.0_f32);
-        render_step_row(
-            ui,
-            "3",
-            "YouTube выключен по умолчанию, чтобы видео всегда работало через прокси Clash. После записи обновите профиль в Clash Verge.",
+    glass_card_compact(ui, |ui| {
+        ui.label(RichText::new("Как это работает").size(15.0_f32).strong());
+        ui.add_space(4.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Добавляет в профиль .yaml группу AdaptiveDPI (fallback): при сбое обхода Clash Verge сам переключит трафик на ваш прокси. YouTube выключен по умолчанию (идёт через прокси Clash). После записи обновите профиль в Clash Verge.",
+                )
+                .size(12.5_f32)
+                .color(theme::TEXT_SECONDARY),
+            )
+            .wrap(),
         );
     });
 
-    ui.add_space(14.0_f32);
+    ui.add_space(10.0_f32);
 
-    glass_card(ui, |ui| {
+    glass_card_compact(ui, |ui| {
         let is_manual = !state.clash_profile_path.trim().is_empty();
         let effective_path = state.effective_clash_profile_path().map(ToOwned::to_owned);
         let already_patched = state.clash.checked && state.clash.patched;
@@ -875,7 +870,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             }
         }
 
-        ui.add_space(12.0_f32);
+        ui.add_space(8.0_f32);
         glass_subpanel(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -901,57 +896,57 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             ui.add_space(6.0_f32);
             ui.add_enabled_ui(!state.busy, |ui| {
                 ui.columns(2, |cols| {
-                    if cols[0]
-                        .checkbox(
-                            &mut state.clash_services.discord,
-                            "Discord (чаты, голос, медиа)",
-                        )
-                        .changed()
+                    if glass_checkbox(
+                        &mut cols[0],
+                        &mut state.clash_services.discord,
+                        "Discord (чаты, голос, медиа)",
+                    )
+                    .changed()
                     {
                         state.clash_services_edited = true;
                     }
-                    if cols[0]
-                        .checkbox(
-                            &mut state.clash_services.roblox,
-                            "Roblox (сайт, API, ассеты)",
-                        )
-                        .changed()
+                    if glass_checkbox(
+                        &mut cols[0],
+                        &mut state.clash_services.roblox,
+                        "Roblox (сайт, API, ассеты)",
+                    )
+                    .changed()
                     {
                         state.clash_services_edited = true;
                     }
-                    if cols[0]
-                        .checkbox(
-                            &mut state.clash_services.x,
-                            "X (Twitter) (x.com, t.co, twimg)",
-                        )
-                        .changed()
+                    if glass_checkbox(
+                        &mut cols[0],
+                        &mut state.clash_services.x,
+                        "X / Twitter (x.com, t.co, twimg)",
+                    )
+                    .changed()
                     {
                         state.clash_services_edited = true;
                     }
-                    if cols[1]
-                        .checkbox(
-                            &mut state.clash_services.github,
-                            "GitHub (github.com, ассеты)",
-                        )
-                        .changed()
+                    if glass_checkbox(
+                        &mut cols[1],
+                        &mut state.clash_services.github,
+                        "GitHub (github.com, ассеты)",
+                    )
+                    .changed()
                     {
                         state.clash_services_edited = true;
                     }
-                    if cols[1]
-                        .checkbox(
-                            &mut state.clash_services.other,
-                            "Прочие и свои домены (domains.user.toml, ECH)",
-                        )
-                        .changed()
+                    if glass_checkbox(
+                        &mut cols[1],
+                        &mut state.clash_services.other,
+                        "Прочие и свои домены (ECH, user)",
+                    )
+                    .changed()
                     {
                         state.clash_services_edited = true;
                     }
-                    if cols[1]
-                        .checkbox(
-                            &mut state.clash_services.youtube,
-                            "YouTube (выкл. по умолчанию — лучше через прокси Clash)",
-                        )
-                        .changed()
+                    if glass_checkbox(
+                        &mut cols[1],
+                        &mut state.clash_services.youtube,
+                        "YouTube (выкл. — через прокси Clash)",
+                    )
+                    .changed()
                     {
                         state.clash_services_edited = true;
                     }
@@ -960,9 +955,10 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
 
             if let Some(fb) = state.clash.fallback_group.as_deref() {
                 ui.add_space(6.0_f32);
+                let fb_clean = sanitize_ui_emoji(fb);
                 ui.label(
                     RichText::new(format!(
-                        "Цель правил: 🛡️ AdaptiveDPI · авторезерв при сбое: {fb}"
+                        "Цель правил: AdaptiveDPI (fallback) · авторезерв при сбое: {fb_clean}"
                     ))
                     .size(12.0_f32)
                     .color(theme::TEXT_SECONDARY),
@@ -973,7 +969,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
                 if state.clash.fallback_group.is_some() {
                     ui.label(
                         RichText::new(
-                            "Обнаружен старый DIRECT-патч без авторезерва — нажмите «Обновить правила в файле», чтобы перейти на 🛡️ AdaptiveDPI.",
+                            "Обнаружен старый DIRECT-патч без авторезерва — нажмите «Обновить правила в файле», чтобы перейти на AdaptiveDPI (fallback).",
                         )
                         .size(12.0_f32)
                         .color(theme::ACCENT_AMBER),
@@ -990,7 +986,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             }
         });
 
-        ui.add_space(14.0_f32);
+        ui.add_space(8.0_f32);
         let any_selected = state.clash_services.any_selected();
         let can_apply = !state.busy && any_selected;
         let patch_label = if already_patched {
@@ -1045,57 +1041,6 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
     });
 
     action
-}
-
-fn render_step_row(ui: &mut Ui, num: &str, text: &str) {
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0_f32;
-        let (rect, _) = ui.allocate_exact_size(vec2(22.0_f32, 22.0_f32), Sense::hover());
-        ui.painter().circle_filled(
-            rect.center(),
-            10.5_f32,
-            Color32::from_rgba_unmultiplied(
-                theme::ACCENT_BLUE.r(),
-                theme::ACCENT_BLUE.g(),
-                theme::ACCENT_BLUE.b(),
-                58,
-            ),
-        );
-        ui.painter().circle_stroke(
-            rect.center(),
-            10.5_f32,
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 195, 255, 130)),
-        );
-        let galley = ui.painter().layout_no_wrap(
-            num.to_owned(),
-            egui::FontId::proportional(11.5_f32),
-            Color32::WHITE,
-        );
-        ui.painter().galley(
-            pos2(
-                rect.center().x - galley.size().x * 0.5_f32,
-                rect.center().y - galley.size().y * 0.5_f32,
-            ),
-            galley,
-            Color32::WHITE,
-        );
-        let text_w = (ui.available_width() - 4.0_f32).max(120.0_f32);
-        ui.allocate_ui_with_layout(
-            vec2(text_w, 0.0_f32),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_max_width(text_w);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(text)
-                            .size(13.0_f32)
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .wrap(),
-                );
-            },
-        );
-    });
 }
 
 /// Renders Tab 3: Strategy calibration screen.
@@ -1225,7 +1170,7 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.checkbox(&mut state.expert_only_active, "Только активные");
+                glass_checkbox(ui, &mut state.expert_only_active, "Только активные");
             });
         });
         ui.add_space(8.0_f32);

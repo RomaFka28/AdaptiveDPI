@@ -471,7 +471,7 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
         .unwrap_or_else(|| {
             if patched {
                 if has_adaptive_group {
-                    "🛡️ AdaptiveDPI fallback active".to_owned()
+                    "AdaptiveDPI fallback active".to_owned()
                 } else {
                     "DIRECT rules active".to_owned()
                 }
@@ -1465,6 +1465,13 @@ pub fn format_cli_error(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Removes variation selector-16 (`U+FE0F`) and collapses double spaces for clean `egui` text rendering.
+#[must_use]
+pub fn sanitize_ui_emoji(text: &str) -> String {
+    let stripped: String = text.chars().filter(|&c| c != '\u{FE0F}').collect();
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Formats `adpi-cli clash status --json` into a clear Russian summary.
 #[must_use]
 pub fn format_clash_status_summary(raw: &str) -> Option<String> {
@@ -1515,14 +1522,14 @@ pub fn format_clash_status_summary(raw: &str) -> Option<String> {
         let backup_note = if backup { ", бэкап есть" } else { "" };
         if has_adaptive_group {
             let fb_note = fallback_group
-                .map(|fb| format!(", авторезерв: {fb}"))
+                .map(|fb| format!(", авторезерв: {}", sanitize_ui_emoji(fb)))
                 .unwrap_or_default();
             Some(format!(
-                "Профиль настроен: {rule_count} правил → 🛡️ AdaptiveDPI{fb_note}{backup_note}."
+                "Профиль настроен: {rule_count} правил → AdaptiveDPI{fb_note}{backup_note}."
             ))
         } else if fallback_group.is_some() {
             Some(format!(
-                "Обнаружен старый DIRECT-патч ({rule_count} правил) без авторезерва{backup_note}. Нажмите «Обновить правила в файле», чтобы перейти на 🛡️ AdaptiveDPI."
+                "Обнаружен старый DIRECT-патч ({rule_count} правил) без авторезерва{backup_note}. Нажмите «Обновить правила в файле», чтобы перейти на AdaptiveDPI."
             ))
         } else {
             Some(format!(
@@ -1599,10 +1606,10 @@ pub fn format_clash_action_summary(is_restore: bool, raw: &str) -> Option<String
         let n = rule_count.unwrap_or(0);
         let mut msg = if has_adaptive_group {
             let fb_note = fallback_group
-                .map(|fb| format!(" (авторезерв: {fb})"))
+                .map(|fb| format!(" (авторезерв: {})", sanitize_ui_emoji(fb)))
                 .unwrap_or_default();
             format!(
-                "Файл обновлён прямо на месте (ничего не скачивалось): {n} правил → 🛡️ AdaptiveDPI{fb_note}."
+                "Файл обновлён прямо на месте (ничего не скачивалось): {n} правил → AdaptiveDPI{fb_note}."
             )
         } else {
             format!(

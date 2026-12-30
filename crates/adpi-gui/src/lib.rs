@@ -744,8 +744,9 @@ mod tests {
         let fallback_status = r#"{"backup_exists":true,"has_rules_section":true,"malformed_markers":false,"managed_rule_count":12,"patched":true,"profile":"C:\\p.yaml","has_adaptive_group":true,"fallback_group":"🚀 Proxy"}"#;
         let ftext =
             crate::model::format_clash_status_summary(fallback_status).expect("fallback summary");
-        assert!(ftext.contains("🛡️ AdaptiveDPI"), "got: {ftext}");
+        assert!(ftext.contains("AdaptiveDPI"), "got: {ftext}");
         assert!(ftext.contains("авторезерв: 🚀 Proxy"), "got: {ftext}");
+        assert!(!ftext.contains('\u{FE0F}'), "must strip U+FE0F: {ftext}");
 
         let legacy_status = r#"{"backup_exists":true,"has_rules_section":true,"has_proxy_groups_section":true,"malformed_markers":false,"managed_rule_count":12,"patched":true,"profile":"C:\\p.yaml","has_adaptive_group":false,"fallback_group":"Proxy"}"#;
         let ltext =
@@ -767,8 +768,9 @@ mod tests {
         let fallback_patch = "profile: C:\\p.yaml\nchanged: true\nmanaged_rules: 12\nbackup_created: false\nhas_adaptive_group: true\nfallback_group: 🚀 Proxy\n";
         let fptext =
             crate::model::format_clash_action_summary(false, fallback_patch).expect("fb patch");
-        assert!(fptext.contains("🛡️ AdaptiveDPI"), "got: {fptext}");
+        assert!(fptext.contains("AdaptiveDPI"), "got: {fptext}");
         assert!(fptext.contains("авторезерв: 🚀 Proxy"), "got: {fptext}");
+        assert!(!fptext.contains('\u{FE0F}'), "must strip U+FE0F: {fptext}");
     }
 
     #[test]
@@ -1009,6 +1011,65 @@ mod tests {
                 );
             }
         }
+
+        // Verify Overview and ClashVerge fit cleanly inside 1040x680 without vertical scrollbar
+        // when no action feedback drawer is expanded.
+        let mut clean_state = base_state.clone();
+        clean_state.last_action_label = None;
+        clean_state.last_action_summary = None;
+        clean_state.last_action_output = None;
+        for tab in [
+            crate::model::NavTab::Overview,
+            crate::model::NavTab::ClashVerge,
+        ] {
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::pos2(0.0_f32, 0.0_f32),
+                    eframe::egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let mut max_content_y = 0.0_f32;
+            let _ = ctx.run(input, |ctx| {
+                let mut st = clean_state.clone();
+                st.set_tab(tab);
+                eframe::egui::CentralPanel::default()
+                    .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
+                    .show(ctx, |ui| {
+                        let total = ui.max_rect();
+                        let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
+                        let content_rect = eframe::egui::Rect::from_min_max(
+                            eframe::egui::pos2(total.left() + sidebar_w + 14.0_f32, total.top()),
+                            total.max,
+                        );
+                        let mut c_ui =
+                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(content_rect));
+                        crate::theme::render_titlebar_drag_strip(
+                            &mut c_ui,
+                            tab.label(),
+                            Some(("Активна", crate::theme::ACCENT_GREEN)),
+                        );
+                        c_ui.add_space(6.0_f32);
+                        let _ = match tab {
+                            crate::model::NavTab::Overview => crate::views::render_overview_tab(
+                                &mut c_ui,
+                                &st,
+                                crate::theme::BackdropMood::Active,
+                            ),
+                            crate::model::NavTab::ClashVerge => {
+                                crate::views::render_clash_tab(&mut c_ui, &mut st)
+                            }
+                            _ => None,
+                        };
+                        max_content_y = c_ui.min_rect().bottom();
+                    });
+            });
+            assert!(
+                max_content_y <= h - 12.0_f32,
+                "vertical overflow (would show scrollbar) on {tab:?}: max_y={max_content_y} > {}",
+                h - 12.0_f32
+            );
+        }
     }
 
     #[test]
@@ -1095,7 +1156,7 @@ mod tests {
             "fallback_group": "Proxy"
         }));
         assert!(fb_state.clash.has_proxy_groups_section);
-        assert_eq!(fb_state.clash.summary, "🛡️ AdaptiveDPI fallback active");
+        assert_eq!(fb_state.clash.summary, "AdaptiveDPI fallback active");
     }
 
     #[test]
@@ -1918,6 +1979,56 @@ mod tests {
         assert!(
             found_update_button,
             "sidebar update button text was not rendered"
+        );
+    }
+
+    #[test]
+    fn resolve_install_root_for_cli_prefers_env_then_service_parent_then_program_files() {
+        use std::ffi::OsStr;
+        use std::path::{Path, PathBuf};
+
+        let service_cli = Path::new(r"C:\Program Files\AdaptiveDPI\service\adpi-cli.exe");
+        let custom_env = OsStr::new(r"D:\CustomRoot");
+        let program_files = OsStr::new(r"C:\Program Files");
+
+        // 1. Existing ADPI_INSTALL_ROOT wins over service parent and ProgramFiles.
+        assert_eq!(
+            crate::ipc_client::resolve_install_root_for_cli(
+                service_cli,
+                Some(custom_env),
+                Some(program_files),
+            ),
+            Some(PathBuf::from(r"D:\CustomRoot"))
+        );
+
+        // 2. Empty existing env falls through to service parent directory (case-insensitive).
+        assert_eq!(
+            crate::ipc_client::resolve_install_root_for_cli(
+                Path::new(r"C:\Apps\AdaptiveDPI\SERVICE\adpi-cli.exe"),
+                Some(OsStr::new("")),
+                Some(program_files),
+            ),
+            Some(PathBuf::from(r"C:\Apps\AdaptiveDPI"))
+        );
+
+        // 3. Non-service directory falls back to ProgramFiles\AdaptiveDPI.
+        assert_eq!(
+            crate::ipc_client::resolve_install_root_for_cli(
+                Path::new(r"C:\Temp\adpi-cli.exe"),
+                None,
+                Some(program_files),
+            ),
+            Some(PathBuf::from(r"C:\Program Files\AdaptiveDPI"))
+        );
+
+        // 4. None when neither service dir nor ProgramFiles is available.
+        assert_eq!(
+            crate::ipc_client::resolve_install_root_for_cli(
+                Path::new(r"C:\Temp\adpi-cli.exe"),
+                None,
+                None,
+            ),
+            None
         );
     }
 }

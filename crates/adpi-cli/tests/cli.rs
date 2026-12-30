@@ -597,3 +597,28 @@ fn doctor_issue_flag_and_redaction_work() {
     assert!(!issue_md.contains("secret.example.test"), "{issue_md}");
     assert!(issue_md.contains("tracked_domains=1"), "{issue_md}");
 }
+
+#[test]
+fn clash_patch_accepts_services_without_profile_and_with_profile() {
+    let without_profile = parse([
+        "adpi",
+        "clash",
+        "patch",
+        "--services",
+        "discord,roblox,x,github,other",
+    ])
+    .expect("clash patch --services without --profile must parse");
+    assert!(matches!(without_profile.command, CliCommand::Clash(_)));
+
+    let with_profile = parse([
+        "adpi",
+        "clash",
+        "patch",
+        "--profile",
+        "profile.yaml",
+        "--services",
+        "discord,roblox",
+    ])
+    .expect("clash patch --profile --services must parse");
+    assert!(matches!(with_profile.command, CliCommand::Clash(_)));
+}
