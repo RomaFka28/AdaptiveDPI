@@ -1092,16 +1092,12 @@ impl UpdateCheckSnapshot {
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())?;
-        if !self.up_to_date {
+        let service_version = service_version.map(str::trim).filter(|v| !v.is_empty());
+        if is_version_newer(available, gui_version)
+            || service_version.is_some_and(|svc| is_version_newer(available, svc))
+            || (service_version.is_none() && !self.up_to_date)
+        {
             return Some(available);
-        }
-        if is_version_newer(available, gui_version) {
-            return Some(available);
-        }
-        if let Some(svc) = service_version.map(str::trim).filter(|v| !v.is_empty()) {
-            if is_version_newer(available, svc) {
-                return Some(available);
-            }
         }
         None
     }
@@ -1109,7 +1105,7 @@ impl UpdateCheckSnapshot {
 
 fn is_version_newer(candidate: &str, current: &str) -> bool {
     let parse = |s: &str| -> Option<(u64, u64, u64)> {
-        let stripped = s.trim().strip_prefix('v').unwrap_or(s.trim());
+        let stripped = s.trim().trim_start_matches(['v', 'V']);
         let mut parts = stripped.split('.');
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next()?.parse().ok()?;

@@ -272,18 +272,20 @@ impl AdaptiveDpiApp {
         if let Some(rx) = self.silent_rx.take() {
             match rx.try_recv() {
                 Ok(event) => {
-                    self.last_refresh_at = Some(Instant::now());
-                    match event.status {
-                        Ok(val) => self.state.apply_status_json(&val),
-                        Err(err) => self.state.mark_unavailable(format_cli_error(&err)),
+                    if !self.state.busy {
+                        self.last_refresh_at = Some(Instant::now());
+                        match event.status {
+                            Ok(val) => self.state.apply_status_json(&val),
+                            Err(err) => self.state.mark_unavailable(format_cli_error(&err)),
+                        }
+                        if let Some(sel) = event.selection {
+                            self.state.apply_selection_json(&sel);
+                        }
+                        if let Some(auto_val) = event.autostart {
+                            self.state.apply_autostart_status_json(&auto_val);
+                        }
+                        self.tray.update(&self.state.tray);
                     }
-                    if let Some(sel) = event.selection {
-                        self.state.apply_selection_json(&sel);
-                    }
-                    if let Some(auto_val) = event.autostart {
-                        self.state.apply_autostart_status_json(&auto_val);
-                    }
-                    self.tray.update(&self.state.tray);
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.silent_rx = Some(rx);

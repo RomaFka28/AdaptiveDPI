@@ -1571,11 +1571,20 @@ mod tests {
             Some("1.3.0")
         );
 
-        // Explicitly not up_to_date.
+        // Even with up_to_date = false, do not offer an equal or older release when both versions are known.
         snap.up_to_date = false;
+        assert_eq!(snap.available_update_version("1.3.0", Some("1.3.0")), None);
+        assert_eq!(snap.available_update_version("1.4.0", Some("1.4.0")), None);
+        assert_eq!(
+            snap.available_update_version("1.3.0", None),
+            Some("1.3.0")
+        );
+
+        // Uppercase 'V' prefix is recognized as newer.
+        snap.available_version = Some("V1.4.0".to_owned());
         assert_eq!(
             snap.available_update_version("1.3.0", Some("1.3.0")),
-            Some("1.3.0")
+            Some("V1.4.0")
         );
 
         assert_eq!(
@@ -1612,7 +1621,17 @@ mod tests {
 
         let valid = updates_dir.join("AdaptiveDPI-Setup-v1.3.0.exe");
         std::fs::write(&valid, b"MZ").unwrap();
-        assert!(validate_downloaded_setup_path(&valid.to_string_lossy(), &updates_dir).is_ok());
+        let validated =
+            validate_downloaded_setup_path(&valid.to_string_lossy(), &updates_dir).unwrap();
+        assert!(
+            !validated.to_string_lossy().starts_with(r"\\?\"),
+            "validated path must not use verbatim prefix: {}",
+            validated.display()
+        );
+
+        let no_dash = updates_dir.join("AdaptiveDPI-Setup.exe");
+        std::fs::write(&no_dash, b"MZ").unwrap();
+        assert!(validate_downloaded_setup_path(&no_dash.to_string_lossy(), &updates_dir).is_err());
 
         let wrong_name = updates_dir.join("evil.exe");
         std::fs::write(&wrong_name, b"MZ").unwrap();
@@ -1742,7 +1761,7 @@ mod tests {
             ..Default::default()
         };
         let mut rendered_update_text = false;
-        let _ = ctx.run(input, |ctx| {
+        let output = ctx.run(input, |ctx| {
             eframe::egui::CentralPanel::default()
                 .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
                 .show(ctx, |ui| {
@@ -1763,5 +1782,28 @@ mod tests {
                 });
         });
         assert!(rendered_update_text);
+        let mut found_update_button = false;
+        for clipped in &output.shapes {
+            if let eframe::egui::Shape::Text(text) = &clipped.shape {
+                if text.galley.text().contains("Обновить до v9.9.9") {
+                    let raw = clipped.shape.visual_bounding_rect();
+                    assert!(
+                        raw.max.x <= 212.0 + 14.0,
+                        "update button exceeds sidebar width: max.x={}",
+                        raw.max.x
+                    );
+                    assert!(
+                        raw.max.y <= h,
+                        "update button exceeds window height: max.y={}",
+                        raw.max.y
+                    );
+                    found_update_button = true;
+                }
+            }
+        }
+        assert!(
+            found_update_button,
+            "sidebar update button text was not rendered"
+        );
     }
 }

@@ -131,7 +131,12 @@ fn run_setup(json: bool) -> RunResult {
     };
     let install_root = std::env::var_os(super::INSTALL_ROOT_ENV)
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("ProgramFiles")
+                .filter(|value| !value.is_empty())
+                .map(|value| PathBuf::from(value).join(PRODUCT_NAME))
+        });
     let data_root =
         system_program_data_directory().map(|directory| directory.join(PRODUCT_NAME));
     let installed_version = install_root.as_deref().and_then(|root| {

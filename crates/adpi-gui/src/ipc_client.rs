@@ -1258,7 +1258,7 @@ pub fn updates_download_dir() -> Option<PathBuf> {
         .map(|v| PathBuf::from(v).join("AdaptiveDPI").join("updates"))
 }
 
-/// Validates that `raw_path` is a safe local `AdaptiveDPI-Setup*.exe` strictly inside `updates_dir`.
+/// Validates that `raw_path` is a safe local `AdaptiveDPI-Setup-*.exe` strictly inside `updates_dir`.
 pub fn validate_downloaded_setup_path(raw_path: &str, updates_dir: &Path) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || is_unc_or_nul(trimmed) {
@@ -1275,10 +1275,15 @@ pub fn validate_downloaded_setup_path(raw_path: &str, updates_dir: &Path) -> Res
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    if !file_name.starts_with("AdaptiveDPI-Setup")
+    if !file_name.starts_with("AdaptiveDPI-Setup-")
         || !file_name.to_ascii_lowercase().ends_with(".exe")
     {
         return Err("неожиданное имя файла установщика".to_owned());
+    }
+    if has_reparse_point_ancestor(updates_dir) {
+        return Err(
+            "каталог обновлений содержит ссылку или точку повторной обработки".to_owned(),
+        );
     }
     let canon_dir = std::fs::canonicalize(updates_dir)
         .map_err(|err| format!("папка обновлений недоступна: {err}"))?;
@@ -1287,7 +1292,7 @@ pub fn validate_downloaded_setup_path(raw_path: &str, updates_dir: &Path) -> Res
     if canon_file.parent() != Some(canon_dir.as_path()) {
         return Err("установщик должен находиться в папке обновлений AdaptiveDPI".to_owned());
     }
-    Ok(canon_file)
+    Ok(candidate)
 }
 
 /// Validates and launches a downloaded `AdaptiveDPI-Setup-vX.Y.Z.exe` from `%LOCALAPPDATA%\AdaptiveDPI\updates`.

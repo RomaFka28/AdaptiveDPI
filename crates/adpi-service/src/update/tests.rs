@@ -777,3 +777,58 @@ hosts = [\"g.example.com\", \"new1.example.com\", \"NEW1.EXAMPLE.COM\", \"new2.e
         ]
     );
 }
+
+#[test]
+fn setup_release_metadata_rejects_invalid_manifests() {
+    let url = "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v1.4.0/AdaptiveDPI-Setup.exe";
+    let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let make_json = |size: u64, extra_field: &str, extra_asset: &str| {
+        format!(
+            r#"{{
+                "version": "1.4.0",
+                "channel": "stable",
+                {extra_field}
+                "assets": [
+                    {{"name": "AdaptiveDPI-Setup.exe", "url": "{url}", "size": {size}}}
+                    {extra_asset}
+                ],
+                "checksums": {{"AdaptiveDPI-Setup.exe": "{digest}"}},
+                "attestation": {{
+                    "predicate_type": "https://adaptivedpi.local/release/v1",
+                    "subjects": [{{"name": "AdaptiveDPI-Setup.exe", "sha256": "{digest}"}}],
+                    "signature": "sig"
+                }}
+            }}"#
+        )
+    };
+
+    // Valid baseline
+    assert!(SetupReleaseMetadata::from_json(make_json(1024, "", "").as_bytes()).is_ok());
+
+    // size == 0
+    assert!(matches!(
+        SetupReleaseMetadata::from_json(make_json(0, "", "").as_bytes()),
+        Err(UpdateError::EmptyAsset(_))
+    ));
+
+    // size > MAX_SETUP_ASSET_BYTES
+    assert!(matches!(
+        SetupReleaseMetadata::from_json(make_json(MAX_SETUP_ASSET_BYTES + 1, "", "").as_bytes()),
+        Err(UpdateError::ResponseTooLarge { .. })
+    ));
+
+    // unknown extra field
+    assert!(matches!(
+        SetupReleaseMetadata::from_json(make_json(1024, r#""unknown": true,"#, "").as_bytes()),
+        Err(UpdateError::Parse(_))
+    ));
+
+    // extra asset
+    let extra = format!(
+        r#", {{"name": "extra.exe", "url": "{url}", "size": 12}}"#
+    );
+    assert!(matches!(
+        SetupReleaseMetadata::from_json(make_json(1024, "", &extra).as_bytes()),
+        Err(UpdateError::AttestationMismatch { .. })
+    ));
+}

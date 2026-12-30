@@ -1160,7 +1160,11 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             std::process::id()
         ));
         let write_result = (|| -> Result<(), UpdateError> {
-            let mut file = fs::File::create(&temp_path).map_err(|error| io_error(&temp_path, error))?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .map_err(|error| io_error(&temp_path, error))?;
             file.write_all(&bytes)
                 .map_err(|error| io_error(&temp_path, error))?;
             file.sync_all()

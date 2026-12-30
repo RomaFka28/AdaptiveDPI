@@ -1650,6 +1650,55 @@ mod tests {
             UpdateError::MissingAsset(name) if name == adpi_service::update::SETUP_MANIFEST_ASSET
         ));
 
+        // Downgrade (current > release) must not download the older installer.
+        let mut downgrade_routes = routes_map.clone();
+        downgrade_routes.remove(setup_api_url);
+        let downgrade = run_setup_update(
+            &ReleaseVersion::new(1, 5, 0),
+            FakeTransport {
+                routes: downgrade_routes,
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(
+            downgrade,
+            SetupUpdateOutcome::UpToDate {
+                version: ReleaseVersion::new(1, 4, 0),
+            }
+        );
+
+        // Invalid signature must fail closed before downloading installer bytes.
+        struct RejectingSetupTrust;
+        impl AttestationTrust for RejectingSetupTrust {
+            fn verify(
+                &self,
+                _statement: &AttestationStatement,
+                _signature: &str,
+            ) -> Result<(), UpdateError> {
+                Err(UpdateError::AttestationSignatureRejected {
+                    reason: "invalid signature".to_owned(),
+                })
+            }
+        }
+        let mut sig_routes = routes_map;
+        sig_routes.remove(setup_api_url);
+        let sig_err = run_setup_update(
+            &ReleaseVersion::new(1, 3, 0),
+            FakeTransport {
+                routes: sig_routes,
+                requests: Vec::new(),
+            },
+            &RejectingSetupTrust,
+            &dest,
+        );
+        assert!(matches!(
+            sig_err,
+            Err(UpdateError::AttestationSignatureRejected { .. })
+        ));
+
         let _ = fs::remove_dir_all(dest);
     }
 }
