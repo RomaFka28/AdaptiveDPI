@@ -29,6 +29,9 @@ pub const UNINSTALL_KEY: &str =
 /// File names of the Start-menu links, in creation order.
 pub const SHORTCUT_FILES: [&str; 2] = ["AdaptiveDPI.lnk", "Удалить AdaptiveDPI.lnk"];
 
+/// File name of the uninstall shortcut placed in the install root folder.
+pub const ROOT_UNINSTALL_SHORTCUT: &str = "Удалить AdaptiveDPI.lnk";
+
 /// Values of the Add/Remove Programs entry.
 ///
 /// The quiet uninstall string ends with `--uninstall --no-pause`: without
@@ -203,6 +206,25 @@ pub fn start_menu_dir() -> Result<PathBuf, SetupFailure> {
             .join("Programs")
             .join("AdaptiveDPI"))
     }
+}
+
+/// Specification for the uninstall shortcut placed in `install_root`.
+pub fn root_uninstall_shortcut_spec(install_root: &Path, setup_exe: &Path) -> ShortcutSpec {
+    ShortcutSpec {
+        link: install_root.join(ROOT_UNINSTALL_SHORTCUT),
+        target: setup_exe.to_path_buf(),
+        arguments: "--uninstall".to_owned(),
+        working_directory: install_root.to_path_buf(),
+    }
+}
+
+/// Creates `Удалить AdaptiveDPI.lnk` in the install root pointing to `setup_exe --uninstall`.
+pub fn create_root_uninstall_shortcut(
+    install_root: &Path,
+    setup_exe: &Path,
+) -> Result<(), SetupFailure> {
+    let spec = root_uninstall_shortcut_spec(install_root, setup_exe);
+    create_shortcut(&spec)
 }
 
 /// Creates both Start-menu links.
@@ -939,5 +961,16 @@ mod tests {
         let path = desktop_shortcut_path().expect("desktop path via SHGetKnownFolderPath");
         assert!(path.is_absolute());
         assert!(path.ends_with("AdaptiveDPI.lnk"));
+    }
+
+    #[test]
+    fn root_uninstall_shortcut_spec_targets_setup_uninstall() {
+        let install_root = Path::new(r"C:\Program Files\AdaptiveDPI");
+        let setup_exe = install_root.join("adpi-setup.exe");
+        let spec = super::root_uninstall_shortcut_spec(install_root, &setup_exe);
+        assert_eq!(spec.link, install_root.join(super::ROOT_UNINSTALL_SHORTCUT));
+        assert_eq!(spec.target, setup_exe);
+        assert_eq!(spec.arguments, "--uninstall");
+        assert_eq!(spec.working_directory, install_root);
     }
 }

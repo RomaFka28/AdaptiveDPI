@@ -481,7 +481,7 @@ try {
             "$hash  $name"
         }
         [System.IO.File]::WriteAllText((Join-Path $payloadStageDir 'SHA256SUMS.txt'), (($payloadSums -join [Environment]::NewLine) + [Environment]::NewLine), [System.Text.UTF8Encoding]::new($false))
-        Compress-Archive -Path (Join-Path $payloadStageDir '*') -DestinationPath $payloadZip
+        Compress-Archive -Path (Join-Path $payloadStageDir '*') -DestinationPath $payloadZip -CompressionLevel Optimal
         $previousPayloadZip = [System.Environment]::GetEnvironmentVariable('ADPI_PAYLOAD_ZIP')
         [System.Environment]::SetEnvironmentVariable('ADPI_PAYLOAD_ZIP', $payloadZip)
         try {

@@ -7,9 +7,10 @@ use serde_json::Value;
 
 use crate::ipc_client::{CalibrateTarget, CliAction};
 use crate::model::{
-    build_ladder, build_pills, build_verdict_board, parse_clash_status, parse_selection_entries,
-    parse_status_snapshot, ClashSnapshot, GuiMode, LadderEntry, NavTab, SelectionEntry,
-    ServiceSnapshot, StatusPill, VerdictEntry,
+    build_ladder, build_pills, build_verdict_board, parse_autostart_status, parse_clash_status,
+    parse_selection_entries, parse_status_snapshot, parse_update_check, ClashSnapshot, GuiMode,
+    LadderEntry, NavTab, SelectionEntry, ServiceSnapshot, StatusPill, UpdateCheckSnapshot,
+    VerdictEntry, GUI_VERSION,
 };
 use crate::redact::redact_secrets;
 use crate::tray::{TrayState, TrayStatusKind};
@@ -31,6 +32,14 @@ pub struct GuiState {
     pub snapshot: ServiceSnapshot,
     /// Latest parsed Clash Verge integration status.
     pub clash: ClashSnapshot,
+    /// Whether Windows SCM autostart (`DelayedAuto`) is currently enabled.
+    pub autostart_enabled: Option<bool>,
+    /// Last reported SCM start mode string (e.g. `delayed_auto`, `demand`).
+    pub autostart_start_mode: Option<String>,
+    /// Last result of checking for AdaptiveDPI updates.
+    pub update_check: UpdateCheckSnapshot,
+    /// True while the user is confirming uninstall inside the Settings tab.
+    pub confirm_uninstall: bool,
     /// Latest domain selection entries from `domains list-selection`.
     pub selection: Vec<SelectionEntry>,
     /// Derived Verdict Board rows for Expert mode.
@@ -71,6 +80,10 @@ impl Default for GuiState {
             last_error: None,
             snapshot: ServiceSnapshot::default(),
             clash: ClashSnapshot::default(),
+            autostart_enabled: None,
+            autostart_start_mode: None,
+            update_check: UpdateCheckSnapshot::default(),
+            confirm_uninstall: false,
             selection: Vec::new(),
             verdicts: Vec::new(),
             ladder: Vec::new(),
@@ -142,7 +155,7 @@ impl GuiState {
     #[must_use]
     pub const fn primary_button_label(&self) -> &'static str {
         if !self.service_available {
-            "Проверить службу"
+            "Включить службу"
         } else if self.snapshot.paused {
             "Возобновить защиту"
         } else {
@@ -153,10 +166,22 @@ impl GuiState {
     /// Returns the `CliAction` triggered by clicking the primary button.
     #[must_use]
     pub const fn primary_action(&self) -> CliAction {
-        if !self.service_available || self.snapshot.paused {
+        if !self.service_available {
+            CliAction::StartService
+        } else if self.snapshot.paused {
             CliAction::Resume
         } else {
             CliAction::Pause
+        }
+    }
+
+    /// Returns the `CliAction` triggered by toggling Windows autostart.
+    #[must_use]
+    pub const fn autostart_toggle_action(&self) -> CliAction {
+        if matches!(self.autostart_enabled, Some(true)) {
+            CliAction::AutostartDisable
+        } else {
+            CliAction::AutostartEnable
         }
     }
 
@@ -192,6 +217,41 @@ impl GuiState {
     /// Applies a raw JSON payload from `adpi-cli clash status --json`.
     pub fn apply_clash_status_json(&mut self, value: &Value) {
         self.clash = parse_clash_status(value);
+    }
+
+    /// Applies a raw JSON payload from `adpi-cli autostart status --json`.
+    pub fn apply_autostart_status_json(&mut self, value: &Value) {
+        let (enabled, start_mode) = parse_autostart_status(value);
+        self.autostart_enabled = enabled;
+        self.autostart_start_mode = start_mode;
+    }
+
+    /// Returns the compile-time version of `adpi-gui`.
+    #[must_use]
+    pub const fn gui_version(&self) -> &'static str {
+        GUI_VERSION
+    }
+
+    /// Returns `Some((gui_version, service_version))` when the running service version differs from the GUI.
+    #[must_use]
+    pub fn version_mismatch(&self) -> Option<(&'static str, &str)> {
+        if !self.service_available {
+            return None;
+        }
+        let service_ver = self
+            .snapshot
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())?;
+        (service_ver != GUI_VERSION).then_some((GUI_VERSION, service_ver))
+    }
+
+    /// Applies a raw JSON payload from `adpi-cli update --check --json`.
+    pub fn apply_update_check_json(&mut self, raw: &str) {
+        if let Some(snapshot) = parse_update_check(raw) {
+            self.update_check = snapshot;
+        }
     }
 
     /// Marks the background service as unavailable without panicking or losing prior mode state.

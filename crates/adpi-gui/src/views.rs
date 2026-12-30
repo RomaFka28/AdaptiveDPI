@@ -20,6 +20,20 @@ use crate::theme::{
 pub enum UiAction {
     /// Primary Start/Pause/Resume button in Overview.
     PrimaryToggle,
+    /// Enable or disable Windows SCM delayed autostart.
+    ToggleAutostart,
+    /// Stop the running Windows service.
+    StopService,
+    /// Check for available AdaptiveDPI updates.
+    CheckUpdate,
+    /// Apply a verified AdaptiveDPI service update.
+    ApplyUpdate,
+    /// Open the GitHub releases page in the browser.
+    OpenReleasesPage,
+    /// Open `%ProgramData%\AdaptiveDPI` in Windows Explorer.
+    OpenSettingsFolder,
+    /// Launch `adpi-setup.exe --uninstall` and close the GUI window.
+    UninstallApp,
     /// Refresh status, selection, and Clash Verge status.
     Refresh,
     /// Switch active sidebar tab.
@@ -195,18 +209,30 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut GuiState, mood: BackdropMood) -> 
     // Bottom utility actions.
     child.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
         ui.add_space(2.0_f32);
-        if let Some(version) = &state.snapshot.version {
+        if let Some((gui_v, svc_v)) = state.version_mismatch() {
             ui.label(
-                RichText::new(format!("Версия {version}"))
-                    .size(11.0_f32)
+                RichText::new(format!("GUI v{gui_v} · Служба v{svc_v}"))
+                    .size(12.0_f32)
+                    .color(theme::ACCENT_AMBER),
+            );
+        } else {
+            let version = state
+                .snapshot
+                .version
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| state.gui_version());
+            ui.label(
+                RichText::new(format!("Версия v{version}"))
+                    .size(12.0_f32)
                     .color(theme::TEXT_SECONDARY),
             );
         }
         ui.add_space(6.0_f32);
         let refresh_label = if state.busy {
-            "Обновление..."
+            "Обновляем..."
         } else {
-            "Обновить"
+            "Обновить статус"
         };
         if secondary_button(ui, !state.busy, refresh_label).clicked() {
             action = Some(UiAction::Refresh);
@@ -287,9 +313,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
 
     // Hero Liquid Glass card with luminous protection orb.
     glass_card(ui, |ui| {
-        let btn_color = if !state.service_available {
-            theme::ACCENT_BLUE
-        } else if state.snapshot.paused {
+        let btn_color = if !state.service_available || state.snapshot.paused {
             theme::ACCENT_GREEN
         } else {
             theme::ACCENT_BLUE
@@ -387,6 +411,22 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             ui.add_space(10.0_f32);
             ui.colored_label(theme::ACCENT_RED, err);
         }
+
+        if matches!(
+            state.last_action_label.as_deref(),
+            Some(
+                "Запуск службы"
+                    | "Запуск службы (ошибка)"
+                    | "Остановка службы"
+                    | "Остановка службы (ошибка)"
+                    | "Пауза"
+                    | "Пауза (ошибка)"
+                    | "Возобновить"
+                    | "Возобновить (ошибка)"
+            )
+        ) {
+            render_action_feedback(ui, state);
+        }
     });
 
     ui.add_space(14.0_f32);
@@ -431,6 +471,87 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
         );
         if resp.clicked() {
             action = Some(UiAction::SelectTab(NavTab::ClashVerge));
+        }
+    });
+
+    ui.add_space(14.0_f32);
+
+    // Windows autostart glass card.
+    glass_card(ui, |ui| {
+        let text_w = (ui.available_width() - 180.0_f32).max(180.0_f32);
+        let (badge_text, badge_color, desc) = match state.autostart_enabled {
+            Some(true) => (
+                "Включён",
+                theme::ACCENT_GREEN,
+                "Защита запускается автоматически после каждой перезагрузки Windows.",
+            ),
+            Some(false) => (
+                "Выключен",
+                theme::ACCENT_AMBER,
+                "Включите, чтобы AdaptiveDPI сразу запускался и работал после перезагрузки Windows.",
+            ),
+            None => (
+                "Неизвестно",
+                theme::TEXT_SECONDARY,
+                "Включите постоянный запуск службы после перезагрузки Windows.",
+            ),
+        };
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(text_w, 0.0_f32),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(text_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Автозапуск с Windows")
+                                .size(16.0_f32)
+                                .strong(),
+                        );
+                        status_badge(ui, badge_text, badge_color);
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(desc)
+                                .size(12.5_f32)
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                ui.add_space(2.0_f32);
+                let clicked = if matches!(state.autostart_enabled, Some(true)) {
+                    ui.add_sized(vec2(154.0_f32, 36.0_f32), |ui: &mut Ui| {
+                        secondary_button(ui, !state.busy, "Выключить")
+                    })
+                    .clicked()
+                } else {
+                    accent_button(
+                        ui,
+                        !state.busy,
+                        "Включить",
+                        theme::ACCENT_GREEN,
+                        vec2(154.0_f32, 36.0_f32),
+                    )
+                    .clicked()
+                };
+                if clicked {
+                    action = Some(UiAction::ToggleAutostart);
+                }
+            });
+        });
+
+        if state
+            .last_action_label
+            .as_deref()
+            .is_some_and(|label| {
+                label.starts_with("Включение автозапуска")
+                    || label.starts_with("Отключение автозапуска")
+            })
+        {
+            render_action_feedback(ui, state);
         }
     });
 
@@ -512,6 +633,12 @@ fn friendly_dns_value(pill: &StatusPill) -> (&'static str, &str) {
     match pill.status {
         PillStatus::Healthy => ("Включена", pill.detail.as_str()),
         PillStatus::Warning => ("Частично", pill.detail.as_str()),
+        PillStatus::Unknown if pill.value.eq_ignore_ascii_case("Off") => {
+            ("Выключена", "DNS Pin отключён в настройках")
+        }
+        PillStatus::Unknown if pill.value.eq_ignore_ascii_case("N/A") => {
+            ("Ожидание", "Проверка DNS выполняется...")
+        }
         _ => ("Нет данных", "Защищённый DNS"),
     }
 }
@@ -921,7 +1048,12 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
         });
         ui.add_space(8.0_f32);
         if state.ladder.is_empty() {
-            ui.label(RichText::new("Активных стратегий пока нет.").color(theme::TEXT_SECONDARY));
+            let msg = if state.service_available {
+                "Стратегии появятся после первого обращения к сайтам из списка правил."
+            } else {
+                "Активных стратегий пока нет."
+            };
+            ui.label(RichText::new(msg).color(theme::TEXT_SECONDARY));
         } else {
             egui::ScrollArea::horizontal()
                 .id_salt("ladder_hscroll")
@@ -968,15 +1100,24 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
             .verdicts
             .iter()
             .filter(|r| {
-                !state.expert_only_active || r.kind != VerdictKind::Testing || r.switches > 0
+                !state.expert_only_active
+                    || r.active_strategy != "-"
+                    || r.kind != VerdictKind::Testing
+                    || r.switches > 0
+                    || r.server_bytes_after_hello.is_some_and(|b| b > 0)
             })
             .collect();
         if rows.is_empty() {
-            ui.label(
-                RichText::new(
-                    "Нет подходящих доменов. Снимите «Только активные», чтобы увидеть все.",
+            let empty_msg = if state.expert_only_active && !state.verdicts.is_empty() {
+                format!(
+                    "Трафик по {} настроенным правилам ещё не прошёл. Откройте YouTube, Discord или X, либо снимите «Только активные», чтобы увидеть все правила.",
+                    state.verdicts.len()
                 )
-                .color(theme::TEXT_SECONDARY),
+            } else {
+                "Нет подходящих доменов. Снимите «Только активные», чтобы увидеть все.".to_owned()
+            };
+            ui.add(
+                egui::Label::new(RichText::new(empty_msg).color(theme::TEXT_SECONDARY)).wrap(),
             );
         } else {
             egui::ScrollArea::horizontal()
@@ -1009,6 +1150,263 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
                             }
                         });
                 });
+        }
+    });
+
+    action
+}
+
+/// Renders Tab 5: Settings (service & autostart, updates, config folder, safe uninstall).
+pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
+    let mut action = None;
+
+    // Card 1: Service & Autostart.
+    glass_card(ui, |ui| {
+        ui.label(RichText::new("Служба и автозапуск").size(16.5_f32).strong());
+        ui.add_space(6.0_f32);
+        let (auto_text, auto_color) = match state.autostart_enabled {
+            Some(true) => ("Автозапуск включён", theme::ACCENT_GREEN),
+            Some(false) => ("Автозапуск выключен", theme::ACCENT_AMBER),
+            None => ("Статус неизвестен", theme::TEXT_SECONDARY),
+        };
+        ui.horizontal_wrapped(|ui| {
+            status_badge(
+                ui,
+                state.service_status_headline(),
+                if state.service_available {
+                    theme::ACCENT_GREEN
+                } else {
+                    theme::ACCENT_RED
+                },
+            );
+            status_badge(ui, auto_text, auto_color);
+        });
+        ui.add_space(10.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            let toggle_auto_label = if matches!(state.autostart_enabled, Some(true)) {
+                "Выключить автозапуск"
+            } else {
+                "Включить автозапуск"
+            };
+            if accent_button(
+                ui,
+                !state.busy,
+                toggle_auto_label,
+                if matches!(state.autostart_enabled, Some(true)) {
+                    theme::ACCENT_BLUE
+                } else {
+                    theme::ACCENT_GREEN
+                },
+                vec2(190.0_f32, 36.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::ToggleAutostart);
+            }
+
+            if state.service_available {
+                if secondary_button(ui, !state.busy, "Остановить службу").clicked() {
+                    action = Some(UiAction::StopService);
+                }
+            } else if accent_button(
+                ui,
+                !state.busy,
+                "Включить службу",
+                theme::ACCENT_GREEN,
+                vec2(168.0_f32, 36.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::PrimaryToggle);
+            }
+        });
+
+        if state.last_action_label.as_deref().is_some_and(|label| {
+            label.starts_with("Запуск службы")
+                || label.starts_with("Остановка службы")
+                || label.starts_with("Включение автозапуска")
+                || label.starts_with("Отключение автозапуска")
+        }) {
+            render_action_feedback(ui, state);
+        }
+    });
+
+    ui.add_space(14.0_f32);
+
+    // Card 2: Updates.
+    glass_card(ui, |ui| {
+        ui.label(
+            RichText::new("Обновление AdaptiveDPI")
+                .size(16.5_f32)
+                .strong(),
+        );
+        ui.add_space(6.0_f32);
+        let svc_ver = if state.service_available {
+            state.snapshot.version.as_deref().unwrap_or("неизвестна")
+        } else {
+            "остановлена"
+        };
+        ui.label(
+            RichText::new(format!(
+                "Интерфейс: v{} · Служба: {}{}",
+                state.gui_version(),
+                if state.service_available && state.snapshot.version.is_some() {
+                    "v"
+                } else {
+                    ""
+                },
+                svc_ver
+            ))
+            .size(13.0_f32)
+            .color(theme::TEXT_SECONDARY),
+        );
+
+        if state.version_mismatch().is_some() {
+            ui.add_space(8.0_f32);
+            glass_subpanel(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Версия интерфейса отличается от версии службы — скачайте новый AdaptiveDPI-Setup.exe со страницы релизов, чтобы обновить интерфейс.",
+                        )
+                        .size(12.5_f32)
+                        .color(theme::ACCENT_AMBER),
+                    )
+                    .wrap(),
+                );
+            });
+        }
+
+        if state.update_check.checked {
+            ui.add_space(8.0_f32);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&state.update_check.summary)
+                        .size(13.0_f32)
+                        .color(if state.update_check.up_to_date {
+                            theme::ACCENT_GREEN
+                        } else {
+                            theme::ACCENT_AMBER
+                        }),
+                )
+                .wrap(),
+            );
+        }
+
+        ui.add_space(10.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            if accent_button(
+                ui,
+                !state.busy,
+                "Проверить обновления",
+                theme::ACCENT_BLUE,
+                vec2(190.0_f32, 36.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::CheckUpdate);
+            }
+            if state.update_check.checked
+                && !state.update_check.up_to_date
+                && accent_button(
+                    ui,
+                    !state.busy,
+                    "Обновить службу",
+                    theme::ACCENT_GREEN,
+                    vec2(168.0_f32, 36.0_f32),
+                )
+                .clicked()
+            {
+                action = Some(UiAction::ApplyUpdate);
+            }
+            if secondary_button(ui, true, "Открыть релизы GitHub").clicked() {
+                action = Some(UiAction::OpenReleasesPage);
+            }
+        });
+        ui.add_space(6.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Если в релизе обновлялся интерфейс или драйвер WinDivert, запустите новый AdaptiveDPI-Setup.exe — настройки и автозапуск сохранятся.",
+                )
+                .size(12.0_f32)
+                .color(theme::TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+
+        if state.last_action_label.as_deref().is_some_and(|label| {
+            label.starts_with("Проверка обновлений")
+                || label.starts_with("Обновление службы")
+                || label.starts_with("Страница релизов")
+        }) {
+            render_action_feedback(ui, state);
+        }
+    });
+
+    ui.add_space(14.0_f32);
+
+    // Card 3: Files & Uninstall.
+    glass_card(ui, |ui| {
+        ui.label(RichText::new("Файлы и удаление").size(16.5_f32).strong());
+        ui.add_space(6.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Файлы конфигурации (service.toml, domains.toml, strategies.toml) хранятся в %ProgramData%\\AdaptiveDPI.",
+                )
+                .size(12.5_f32)
+                .color(theme::TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            if secondary_button(ui, true, "Открыть папку настроек").clicked() {
+                action = Some(UiAction::OpenSettingsFolder);
+            }
+            if !state.confirm_uninstall && secondary_button(ui, !state.busy, "Удалить AdaptiveDPI").clicked() {
+                state.confirm_uninstall = true;
+            }
+        });
+
+        if state.confirm_uninstall {
+            ui.add_space(10.0_f32);
+            glass_subpanel(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Удалить службу, драйвер и ярлыки AdaptiveDPI? Окно программы закроется автоматически.",
+                        )
+                        .size(13.0_f32)
+                        .color(theme::ACCENT_RED),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    if accent_button(
+                        ui,
+                        !state.busy,
+                        "Да, удалить",
+                        theme::ACCENT_RED,
+                        vec2(140.0_f32, 34.0_f32),
+                    )
+                    .clicked()
+                    {
+                        action = Some(UiAction::UninstallApp);
+                    }
+                    if secondary_button(ui, true, "Отмена").clicked() {
+                        state.confirm_uninstall = false;
+                    }
+                });
+            });
+        }
+
+        if state.last_action_label.as_deref().is_some_and(|label| {
+            label.starts_with("Папка настроек") || label.starts_with("Удаление AdaptiveDPI")
+        }) {
+            render_action_feedback(ui, state);
         }
     });
 

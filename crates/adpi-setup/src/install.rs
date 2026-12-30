@@ -155,7 +155,7 @@ fn fresh_install(
     start_and_check_mode(None, || run_cli(&cli, &["start"]), registered_start_mode)?;
     let attached = wait_for_pipeline(&cli)?;
     let launch_exe = front_end_launch_exe(service_dir, &setup_exe);
-    register_front_end(&setup_exe, &launch_exe)?;
+    register_front_end(install_root, &setup_exe, &launch_exe)?;
     print_summary(attached);
     let launched = launch_gui && launch_gui_non_elevated(&launch_exe);
     Ok(attached && launched)
@@ -190,7 +190,7 @@ fn stage_payload(payload_dir: &Path, staging: &Path) -> Result<(), SetupFailure>
         })?,
     }
     create_secured_directory(staging, INSTALL_ROOT_SDDL).map_err(secured_error)?;
-    copy_package(payload_dir, staging)
+    copy_all_payload_files(payload_dir, staging)
 }
 
 fn reinstall(
@@ -270,7 +270,7 @@ fn reinstall(
         transaction.mark_frontend_pending()?;
         frontend_started = true;
         let launch_exe = front_end_launch_exe(service_dir, &setup_exe);
-        register_front_end(&setup_exe, &launch_exe)?;
+        register_front_end(install_root, &setup_exe, &launch_exe)?;
         Ok(launch_exe)
     })();
     match result {
@@ -710,8 +710,22 @@ fn secured_error(error: ServiceControlError) -> SetupFailure {
     }
 }
 
-/// Copies every flat payload file into the protected package directory.
-fn copy_package(payload_dir: &Path, service_dir: &Path) -> Result<(), SetupFailure> {
+/// Files needed only during installation/staging and removed from the persistent `service\` folder.
+const INSTALLER_ONLY_FILES: [&str; 4] = [
+    SERVICE_EXE,
+    WINDIVERT_PACKAGE,
+    "SHA256SUMS.txt",
+    "README.setup.txt",
+];
+
+fn is_installer_only_file(name: &str) -> bool {
+    INSTALLER_ONLY_FILES
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// Copies every flat payload file into a staging directory.
+fn copy_all_payload_files(payload_dir: &Path, dest_dir: &Path) -> Result<(), SetupFailure> {
     let entries = fs::read_dir(payload_dir)
         .map_err(|error| SetupFailure::plain(format!("Не удалось прочитать payload: {error}")))?;
     for entry in entries {
@@ -727,11 +741,52 @@ fn copy_package(payload_dir: &Path, service_dir: &Path) -> Result<(), SetupFailu
             .to_string_lossy()
             .eq_ignore_ascii_case(GUI_EXE)
         {
+            replace_binary_in_dir(payload_dir, dest_dir, GUI_EXE)?;
+            continue;
+        }
+        let destination = dest_dir.join(entry.file_name());
+        fs::copy(&source, &destination).map_err(|error| copy_error(&destination, &error))?;
+    }
+    Ok(())
+}
+
+/// Copies runtime payload files into the persistent `service\` directory,
+/// skipping and cleaning up installer-only artifacts.
+fn copy_package(payload_dir: &Path, service_dir: &Path) -> Result<(), SetupFailure> {
+    let entries = fs::read_dir(payload_dir)
+        .map_err(|error| SetupFailure::plain(format!("Не удалось прочитать payload: {error}")))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            SetupFailure::plain(format!("Не удалось прочитать payload: {error}"))
+        })?;
+        let source = entry.path();
+        if !source.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let file_name_str = file_name.to_string_lossy();
+        if is_installer_only_file(&file_name_str) {
+            continue;
+        }
+        if file_name_str.eq_ignore_ascii_case(GUI_EXE) {
             replace_binary_in_dir(payload_dir, service_dir, GUI_EXE)?;
             continue;
         }
-        let destination = service_dir.join(entry.file_name());
+        let destination = service_dir.join(&file_name);
         fs::copy(&source, &destination).map_err(|error| copy_error(&destination, &error))?;
+    }
+    for name in INSTALLER_ONLY_FILES {
+        let stale = service_dir.join(name);
+        match fs::remove_file(&stale) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(SetupFailure::plain(format!(
+                    "Не удалось удалить устаревший файл {}: {error}",
+                    stale.display()
+                )))
+            }
+        }
     }
     Ok(())
 }
@@ -1173,10 +1228,15 @@ fn launch_gui_non_elevated(gui_exe: &Path) -> bool {
     }
 }
 
-fn register_front_end(setup_exe: &Path, launch_exe: &Path) -> Result<(), SetupFailure> {
+fn register_front_end(
+    install_root: &Path,
+    setup_exe: &Path,
+    launch_exe: &Path,
+) -> Result<(), SetupFailure> {
     let start_menu = shortcuts::start_menu_dir()?;
     shortcuts::create_shortcuts(&start_menu, launch_exe, setup_exe)?;
     shortcuts::create_desktop_shortcut(launch_exe)?;
+    shortcuts::create_root_uninstall_shortcut(install_root, setup_exe)?;
     shortcuts::register_uninstall(setup_exe, env!("CARGO_PKG_VERSION"))
 }
 
@@ -1541,6 +1601,44 @@ mod tests {
         let gui_exe = root.join(crate::GUI_EXE);
         fs::write(&gui_exe, b"gui").expect("gui stub");
         assert!(super::validate_gui_launch_target(&gui_exe).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_package_skips_and_removes_installer_only_files() {
+        let root = scratch("copy-package-clean");
+        let payload = root.join("payload");
+        let service = root.join("service");
+        fs::create_dir_all(&payload).expect("payload dir");
+        fs::create_dir_all(&service).expect("service dir");
+
+        for name in [
+            crate::CLI_EXE,
+            crate::GUI_EXE,
+            "service.toml",
+            "LICENSE",
+            crate::SERVICE_EXE,
+            super::WINDIVERT_PACKAGE,
+            "SHA256SUMS.txt",
+            "README.setup.txt",
+        ] {
+            fs::write(payload.join(name), b"payload").expect("write payload");
+        }
+        for stale in super::INSTALLER_ONLY_FILES {
+            fs::write(service.join(stale), b"stale").expect("write stale");
+        }
+
+        super::copy_package(&payload, &service).expect("copy_package succeeds");
+        for kept in [crate::CLI_EXE, crate::GUI_EXE, "service.toml", "LICENSE"] {
+            assert!(service.join(kept).is_file(), "runtime file missing: {kept}");
+        }
+        for skipped in super::INSTALLER_ONLY_FILES {
+            assert!(
+                !service.join(skipped).exists(),
+                "installer-only file remained: {skipped}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

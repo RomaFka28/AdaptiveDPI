@@ -12,9 +12,11 @@ use adpi_win::installer_windows::{
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
+static EMBEDDED_PAYLOAD: &[u8] = include_bytes!(env!("ADPI_PAYLOAD_PATH"));
+
 /// Bytes of the payload zip embedded at build time by the build script.
 pub fn embedded_payload() -> &'static [u8] {
-    include_bytes!(env!("ADPI_PAYLOAD_PATH"))
+    EMBEDDED_PAYLOAD
 }
 
 /// Errors reported to the user in plain Russian messages.

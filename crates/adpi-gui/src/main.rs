@@ -8,6 +8,16 @@ use adpi_gui::AdaptiveDpiApp;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    match adpi_gui::ipc_client::parse_elevated_action_args(&args) {
+        Ok(None) => {}
+        Ok(Some(action)) => std::process::exit(adpi_gui::ipc_client::run_elevated_helper(action)),
+        Err(_) => std::process::exit(2),
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AdaptiveDPI")
         .with_decorations(false)

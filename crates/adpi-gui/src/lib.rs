@@ -280,8 +280,8 @@ mod tests {
         let mut state = GuiState::new();
         state.mark_unavailable(err.to_string());
         assert!(!state.service_available);
-        assert_eq!(state.primary_button_label(), "Проверить службу");
-        assert_eq!(state.primary_action(), CliAction::Resume);
+        assert_eq!(state.primary_button_label(), "Включить службу");
+        assert_eq!(state.primary_action(), CliAction::StartService);
         assert_eq!(state.status_pills()[0].status, PillStatus::Offline);
         assert_eq!(state.tray.status, TrayStatusKind::Offline);
 
@@ -298,8 +298,22 @@ mod tests {
             CliAction::ListSelection.args(),
             &["domains", "list", "--selection", "--json"]
         );
+        assert_eq!(CliAction::StartService.args(), &["start", "--json"]);
+        assert_eq!(CliAction::StopService.args(), &["stop", "--json"]);
         assert_eq!(CliAction::Pause.args(), &["pause", "--json"]);
         assert_eq!(CliAction::Resume.args(), &["resume", "--json"]);
+        assert_eq!(
+            CliAction::AutostartStatus.args(),
+            &["autostart", "status", "--json"]
+        );
+        assert_eq!(
+            CliAction::AutostartEnable.args(),
+            &["autostart", "enable", "--json"]
+        );
+        assert_eq!(
+            CliAction::AutostartDisable.args(),
+            &["autostart", "disable", "--json"]
+        );
         assert_eq!(
             CliAction::ClashStatus.args(),
             &["clash", "status", "--json"]
@@ -471,6 +485,11 @@ mod tests {
                         "status": "ok"
                     })
                     .to_string(),
+                    CliAction::AutostartStatus => json!({
+                        "enabled": true,
+                        "start_mode": "delayed_auto"
+                    })
+                    .to_string(),
                     _ => "{}".to_owned(),
                 };
                 Ok(CliOutput {
@@ -493,6 +512,11 @@ mod tests {
 
         assert!(!app.state().busy);
         assert!(app.state().service_available);
+        assert_eq!(app.state().autostart_enabled, Some(true));
+        assert_eq!(
+            app.state().autostart_start_mode.as_deref(),
+            Some("delayed_auto")
+        );
         assert_eq!(app.state().status_pills()[0].status, PillStatus::Healthy);
         assert_eq!(app.state().status_pills()[3].status, PillStatus::Healthy);
         assert_eq!(app.state().verdicts.len(), 1);
@@ -574,15 +598,18 @@ mod tests {
     fn simple_status_headline_matches_service_state() {
         let mut state = GuiState::new();
         assert_eq!(state.service_status_headline(), "Служба недоступна");
-        assert_eq!(state.primary_button_label(), "Проверить службу");
+        assert_eq!(state.primary_button_label(), "Включить службу");
+        assert_eq!(state.primary_action(), CliAction::StartService);
 
         state.apply_status_json(&serde_json::json!({ "paused": false }));
         assert_eq!(state.service_status_headline(), "Защита активна");
         assert_eq!(state.primary_button_label(), "Приостановить защиту");
+        assert_eq!(state.primary_action(), CliAction::Pause);
 
         state.apply_status_json(&serde_json::json!({ "paused": true }));
         assert_eq!(state.service_status_headline(), "Служба на паузе");
         assert_eq!(state.primary_button_label(), "Возобновить защиту");
+        assert_eq!(state.primary_action(), CliAction::Resume);
 
         state
             .apply_status_json(&serde_json::json!({ "paused": false, "fatal": "WinDivert error" }));
@@ -856,6 +883,9 @@ mod tests {
                                     crate::model::NavTab::Expert => {
                                         crate::views::render_expert_tab(ui, &mut st)
                                     }
+                                    crate::model::NavTab::Settings => {
+                                        crate::views::render_settings_tab(ui, &mut st)
+                                    }
                                 };
                             });
                     });
@@ -890,6 +920,17 @@ mod tests {
                         assert!(
                             raw.max.x > w - 70.0_f32 && raw.max.x <= w,
                             "right-aligned button drifted left on Overview: {} {:?}",
+                            t.galley.text(),
+                            raw
+                        );
+                    }
+                    if tab == crate::model::NavTab::Overview
+                        && matches!(t.galley.text(), "Включить" | "Выключить")
+                    {
+                        // Text is centered inside the 154px right-aligned button (~934px center).
+                        assert!(
+                            raw.max.x > w - 90.0_f32 && raw.max.x <= w,
+                            "right-aligned autostart button drifted left on Overview: {} {:?}",
                             t.galley.text(),
                             raw
                         );
@@ -999,5 +1040,348 @@ mod tests {
             crate::icon::extract_ico_png(&ico, 16),
             Some(small_png.as_slice())
         );
+    }
+
+    #[test]
+    fn elevated_verb_allowlist_and_arg_parser() {
+        use crate::ipc_client::parse_elevated_action_args;
+
+        for (action, verb) in [
+            (CliAction::StartService, "start"),
+            (CliAction::StopService, "stop"),
+            (CliAction::Pause, "pause"),
+            (CliAction::Resume, "resume"),
+            (CliAction::AutostartEnable, "autostart-enable"),
+            (CliAction::AutostartDisable, "autostart-disable"),
+            (CliAction::UpdateApply, "update"),
+        ] {
+            assert_eq!(action.elevated_verb(), Some(verb));
+            assert_eq!(CliAction::from_elevated_verb(verb), Some(action));
+            let args = vec!["--elevated-action".to_owned(), verb.to_owned()];
+            assert_eq!(parse_elevated_action_args(&args), Ok(Some(action)));
+        }
+
+        for non_elevated in [
+            CliAction::Status,
+            CliAction::ListSelection,
+            CliAction::AutostartStatus,
+            CliAction::ClashStatus,
+            CliAction::ClashSetup,
+            CliAction::ClashRestore,
+            CliAction::Diagnose,
+            CliAction::Calibrate,
+            CliAction::DoctorIssue,
+            CliAction::UpdateCheck,
+        ] {
+            assert_eq!(non_elevated.elevated_verb(), None);
+        }
+
+        assert_eq!(CliAction::from_elevated_verb("status"), None);
+        assert_eq!(CliAction::from_elevated_verb("uninstall"), None);
+        assert_eq!(parse_elevated_action_args(&[]), Ok(None));
+        assert!(parse_elevated_action_args(&["--elevated-action".to_owned()]).is_err());
+        assert!(parse_elevated_action_args(&[
+            "--elevated-action".to_owned(),
+            "start".to_owned(),
+            "--extra".to_owned(),
+        ])
+        .is_err());
+        assert!(parse_elevated_action_args(&[
+            "--elevated-action".to_owned(),
+            "clash-patch".to_owned(),
+        ])
+        .is_err());
+        assert!(
+            parse_elevated_action_args(&["--unknown".to_owned(), "start".to_owned()]).is_err()
+        );
+    }
+
+    #[test]
+    fn output_requires_admin_detects_structured_and_text_errors() {
+        use crate::ipc_client::{output_requires_admin, CliOutput};
+
+        let make = |stdout: &str, stderr: &str| CliOutput {
+            success: false,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        };
+
+        assert!(output_requires_admin(&make(
+            "",
+            r#"{"code":"admin_required","message":"elevation needed","status":"error"}"#
+        )));
+        assert!(output_requires_admin(&make(
+            r#"{"code":"access_denied","message":"denied","status":"error"}"#,
+            ""
+        )));
+        assert!(output_requires_admin(&make(
+            "",
+            "This operation requires Administrator Rights."
+        )));
+        assert!(output_requires_admin(&make("error: admin_required", "")));
+
+        assert!(!output_requires_admin(&make(
+            "",
+            r#"{"code":"transport_closed","message":"pipe closed","status":"error"}"#
+        )));
+        assert!(!output_requires_admin(&make("all ok", "")));
+    }
+
+    #[test]
+    fn format_cli_error_handles_service_and_uac_codes() {
+        use crate::model::format_cli_error;
+
+        assert!(format_cli_error(
+            r#"{"code":"transport_closed","message":"pipe closed","status":"error"}"#
+        )
+        .contains("Включить службу"));
+        assert!(format_cli_error(
+            r#"{"code":"uac_cancelled","message":"cancelled","status":"error"}"#
+        )
+        .contains("UAC"));
+        assert!(format_cli_error(
+            r#"{"code":"admin_required","message":"need admin","status":"error"}"#
+        )
+        .contains("права администратора"));
+        assert!(format_cli_error(
+            r#"{"code":"access_denied","message":"denied","status":"error"}"#
+        )
+        .contains("права администратора"));
+        assert!(format_cli_error(
+            r#"{"code":"service_not_installed","message":"missing","status":"error"}"#
+        )
+        .contains("AdaptiveDPI-Setup.exe"));
+    }
+
+    #[test]
+    fn autostart_state_json_and_toggle_action() {
+        let mut state = GuiState::new();
+        assert_eq!(state.autostart_enabled, None);
+        assert_eq!(state.autostart_start_mode, None);
+        assert_eq!(state.autostart_toggle_action(), CliAction::AutostartEnable);
+
+        state.apply_autostart_status_json(&json!({
+            "enabled": true,
+            "start_mode": "delayed_auto"
+        }));
+        assert_eq!(state.autostart_enabled, Some(true));
+        assert_eq!(state.autostart_start_mode.as_deref(), Some("delayed_auto"));
+        assert_eq!(state.autostart_toggle_action(), CliAction::AutostartDisable);
+
+        state.apply_autostart_status_json(&json!({
+            "enabled": false,
+            "start_mode": "demand"
+        }));
+        assert_eq!(state.autostart_enabled, Some(false));
+        assert_eq!(state.autostart_start_mode.as_deref(), Some("demand"));
+        assert_eq!(state.autostart_toggle_action(), CliAction::AutostartEnable);
+    }
+
+    #[test]
+    fn offline_primary_toggle_starts_service_and_retries_status() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+
+        struct StartMockRunner {
+            calls: Mutex<Vec<CliAction>>,
+            started: Mutex<bool>,
+        }
+        impl CliRunner for StartMockRunner {
+            fn run(&self, action: CliAction) -> Result<CliOutput, String> {
+                self.calls.lock().expect("lock").push(action);
+                match action {
+                    CliAction::StartService => {
+                        *self.started.lock().expect("lock") = true;
+                        Ok(CliOutput {
+                            success: true,
+                            stdout: r#"{"status":"running"}"#.to_owned(),
+                            stderr: String::new(),
+                        })
+                    }
+                    CliAction::Status => {
+                        if *self.started.lock().expect("lock") {
+                            Ok(CliOutput {
+                                success: true,
+                                stdout: json!({
+                                    "service": "AdaptiveDPI",
+                                    "state": "running",
+                                    "paused": false,
+                                    "pipeline": "attached"
+                                })
+                                .to_string(),
+                                stderr: String::new(),
+                            })
+                        } else {
+                            Ok(CliOutput {
+                                success: false,
+                                stdout: String::new(),
+                                stderr: r#"{"code":"transport_closed","message":"pipe closed","status":"error"}"#.to_owned(),
+                            })
+                        }
+                    }
+                    CliAction::AutostartStatus => Ok(CliOutput {
+                        success: true,
+                        stdout: json!({
+                            "enabled": false,
+                            "start_mode": "demand"
+                        })
+                        .to_string(),
+                        stderr: String::new(),
+                    }),
+                    _ => Ok(CliOutput {
+                        success: true,
+                        stdout: "{}".to_owned(),
+                        stderr: String::new(),
+                    }),
+                }
+            }
+        }
+
+        let runner = Arc::new(StartMockRunner {
+            calls: Mutex::new(Vec::new()),
+            started: Mutex::new(false),
+        });
+        let mut app = AdaptiveDpiApp::with_runner(runner.clone());
+        assert!(!app.state().service_available);
+        assert_eq!(app.state().primary_action(), CliAction::StartService);
+
+        app.start_refresh();
+        for _ in 0..50 {
+            app.drain_events();
+            if !app.state().busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.state().service_available);
+        assert!(app
+            .state()
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Включить службу")));
+        assert_eq!(app.state().autostart_enabled, Some(false));
+
+        // Verify clicking PrimaryToggle when offline renders and maps to StartService.
+        let ctx = eframe::egui::Context::default();
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::pos2(0.0_f32, 0.0_f32),
+                eframe::egui::vec2(1040.0_f32, 680.0_f32),
+            )),
+            ..Default::default()
+        };
+        let mut seen_enable_service = false;
+        let _ = ctx.run(input, |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::views::render_overview_tab(
+                    ui,
+                    app.state(),
+                    crate::theme::BackdropMood::Offline,
+                );
+            });
+        });
+        // Check button text via a second layout pass inspecting shapes.
+        let output = ctx.run(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::pos2(0.0_f32, 0.0_f32),
+                    eframe::egui::vec2(1040.0_f32, 680.0_f32),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = crate::views::render_overview_tab(
+                        ui,
+                        app.state(),
+                        crate::theme::BackdropMood::Offline,
+                    );
+                });
+            },
+        );
+        for clipped in &output.shapes {
+            if let eframe::egui::Shape::Text(t) = &clipped.shape {
+                if t.galley.text() == "Включить службу" {
+                    seen_enable_service = true;
+                }
+            }
+        }
+        assert!(seen_enable_service);
+    }
+
+    #[test]
+    fn build_verdict_board_merges_selection_and_embedded_keeping_richer_entry() {
+        let mut snapshot = crate::ServiceSnapshot::default();
+        snapshot.embedded_selection.push(SelectionEntry {
+            domain: "youtube.com".to_owned(),
+            active_strategy: Some("tls_fake_sni".to_owned()),
+            server_bytes_after_hello: Some(12_345),
+            switches: 2,
+            last_probe_outcome: Some("ok".to_owned()),
+            ..SelectionEntry::default()
+        });
+        snapshot.embedded_selection.push(SelectionEntry {
+            domain: "discord.com".to_owned(),
+            active_strategy: Some("disorder".to_owned()),
+            ..SelectionEntry::default()
+        });
+
+        // Explicit selection has an idle entry for youtube.com and a wildcard rule.
+        let selection = vec![
+            SelectionEntry {
+                domain: "youtube.com".to_owned(),
+                ..SelectionEntry::default()
+            },
+            SelectionEntry {
+                domain: "*.example.test".to_owned(),
+                ..SelectionEntry::default()
+            },
+        ];
+
+        let board = crate::model::build_verdict_board(&snapshot, &selection);
+        assert_eq!(board.len(), 3);
+        let yt = board
+            .iter()
+            .find(|r| r.domain == "youtube.com")
+            .expect("youtube.com present");
+        assert_eq!(yt.active_strategy, "tls_fake_sni");
+        assert_eq!(yt.server_bytes_after_hello, Some(12_345));
+        assert!(board.iter().any(|r| r.domain == "discord.com"));
+        assert!(board.iter().any(|r| r.domain == "*.example.test"));
+    }
+
+    #[test]
+    fn parse_update_check_and_apply_summary_and_version_mismatch() {
+        let available = crate::model::parse_update_check(
+            r#"{"check_only":true,"available":"1.2.0","update":null}"#,
+        )
+        .expect("available update");
+        assert!(available.checked);
+        assert!(!available.up_to_date);
+        assert_eq!(available.available_version.as_deref(), Some("1.2.0"));
+        assert!(available.summary.contains("v1.2.0"));
+
+        let up_to_date = crate::model::parse_update_check(
+            r#"{"check_only":true,"available":"1.1.4","update":{"status":"up_to_date","installed_version":"1.1.4"}}"#,
+        )
+        .expect("up to date");
+        assert!(up_to_date.up_to_date);
+        assert!(up_to_date.summary.contains("актуальная"));
+
+        let applied = crate::model::format_update_apply_summary(
+            r#"{"check_only":false,"available":"1.2.0","update":{"status":"installed","installed_version":"1.2.0","previous_version":"1.1.4"}}"#,
+        )
+        .expect("applied summary");
+        assert!(applied.contains("v1.1.4"));
+        assert!(applied.contains("v1.2.0"));
+
+        let mut state = GuiState::new();
+        assert_eq!(state.version_mismatch(), None);
+        state.apply_status_json(&json!({ "version": "9.9.9", "paused": false }));
+        assert_eq!(state.version_mismatch(), Some((state.gui_version(), "9.9.9")));
+        state.apply_status_json(&json!({ "version": state.gui_version(), "paused": false }));
+        assert_eq!(state.version_mismatch(), None);
     }
 }

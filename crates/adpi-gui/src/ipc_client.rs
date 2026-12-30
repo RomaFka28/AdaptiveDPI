@@ -237,17 +237,27 @@ impl CalibrateTarget {
     }
 }
 
-/// Fixed, non-shell actions executed through `adpi-cli` (no elevation or arbitrary arguments).
+/// Fixed, non-shell actions executed through `adpi-cli` (no arbitrary arguments).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliAction {
     /// Query current service status (`status --json`).
     Status,
     /// Query domain selection entries (`domains list --selection --json`).
     ListSelection,
+    /// Start the installed AdaptiveDPI Windows service (`start --json`).
+    StartService,
+    /// Stop the installed AdaptiveDPI Windows service (`stop --json`).
+    StopService,
     /// Pause DPI processing (`pause --json`).
     Pause,
     /// Resume DPI processing (`resume --json`).
     Resume,
+    /// Query Windows SCM autostart status (`autostart status --json`).
+    AutostartStatus,
+    /// Enable Windows SCM delayed autostart (`autostart enable --json`).
+    AutostartEnable,
+    /// Disable Windows SCM autostart (`autostart disable --json`).
+    AutostartDisable,
     /// Check Clash Verge status (`clash status --json`).
     ClashStatus,
     /// Patch Clash Verge profile with DIRECT rules (`clash patch`).
@@ -260,6 +270,10 @@ pub enum CliAction {
     Calibrate,
     /// Collect redacted doctor output for an issue (`doctor --issue`).
     DoctorIssue,
+    /// Check whether a newer AdaptiveDPI release is available (`update --check --json`).
+    UpdateCheck,
+    /// Download and install a verified AdaptiveDPI service update (`update --json`).
+    UpdateApply,
 }
 
 impl CliAction {
@@ -269,14 +283,21 @@ impl CliAction {
         match self {
             Self::Status => &["status", "--json"],
             Self::ListSelection => &["domains", "list", "--selection", "--json"],
+            Self::StartService => &["start", "--json"],
+            Self::StopService => &["stop", "--json"],
             Self::Pause => &["pause", "--json"],
             Self::Resume => &["resume", "--json"],
+            Self::AutostartStatus => &["autostart", "status", "--json"],
+            Self::AutostartEnable => &["autostart", "enable", "--json"],
+            Self::AutostartDisable => &["autostart", "disable", "--json"],
             Self::ClashStatus => &["clash", "status", "--json"],
             Self::ClashSetup => &["clash", "patch"],
             Self::ClashRestore => &["clash", "restore"],
             Self::Diagnose => &["diagnose", "--suite", "--json"],
             Self::Calibrate => &["calibrate", "--service", "all", "--json"],
             Self::DoctorIssue => &["doctor", "--issue"],
+            Self::UpdateCheck => &["update", "--check", "--json"],
+            Self::UpdateApply => &["update", "--json"],
         }
     }
 
@@ -286,14 +307,60 @@ impl CliAction {
         match self {
             Self::Status => "Статус",
             Self::ListSelection => "Выбор стратегий",
+            Self::StartService => "Запуск службы",
+            Self::StopService => "Остановка службы",
             Self::Pause => "Пауза",
             Self::Resume => "Возобновить",
+            Self::AutostartStatus => "Статус автозапуска",
+            Self::AutostartEnable => "Включение автозапуска",
+            Self::AutostartDisable => "Отключение автозапуска",
             Self::ClashStatus => "Статус Clash Verge",
             Self::ClashSetup => "Настроить с Clash Verge",
             Self::ClashRestore => "Откатить Clash Verge",
             Self::Diagnose => "Диагностика",
             Self::Calibrate => "Калибровка",
             Self::DoctorIssue => "Отчёт для Issue",
+            Self::UpdateCheck => "Проверка обновлений",
+            Self::UpdateApply => "Обновление службы",
+        }
+    }
+
+    /// Returns the fixed `--elevated-action` verb for privileged actions allowed through UAC.
+    #[must_use]
+    pub const fn elevated_verb(self) -> Option<&'static str> {
+        match self {
+            Self::StartService => Some("start"),
+            Self::StopService => Some("stop"),
+            Self::Pause => Some("pause"),
+            Self::Resume => Some("resume"),
+            Self::AutostartEnable => Some("autostart-enable"),
+            Self::AutostartDisable => Some("autostart-disable"),
+            Self::UpdateApply => Some("update"),
+            Self::Status
+            | Self::ListSelection
+            | Self::AutostartStatus
+            | Self::ClashStatus
+            | Self::ClashSetup
+            | Self::ClashRestore
+            | Self::Diagnose
+            | Self::Calibrate
+            | Self::DoctorIssue
+            | Self::UpdateCheck => None,
+        }
+    }
+
+    /// Parses a fixed `--elevated-action` verb back into its allowlisted `CliAction`.
+    #[must_use]
+    pub fn from_elevated_verb(verb: &str) -> Option<Self> {
+        match verb {
+            "start" => Some(Self::StartService),
+            "stop" => Some(Self::StopService),
+            "pause" => Some(Self::Pause),
+            "resume" => Some(Self::Resume),
+            "autostart-enable" => Some(Self::AutostartEnable),
+            "autostart-disable" => Some(Self::AutostartDisable),
+            "update" => Some(Self::UpdateApply),
+            _ => None,
         }
     }
 
@@ -341,6 +408,261 @@ pub struct CliOutput {
     pub stdout: String,
     /// Standard error (UTF-8 lossy).
     pub stderr: String,
+}
+
+/// Returns `true` when CLI output indicates missing administrator privileges.
+#[must_use]
+pub fn output_requires_admin(output: &CliOutput) -> bool {
+    for raw in [&output.stderr, &output.stdout] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(code) = value.get("code").and_then(serde_json::Value::as_str) {
+                if matches!(code, "admin_required" | "access_denied") {
+                    return true;
+                }
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("administrator rights") || lower.contains("admin_required") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses headless elevated helper CLI arguments (`--elevated-action <verb>`).
+///
+/// Returns `Ok(None)` when invoked with no arguments (normal GUI launch).
+/// Rejects unknown flags, extra arguments, and non-allowlisted verbs.
+pub fn parse_elevated_action_args(args: &[String]) -> Result<Option<CliAction>, String> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    if args.len() == 2 && args[0] == "--elevated-action" {
+        return CliAction::from_elevated_verb(&args[1])
+            .map(Some)
+            .ok_or_else(|| format!("unsupported elevated action: {}", args[1]));
+    }
+    Err("unexpected command-line arguments".to_owned())
+}
+
+/// Executes one allowlisted privileged `adpi-cli` action without spawning any console window.
+///
+/// Resolves `adpi-cli.exe` strictly beside the current executable (never via `PATH`).
+#[must_use]
+pub fn run_elevated_helper(action: CliAction) -> i32 {
+    if action.elevated_verb().is_none() {
+        return 2;
+    }
+    let exe_name = if cfg!(windows) {
+        "adpi-cli.exe"
+    } else {
+        "adpi-cli"
+    };
+    let Some(cli_exe) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join(exe_name)))
+    else {
+        return 3;
+    };
+    if !is_safe_local_file(&cli_exe) {
+        return 3;
+    }
+    let mut cmd = ProcessCommand::new(&cli_exe);
+    cmd.args(action.args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    match cmd.status() {
+        Ok(status) if status.success() => 0,
+        Ok(status) => status.code().map_or(1, |code| code.clamp(1, 125)),
+        Err(_) => 1,
+    }
+}
+
+#[cfg(windows)]
+fn hide_console_window(cmd: &mut ProcessCommand) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(_cmd: &mut ProcessCommand) {}
+
+fn is_unc_or_nul(raw: &str) -> bool {
+    if raw.contains('\0') {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
+}
+
+fn is_safe_local_file(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || is_unc_or_nul(&raw) || !path.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn run_elevated_self_action(verb: &str, cancel: &AtomicBool) -> Result<CliOutput, String> {
+    const SCRIPT: &str = "\
+try {\
+$p = Start-Process -FilePath $env:ADPI_ELEVATE_EXE -ArgumentList @('--elevated-action', $env:ADPI_ELEVATE_ACTION) -Verb RunAs -Wait -PassThru;\
+if ($null -eq $p) { exit 1 };\
+exit $p.ExitCode\
+} catch [System.ComponentModel.Win32Exception] {\
+if ($_.Exception.NativeErrorCode -eq 1223) { exit 1223 };\
+throw\
+} catch {\
+if ($_.Exception.InnerException -and $_.Exception.InnerException.NativeErrorCode -eq 1223) { exit 1223 };\
+throw\
+}";
+
+    let current_exe =
+        std::env::current_exe().map_err(|err| format!("failed to resolve current_exe: {err}"))?;
+    if !is_safe_local_file(&current_exe) {
+        return Err("небезопасный путь к исполняемому файлу GUI".to_owned());
+    }
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .ok_or_else(|| "переменная SystemRoot не задана".to_owned())?;
+    let sys_root_path = PathBuf::from(sys_root);
+    let sys_root_str = sys_root_path.to_string_lossy();
+    if is_unc_or_nul(&sys_root_str) || !sys_root_path.is_absolute() {
+        return Err("переменная SystemRoot должна быть абсолютным путём".to_owned());
+    }
+    let ps_exe = sys_root_path
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !is_safe_local_file(&ps_exe) {
+        return Err(format!(
+            "системный PowerShell не найден или небезопасен: {}",
+            ps_exe.display()
+        ));
+    }
+
+    let mut cmd = ProcessCommand::new(&ps_exe);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        SCRIPT,
+    ])
+    .env("ADPI_ELEVATE_EXE", &current_exe)
+    .env("ADPI_ELEVATE_ACTION", verb)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    hide_console_window(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("не удалось запросить права администратора (UAC): {err}"))?;
+
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err("Операция отменена пользователем".to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("ошибка ожидания UAC-процесса: {err}"));
+            }
+        }
+    };
+
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    match status.code() {
+        Some(0) => Ok(CliOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: String::new(),
+        }),
+        Some(1223) => Ok(CliOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: r#"{"code":"uac_cancelled","message":"Запрос прав администратора отменён пользователем","status":"error"}"#.to_owned(),
+        }),
+        other => {
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+            let msg = if stderr.is_empty() {
+                format!(
+                    "не удалось выполнить действие с правами администратора (код выхода: {})",
+                    other.map_or_else(|| "unknown".to_owned(), |c| c.to_string())
+                )
+            } else {
+                stderr
+            };
+            Ok(CliOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: msg,
+            })
+        }
+    }
 }
 
 /// Trait for executing `CliAction` safely (mockable in headless unit tests).
@@ -436,10 +758,12 @@ impl CliRunner for ProcessCliRunner {
             return Err("Операция отменена пользователем".to_owned());
         }
         let args = action.args_with_options(profile_path, calibrate_target);
-        let mut child = ProcessCommand::new(&self.executable)
-            .args(&args)
+        let mut cmd = ProcessCommand::new(&self.executable);
+        cmd.args(&args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_console_window(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|err| format!("failed to launch {}: {err}", self.executable.display()))?;
 
@@ -497,11 +821,22 @@ impl CliRunner for ProcessCliRunner {
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
 
-        Ok(CliOutput {
+        let output = CliOutput {
             success: status.success(),
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        })
+        };
+        if !output.success {
+            if let Some(verb) = action.elevated_verb() {
+                if output_requires_admin(&output) && !cancel.load(Ordering::Relaxed) {
+                    #[cfg(windows)]
+                    return run_elevated_self_action(verb, cancel);
+                    #[cfg(not(windows))]
+                    let _ = verb;
+                }
+            }
+        }
+        Ok(output)
     }
 }
 
@@ -558,6 +893,7 @@ if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Consol
         "-Command",
         SCRIPT,
     ]);
+    hide_console_window(&mut cmd);
     if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
         cmd.env("ADPI_PICKER_DIR", dir);
     } else {
@@ -615,5 +951,96 @@ pub fn reveal_file_in_explorer(raw_path: &str) -> Result<(), String> {
         .arg(select_arg)
         .spawn()
         .map_err(|err| format!("не удалось открыть папку: {err}"))?;
+    Ok(())
+}
+
+/// Official GitHub releases page for downloading `AdaptiveDPI-Setup.exe`.
+pub const RELEASES_LATEST_URL: &str = "https://github.com/RomaFka28/AdaptiveDPI/releases/latest";
+
+fn system_explorer_path() -> Result<PathBuf, String> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .ok_or_else(|| "переменная SystemRoot не задана".to_owned())?;
+    let sys_root_path = PathBuf::from(sys_root);
+    let sys_root_str = sys_root_path.to_string_lossy();
+    if is_unc_or_nul(&sys_root_str) || !sys_root_path.is_absolute() {
+        return Err("переменная SystemRoot должна быть абсолютным путём".to_owned());
+    }
+    let explorer = sys_root_path.join("explorer.exe");
+    if !is_safe_local_file(&explorer) {
+        return Err(format!("explorer.exe не найден: {}", explorer.display()));
+    }
+    Ok(explorer)
+}
+
+/// Opens `%ProgramData%\AdaptiveDPI` in Windows Explorer without shell interpolation.
+pub fn open_settings_folder() -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("открытие папки настроек поддерживается только на Windows".to_owned());
+    }
+    let program_data = std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "переменная ProgramData не задана".to_owned())?;
+    let folder = PathBuf::from(program_data).join("AdaptiveDPI");
+    let raw = folder.to_string_lossy();
+    if is_unc_or_nul(&raw) || !folder.is_absolute() || !folder.is_dir() {
+        return Err(format!("папка настроек не найдена: {}", folder.display()));
+    }
+    let explorer = system_explorer_path()?;
+    ProcessCommand::new(explorer)
+        .arg(&folder)
+        .spawn()
+        .map_err(|err| format!("не удалось открыть папку настроек: {err}"))?;
+    Ok(())
+}
+
+/// Opens the latest AdaptiveDPI GitHub releases page via `SystemRoot\explorer.exe`.
+pub fn open_releases_page() -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("открытие ссылки поддерживается только на Windows".to_owned());
+    }
+    let explorer = system_explorer_path()?;
+    ProcessCommand::new(explorer)
+        .arg(RELEASES_LATEST_URL)
+        .spawn()
+        .map_err(|err| format!("не удалось открыть страницу релизов: {err}"))?;
+    Ok(())
+}
+
+/// Launches the installed `adpi-setup.exe --uninstall` from the install root.
+///
+/// Looks strictly at `<current_exe>/../../adpi-setup.exe` with fallback to
+/// `%ProgramFiles%\AdaptiveDPI\adpi-setup.exe` and rejects UNC/reparse-point paths.
+pub fn launch_installed_uninstaller() -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("удаление поддерживается только на Windows".to_owned());
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe.parent().and_then(Path::parent) {
+            candidates.push(root.join("adpi-setup.exe"));
+        }
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(pf).join("AdaptiveDPI").join("adpi-setup.exe"));
+    }
+
+    let setup_exe = candidates
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("adpi-setup.exe"))
+                && is_safe_local_file(path)
+        })
+        .ok_or_else(|| {
+            "установщик adpi-setup.exe не найден. Удалите AdaptiveDPI через «Параметры → Приложения»."
+                .to_owned()
+        })?;
+
+    ProcessCommand::new(&setup_exe)
+        .arg("--uninstall")
+        .spawn()
+        .map_err(|err| format!("не удалось запустить удаление: {err}"))?;
     Ok(())
 }

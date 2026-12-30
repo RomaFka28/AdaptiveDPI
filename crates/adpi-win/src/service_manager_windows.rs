@@ -305,14 +305,14 @@ pub fn service_start_mode() -> ServiceStartMode {
     }
 }
 
-/// Runs an administrator-only SCM autostart operation. None reads the mode.
+/// Reads or updates the SCM autostart mode. `None` reads without elevation; `Some` requires admin rights.
 pub fn service_autostart(enable: Option<bool>) -> Result<ServiceStartMode, ServiceControlError> {
-    if !is_elevated()? {
-        return Err(ServiceControlError::AdminRequired);
-    }
     let Some(enable) = enable else {
         return read_start_mode(&open_service(ServiceAccess::QUERY_CONFIG)?);
     };
+    if !is_elevated()? {
+        return Err(ServiceControlError::AdminRequired);
+    }
     let service = open_service(ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG)?;
     let current = read_start_mode(&service)?;
     configure_autostart(
