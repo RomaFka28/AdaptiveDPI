@@ -1028,8 +1028,8 @@ Signed releases (GitHub):
 Clash Verge integration:
   clash status [--profile <path>]
                              inspect AdaptiveDPI managed block without printing secrets
-  clash patch [--profile <path>] [--config-dir <path>]
-                             insert or update DIRECT rules at the top of rules:
+  clash patch [--profile <path>] [--config-dir <path>] [--services <csv>]
+                             insert or update AdaptiveDPI fallback group and rules (YouTube excluded by default)
   clash restore [--profile <path>] [--from-backup]
                              remove the managed block or restore .adpi-backup
 

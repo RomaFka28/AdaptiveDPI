@@ -8,9 +8,9 @@ use serde_json::Value;
 use crate::ipc_client::{CalibrateTarget, CliAction};
 use crate::model::{
     build_ladder, build_pills, build_verdict_board, parse_autostart_status, parse_clash_status,
-    parse_selection_entries, parse_status_snapshot, parse_update_check, ClashSnapshot, GuiMode,
-    LadderEntry, NavTab, SelectionEntry, ServiceSnapshot, StatusPill, UpdateCheckSnapshot,
-    VerdictEntry, GUI_VERSION,
+    parse_selection_entries, parse_status_snapshot, parse_update_check, ClashServiceSelection,
+    ClashSnapshot, GuiMode, LadderEntry, NavTab, SelectionEntry, ServiceSnapshot, StatusPill,
+    UpdateCheckSnapshot, VerdictEntry, GUI_VERSION,
 };
 use crate::redact::redact_secrets;
 use crate::tray::{TrayState, TrayStatusKind};
@@ -58,6 +58,10 @@ pub struct GuiState {
     pub clash_profile_path: String,
     /// Discovered local Clash Verge `.yaml` profile candidates.
     pub detected_clash_profiles: Vec<String>,
+    /// Selected service categories to route through AdaptiveDPI in Clash Verge.
+    pub clash_services: ClashServiceSelection,
+    /// True once the user has manually toggled a Clash service checkbox in this session.
+    pub clash_services_edited: bool,
     /// Selected service target for calibration.
     pub calibrate_target: CalibrateTarget,
     /// Timestamp when the active background action started (for elapsed timer).
@@ -93,6 +97,8 @@ impl Default for GuiState {
             active_action: None,
             clash_profile_path: String::new(),
             detected_clash_profiles: Vec::new(),
+            clash_services: ClashServiceSelection::default(),
+            clash_services_edited: false,
             calibrate_target: CalibrateTarget::YouTube,
             action_started_at: None,
             issue_report_copied: false,
@@ -217,6 +223,13 @@ impl GuiState {
     /// Applies a raw JSON payload from `adpi-cli clash status --json`.
     pub fn apply_clash_status_json(&mut self, value: &Value) {
         self.clash = parse_clash_status(value);
+        if !self.clash_services_edited
+            && self.clash.patched
+            && !self.clash.active_services.is_empty()
+        {
+            self.clash_services =
+                ClashServiceSelection::from_service_names(&self.clash.active_services);
+        }
     }
 
     /// Applies a raw JSON payload from `adpi-cli autostart status --json`.

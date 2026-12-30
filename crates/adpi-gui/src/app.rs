@@ -162,13 +162,22 @@ impl AdaptiveDpiApp {
         let runner = Arc::clone(&self.runner);
         let profile = optional_profile(&self.state.clash_profile_path);
         let calibrate_target = self.state.calibrate_target;
+        let clash_services = if action == CliAction::ClashSetup {
+            self.state.clash_services.as_cli_csv()
+        } else {
+            None
+        };
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
         thread::spawn(move || {
-            let result =
-                match runner.run_cancellable(action, profile.as_deref(), calibrate_target, &cancel)
-                {
+            let result = match runner.run_cancellable_with_clash_services(
+                action,
+                profile.as_deref(),
+                calibrate_target,
+                clash_services.as_deref(),
+                &cancel,
+            ) {
                     Ok(output) if output.success => {
                         let body = if output.stdout.trim().is_empty() {
                             "OK".to_owned()
@@ -452,10 +461,11 @@ impl AdaptiveDpiApp {
                         Ok(Some(path)) => {
                             self.state.clash_profile_path = path.clone();
                             self.state.clash = Default::default();
+                            self.state.clash_services_edited = false;
                             self.state.apply_action_result_with_summary(
                                 "Профиль Clash Verge выбран",
                                 Some(format!(
-                                    "Выбран файл: {path}\nНажмите «Добавить правила в файл», чтобы направить сайты AdaptiveDPI в DIRECT."
+                                    "Выбран файл: {path}\nНажмите «Добавить правила в файл», чтобы настроить группу 🛡️ AdaptiveDPI."
                                 )),
                                 path,
                             );

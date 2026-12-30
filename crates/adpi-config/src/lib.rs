@@ -23,9 +23,12 @@ pub mod validate;
 pub use adpi_core::traits::ConfigStore as ConfigVersionProvider;
 
 pub use clash_verge::{
-    collect_direct_rules, inspect_clash_profile, patch_clash_profile, restore_clash_profile,
-    ClashPatchError, ClashPatchOutcome, ClashProfileStatus, ClashRestoreOutcome, CLASH_BLOCK_BEGIN,
-    CLASH_BLOCK_END,
+    classify_domain_group, collect_direct_rules, collect_target_rules, detect_fallback_group,
+    inspect_clash_profile, patch_clash_profile, patch_clash_profile_with_fallback,
+    restore_clash_profile, select_health_check_url, ClashFallbackPatchOutcome, ClashPatchError,
+    ClashPatchOutcome, ClashProfileStatus, ClashRestoreOutcome, ClashServiceGroup,
+    CLASH_ADAPTIVE_GROUP_NAME, CLASH_BLOCK_BEGIN, CLASH_BLOCK_END, CLASH_GROUP_BLOCK_BEGIN,
+    CLASH_GROUP_BLOCK_END,
 };
 
 pub use migrate::migrate_service_toml;
