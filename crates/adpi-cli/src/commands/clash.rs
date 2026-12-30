@@ -885,6 +885,12 @@ pub fn run_patch(input: &str, output: &str, domains_path: Option<&str>, json: bo
 
     let mut rules = domains.rules.clone();
     if let Some(extra) = user_domains.as_ref() {
+        let overridden: std::collections::BTreeSet<_> = extra
+            .rules
+            .iter()
+            .map(|rule| rule.pattern.as_str())
+            .collect();
+        rules.retain(|rule| !overridden.contains(rule.pattern.as_str()));
         rules.extend(extra.rules.iter().cloned());
     }
     let direct_rules = collect_direct_rules(&rules);

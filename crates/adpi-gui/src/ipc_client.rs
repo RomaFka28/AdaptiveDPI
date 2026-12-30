@@ -408,7 +408,10 @@ impl CliAction {
         let mut args: Vec<String> = self.args().iter().map(|s| (*s).to_owned()).collect();
         if matches!(
             self,
-            Self::ClashStatus | Self::ClashSetup | Self::ClashRestore | Self::ClashRestoreFromBackup
+            Self::ClashStatus
+                | Self::ClashSetup
+                | Self::ClashRestore
+                | Self::ClashRestoreFromBackup
         ) {
             if let Some(path) = profile_path.map(str::trim).filter(|p| !p.is_empty()) {
                 args.push("--profile".to_owned());
@@ -1198,20 +1201,22 @@ impl CliRunner for ProcessCliRunner {
                 }
                 return Err("Операция отменена пользователем".to_owned());
             }
-            if started.elapsed() >= timeout {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
+            if let Some(timeout) = timeout {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "Превышено время ожидания операции «{}» ({} с).",
+                        action.label(),
+                        timeout.as_secs()
+                    ));
                 }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
-                return Err(format!(
-                    "Превышено время ожидания операции «{}» ({} с).",
-                    action.label(),
-                    timeout.as_secs()
-                ));
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -1352,7 +1357,7 @@ pub fn reveal_file_in_explorer(raw_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cli_action_timeout(action: CliAction) -> Duration {
+pub(crate) fn cli_action_timeout(action: CliAction) -> Option<Duration> {
     match action {
         CliAction::Status
         | CliAction::ListSelection
@@ -1360,7 +1365,7 @@ fn cli_action_timeout(action: CliAction) -> Duration {
         | CliAction::ClashStatus
         | CliAction::ClashSetup
         | CliAction::ClashRestore
-        | CliAction::ClashRestoreFromBackup => Duration::from_secs(15),
+        | CliAction::ClashRestoreFromBackup => Some(Duration::from_secs(15)),
         CliAction::StartService
         | CliAction::StopService
         | CliAction::Pause
@@ -1368,11 +1373,10 @@ fn cli_action_timeout(action: CliAction) -> Duration {
         | CliAction::AutostartEnable
         | CliAction::AutostartDisable
         | CliAction::UpdateCheck
-        | CliAction::DoctorIssue => Duration::from_secs(60),
-        CliAction::Diagnose
-        | CliAction::Calibrate
-        | CliAction::UpdateApply
-        | CliAction::UpdateSetup => Duration::from_secs(180),
+        | CliAction::DoctorIssue => Some(Duration::from_secs(60)),
+        CliAction::Diagnose | CliAction::Calibrate => Some(Duration::from_secs(180)),
+        CliAction::UpdateSetup => Some(Duration::from_secs(360)),
+        CliAction::UpdateApply => None,
     }
 }
 
@@ -1455,7 +1459,10 @@ pub fn updates_download_dir() -> Option<PathBuf> {
 }
 
 /// Validates that `raw_path` is a safe local `AdaptiveDPI-Setup-*.exe` strictly inside `updates_dir`.
-pub fn validate_downloaded_setup_path(raw_path: &str, updates_dir: &Path) -> Result<PathBuf, String> {
+pub fn validate_downloaded_setup_path(
+    raw_path: &str,
+    updates_dir: &Path,
+) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || is_unc_or_nul(trimmed) {
         return Err("некорректный путь к файлу установщика".to_owned());
@@ -1467,19 +1474,14 @@ pub fn validate_downloaded_setup_path(raw_path: &str, updates_dir: &Path) -> Res
     if !is_safe_local_file(&candidate) {
         return Err("файл установщика не найден или содержит небезопасные ссылки".to_owned());
     }
-    let file_name = candidate
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
+    let file_name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if !file_name.starts_with("AdaptiveDPI-Setup-")
         || !file_name.to_ascii_lowercase().ends_with(".exe")
     {
         return Err("неожиданное имя файла установщика".to_owned());
     }
     if has_reparse_point_ancestor(updates_dir) {
-        return Err(
-            "каталог обновлений содержит ссылку или точку повторной обработки".to_owned(),
-        );
+        return Err("каталог обновлений содержит ссылку или точку повторной обработки".to_owned());
     }
     let canon_dir = std::fs::canonicalize(updates_dir)
         .map_err(|err| format!("папка обновлений недоступна: {err}"))?;
@@ -1496,8 +1498,8 @@ pub fn launch_downloaded_setup(raw_path: &str) -> Result<(), String> {
     if !cfg!(windows) {
         return Err("запуск установщика поддерживается только на Windows".to_owned());
     }
-    let updates_dir = updates_download_dir()
-        .ok_or_else(|| "переменная LOCALAPPDATA не задана".to_owned())?;
+    let updates_dir =
+        updates_download_dir().ok_or_else(|| "переменная LOCALAPPDATA не задана".to_owned())?;
     let validated = validate_downloaded_setup_path(raw_path, &updates_dir)?;
     ProcessCommand::new(&validated)
         .spawn()

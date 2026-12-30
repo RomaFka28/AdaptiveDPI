@@ -836,7 +836,7 @@ pub(crate) fn cleanup_leftover_staging(program_files: &Path) {
     let _ = fs::remove_dir_all(&staging);
 }
 
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }
@@ -1663,11 +1663,7 @@ mod tests {
         let root = scratch("sync-legacy-version");
         fs::create_dir_all(&root).expect("root dir");
         let record = root.join(super::INSTALL_RECORD);
-        fs::write(
-            &record,
-            r#"{"version":"0.0.1","channel":"stable"}"#,
-        )
-        .expect("write record");
+        fs::write(&record, r#"{"version":"0.0.1","channel":"stable"}"#).expect("write record");
         let stale_tmp = root.join("install.json.setup-tmp");
         fs::write(&stale_tmp, b"stale").expect("write stale tmp");
 

@@ -8,7 +8,7 @@ use std::process::Command;
 
 use adpi_win::installer_windows::schedule_delete_on_reboot;
 
-use crate::install::cleanup_leftover_staging;
+use crate::install::{cleanup_leftover_staging, is_reparse_point};
 use crate::payload::{
     create_protected_staging_subdir, embedded_payload, extract_and_verify_in, SetupError,
     TempPayload,
@@ -256,7 +256,11 @@ fn restore_setup(parked_setup: Option<&Path>, setup_copy: &Path) {
 
 /// Moves an optional root file (such as `Удалить AdaptiveDPI.lnk`) into parking so
 /// `adpi-cli uninstall` sees a clean root and failed uninstalls can restore it.
-fn park_root_file(path: &Path, parking: &Path, label: &str) -> Result<Option<PathBuf>, SetupFailure> {
+fn park_root_file(
+    path: &Path,
+    parking: &Path,
+    label: &str,
+) -> Result<Option<PathBuf>, SetupFailure> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(SetupFailure::plain(format!(
@@ -334,6 +338,11 @@ fn remove_parked_package(parked: &Path) -> Result<(), SetupFailure> {
                 continue;
             }
             let path = entry.path();
+            let is_regular_file = fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.file_type().is_file() && !is_reparse_point(&meta));
+            if !is_regular_file {
+                continue;
+            }
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -455,7 +464,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use super::remove_service_with;
+    use super::{remove_parked_package, remove_service_with};
     use crate::install::STAGING_DIR;
     use crate::payload::SetupError;
     use crate::{PRODUCT_DIR, SERVICE_SUBDIR};
@@ -694,5 +703,27 @@ mod tests {
         assert!(!shortcut.exists());
 
         let _ = fs::remove_dir_all(&program_files);
+    }
+
+    #[test]
+    fn remove_parked_package_skips_non_file_old_binary_backup_entries() {
+        let parked = scratch("parked-old-dir");
+        let fake_backup_dir = parked.join("adpi-gui.exe.old-999");
+        fs::create_dir_all(&fake_backup_dir).expect("create fake backup dir");
+        let regular_backup = parked.join("adpi-cli.exe.old-111");
+        fs::write(&regular_backup, b"old-cli").expect("create regular backup file");
+
+        remove_parked_package(&parked).expect("remove_parked_package succeeds");
+
+        assert!(
+            !regular_backup.exists(),
+            "regular old binary backup file should be removed"
+        );
+        assert!(
+            fake_backup_dir.is_dir(),
+            "directory matching old binary backup prefix must be preserved"
+        );
+
+        let _ = fs::remove_dir_all(&parked);
     }
 }
