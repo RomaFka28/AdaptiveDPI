@@ -550,9 +550,9 @@ fn parse_clash(rest: &[String]) -> Result<CliCommand, CliError> {
             "unknown clash subcommand: {sub} (expected: status, patch, or restore)"
         )));
     }
-    let has_profile_flag = args.iter().any(|arg| {
-        matches!(arg.as_str(), "--profile" | "--config-dir" | "--services")
-    });
+    let has_profile_flag = args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--profile" | "--config-dir" | "--services"));
     let use_file_patch = args.iter().any(|arg| {
         matches!(arg.as_str(), "-o" | "--output" | "--domains")
             || (!arg.starts_with('-') && !has_profile_flag)

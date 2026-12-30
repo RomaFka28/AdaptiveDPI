@@ -122,7 +122,10 @@ fn setup_release_metadata_round_trip_and_verification() {
 
     // 1. Happy path
     let mut responses = BTreeMap::new();
-    responses.insert(LATEST_STABLE_RELEASE_URL.to_owned(), index_json.into_bytes());
+    responses.insert(
+        LATEST_STABLE_RELEASE_URL.to_owned(),
+        index_json.into_bytes(),
+    );
     responses.insert(manifest_api_url.to_owned(), manifest_json.into_bytes());
     responses.insert(setup_api_url.to_owned(), setup_bytes.clone());
     let mut client = ReleaseClient::new(MapTransport {
@@ -163,13 +166,19 @@ fn setup_release_metadata_round_trip_and_verification() {
     let err = bad_sig_client
         .download_verified_setup(&bad_meta, &ExpectedSigTrust("other-sig"), &dest_bad)
         .unwrap_err();
-    assert!(matches!(err, UpdateError::AttestationSignatureRejected { .. }));
+    assert!(matches!(
+        err,
+        UpdateError::AttestationSignatureRejected { .. }
+    ));
     assert_eq!(bad_sig_client.transport.calls.len(), calls_before);
     let _ = fs::remove_dir_all(&dest_bad);
 
     // 3. Bad SHA-256 fails and cleans up temp file
     let mut bad_hash_responses = responses.clone();
-    bad_hash_responses.insert(setup_api_url.to_owned(), b"tampered-installer-payload-0000".to_vec());
+    bad_hash_responses.insert(
+        setup_api_url.to_owned(),
+        b"tampered-installer-payload-0000".to_vec(),
+    );
     let mut bad_hash_client = ReleaseClient::new(MapTransport {
         responses: bad_hash_responses,
         calls: Vec::new(),
@@ -792,7 +801,8 @@ hosts = [\"g.example.com\", \"new1.example.com\", \"NEW1.EXAMPLE.COM\", \"new2.e
 
 #[test]
 fn setup_release_metadata_rejects_invalid_manifests() {
-    let url = "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v1.4.0/AdaptiveDPI-Setup.exe";
+    let url =
+        "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v1.4.0/AdaptiveDPI-Setup.exe";
     let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let make_json = |size: u64, extra_field: &str, extra_asset: &str| {
         format!(
@@ -836,9 +846,7 @@ fn setup_release_metadata_rejects_invalid_manifests() {
     ));
 
     // extra asset
-    let extra = format!(
-        r#", {{"name": "extra.exe", "url": "{url}", "size": 12}}"#
-    );
+    let extra = format!(r#", {{"name": "extra.exe", "url": "{url}", "size": 12}}"#);
     assert!(matches!(
         SetupReleaseMetadata::from_json(make_json(1024, "", &extra).as_bytes()),
         Err(UpdateError::AttestationMismatch { .. })

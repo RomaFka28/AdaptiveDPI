@@ -34,7 +34,7 @@ body:
     attributes:
       label: Версия приложения / движка / commit
       description: Укажите версию приложения, движка (если известна) и commit/тег; для macOS — версию сборки из футера приложения.
-      placeholder: 1.2.0 / f57f39b
+      placeholder: 1.2.1 / f57f39b
     validations:
       required: true
   - type: input

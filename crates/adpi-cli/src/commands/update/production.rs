@@ -147,8 +147,7 @@ fn run_setup(json: bool) -> RunResult {
             .filter(|value| !value.is_empty())
             .map(|value| PathBuf::from(value).join(PRODUCT_NAME)),
     };
-    let data_root =
-        system_program_data_directory().map(|directory| directory.join(PRODUCT_NAME));
+    let data_root = system_program_data_directory().map(|directory| directory.join(PRODUCT_NAME));
     let installed_version = install_root.as_deref().and_then(|root| {
         let mut installer = InstallRoot::new(root);
         if let Some(data) = data_root.as_deref() {

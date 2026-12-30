@@ -518,8 +518,8 @@ where
     let metadata = client.latest_stable_setup()?;
     // Fail closed on attestation signature before reporting up-to-date or downloading.
     metadata.verify_attestation(trust)?;
-    let should_download =
-        metadata.version > *max_version || (metadata.version == *max_version && min_version < max_version);
+    let should_download = metadata.version > *max_version
+        || (metadata.version == *max_version && min_version < max_version);
     if !should_download {
         return Ok(SetupUpdateOutcome::UpToDate {
             version: *max_version,
@@ -1636,7 +1636,10 @@ mod tests {
                 setup_path: dest.join("AdaptiveDPI-Setup-v1.4.0.exe"),
             }
         );
-        assert_eq!(fs::read(dest.join("AdaptiveDPI-Setup-v1.4.0.exe")).unwrap(), setup_bytes);
+        assert_eq!(
+            fs::read(dest.join("AdaptiveDPI-Setup-v1.4.0.exe")).unwrap(),
+            setup_bytes
+        );
 
         let up_to_date = run_setup_update(
             &ReleaseVersion::new(1, 4, 0),

@@ -560,14 +560,10 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             });
         });
 
-        if state
-            .last_action_label
-            .as_deref()
-            .is_some_and(|label| {
-                label.starts_with("Включение автозапуска")
-                    || label.starts_with("Отключение автозапуска")
-            })
-        {
+        if state.last_action_label.as_deref().is_some_and(|label| {
+            label.starts_with("Включение автозапуска")
+                || label.starts_with("Отключение автозапуска")
+        }) {
             render_action_feedback(ui, state);
         }
     });
@@ -660,7 +656,10 @@ fn friendly_dns_value(pill: &StatusPill) -> (&'static str, &str) {
     }
 }
 
-fn friendly_clash_value(pill: &StatusPill, has_adaptive_group: bool) -> (&'static str, &'static str) {
+fn friendly_clash_value(
+    pill: &StatusPill,
+    has_adaptive_group: bool,
+) -> (&'static str, &'static str) {
     match pill.status {
         PillStatus::Healthy if has_adaptive_group => ("Настроен", "Группа AdaptiveDPI"),
         PillStatus::Healthy => ("Настроен", "DIRECT-правила добавлены"),
@@ -881,12 +880,8 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
                 );
                 if !state.clash_services.is_recommended_default() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(
-                            ui,
-                            !state.busy,
-                            "Рекомендуемые (без YouTube)",
-                        )
-                        .clicked()
+                        if secondary_button(ui, !state.busy, "Рекомендуемые (без YouTube)")
+                            .clicked()
                         {
                             state.clash_services = Default::default();
                             state.clash_services_edited = true;
@@ -1021,8 +1016,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             if secondary_button(ui, !state.busy, "Проверить").clicked() {
                 action = Some(UiAction::CheckClashVerge);
             }
-            let can_restore_backup =
-                state.clash.malformed_markers && state.clash.backup_exists;
+            let can_restore_backup = state.clash.malformed_markers && state.clash.backup_exists;
             let can_restore =
                 !state.busy && (!state.clash.checked || state.clash.patched || can_restore_backup);
             let restore_label = if can_restore_backup {
@@ -1041,11 +1035,9 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
         if !any_selected {
             ui.add_space(4.0_f32);
             ui.label(
-                RichText::new(
-                    "Выберите хотя бы один сервис или нажмите «Отменить изменения».",
-                )
-                .size(12.0_f32)
-                .color(theme::ACCENT_AMBER),
+                RichText::new("Выберите хотя бы один сервис или нажмите «Отменить изменения».")
+                    .size(12.0_f32)
+                    .color(theme::ACCENT_AMBER),
             );
         }
 
@@ -1214,9 +1206,7 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
             } else {
                 "Нет подходящих доменов. Снимите «Только активные», чтобы увидеть все.".to_owned()
             };
-            ui.add(
-                egui::Label::new(RichText::new(empty_msg).color(theme::TEXT_SECONDARY)).wrap(),
-            );
+            ui.add(egui::Label::new(RichText::new(empty_msg).color(theme::TEXT_SECONDARY)).wrap());
         } else {
             egui::ScrollArea::horizontal()
                 .id_salt("verdict_board_hscroll")
@@ -1268,14 +1258,14 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
             None => ("Статус неизвестен", theme::TEXT_SECONDARY),
         };
         ui.horizontal_wrapped(|ui| {
-            let service_badge_color =
-                if !state.service_available || state.snapshot.fatal.is_some() {
-                    theme::ACCENT_RED
-                } else if state.snapshot.paused {
-                    theme::ACCENT_AMBER
-                } else {
-                    theme::ACCENT_GREEN
-                };
+            let service_badge_color = if !state.service_available || state.snapshot.fatal.is_some()
+            {
+                theme::ACCENT_RED
+            } else if state.snapshot.paused {
+                theme::ACCENT_AMBER
+            } else {
+                theme::ACCENT_GREEN
+            };
             status_badge(ui, state.service_status_headline(), service_badge_color);
             status_badge(ui, auto_text, auto_color);
         });
@@ -1303,7 +1293,8 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
             }
 
             if state.service_available {
-                if secondary_button(ui, !state.busy, "Остановить службу").clicked() {
+                if secondary_button(ui, !state.busy, "Остановить службу").clicked()
+                {
                     action = Some(UiAction::StopService);
                 }
             } else if accent_button(
@@ -1412,7 +1403,8 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
                     .version
                     .as_deref()
                     .is_some_and(|svc| crate::model::is_version_newer(new_ver, svc));
-                if service_lagging && secondary_button(ui, !state.busy, "Только службу").clicked() {
+                if service_lagging && secondary_button(ui, !state.busy, "Только службу").clicked()
+                {
                     action = Some(UiAction::ApplyUpdate);
                 }
             }
@@ -1477,7 +1469,9 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
             if secondary_button(ui, true, "Открыть папку настроек").clicked() {
                 action = Some(UiAction::OpenSettingsFolder);
             }
-            if !state.confirm_uninstall && secondary_button(ui, !state.busy, "Удалить AdaptiveDPI").clicked() {
+            if !state.confirm_uninstall
+                && secondary_button(ui, !state.busy, "Удалить AdaptiveDPI").clicked()
+            {
                 state.confirm_uninstall = true;
             }
         });

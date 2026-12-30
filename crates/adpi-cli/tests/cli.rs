@@ -641,10 +641,7 @@ fn clash_patch_accepts_services_without_profile_and_with_profile() {
         CliCommand::Clash(ClashAction::Patch {
             profile: Some("profile.yaml".to_owned()),
             config_dir: None,
-            services: Some(vec![
-                ClashServiceGroup::Discord,
-                ClashServiceGroup::Roblox,
-            ]),
+            services: Some(vec![ClashServiceGroup::Discord, ClashServiceGroup::Roblox,]),
         })
     );
 }

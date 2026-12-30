@@ -1,6 +1,22 @@
-# Release notes — 1.2.0
+# Release notes — 1.2.1
 
-## 1.2.0 (в разработке)
+## 1.2.1 (2026-12-30)
+
+- **Windows GUI и UX:** скрыты всплывающие окна CMD/Windows Terminal (headless UAC trampoline `--elevated-action`), добавлена кнопка запуска остановленной службы на вкладке «Обзор» и переключатель «Автозапуск с Windows» (`Delayed Auto-Start`). Добавлена новая вкладка «Настройки» (служба, автозапуск, обновления, папка настроек, 2-шаговое удаление), всегда видимая версия приложения и живое автообновление вкладки «Для профи» (Verdict Board/Ladder). Исправлена обработка булевого `"fatal": true` и `"detached"`, устранены артефакты чекбоксов, отсутствующие глифы эмодзи и вертикальные скроллбары в окне `1040×680`. Добавлены таймауты на фоновые CLI-вызовы (без принудительного обрыва `UpdateApply`).
+- **Обновление приложения в один клик и компактный установщик:** `AdaptiveDPI-Setup.exe` уменьшен с ~51 МБ до ~7.5 МБ (`static EMBEDDED_PAYLOAD`, `opt-level = "s"`, `lto = "thin"`, `adpi-service` оставлен на `opt-level = 3`), убраны лишние установочные файлы из `service\`, добавлен корневой ярлык `Удалить AdaptiveDPI.lnk`. Добавлен подписанный P-256 манифест `setup-release.json` (без нарушения совместимости с `release.json`), кнопка обновления в сайдбаре при выходе новой версии (`adpi-cli update --setup`). Исправлены откат `reinstall`/`uninstall`, анти-даунгрейд и лимит WinHTTP 64 MiB.
+- **Clash Verge:** YouTube исключён из правил по умолчанию, добавлен выбор сервисов (`--services`) и автоматическая группа `AdaptiveDPI` (`type: fallback`) с авторезервом на основной прокси. Закрыты баги парсера YAML (UTF-8 BOM, апострофы в plain-скалярах, многострочные flow-mapping с комментариями, block scalars, дубликаты групп, `rules: null`/`~`, override-логика `domains.user.toml`).
+- **Стабильность, безопасность и CI:** устранён AB-BA deadlock в `ServiceApp` (`config apply` vs `pause`/`vpn-watch`), исправлен `doctor` для новой структуры `service\`, расширена валидация `adpi-ipc` (`SetLeasedTestOverride`/`SetSessionTestOverride`) и `dns_pin` (`static_hosts`), добавлена очистка `plan_wide_failures` при смене сети.
+- **Совместимость:** `SCHEMA_VERSION = 1` и `PROTOCOL_VERSION = 2` не менялись; `release.json` обратно совместим со старыми версиями.
+
+### English summary
+
+- **Windows GUI & UX:** eliminated popping CMD/Windows Terminal windows via a headless UAC trampoline (`--elevated-action`), added a start-service button on Overview and an "Autostart with Windows" toggle (`Delayed Auto-Start`), introduced the Settings tab (service control, autostart, updates, config folder, 2-step uninstall), made the app version always visible, and enabled live auto-refresh on the Pro tab (Verdict Board/Ladder). Fixed boolean `"fatal": true` and `"detached"` handling, checkbox artifacts, missing emoji glyphs, and vertical scrollbars at `1040×680`, and added timeouts for background CLI calls (excluding `UpdateApply`).
+- **One-click app updates & compact installer:** reduced `AdaptiveDPI-Setup.exe` from ~51 MB to ~7.5 MB (`static EMBEDDED_PAYLOAD`, `opt-level = "s"`, `lto = "thin"`, keeping `adpi-service` at `opt-level = 3`), cleaned redundant installer files out of `service\`, and added the root uninstall shortcut. Added signed P-256 `setup-release.json` alongside backwards-compatible `release.json`, a sidebar update button (`adpi-cli update --setup`), and fixes for `reinstall`/`uninstall` rollback, anti-downgrade checks, and the 64 MiB WinHTTP limit.
+- **Clash Verge:** excluded YouTube from default rules, added service selection (`--services`) and an automatic fallback proxy group (`type: fallback`) to the main proxy, and fixed YAML parser edge cases (UTF-8 BOM, apostrophes in plain scalars, multiline flow mappings with comments, block scalars, duplicate groups, `rules: null`/`~`, and `domains.user.toml` override handling).
+- **Stability, security & CI:** eliminated an AB-BA deadlock in `ServiceApp` (`config apply` vs `pause`/`vpn-watch`), updated `doctor` for the new `service\` layout, strengthened `adpi-ipc` (`SetLeasedTestOverride`/`SetSessionTestOverride`) and `dns_pin` (`static_hosts`) validation, and cleared `plan_wide_failures` on network change.
+- **Compatibility:** `SCHEMA_VERSION = 1` and `PROTOCOL_VERSION = 2` are unchanged; `release.json` remains backwards compatible with older versions.
+
+## 1.2.0 (2026-12-29)
 
 - **Windows.** Установщик запускает графическое приложение после старта службы. Ярлыки на рабочем столе и в меню «Пуск» открывают вкладку «Обзор». Здесь можно приостановить и возобновить защиту, а также проверить доступность сайтов.
 - **Подбор и диагностика.** Вкладка «Подбор» проверяет стратегии для одного или всех сервисов без записи в конфигурацию. Раздел «Для профи» показывает активные стратегии и причины их смены. Отчёт для Issue можно скопировать из приложения или получить через `adpi-cli doctor --issue`.

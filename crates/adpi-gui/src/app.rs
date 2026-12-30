@@ -186,24 +186,24 @@ impl AdaptiveDpiApp {
                 clash_services.as_deref(),
                 &cancel,
             ) {
-                    Ok(output) if output.success => {
-                        let body = if output.stdout.trim().is_empty() {
-                            "OK".to_owned()
-                        } else {
-                            output.stdout
-                        };
-                        Ok(body)
-                    }
-                    Ok(output) => {
-                        let msg = if output.stderr.trim().is_empty() {
-                            output.stdout
-                        } else {
-                            output.stderr
-                        };
-                        Err(format_cli_error(&msg))
-                    }
-                    Err(err) => Err(format_cli_error(&err)),
-                };
+                Ok(output) if output.success => {
+                    let body = if output.stdout.trim().is_empty() {
+                        "OK".to_owned()
+                    } else {
+                        output.stdout
+                    };
+                    Ok(body)
+                }
+                Ok(output) => {
+                    let msg = if output.stderr.trim().is_empty() {
+                        output.stdout
+                    } else {
+                        output.stderr
+                    };
+                    Err(format_cli_error(&msg))
+                }
+                Err(err) => Err(format_cli_error(&err)),
+            };
             let _ = tx.send(WorkerEvent::ActionDone { action, result });
         });
     }
@@ -601,13 +601,12 @@ impl AdaptiveDpiApp {
             UiAction::CheckClashVerge => self.start_action(CliAction::ClashStatus),
             UiAction::SetupClashVerge => self.start_action(CliAction::ClashSetup),
             UiAction::RestoreClashVerge => {
-                let restore_action = if self.state.clash.malformed_markers
-                    && self.state.clash.backup_exists
-                {
-                    CliAction::ClashRestoreFromBackup
-                } else {
-                    CliAction::ClashRestore
-                };
+                let restore_action =
+                    if self.state.clash.malformed_markers && self.state.clash.backup_exists {
+                        CliAction::ClashRestoreFromBackup
+                    } else {
+                        CliAction::ClashRestore
+                    };
                 self.start_action(restore_action);
             }
             UiAction::Diagnose => self.start_action(CliAction::Diagnose),
@@ -640,7 +639,9 @@ impl eframe::App for AdaptiveDpiApp {
         } else if self.auto_poll_enabled
             && matches!(self.state.active_tab, NavTab::Overview | NavTab::Expert)
         {
-            let elapsed = self.last_refresh_at.map_or(AUTO_POLL_INTERVAL, |t| t.elapsed());
+            let elapsed = self
+                .last_refresh_at
+                .map_or(AUTO_POLL_INTERVAL, |t| t.elapsed());
             if elapsed >= AUTO_POLL_INTERVAL {
                 self.start_silent_refresh();
                 ctx.request_repaint_after(Duration::from_millis(200));

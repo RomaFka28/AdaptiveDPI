@@ -757,10 +757,7 @@ impl SetupReleaseMetadata {
         let subject = &self.attestation.subjects[0];
         if subject.name != SETUP_BINARY_ASSET {
             return Err(UpdateError::AttestationMismatch {
-                reason: format!(
-                    "setup attestation covers unexpected asset {}",
-                    subject.name
-                ),
+                reason: format!("setup attestation covers unexpected asset {}", subject.name),
             });
         }
         if subject.sha256 != self.sha256 {
@@ -1125,7 +1122,11 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         metadata.validate()?;
         metadata.verify_attestation(trust)?;
 
-        validate_plain_local_dir(dest_dir, "setup update directory", DirPresence::MayBeCreated)?;
+        validate_plain_local_dir(
+            dest_dir,
+            "setup update directory",
+            DirPresence::MayBeCreated,
+        )?;
         fs::create_dir_all(dest_dir).map_err(|error| io_error(dest_dir, error))?;
         let final_path = dest_dir.join(format!("AdaptiveDPI-Setup-v{}.exe", metadata.version));
         match fs::symlink_metadata(&final_path) {
