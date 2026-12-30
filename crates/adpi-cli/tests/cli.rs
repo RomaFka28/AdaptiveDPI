@@ -43,6 +43,7 @@ fn help_lists_available_commands() {
 
     assert!(has_command(available, "update"), "missing update command");
     assert!(has_command(available, "update --check"), "{available}");
+    assert!(has_command(available, "update --setup"), "{available}");
     assert!(!has_command(available, "probe"), "{help}");
     assert!(!help.contains("start-service"));
     assert!(help.contains("--selection"), "{help}");
@@ -63,6 +64,21 @@ fn help_rejects_extra_arguments_like_any_other_command() {
         );
     }
     assert!(parse(["adpi", "help"]).is_ok());
+}
+
+#[test]
+fn update_setup_flag_parses_with_and_without_json() {
+    let parsed = parse(["adpi", "update", "--setup"]).unwrap();
+    assert_eq!(parsed.command, CliCommand::UpdateSetup);
+    assert!(!parsed.json);
+    assert!(parsed.to_request().is_err());
+
+    let parsed_json = parse(["adpi", "update", "--setup", "--json"]).unwrap();
+    assert_eq!(parsed_json.command, CliCommand::UpdateSetup);
+    assert!(parsed_json.json);
+    assert!(parsed_json.to_request().is_err());
+
+    assert!(parse(["adpi", "update", "--setup", "--check"]).is_err());
 }
 
 #[test]

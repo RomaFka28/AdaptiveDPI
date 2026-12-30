@@ -274,6 +274,8 @@ pub enum CliAction {
     UpdateCheck,
     /// Download and install a verified AdaptiveDPI service update (`update --json`).
     UpdateApply,
+    /// Download and verify the full-app installer (`update --setup --json`).
+    UpdateSetup,
 }
 
 impl CliAction {
@@ -298,6 +300,7 @@ impl CliAction {
             Self::DoctorIssue => &["doctor", "--issue"],
             Self::UpdateCheck => &["update", "--check", "--json"],
             Self::UpdateApply => &["update", "--json"],
+            Self::UpdateSetup => &["update", "--setup", "--json"],
         }
     }
 
@@ -322,6 +325,7 @@ impl CliAction {
             Self::DoctorIssue => "Отчёт для Issue",
             Self::UpdateCheck => "Проверка обновлений",
             Self::UpdateApply => "Обновление службы",
+            Self::UpdateSetup => "Загрузка обновления",
         }
     }
 
@@ -345,7 +349,8 @@ impl CliAction {
             | Self::Diagnose
             | Self::Calibrate
             | Self::DoctorIssue
-            | Self::UpdateCheck => None,
+            | Self::UpdateCheck
+            | Self::UpdateSetup => None,
         }
     }
 
@@ -537,13 +542,18 @@ pub fn classify_elevated_helper_exit_code(
         if matches!(code.as_str(), "invalid_state" | "service_state") {
             return 24;
         }
-        if haystack.contains("attestation") || haystack.contains("signature") {
+        if action == CliAction::UpdateApply
+            && (haystack.contains("attestation") || haystack.contains("signature"))
+        {
             return 27;
         }
-        if haystack.contains("network")
-            || haystack.contains("http")
-            || haystack.contains("download")
-            || haystack.contains("connect")
+        if action == CliAction::UpdateApply
+            && (haystack.contains("network")
+                || haystack.contains("http")
+                || haystack.contains("download")
+                || haystack.contains("failed to connect")
+                || haystack.contains("connection")
+                || haystack.contains("dns"))
         {
             return 28;
         }
@@ -1187,17 +1197,7 @@ pub fn reveal_file_in_explorer(raw_path: &str) -> Result<(), String> {
     if !cfg!(windows) {
         return Err("открытие папки поддерживается только на Windows".to_owned());
     }
-    let sys_root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .ok_or_else(|| "переменная SystemRoot не задана".to_owned())?;
-    let sys_root_path = PathBuf::from(sys_root);
-    if !sys_root_path.is_absolute() {
-        return Err("переменная SystemRoot должна быть абсолютным путём".to_owned());
-    }
-    let explorer = sys_root_path.join("explorer.exe");
-    if !explorer.is_file() {
-        return Err(format!("explorer.exe не найден: {}", explorer.display()));
-    }
+    let explorer = system_explorer_path()?;
     let select_arg = format!("/select,{trimmed}");
     ProcessCommand::new(explorer)
         .arg(select_arg)
@@ -1248,6 +1248,102 @@ pub fn open_settings_folder() -> Result<(), String> {
         .spawn()
         .map_err(|err| format!("не удалось открыть папку настроек: {err}"))?;
     Ok(())
+}
+
+/// Returns `%LOCALAPPDATA%\AdaptiveDPI\updates` when `LOCALAPPDATA` is set.
+#[must_use]
+pub fn updates_download_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("AdaptiveDPI").join("updates"))
+}
+
+/// Validates that `raw_path` is a safe local `AdaptiveDPI-Setup-*.exe` strictly inside `updates_dir`.
+pub fn validate_downloaded_setup_path(raw_path: &str, updates_dir: &Path) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || is_unc_or_nul(trimmed) {
+        return Err("некорректный путь к файлу установщика".to_owned());
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() {
+        return Err("путь к установщику должен быть абсолютным".to_owned());
+    }
+    if !is_safe_local_file(&candidate) {
+        return Err("файл установщика не найден или содержит небезопасные ссылки".to_owned());
+    }
+    let file_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !file_name.starts_with("AdaptiveDPI-Setup-")
+        || !file_name.to_ascii_lowercase().ends_with(".exe")
+    {
+        return Err("неожиданное имя файла установщика".to_owned());
+    }
+    if has_reparse_point_ancestor(updates_dir) {
+        return Err(
+            "каталог обновлений содержит ссылку или точку повторной обработки".to_owned(),
+        );
+    }
+    let canon_dir = std::fs::canonicalize(updates_dir)
+        .map_err(|err| format!("папка обновлений недоступна: {err}"))?;
+    let canon_file = std::fs::canonicalize(&candidate)
+        .map_err(|err| format!("файл установщика недоступен: {err}"))?;
+    if canon_file.parent() != Some(canon_dir.as_path()) {
+        return Err("установщик должен находиться в папке обновлений AdaptiveDPI".to_owned());
+    }
+    Ok(candidate)
+}
+
+/// Validates and launches a downloaded `AdaptiveDPI-Setup-vX.Y.Z.exe` from `%LOCALAPPDATA%\AdaptiveDPI\updates`.
+pub fn launch_downloaded_setup(raw_path: &str) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("запуск установщика поддерживается только на Windows".to_owned());
+    }
+    let updates_dir = updates_download_dir()
+        .ok_or_else(|| "переменная LOCALAPPDATA не задана".to_owned())?;
+    let validated = validate_downloaded_setup_path(raw_path, &updates_dir)?;
+    ProcessCommand::new(&validated)
+        .spawn()
+        .map_err(|err| format!("не удалось запустить установщик: {err}"))?;
+    Ok(())
+}
+
+/// Best-effort cleanup of stale `AdaptiveDPI-Setup-*.exe` files (> 1 hour old) in `%LOCALAPPDATA%\AdaptiveDPI\updates`.
+pub fn cleanup_stale_downloaded_setups() {
+    let Some(updates_dir) = updates_download_dir() else {
+        return;
+    };
+    if !updates_dir.is_dir() || has_reparse_point_ancestor(&updates_dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&updates_dir) else {
+        return;
+    };
+    let max_age = std::time::Duration::from_secs(3600);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("AdaptiveDPI-Setup-")
+            || !name_str.to_ascii_lowercase().ends_with(".exe")
+        {
+            continue;
+        }
+        if !is_safe_local_file(&path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > max_age) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Opens the latest AdaptiveDPI GitHub releases page via `SystemRoot\explorer.exe`.

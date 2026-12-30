@@ -277,6 +277,8 @@ pub enum CliCommand {
         /// Только проверить релиз, ничего не устанавливать.
         check: bool,
     },
+    /// Download and verify the full-app installer (`AdaptiveDPI-Setup.exe`).
+    UpdateSetup,
     /// Recover a local update interrupted before file changes.
     UpdateRecover,
     /// Manage AdaptiveDPI DIRECT rules inside a Clash Verge `.yaml` profile.
@@ -492,6 +494,7 @@ where
         "uninstall" if rest.is_empty() => CliCommand::Uninstall,
         "update" if rest.is_empty() => CliCommand::Update { check: false },
         "update" if rest.len() == 1 && rest[0] == "--check" => CliCommand::Update { check: true },
+        "update" if rest.len() == 1 && rest[0] == "--setup" => CliCommand::UpdateSetup,
         "update" if rest.len() == 1 && rest[0] == "--recover" => CliCommand::UpdateRecover,
         "clash" => parse_clash(rest)?,
         _ => {
@@ -1018,6 +1021,7 @@ Service composition:
 
 Signed releases (GitHub):
   update --check             verify the signed release without installing it
+  update --setup             download and verify the full-app setup installer
   update --recover           recover a local update interrupted before file changes
   update                     install the signed release from GitHub
 
@@ -1078,6 +1082,7 @@ impl Cli {
             | CliCommand::Stop
             | CliCommand::Uninstall
             | CliCommand::Update { .. }
+            | CliCommand::UpdateSetup
             | CliCommand::UpdateRecover
             | CliCommand::Clash(_)
             | CliCommand::ClashPatch { .. } => {
@@ -1183,7 +1188,7 @@ pub fn run_with_streams_timeout(
     }
     if matches!(
         &cli.command,
-        CliCommand::Update { .. } | CliCommand::UpdateRecover
+        CliCommand::Update { .. } | CliCommand::UpdateSetup | CliCommand::UpdateRecover
     ) {
         #[cfg(windows)]
         {

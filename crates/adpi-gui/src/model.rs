@@ -1076,6 +1076,97 @@ pub struct UpdateCheckSnapshot {
     pub summary: String,
 }
 
+impl UpdateCheckSnapshot {
+    /// Returns the newer available version if an update is available relative to `gui_version` or `service_version`.
+    #[must_use]
+    pub fn available_update_version(
+        &self,
+        gui_version: &str,
+        service_version: Option<&str>,
+    ) -> Option<&str> {
+        if !self.checked {
+            return None;
+        }
+        let available = self
+            .available_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())?;
+        let service_version = service_version.map(str::trim).filter(|v| !v.is_empty());
+        if is_version_newer(available, gui_version)
+            || service_version.is_some_and(|svc| is_version_newer(available, svc))
+            || (service_version.is_none() && !self.up_to_date)
+        {
+            return Some(available);
+        }
+        None
+    }
+}
+
+fn is_version_newer(candidate: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Option<(u64, u64, u64)> {
+        let stripped = s.trim().trim_start_matches(['v', 'V']);
+        let mut parts = stripped.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((major, minor, patch))
+    };
+    match (parse(candidate), parse(current)) {
+        (Some(cand), Some(curr)) => cand > curr,
+        _ => false,
+    }
+}
+
+/// Parsed outcome of `adpi-cli update --setup --json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupUpdateResult {
+    /// A newer installer was verified and saved to `setup_path`.
+    Downloaded {
+        /// Version of the downloaded installer.
+        version: String,
+        /// Path to the downloaded installer executable.
+        setup_path: String,
+    },
+    /// Current installation is already up to date.
+    UpToDate {
+        /// Latest version reported by the CLI.
+        version: String,
+    },
+}
+
+/// Parses `adpi-cli update --setup --json` output into a typed [`SetupUpdateResult`].
+#[must_use]
+pub fn parse_setup_update_result(raw: &str) -> Option<SetupUpdateResult> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let status = value.get("status").and_then(Value::as_str)?;
+    let version = value
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    match status {
+        "downloaded" => {
+            let setup_path = value
+                .get("setup_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            Some(SetupUpdateResult::Downloaded {
+                version,
+                setup_path,
+            })
+        }
+        "up_to_date" => Some(SetupUpdateResult::UpToDate { version }),
+        _ => None,
+    }
+}
+
 /// Parses `adpi-cli update --check --json` output into an `UpdateCheckSnapshot`.
 #[must_use]
 pub fn parse_update_check(raw: &str) -> Option<UpdateCheckSnapshot> {
@@ -1205,6 +1296,22 @@ pub fn format_cli_error(raw: &str) -> String {
             "control_unreachable" => {
                 let detail = message.unwrap_or("контрольный сайт недоступен");
                 format!("Калибровка прервана: {detail}")
+            }
+            "rolled_back"
+            | "rollback_failed"
+            | "signature_invalid"
+            | "network_error"
+            | "update_failed"
+            | "timeout"
+            | "invalid_state"
+            | "invalid_action"
+            | "cli_not_found"
+            | "setup_manifest_unavailable" => {
+                if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
+                    msg.to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
             }
             _ => {
                 if let Some(msg) = message {

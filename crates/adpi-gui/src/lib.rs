@@ -1551,4 +1551,259 @@ mod tests {
         state.apply_status_json(&json!({ "version": state.gui_version(), "paused": false }));
         assert_eq!(state.version_mismatch(), None);
     }
+
+    #[test]
+    fn available_update_version_and_setup_update_parsing() {
+        use crate::model::{parse_setup_update_result, SetupUpdateResult, UpdateCheckSnapshot};
+
+        let mut snap = UpdateCheckSnapshot::default();
+        assert_eq!(snap.available_update_version("1.2.0", Some("1.2.0")), None);
+
+        snap.checked = true;
+        snap.up_to_date = true;
+        snap.available_version = Some("1.2.0".to_owned());
+        assert_eq!(snap.available_update_version("1.2.0", Some("1.2.0")), None);
+
+        // Even if service is already on 1.3.0, GUI on 1.2.0 should see the update.
+        snap.available_version = Some("1.3.0".to_owned());
+        assert_eq!(
+            snap.available_update_version("1.2.0", Some("1.3.0")),
+            Some("1.3.0")
+        );
+
+        // Even with up_to_date = false, do not offer an equal or older release when both versions are known.
+        snap.up_to_date = false;
+        assert_eq!(snap.available_update_version("1.3.0", Some("1.3.0")), None);
+        assert_eq!(snap.available_update_version("1.4.0", Some("1.4.0")), None);
+        assert_eq!(
+            snap.available_update_version("1.3.0", None),
+            Some("1.3.0")
+        );
+
+        // Uppercase 'V' prefix is recognized as newer.
+        snap.available_version = Some("V1.4.0".to_owned());
+        assert_eq!(
+            snap.available_update_version("1.3.0", Some("1.3.0")),
+            Some("V1.4.0")
+        );
+
+        assert_eq!(
+            parse_setup_update_result(
+                r#"{"status":"downloaded","version":"1.3.0","setup_path":"C:\\Users\\a\\AppData\\Local\\AdaptiveDPI\\updates\\AdaptiveDPI-Setup-v1.3.0.exe"}"#
+            ),
+            Some(SetupUpdateResult::Downloaded {
+                version: "1.3.0".to_owned(),
+                setup_path: r"C:\Users\a\AppData\Local\AdaptiveDPI\updates\AdaptiveDPI-Setup-v1.3.0.exe".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_setup_update_result(r#"{"status":"up_to_date","version":"1.3.0"}"#),
+            Some(SetupUpdateResult::UpToDate {
+                version: "1.3.0".to_owned(),
+            })
+        );
+        assert_eq!(parse_setup_update_result(r#"{"status":"unknown"}"#), None);
+    }
+
+    #[test]
+    fn validate_downloaded_setup_path_enforces_directory_and_filename() {
+        use crate::ipc_client::validate_downloaded_setup_path;
+
+        let base = std::env::temp_dir().join(format!(
+            "adpi-gui-setup-guard-{}",
+            std::process::id()
+        ));
+        let updates_dir = base.join("updates");
+        let other_dir = base.join("other");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&updates_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let valid = updates_dir.join("AdaptiveDPI-Setup-v1.3.0.exe");
+        std::fs::write(&valid, b"MZ").unwrap();
+        let validated =
+            validate_downloaded_setup_path(&valid.to_string_lossy(), &updates_dir).unwrap();
+        assert!(
+            !validated.to_string_lossy().starts_with(r"\\?\"),
+            "validated path must not use verbatim prefix: {}",
+            validated.display()
+        );
+
+        let no_dash = updates_dir.join("AdaptiveDPI-Setup.exe");
+        std::fs::write(&no_dash, b"MZ").unwrap();
+        assert!(validate_downloaded_setup_path(&no_dash.to_string_lossy(), &updates_dir).is_err());
+
+        let wrong_name = updates_dir.join("evil.exe");
+        std::fs::write(&wrong_name, b"MZ").unwrap();
+        assert!(
+            validate_downloaded_setup_path(&wrong_name.to_string_lossy(), &updates_dir).is_err()
+        );
+
+        let outside = other_dir.join("AdaptiveDPI-Setup-v1.3.0.exe");
+        std::fs::write(&outside, b"MZ").unwrap();
+        assert!(validate_downloaded_setup_path(&outside.to_string_lossy(), &updates_dir).is_err());
+
+        assert!(validate_downloaded_setup_path(
+            r"\\server\share\AdaptiveDPI-Setup-v1.3.0.exe",
+            &updates_dir
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_cli_error_omits_code_suffix_for_known_update_codes() {
+        use crate::ipc_client::classify_elevated_helper_exit_code;
+        use crate::model::format_cli_error;
+
+        for code in [
+            "rolled_back",
+            "rollback_failed",
+            "signature_invalid",
+            "network_error",
+            "update_failed",
+            "timeout",
+            "invalid_state",
+            "invalid_action",
+            "cli_not_found",
+            "setup_manifest_unavailable",
+        ] {
+            let formatted = format_cli_error(&format!(
+                r#"{{"code":"{code}","message":"человекочитаемая ошибка","status":"error"}}"#
+            ));
+            assert_eq!(formatted, "человекочитаемая ошибка", "code={code}");
+        }
+
+        // Minor #1: 27/28 only apply to UpdateApply, not unrelated actions.
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::StartService,
+                false,
+                "",
+                r#"{"code":"runtime","message":"signature check or network connect failed"}"#
+            ),
+            1
+        );
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::UpdateApply,
+                false,
+                "",
+                r#"{"code":"update_failed","message":"failed to connect to api.github.com"}"#
+            ),
+            28
+        );
+    }
+
+    #[test]
+    fn silent_refresh_on_tab_switch_does_not_set_busy() {
+        use std::sync::Arc;
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+
+        struct SilentMockRunner;
+        impl CliRunner for SilentMockRunner {
+            fn run(&self, action: CliAction) -> Result<CliOutput, String> {
+                self.run_with_profile(action, None)
+            }
+            fn run_with_profile(
+                &self,
+                action: CliAction,
+                _profile_path: Option<&str>,
+            ) -> Result<CliOutput, String> {
+                let stdout = match action {
+                    CliAction::Status => r#"{"version":"1.2.0","paused":false}"#,
+                    CliAction::ListSelection => r#"{"domains":[]}"#,
+                    CliAction::AutostartStatus => r#"{"enabled":false,"start_mode":"demand"}"#,
+                    _ => r#"{}"#,
+                };
+                Ok(CliOutput {
+                    success: true,
+                    stdout: stdout.to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(SilentMockRunner));
+        let ctx = eframe::egui::Context::default();
+        app.trigger_ui_action(&ctx, crate::views::UiAction::SelectTab(crate::model::NavTab::Expert));
+        assert!(!app.state().busy, "silent refresh must not set busy flag");
+        // Wait briefly for the spawned mock thread to complete.
+        for _ in 0..50 {
+            app.drain_events();
+            if app.state().service_available {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.state().service_available);
+        assert!(!app.state().busy);
+    }
+
+    #[test]
+    fn sidebar_update_button_renders_within_bounds_when_update_available() {
+        let ctx = eframe::egui::Context::default();
+        let w = 1040.0_f32;
+        let h = 680.0_f32;
+        let mut st = GuiState::new();
+        st.apply_update_check_json(
+            r#"{"check_only":true,"available":"9.9.9","up_to_date":false}"#,
+        );
+        assert_eq!(st.available_update_version(), Some("9.9.9"));
+
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::pos2(0.0_f32, 0.0_f32),
+                eframe::egui::vec2(w, h),
+            )),
+            ..Default::default()
+        };
+        let mut rendered_update_text = false;
+        let output = ctx.run(input, |ctx| {
+            eframe::egui::CentralPanel::default()
+                .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
+                .show(ctx, |ui| {
+                    let total = ui.max_rect();
+                    let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
+                    let sidebar_rect = eframe::egui::Rect::from_min_max(
+                        total.min,
+                        eframe::egui::pos2(total.left() + sidebar_w, total.bottom()),
+                    );
+                    let mut s_ui =
+                        ui.new_child(eframe::egui::UiBuilder::new().max_rect(sidebar_rect));
+                    let _ = crate::views::render_sidebar(
+                        &mut s_ui,
+                        &mut st,
+                        crate::theme::BackdropMood::Active,
+                    );
+                    rendered_update_text = true;
+                });
+        });
+        assert!(rendered_update_text);
+        let mut found_update_button = false;
+        for clipped in &output.shapes {
+            if let eframe::egui::Shape::Text(text) = &clipped.shape {
+                if text.galley.text().contains("Обновить до v9.9.9") {
+                    let raw = clipped.shape.visual_bounding_rect();
+                    assert!(
+                        raw.max.x <= 212.0 + 14.0,
+                        "update button exceeds sidebar width: max.x={}",
+                        raw.max.x
+                    );
+                    assert!(
+                        raw.max.y <= h,
+                        "update button exceeds window height: max.y={}",
+                        raw.max.y
+                    );
+                    found_update_button = true;
+                }
+            }
+        }
+        assert!(
+            found_update_button,
+            "sidebar update button text was not rendered"
+        );
+    }
 }
