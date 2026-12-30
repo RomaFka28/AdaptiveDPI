@@ -13,10 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use adpi_config::clash_verge::{
-    collect_direct_rules, inspect_clash_profile, patch_clash_profile, restore_clash_profile,
-    ClashProfileStatus,
+    collect_direct_rules, inspect_clash_profile, patch_clash_profile,
+    patch_clash_profile_with_fallback, restore_clash_profile, ClashProfileStatus,
+    ClashServiceGroup,
 };
-use adpi_config::schema::MAX_CONFIG_FILE_BYTES;
+use adpi_config::schema::{DomainRule, MAX_CONFIG_FILE_BYTES};
 use adpi_config::{
     load_domains_file, parse_user_domains, read_user_domains, validate_local_config_path,
     DOMAINS_FILE,
@@ -41,12 +42,14 @@ pub enum ClashAction {
         /// Explicit profile path override, or auto-discover when `None`.
         profile: Option<String>,
     },
-    /// Insert or update the managed AdaptiveDPI `DIRECT` rules block.
+    /// Insert or update the managed AdaptiveDPI fallback group and routing rules.
     Patch {
         /// Explicit profile path override, or auto-discover when `None`.
         profile: Option<String>,
         /// Optional configuration directory containing `domains.toml`.
         config_dir: Option<String>,
+        /// Optional service group filter (defaults to [`ClashServiceGroup::DEFAULT_CLASH`]).
+        services: Option<Vec<ClashServiceGroup>>,
     },
     /// Remove the managed block or restore from `<profile>.adpi-backup`.
     Restore {
@@ -64,6 +67,7 @@ pub fn parse_args(rest: &[String]) -> Result<ClashAction, String> {
     };
     let mut profile: Option<String> = None;
     let mut config_dir: Option<String> = None;
+    let mut services: Option<Vec<ClashServiceGroup>> = None;
     let mut from_backup = false;
     let mut i = 0;
     while i < flags.len() {
@@ -82,6 +86,13 @@ pub fn parse_args(rest: &[String]) -> Result<ClashAction, String> {
                 config_dir = Some(flags[i + 1].clone());
                 i += 2;
             }
+            "--services" if sub == "patch" && i + 1 < flags.len() => {
+                if services.is_some() {
+                    return Err("duplicate --services flag".to_owned());
+                }
+                services = Some(parse_services_csv(&flags[i + 1])?);
+                i += 2;
+            }
             "--from-backup" if sub == "restore" => {
                 from_backup = true;
                 i += 1;
@@ -94,6 +105,7 @@ pub fn parse_args(rest: &[String]) -> Result<ClashAction, String> {
         "patch" => Ok(ClashAction::Patch {
             profile,
             config_dir,
+            services,
         }),
         "restore" => Ok(ClashAction::Restore {
             profile,
@@ -105,6 +117,28 @@ pub fn parse_args(rest: &[String]) -> Result<ClashAction, String> {
     }
 }
 
+fn parse_services_csv(raw: &str) -> Result<Vec<ClashServiceGroup>, String> {
+    let mut result: Vec<ClashServiceGroup> = Vec::new();
+    for item in raw.split(',') {
+        let token = item.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let group = ClashServiceGroup::parse(token).ok_or_else(|| {
+            format!(
+                "unknown service '{token}' in --services; expected discord, roblox, x, github, other, or youtube"
+            )
+        })?;
+        if !result.contains(&group) {
+            result.push(group);
+        }
+    }
+    if result.is_empty() {
+        return Err("--services must specify at least one service group".to_owned());
+    }
+    Ok(result)
+}
+
 /// Executes a parsed `adpi-cli clash ...` action.
 #[must_use]
 pub fn run(action: &ClashAction, json_output: bool) -> RunResult {
@@ -113,7 +147,13 @@ pub fn run(action: &ClashAction, json_output: bool) -> RunResult {
         ClashAction::Patch {
             profile,
             config_dir,
-        } => run_profile_patch(profile.as_deref(), config_dir.as_deref(), json_output),
+            services,
+        } => run_profile_patch(
+            profile.as_deref(),
+            config_dir.as_deref(),
+            services.as_deref(),
+            json_output,
+        ),
         ClashAction::Restore {
             profile,
             from_backup,
@@ -132,6 +172,7 @@ fn run_status(profile: Option<&str>, json_output: bool) -> Result<String, (&'sta
     let yaml = read_safe_profile(&path)?;
     let status: ClashProfileStatus =
         inspect_clash_profile(&yaml).map_err(|e| ("clash_profile_invalid", e.to_string()))?;
+    let backup_exists = backup_path(&path).exists();
     if json_output {
         Ok(json!({
             "profile": path.display().to_string(),
@@ -139,18 +180,32 @@ fn run_status(profile: Option<&str>, json_output: bool) -> Result<String, (&'sta
             "managed_rule_count": status.managed_rule_count,
             "has_rules_section": status.has_rules_section,
             "malformed_markers": status.malformed_markers,
-            "backup_exists": backup_path(&path).exists(),
+            "backup_exists": backup_exists,
+            "has_proxy_groups_section": status.has_proxy_groups_section,
+            "has_adaptive_group": status.has_adaptive_group,
+            "fallback_group": status.fallback_group,
+            "active_services": status.active_services,
         })
         .to_string())
     } else {
+        let fb = status.fallback_group.as_deref().unwrap_or("-");
+        let services = if status.active_services.is_empty() {
+            "-".to_owned()
+        } else {
+            status.active_services.join(",")
+        };
         Ok(format!(
-            "profile: {}\npatched: {}\nmanaged_rules: {}\nhas_rules_section: {}\nmalformed_markers: {}\nbackup_exists: {}\n",
+            "profile: {}\npatched: {}\nmanaged_rules: {}\nhas_rules_section: {}\nmalformed_markers: {}\nbackup_exists: {}\nhas_proxy_groups_section: {}\nhas_adaptive_group: {}\nfallback_group: {}\nactive_services: {}\n",
             path.display(),
             status.patched,
             status.managed_rule_count,
             status.has_rules_section,
             status.malformed_markers,
-            backup_path(&path).exists(),
+            backup_exists,
+            status.has_proxy_groups_section,
+            status.has_adaptive_group,
+            fb,
+            services,
         ))
     }
 }
@@ -158,13 +213,15 @@ fn run_status(profile: Option<&str>, json_output: bool) -> Result<String, (&'sta
 fn run_profile_patch(
     profile: Option<&str>,
     config_dir: Option<&str>,
+    services: Option<&[ClashServiceGroup]>,
     json_output: bool,
 ) -> Result<String, (&'static str, String)> {
     let path = resolve_profile_path(profile)?;
     let cfg_dir = resolve_config_dir(config_dir)?;
-    let direct_rules = load_direct_rules_from_dir(&cfg_dir)?;
+    let domain_rules = load_domain_rules_from_dir(&cfg_dir)?;
+    let selected = services.unwrap_or(&ClashServiceGroup::DEFAULT_CLASH);
     let yaml = read_safe_profile(&path)?;
-    let outcome = patch_clash_profile(&yaml, &direct_rules)
+    let outcome = patch_clash_profile_with_fallback(&yaml, &domain_rules, selected)
         .map_err(|e| ("clash_patch_failed", e.to_string()))?;
     let mut backup_created = false;
     if outcome.changed {
@@ -177,15 +234,24 @@ fn run_profile_patch(
             "changed": outcome.changed,
             "managed_rule_count": outcome.rule_count,
             "backup_created": backup_created,
+            "target": outcome.target,
+            "fallback_group": outcome.fallback_group,
+            "has_adaptive_group": outcome.has_adaptive_group,
+            "services": outcome.selected_services,
         })
         .to_string())
     } else {
+        let fb = outcome.fallback_group.as_deref().unwrap_or("-");
         Ok(format!(
-            "profile: {}\nchanged: {}\nmanaged_rules: {}\nbackup_created: {}\n",
+            "profile: {}\nchanged: {}\nmanaged_rules: {}\nbackup_created: {}\ntarget: {}\nfallback_group: {}\nhas_adaptive_group: {}\nservices: {}\n",
             path.display(),
             outcome.changed,
             outcome.rule_count,
             backup_created,
+            outcome.target,
+            fb,
+            outcome.has_adaptive_group,
+            outcome.selected_services.join(","),
         ))
     }
 }
@@ -386,7 +452,7 @@ fn resolve_config_dir_with(
     ))
 }
 
-fn load_direct_rules_from_dir(dir: &Path) -> Result<Vec<String>, (&'static str, String)> {
+fn load_domain_rules_from_dir(dir: &Path) -> Result<Vec<DomainRule>, (&'static str, String)> {
     let domains_path = dir.join(DOMAINS_FILE);
     let raw_bytes = read_safe_bytes_limited(&domains_path, MAX_CONFIG_FILE_BYTES)?;
     let raw = String::from_utf8(raw_bytes).map_err(|_| {
@@ -403,7 +469,7 @@ fn load_direct_rules_from_dir(dir: &Path) -> Result<Vec<String>, (&'static str, 
             parse_user_domains(&user_raw).map_err(|e| ("config_invalid", e.to_string()))?;
         rules.extend(user_rules.rules);
     }
-    Ok(collect_direct_rules(&rules))
+    Ok(rules)
 }
 
 fn validate_safe_path(path: &Path) -> Result<(), (&'static str, String)> {
@@ -939,8 +1005,41 @@ mod tests {
             ClashAction::Patch {
                 profile: Some("p.yaml".to_owned()),
                 config_dir: Some("cfg".to_owned()),
+                services: None,
             }
         );
+        assert_eq!(
+            parse_args(&[
+                "patch".to_owned(),
+                "--services".to_owned(),
+                "discord,twitter,discord,youtube".to_owned(),
+            ])
+            .unwrap(),
+            ClashAction::Patch {
+                profile: None,
+                config_dir: None,
+                services: Some(vec![
+                    ClashServiceGroup::Discord,
+                    ClashServiceGroup::X,
+                    ClashServiceGroup::Youtube,
+                ]),
+            }
+        );
+        assert!(parse_args(&["patch".to_owned(), "--services".to_owned(), "".to_owned()]).is_err());
+        assert!(parse_args(&[
+            "patch".to_owned(),
+            "--services".to_owned(),
+            "unknown_svc".to_owned(),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            "patch".to_owned(),
+            "--services".to_owned(),
+            "discord".to_owned(),
+            "--services".to_owned(),
+            "roblox".to_owned(),
+        ])
+        .is_err());
         assert_eq!(
             parse_args(&["restore".to_owned(), "--from-backup".to_owned()]).unwrap(),
             ClashAction::Restore {
@@ -974,25 +1073,41 @@ mod tests {
         fs::create_dir_all(&cfg).unwrap();
         fs::write(
             cfg.join("domains.toml"),
-            "version = 1\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = []\n",
+            concat!(
+                "version = 1\n",
+                "[[rules]]\npattern = \"discord.com\"\naction = \"allow\"\nstrategy_candidates = []\n",
+                "[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = []\n",
+            ),
         )
         .unwrap();
 
         let profile = dir.join("active.yaml");
         let secret = "ULTRA_SECRET_TOKEN_XYZ";
-        let original = format!("secret: \"{secret}\"\nrules:\n  - MATCH,PROXY\n");
+        let original = format!(
+            "secret: \"{secret}\"\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,PROXY\n"
+        );
         fs::write(&profile, &original).unwrap();
 
+        // Default patch excludes YouTube and uses the fallback proxy-group.
         let patched = run(
             &ClashAction::Patch {
                 profile: Some(profile.display().to_string()),
                 config_dir: Some(cfg.display().to_string()),
+                services: None,
             },
             true,
         );
         assert_eq!(patched.code, ExitCode::Ok);
         assert!(!patched.stdout.contains(secret));
         assert!(backup_path(&profile).is_file());
+        let patch_json: serde_json::Value = serde_json::from_str(&patched.stdout).unwrap();
+        assert_eq!(patch_json["managed_rule_count"], json!(1));
+        assert_eq!(patch_json["has_adaptive_group"], json!(true));
+        assert_eq!(patch_json["fallback_group"], json!("Proxy"));
+        assert_eq!(
+            patch_json["target"],
+            json!(adpi_config::clash_verge::CLASH_ADAPTIVE_GROUP_NAME)
+        );
 
         let status = run(
             &ClashAction::Status {
@@ -1005,6 +1120,10 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&status.stdout).unwrap();
         assert_eq!(v["patched"], json!(true));
         assert_eq!(v["managed_rule_count"], json!(1));
+        assert_eq!(v["has_proxy_groups_section"], json!(true));
+        assert_eq!(v["has_adaptive_group"], json!(true));
+        assert_eq!(v["fallback_group"], json!("Proxy"));
+        assert_eq!(v["active_services"], json!(["discord"]));
 
         let restored = run(
             &ClashAction::Restore {
@@ -1090,6 +1209,7 @@ mod tests {
             &ClashAction::Patch {
                 profile: Some(profile.display().to_string()),
                 config_dir: Some(cfg.display().to_string()),
+                services: None,
             },
             true,
         );
@@ -1102,6 +1222,7 @@ mod tests {
             &ClashAction::Patch {
                 profile: Some(profile.display().to_string()),
                 config_dir: Some(cfg.display().to_string()),
+                services: None,
             },
             true,
         );
@@ -1344,6 +1465,7 @@ rules:
             &ClashAction::Patch {
                 profile: Some(output_path.to_string_lossy().into_owned()),
                 config_dir: Some(cfg_dir.to_string_lossy().into_owned()),
+                services: None,
             },
             true,
         );
@@ -1351,17 +1473,81 @@ rules:
         let final_yaml = fs::read_to_string(&output_path).unwrap();
         assert_eq!(
             final_yaml
-                .matches(adpi_config::clash_verge::CLASH_BLOCK_BEGIN)
+                .lines()
+                .filter(|l| l.trim() == adpi_config::clash_verge::CLASH_BLOCK_BEGIN)
                 .count(),
             1,
             "repatching with --profile must not create a duplicate managed block:\n{final_yaml}"
         );
         assert_eq!(
             final_yaml
-                .matches(adpi_config::clash_verge::CLASH_BLOCK_END)
+                .lines()
+                .filter(|l| l.trim() == adpi_config::clash_verge::CLASH_BLOCK_END)
                 .count(),
             1
         );
+        assert_eq!(
+            final_yaml
+                .lines()
+                .filter(|l| l.trim() == adpi_config::clash_verge::CLASH_GROUP_BLOCK_BEGIN)
+                .count(),
+            1
+        );
+        assert_eq!(
+            final_yaml
+                .lines()
+                .filter(|l| l.trim() == adpi_config::clash_verge::CLASH_GROUP_BLOCK_END)
+                .count(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_with_explicit_youtube_and_profile_without_proxy_groups() {
+        let dir = temp_dir("yt-and-nogroups");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(
+            cfg.join("domains.toml"),
+            concat!(
+                "version = 1\n",
+                "[[rules]]\npattern = \"discord.com\"\naction = \"allow\"\nstrategy_candidates = []\n",
+                "[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = []\n",
+            ),
+        )
+        .unwrap();
+
+        let profile_no_groups = dir.join("nogroups.yaml");
+        fs::write(&profile_no_groups, "rules:\n  - MATCH,DIRECT\n").unwrap();
+        let res = run(
+            &ClashAction::Patch {
+                profile: Some(profile_no_groups.display().to_string()),
+                config_dir: Some(cfg.display().to_string()),
+                services: Some(vec![ClashServiceGroup::Youtube]),
+            },
+            true,
+        );
+        assert_eq!(res.code, ExitCode::Ok);
+        let json_out: serde_json::Value = serde_json::from_str(&res.stdout).unwrap();
+        assert_eq!(json_out["has_adaptive_group"], json!(false));
+        assert_eq!(json_out["target"], json!("DIRECT"));
+        assert_eq!(json_out["services"], json!(["youtube"]));
+        assert_eq!(json_out["managed_rule_count"], json!(1));
+
+        let status = run(
+            &ClashAction::Status {
+                profile: Some(profile_no_groups.display().to_string()),
+            },
+            true,
+        );
+        assert_eq!(status.code, ExitCode::Ok);
+        let st: serde_json::Value = serde_json::from_str(&status.stdout).unwrap();
+        assert_eq!(st["has_proxy_groups_section"], json!(false));
+        assert_eq!(st["has_adaptive_group"], json!(false));
+        assert_eq!(st["active_services"], json!(["youtube"]));
+        assert!(st["fallback_group"].is_null());
 
         let _ = fs::remove_dir_all(&dir);
     }

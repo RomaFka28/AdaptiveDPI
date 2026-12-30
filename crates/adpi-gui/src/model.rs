@@ -163,6 +163,101 @@ pub struct ServiceSnapshot {
     pub raw_service_name: Option<String>,
 }
 
+/// Checkbox state selecting which service categories to route through AdaptiveDPI in Clash Verge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClashServiceSelection {
+    /// Route Discord (chat, voice, media) through AdaptiveDPI.
+    pub discord: bool,
+    /// Route Roblox (website, API, assets) through AdaptiveDPI.
+    pub roblox: bool,
+    /// Route X (Twitter) through AdaptiveDPI.
+    pub x: bool,
+    /// Route GitHub through AdaptiveDPI.
+    pub github: bool,
+    /// Route other and user-defined domains (`domains.user.toml`, ECH) through AdaptiveDPI.
+    pub other: bool,
+    /// Route YouTube through AdaptiveDPI (off by default; recommended via Clash proxy).
+    pub youtube: bool,
+}
+
+impl Default for ClashServiceSelection {
+    fn default() -> Self {
+        Self {
+            discord: true,
+            roblox: true,
+            x: true,
+            github: true,
+            other: true,
+            youtube: false,
+        }
+    }
+}
+
+impl ClashServiceSelection {
+    /// Returns `true` when at least one service group is selected.
+    #[must_use]
+    pub const fn any_selected(&self) -> bool {
+        self.discord || self.roblox || self.x || self.github || self.other || self.youtube
+    }
+
+    /// Returns `true` when the selection matches the recommended default (all except YouTube).
+    #[must_use]
+    pub const fn is_recommended_default(&self) -> bool {
+        self.discord && self.roblox && self.x && self.github && self.other && !self.youtube
+    }
+
+    /// Formats the selected service groups as a comma-separated CLI `--services` value.
+    /// Returns `None` when nothing is selected.
+    #[must_use]
+    pub fn as_cli_csv(&self) -> Option<String> {
+        let mut items = Vec::with_capacity(6);
+        if self.discord {
+            items.push("discord");
+        }
+        if self.roblox {
+            items.push("roblox");
+        }
+        if self.x {
+            items.push("x");
+        }
+        if self.github {
+            items.push("github");
+        }
+        if self.other {
+            items.push("other");
+        }
+        if self.youtube {
+            items.push("youtube");
+        }
+        (!items.is_empty()).then(|| items.join(","))
+    }
+
+    /// Constructs a selection from canonical service group names reported by `clash status`.
+    #[must_use]
+    pub fn from_service_names(names: &[String]) -> Self {
+        let mut sel = Self {
+            discord: false,
+            roblox: false,
+            x: false,
+            github: false,
+            other: false,
+            youtube: false,
+        };
+        for name in names {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "discord" => sel.discord = true,
+                "roblox" => sel.roblox = true,
+                "x" | "twitter" => sel.x = true,
+                "github" => sel.github = true,
+                "other" => sel.other = true,
+                "youtube" => sel.youtube = true,
+                _ => {}
+            }
+        }
+        sel
+    }
+}
+
 /// Parsed Clash Verge integration snapshot (from `adpi-cli clash status --json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClashSnapshot {
@@ -170,14 +265,22 @@ pub struct ClashSnapshot {
     pub checked: bool,
     /// Whether a Clash Verge profile was detected.
     pub detected: bool,
-    /// Whether AdaptiveDPI DIRECT rules are currently patched into the profile.
+    /// Whether AdaptiveDPI routing rules are currently patched into the profile.
     pub patched: bool,
     /// Resolved profile path reported by `adpi-cli clash status --json`.
     pub profile_path: Option<String>,
-    /// Number of managed AdaptiveDPI DIRECT rules currently present in the profile.
+    /// Number of managed AdaptiveDPI rules currently present in the profile.
     pub managed_rule_count: u64,
     /// Whether an `.adpi-backup` file exists alongside the profile.
     pub backup_exists: bool,
+    /// Whether the profile contains a top-level `proxy-groups:` section.
+    pub has_proxy_groups_section: bool,
+    /// Whether the managed `🛡️ AdaptiveDPI` fallback proxy-group is present.
+    pub has_adaptive_group: bool,
+    /// Auto-detected or active fallback proxy-group name.
+    pub fallback_group: Option<String>,
+    /// Canonical service group names inferred from the active rules block.
+    pub active_services: Vec<String>,
     /// Human-readable status summary.
     pub summary: String,
 }
@@ -352,6 +455,14 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
                 .map(|s| !s.trim().is_empty())
         })
         .unwrap_or(patched);
+    let has_proxy_groups_section = value
+        .get("has_proxy_groups_section")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_adaptive_group = value
+        .get("has_adaptive_group")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let summary = value
         .get("status")
         .and_then(Value::as_str)
@@ -359,7 +470,11 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| {
             if patched {
-                "DIRECT rules active".to_owned()
+                if has_adaptive_group {
+                    "🛡️ AdaptiveDPI fallback active".to_owned()
+                } else {
+                    "DIRECT rules active".to_owned()
+                }
             } else if detected {
                 "profile found (unpatched)".to_owned()
             } else {
@@ -381,6 +496,23 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
         .get("backup_exists")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let fallback_group = value
+        .get("fallback_group")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let active_services = value
+        .get("active_services")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     ClashSnapshot {
         checked: true,
@@ -389,6 +521,10 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
         profile_path,
         managed_rule_count,
         backup_exists,
+        has_proxy_groups_section,
+        has_adaptive_group,
+        fallback_group,
+        active_services,
         summary,
     }
 }
@@ -1355,6 +1491,16 @@ pub fn format_clash_status_summary(raw: &str) -> Option<String> {
         .unwrap_or(false);
     let profile = value.get("profile").and_then(Value::as_str).unwrap_or("?");
 
+    let has_adaptive_group = value
+        .get("has_adaptive_group")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fallback_group = value
+        .get("fallback_group")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     if malformed {
         return Some(format!(
             "В профиле `{profile}` повреждены маркеры AdaptiveDPI. Сначала восстановите из резервной копии."
@@ -1362,14 +1508,27 @@ pub fn format_clash_status_summary(raw: &str) -> Option<String> {
     }
     if !has_rules {
         return Some(format!(
-            "В профиле `{profile}` нет секции `rules:` — патчер не сможет добавить DIRECT-правила."
+            "В профиле `{profile}` нет секции `rules:` — патчер не сможет добавить правила."
         ));
     }
     if patched {
         let backup_note = if backup { ", бэкап есть" } else { "" };
-        Some(format!(
-            "Профиль уже настроен: добавлено {rule_count} DIRECT-правил{backup_note}."
-        ))
+        if has_adaptive_group {
+            let fb_note = fallback_group
+                .map(|fb| format!(", авторезерв: {fb}"))
+                .unwrap_or_default();
+            Some(format!(
+                "Профиль настроен: {rule_count} правил → 🛡️ AdaptiveDPI{fb_note}{backup_note}."
+            ))
+        } else if fallback_group.is_some() {
+            Some(format!(
+                "Обнаружен старый DIRECT-патч ({rule_count} правил) без авторезерва{backup_note}. Нажмите «Обновить правила в файле», чтобы перейти на 🛡️ AdaptiveDPI."
+            ))
+        } else {
+            Some(format!(
+                "В профиле нет секции proxy-groups — {rule_count} правил работают в прямом режиме DIRECT{backup_note}."
+            ))
+        }
     } else {
         Some(
             "Профиль найден, правила AdaptiveDPI ещё не добавлены. Нажмите «Добавить правила в файл»."
@@ -1385,6 +1544,8 @@ pub fn format_clash_action_summary(is_restore: bool, raw: &str) -> Option<String
     let mut changed = None;
     let mut rule_count = None;
     let mut backup = false;
+    let mut has_adaptive_group = false;
+    let mut fallback_group: Option<&str> = None;
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(v) = trimmed.strip_prefix("profile:") {
@@ -1411,6 +1572,13 @@ pub fn format_clash_action_summary(is_restore: bool, raw: &str) -> Option<String
             trimmed.strip_prefix("backup_created:")
         } {
             backup = v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = trimmed.strip_prefix("has_adaptive_group:") {
+            has_adaptive_group = v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = trimmed.strip_prefix("fallback_group:") {
+            let fb = v.trim();
+            if !fb.is_empty() && fb != "-" {
+                fallback_group = Some(fb);
+            }
         }
     }
 
@@ -1429,9 +1597,18 @@ pub fn format_clash_action_summary(is_restore: bool, raw: &str) -> Option<String
         }
     } else if changed {
         let n = rule_count.unwrap_or(0);
-        let mut msg = format!(
-            "Файл обновлён прямо на месте (ничего не скачивалось): добавлено {n} DIRECT-правил."
-        );
+        let mut msg = if has_adaptive_group {
+            let fb_note = fallback_group
+                .map(|fb| format!(" (авторезерв: {fb})"))
+                .unwrap_or_default();
+            format!(
+                "Файл обновлён прямо на месте (ничего не скачивалось): {n} правил → 🛡️ AdaptiveDPI{fb_note}."
+            )
+        } else {
+            format!(
+                "Файл обновлён прямо на месте (ничего не скачивалось): добавлено {n} DIRECT-правил."
+            )
+        };
         if let Some(p) = profile_path {
             msg.push_str(&format!("\nФайл: {p}"));
             if backup {

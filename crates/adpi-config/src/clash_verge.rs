@@ -19,6 +19,173 @@ pub const CLASH_BLOCK_BEGIN: &str = "# BEGIN AdaptiveDPI";
 /// Ending marker of the managed AdaptiveDPI rule block.
 pub const CLASH_BLOCK_END: &str = "# END AdaptiveDPI";
 
+/// Managed fallback `proxy-group` name injected into Clash Verge profiles.
+pub const CLASH_ADAPTIVE_GROUP_NAME: &str = "🛡️ AdaptiveDPI";
+
+/// Beginning marker of the managed AdaptiveDPI `proxy-groups:` block.
+pub const CLASH_GROUP_BLOCK_BEGIN: &str = "# BEGIN AdaptiveDPI proxy-group";
+
+/// Ending marker of the managed AdaptiveDPI `proxy-groups:` block.
+pub const CLASH_GROUP_BLOCK_END: &str = "# END AdaptiveDPI proxy-group";
+
+/// User-selectable service categories for Clash Verge routing rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClashServiceGroup {
+    /// Discord chat, voice and media domains.
+    Discord,
+    /// Roblox website, API and asset domains.
+    Roblox,
+    /// X (Twitter) domains.
+    X,
+    /// GitHub website and asset domains.
+    Github,
+    /// YouTube and Google video/static domains.
+    Youtube,
+    /// All other domains, user custom domains, and IPv4 CIDRs.
+    Other,
+}
+
+impl ClashServiceGroup {
+    /// All supported service groups in UI display order.
+    pub const ALL: [Self; 6] = [
+        Self::Discord,
+        Self::Roblox,
+        Self::X,
+        Self::Github,
+        Self::Other,
+        Self::Youtube,
+    ];
+
+    /// Default service groups enabled for Clash Verge (excludes YouTube).
+    pub const DEFAULT_CLASH: [Self; 5] = [
+        Self::Discord,
+        Self::Roblox,
+        Self::X,
+        Self::Github,
+        Self::Other,
+    ];
+
+    /// Stable CLI/JSON identifier for this service group.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::Roblox => "roblox",
+            Self::X => "x",
+            Self::Github => "github",
+            Self::Youtube => "youtube",
+            Self::Other => "other",
+        }
+    }
+
+    /// Parses a service group name (case-insensitive; accepts `twitter` as an alias for `x`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "discord" => Some(Self::Discord),
+            "roblox" => Some(Self::Roblox),
+            "x" | "twitter" => Some(Self::X),
+            "github" => Some(Self::Github),
+            "youtube" => Some(Self::Youtube),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// Classifies a domain or wildcard pattern into a [`ClashServiceGroup`].
+#[must_use]
+pub fn classify_domain_group(pattern: &str) -> ClashServiceGroup {
+    const YOUTUBE: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "googlevideo.com",
+        "ytimg.com",
+        "ggpht.com",
+        "yt3.googleusercontent.com",
+        "gvt1.com",
+        "gstatic.com",
+        "youtube-nocookie.com",
+    ];
+    const DISCORD: &[&str] = &[
+        "discord.com",
+        "discord.gg",
+        "discord.co",
+        "discordcdn.com",
+        "discordstatus.com",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.media",
+        "discordactivities.com",
+        "dis.gd",
+        "betterttv.net",
+        "frankerfacez.com",
+    ];
+    const ROBLOX: &[&str] = &[
+        "roblox.com",
+        "rbxcdn.com",
+        "rbx.com",
+        "rblx.com",
+        "rbxinfra.net",
+        "roblox.net",
+        "roblox.org",
+        "roblox-api.arkoselabs.com",
+    ];
+    const X: &[&str] = &["x.com", "twitter.com", "t.co", "twimg.com"];
+    const GITHUB: &[&str] = &["github.com", "githubusercontent.com", "githubassets.com"];
+
+    let mut host = pattern.trim().to_ascii_lowercase();
+    if let Some(stripped) = host.strip_prefix("*.") {
+        host = stripped.to_owned();
+    }
+    while host.ends_with('.') {
+        host.pop();
+    }
+    if host.is_empty() {
+        return ClashServiceGroup::Other;
+    }
+
+    if matches_any_domain(&host, YOUTUBE) {
+        ClashServiceGroup::Youtube
+    } else if matches_any_domain(&host, DISCORD) {
+        ClashServiceGroup::Discord
+    } else if matches_any_domain(&host, ROBLOX) {
+        ClashServiceGroup::Roblox
+    } else if matches_any_domain(&host, X) {
+        ClashServiceGroup::X
+    } else if matches_any_domain(&host, GITHUB) {
+        ClashServiceGroup::Github
+    } else {
+        ClashServiceGroup::Other
+    }
+}
+
+fn matches_any_domain(host: &str, domains: &[&str]) -> bool {
+    domains.iter().any(|base| {
+        host == *base
+            || host
+                .strip_suffix(base)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// Selects the fallback group health-check URL matching the chosen services.
+#[must_use]
+pub fn select_health_check_url(selected: &[ClashServiceGroup]) -> &'static str {
+    if selected.contains(&ClashServiceGroup::Discord) {
+        "https://discord.com/robots.txt"
+    } else if selected.contains(&ClashServiceGroup::X) {
+        "https://x.com/robots.txt"
+    } else if selected.contains(&ClashServiceGroup::Roblox) {
+        "https://www.roblox.com/robots.txt"
+    } else if selected.contains(&ClashServiceGroup::Youtube) {
+        "https://www.youtube.com/generate_204"
+    } else {
+        "https://discord.com/robots.txt"
+    }
+}
+
 /// Failure while validating, patching or restoring a Clash Verge YAML profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClashPatchError {
@@ -63,6 +230,25 @@ pub struct ClashPatchOutcome {
     pub rule_count: usize,
 }
 
+/// Result of patching a Clash Verge YAML profile with a managed fallback group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClashFallbackPatchOutcome {
+    /// Resulting YAML content.
+    pub yaml: String,
+    /// True when `yaml` differs from the input.
+    pub changed: bool,
+    /// Number of managed rules inside the AdaptiveDPI block.
+    pub rule_count: usize,
+    /// Effective rule target (`🛡️ AdaptiveDPI` or `DIRECT`).
+    pub target: String,
+    /// Auto-detected fallback proxy group, when available.
+    pub fallback_group: Option<String>,
+    /// True when the managed `🛡️ AdaptiveDPI` fallback group is present.
+    pub has_adaptive_group: bool,
+    /// Deduplicated, sorted list of selected service group names.
+    pub selected_services: Vec<String>,
+}
+
 /// Result of removing the AdaptiveDPI managed block from a Clash Verge YAML profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClashRestoreOutcome {
@@ -85,6 +271,18 @@ pub struct ClashProfileStatus {
     pub has_rules_section: bool,
     /// True when markers are nested, duplicated, orphaned or unterminated.
     pub malformed_markers: bool,
+    /// True when a top-level `proxy-groups:` key exists.
+    #[serde(default)]
+    pub has_proxy_groups_section: bool,
+    /// True when a managed `🛡️ AdaptiveDPI` proxy-group block is present.
+    #[serde(default)]
+    pub has_adaptive_group: bool,
+    /// Fallback proxy group name (from managed block if present, else auto-detected).
+    #[serde(default)]
+    pub fallback_group: Option<String>,
+    /// Sorted unique service group names inferred from the managed rules block.
+    #[serde(default)]
+    pub active_services: Vec<String>,
 }
 
 /// Collects deterministic `DIRECT` Clash rules from AdaptiveDPI domain rules.
@@ -94,6 +292,20 @@ pub struct ClashProfileStatus {
 /// excluded domain is never routed as `DIRECT`.
 #[must_use]
 pub fn collect_direct_rules(rules: &[DomainRule]) -> Vec<String> {
+    collect_target_rules(rules, "DIRECT", &ClashServiceGroup::ALL)
+}
+
+/// Collects deterministic Clash rules targeting `target`, filtered by `selected` service groups.
+///
+/// IPv4 CIDR allow rules belong to [`ClashServiceGroup::Other`]. Wildcard rules
+/// (`*.suffix`) are omitted whenever any global `Exclude` rule or per-rule
+/// exclusion targets `suffix` or any subdomain of `suffix`.
+#[must_use]
+pub fn collect_target_rules(
+    rules: &[DomainRule],
+    target: &str,
+    selected: &[ClashServiceGroup],
+) -> Vec<String> {
     let global_excludes: Vec<String> = rules
         .iter()
         .filter(|rule| rule.action == RuleAction::Exclude)
@@ -114,6 +326,9 @@ pub fn collect_direct_rules(rules: &[DomainRule]) -> Vec<String> {
             continue;
         }
         if let Some(suffix) = pattern.strip_prefix("*.") {
+            if !selected.contains(&classify_domain_group(&pattern)) {
+                continue;
+            }
             let blocked_by_global = global_excludes
                 .iter()
                 .any(|ex| exclusion_overlaps_suffix(ex, suffix));
@@ -123,18 +338,24 @@ pub fn collect_direct_rules(rules: &[DomainRule]) -> Vec<String> {
                 .map(|ex| normalize_pattern(ex))
                 .any(|ex| exclusion_overlaps_suffix(&ex, suffix));
             if !blocked_by_global && !blocked_by_local {
-                out.insert(format!("DOMAIN-SUFFIX,{suffix},DIRECT"));
+                out.insert(format!("DOMAIN-SUFFIX,{suffix},{target}"));
             }
         } else if pattern.contains('/') {
+            if !selected.contains(&ClashServiceGroup::Other) {
+                continue;
+            }
             if let Ok(cidr) = pattern.parse::<Ipv4Cidr>() {
                 if !global_exclude_cidrs
                     .iter()
                     .any(|excluded| cidrs_overlap(cidr, *excluded))
                 {
-                    out.insert(format!("IP-CIDR,{pattern},DIRECT,no-resolve"));
+                    out.insert(format!("IP-CIDR,{pattern},{target},no-resolve"));
                 }
             }
         } else {
+            if !selected.contains(&classify_domain_group(&pattern)) {
+                continue;
+            }
             let blocked_by_global = global_excludes
                 .iter()
                 .any(|ex| exclusion_matches_exact(ex, &pattern));
@@ -144,7 +365,7 @@ pub fn collect_direct_rules(rules: &[DomainRule]) -> Vec<String> {
                 .map(|ex| normalize_pattern(ex))
                 .any(|ex| exclusion_matches_exact(&ex, &pattern));
             if !blocked_by_global && !blocked_by_local {
-                out.insert(format!("DOMAIN,{pattern},DIRECT"));
+                out.insert(format!("DOMAIN,{pattern},{target}"));
             }
         }
     }
@@ -272,31 +493,49 @@ struct BlockRange {
 }
 
 fn find_managed_block(lines: &[LineSpan<'_>]) -> Result<Option<BlockRange>, ClashPatchError> {
+    find_delimited_block(lines, CLASH_BLOCK_BEGIN, CLASH_BLOCK_END, "AdaptiveDPI")
+}
+
+fn find_managed_group_block(lines: &[LineSpan<'_>]) -> Result<Option<BlockRange>, ClashPatchError> {
+    find_delimited_block(
+        lines,
+        CLASH_GROUP_BLOCK_BEGIN,
+        CLASH_GROUP_BLOCK_END,
+        "AdaptiveDPI proxy-group",
+    )
+}
+
+fn find_delimited_block(
+    lines: &[LineSpan<'_>],
+    begin_marker: &str,
+    end_marker: &str,
+    label: &str,
+) -> Result<Option<BlockRange>, ClashPatchError> {
     let mut found: Option<BlockRange> = None;
     let mut open_begin: Option<(usize, String)> = None;
     let mut rule_count = 0_usize;
 
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.content.trim();
-        if trimmed == CLASH_BLOCK_BEGIN {
+        if trimmed == begin_marker {
             if open_begin.is_some() {
-                return Err(ClashPatchError::MalformedMarkers(
-                    "nested BEGIN marker".to_owned(),
-                ));
+                return Err(ClashPatchError::MalformedMarkers(format!(
+                    "nested BEGIN marker ({label})"
+                )));
             }
             if found.is_some() {
-                return Err(ClashPatchError::MalformedMarkers(
-                    "multiple AdaptiveDPI blocks found".to_owned(),
-                ));
+                return Err(ClashPatchError::MalformedMarkers(format!(
+                    "multiple {label} blocks found"
+                )));
             }
             let indent_len = line.content.len() - line.content.trim_start().len();
             open_begin = Some((idx, line.content[..indent_len].to_owned()));
             rule_count = 0;
-        } else if trimmed == CLASH_BLOCK_END {
+        } else if trimmed == end_marker {
             let Some((begin_line, indent)) = open_begin.take() else {
-                return Err(ClashPatchError::MalformedMarkers(
-                    "END marker without matching BEGIN".to_owned(),
-                ));
+                return Err(ClashPatchError::MalformedMarkers(format!(
+                    "END marker without matching BEGIN ({label})"
+                )));
             };
             found = Some(BlockRange {
                 begin_line,
@@ -310,19 +549,22 @@ fn find_managed_block(lines: &[LineSpan<'_>]) -> Result<Option<BlockRange>, Clas
     }
 
     if open_begin.is_some() {
-        return Err(ClashPatchError::MalformedMarkers(
-            "unterminated BEGIN marker".to_owned(),
-        ));
+        return Err(ClashPatchError::MalformedMarkers(format!(
+            "unterminated BEGIN marker ({label})"
+        )));
     }
 
     Ok(found)
 }
 
-fn is_top_level_rules_line(content: &str) -> bool {
+fn is_top_level_section_line(content: &str, key: &str) -> bool {
     if content.starts_with(' ') || content.starts_with('\t') {
         return false;
     }
-    let Some(rest) = content.strip_prefix("rules:") else {
+    let Some(rest) = content.strip_prefix(key) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(':') else {
         return false;
     };
     rest.is_empty()
@@ -330,6 +572,458 @@ fn is_top_level_rules_line(content: &str) -> bool {
         || rest.starts_with('\t')
         || rest.starts_with('#')
         || rest.starts_with('[')
+}
+
+fn is_top_level_rules_line(content: &str) -> bool {
+    is_top_level_section_line(content, "rules")
+}
+
+fn is_top_level_proxy_groups_line(content: &str) -> bool {
+    is_top_level_section_line(content, "proxy-groups")
+}
+
+fn escape_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+fn is_safe_yaml_scalar(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}'))
+}
+
+fn ensure_blocks_disjoint(
+    a: Option<&BlockRange>,
+    b: Option<&BlockRange>,
+) -> Result<(), ClashPatchError> {
+    if let (Some(a), Some(b)) = (a, b) {
+        if a.begin_line <= b.end_line && b.begin_line <= a.end_line {
+            return Err(ClashPatchError::MalformedMarkers(
+                "overlapping AdaptiveDPI rule and proxy-group blocks".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_hex_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, count: usize) -> Option<u32> {
+    let mut val = 0_u32;
+    for _ in 0..count {
+        let ch = chars.next()?;
+        let digit = ch.to_digit(16)?;
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+fn unquote_yaml_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    out.push('\'');
+                    chars.next();
+                } else {
+                    return Some(out);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                let esc = chars.next()?;
+                match esc {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '/' => out.push('/'),
+                    '0' => out.push('\0'),
+                    'a' => out.push('\x07'),
+                    'b' => out.push('\x08'),
+                    't' => out.push('\t'),
+                    'n' => out.push('\n'),
+                    'v' => out.push('\x0b'),
+                    'f' => out.push('\x0c'),
+                    'r' => out.push('\r'),
+                    'e' => out.push('\x1b'),
+                    'x' => {
+                        let code = parse_hex_digits(&mut chars, 2)?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    'u' => {
+                        let code = parse_hex_digits(&mut chars, 4)?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if chars.next()? != '\\' || chars.next()? != 'u' {
+                                return None;
+                            }
+                            let low = parse_hex_digits(&mut chars, 4)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let combined =
+                                0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            out.push(char::from_u32(combined)?);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(code)?);
+                        }
+                    }
+                    'U' => {
+                        let code = parse_hex_digits(&mut chars, 8)?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
+                }
+            } else if ch == '"' {
+                return Some(out);
+            } else {
+                out.push(ch);
+            }
+        }
+        return None;
+    }
+    Some(strip_inline_comment(trimmed).trim().to_owned())
+}
+
+fn extract_yaml_field_value(line: &str, field: &str) -> Option<String> {
+    let mut trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("- ") {
+        trimmed = rest.trim();
+    }
+    let rest = trimmed.strip_prefix(field)?.strip_prefix(':')?;
+    let val = rest.trim();
+    if val.is_empty() {
+        return None;
+    }
+    unquote_yaml_value(val)
+}
+
+fn split_flow_entries(inner: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b',' => {
+                    entries.push(&inner[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if start <= inner.len() {
+        entries.push(&inner[start..]);
+    }
+    entries
+}
+
+fn parse_flow_group_mapping(after_dash: &str) -> Option<(Option<String>, Option<String>)> {
+    let no_comment = strip_inline_comment(after_dash).trim();
+    let inner = no_comment.strip_prefix('{')?.strip_suffix('}')?;
+    let mut name: Option<String> = None;
+    let mut kind: Option<String> = None;
+    for entry in split_flow_entries(inner) {
+        let e = entry.trim();
+        if e.is_empty() {
+            continue;
+        }
+        if let Some(rest) = e.strip_prefix("name").and_then(|s| s.trim_start().strip_prefix(':')) {
+            name = unquote_yaml_value(rest);
+        } else if let Some(rest) = e.strip_prefix("type").and_then(|s| s.trim_start().strip_prefix(':')) {
+            kind = unquote_yaml_value(rest);
+        }
+    }
+    Some((name, kind))
+}
+
+fn is_yaml_doc_marker(content: &str) -> bool {
+    let Some(rest) = content
+        .strip_prefix("---")
+        .or_else(|| content.strip_prefix("..."))
+    else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') || rest.starts_with('#')
+}
+
+fn section_end_line(lines: &[LineSpan<'_>], header_idx: usize) -> usize {
+    for (idx, line) in lines.iter().enumerate().skip(header_idx + 1) {
+        let content = line.content;
+        if content.is_empty() {
+            continue;
+        }
+        if is_yaml_doc_marker(content) {
+            return idx;
+        }
+        let first = content.as_bytes()[0];
+        if first != b' ' && first != b'\t' && first != b'#' && first != b'-' && content.contains(':')
+        {
+            return idx;
+        }
+    }
+    lines.len()
+}
+
+/// Auto-detects the best existing proxy group to use as fallback behind AdaptiveDPI.
+///
+/// Ignores the managed AdaptiveDPI block and any group named [`CLASH_ADAPTIVE_GROUP_NAME`].
+/// Preference order:
+/// 1. `"🚀 Proxy"` or `"Proxy"` (case-insensitive)
+/// 2. First group with `type: select` (case-insensitive)
+/// 3. First remaining group
+#[must_use]
+pub fn detect_fallback_group(yaml: &str) -> Option<String> {
+    let lines = split_lines_preserving(yaml);
+    let header_idx = lines
+        .iter()
+        .position(|line| is_top_level_proxy_groups_line(line.content))?;
+    let end_idx = section_end_line(&lines, header_idx);
+
+    let mut groups: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut current: Option<(Option<String>, Option<String>)> = None;
+    let mut item_indent: Option<usize> = None;
+    let mut in_managed_block = false;
+
+    for line in &lines[header_idx + 1..end_idx] {
+        let trimmed = line.content.trim();
+        if trimmed == CLASH_GROUP_BLOCK_BEGIN {
+            if let Some(g) = current.take() {
+                groups.push(g);
+            }
+            in_managed_block = true;
+            continue;
+        }
+        if trimmed == CLASH_GROUP_BLOCK_END {
+            in_managed_block = false;
+            continue;
+        }
+        if in_managed_block || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let leading_ws_len = line.content.len() - line.content.trim_start().len();
+        if trimmed.starts_with('-') {
+            if item_indent.is_none() {
+                item_indent = Some(leading_ws_len);
+            }
+            if Some(leading_ws_len) == item_indent {
+                if let Some(g) = current.take() {
+                    groups.push(g);
+                }
+                let after_dash = trimmed.strip_prefix('-').unwrap_or("").trim_start();
+                if after_dash.starts_with('{') {
+                    if let Some(parsed) = parse_flow_group_mapping(after_dash) {
+                        groups.push(parsed);
+                    }
+                    continue;
+                }
+                let name = extract_yaml_field_value(line.content, "name");
+                let kind = extract_yaml_field_value(line.content, "type");
+                current = Some((name, kind));
+            }
+            continue;
+        }
+        if let Some((ref mut name, ref mut kind)) = current {
+            if name.is_none() {
+                if let Some(n) = extract_yaml_field_value(line.content, "name") {
+                    *name = Some(n);
+                }
+            }
+            if kind.is_none() {
+                if let Some(t) = extract_yaml_field_value(line.content, "type") {
+                    *kind = Some(t);
+                }
+            }
+        }
+    }
+    if let Some(g) = current {
+        groups.push(g);
+    }
+
+    let candidates: Vec<(String, Option<String>)> = groups
+        .into_iter()
+        .filter_map(|(name, kind)| name.map(|n| (n, kind)))
+        .filter(|(name, _)| name != CLASH_ADAPTIVE_GROUP_NAME && is_safe_yaml_scalar(name))
+        .collect();
+
+    if let Some((name, _)) = candidates
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("🚀 Proxy") || name.eq_ignore_ascii_case("Proxy"))
+    {
+        return Some(name.clone());
+    }
+    if let Some((name, _)) = candidates
+        .iter()
+        .find(|(_, kind)| kind.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("select")))
+    {
+        return Some(name.clone());
+    }
+    candidates.into_iter().next().map(|(name, _)| name)
+}
+
+fn format_group_block(
+    indent: &str,
+    fallback_group: &str,
+    health_check_url: &str,
+    newline: &str,
+) -> Result<String, ClashPatchError> {
+    if !is_safe_yaml_scalar(fallback_group) {
+        return Err(ClashPatchError::InvalidRule(
+            "fallback proxy-group name contains invalid control characters".to_owned(),
+        ));
+    }
+    if !is_safe_yaml_scalar(health_check_url) {
+        return Err(ClashPatchError::InvalidRule(
+            "health-check URL contains invalid control characters".to_owned(),
+        ));
+    }
+    let mut out = String::new();
+    let push = |out: &mut String, text: &str| {
+        out.push_str(indent);
+        out.push_str(text);
+        out.push_str(newline);
+    };
+    push(&mut out, CLASH_GROUP_BLOCK_BEGIN);
+    push(
+        &mut out,
+        &format!("- name: '{}'", escape_single_quoted(CLASH_ADAPTIVE_GROUP_NAME)),
+    );
+    push(&mut out, "  type: fallback");
+    push(&mut out, "  proxies:");
+    push(&mut out, "    - DIRECT");
+    push(
+        &mut out,
+        &format!("    - '{}'", escape_single_quoted(fallback_group)),
+    );
+    push(
+        &mut out,
+        &format!("  url: '{}'", escape_single_quoted(health_check_url)),
+    );
+    push(&mut out, "  interval: 30");
+    push(&mut out, "  timeout: 3000");
+    push(&mut out, "  max-failed-times: 2");
+    push(&mut out, "  lazy: false");
+    push(&mut out, CLASH_GROUP_BLOCK_END);
+    Ok(out)
+}
+
+fn detect_proxy_groups_indent(
+    lines: &[LineSpan<'_>],
+    header_idx: usize,
+) -> Result<String, ClashPatchError> {
+    let end_idx = section_end_line(lines, header_idx);
+    for line in &lines[header_idx + 1..end_idx] {
+        let trimmed = line.content.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let ws_len = line.content.len() - line.content.trim_start().len();
+        let ws = &line.content[..ws_len];
+        if ws.contains('\t') {
+            return Err(ClashPatchError::InvalidRulesSection(
+                "tab-indented line in proxy-groups: is not valid YAML".to_owned(),
+            ));
+        }
+        if trimmed.starts_with('-') {
+            return Ok(ws.to_owned());
+        }
+    }
+    Ok("  ".to_owned())
+}
+
+fn extract_fallback_from_managed_block(lines: &[LineSpan<'_>], block: &BlockRange) -> Option<String> {
+    let mut in_proxies = false;
+    for line in &lines[block.begin_line + 1..block.end_line] {
+        let trimmed = line.content.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("proxies:") {
+            in_proxies = true;
+            continue;
+        }
+        if in_proxies {
+            if let Some(rest) = trimmed.strip_prefix("- ") {
+                let candidate = unquote_yaml_value(rest)?;
+                if is_safe_yaml_scalar(&candidate) && !candidate.eq_ignore_ascii_case("DIRECT") {
+                    return Some(candidate);
+                }
+            } else if trimmed.contains(':') {
+                in_proxies = false;
+            }
+        }
+    }
+    None
+}
+
+fn infer_active_services_from_block(lines: &[LineSpan<'_>], block: &BlockRange) -> Vec<String> {
+    let mut services = BTreeSet::new();
+    for line in &lines[block.begin_line + 1..block.end_line] {
+        let trimmed = line.content.trim();
+        let Some(rest) = trimmed.strip_prefix("- ") else {
+            continue;
+        };
+        let Some(body) = unquote_yaml_value(rest) else {
+            continue;
+        };
+        let mut parts = body.split(',');
+        let Some(rule_type) = parts.next().map(|s| s.trim().to_ascii_uppercase()) else {
+            continue;
+        };
+        let Some(value) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let group = if rule_type == "IP-CIDR" || rule_type == "IP-CIDR6" {
+            ClashServiceGroup::Other
+        } else if rule_type == "DOMAIN" || rule_type == "DOMAIN-SUFFIX" {
+            classify_domain_group(value)
+        } else {
+            continue;
+        };
+        services.insert(group.as_str().to_owned());
+    }
+    services.into_iter().collect()
 }
 
 fn format_block(indent: &str, direct_rules: &[String], newline: &str) -> String {
@@ -552,28 +1246,217 @@ pub fn patch_clash_profile(
     })
 }
 
-/// Removes only the managed AdaptiveDPI block, preserving all other bytes verbatim.
+/// Inserts or updates the managed AdaptiveDPI fallback `proxy-group` and `rules:` blocks.
+///
+/// When a top-level `proxy-groups:` section with at least one other group is present,
+/// rules target [`CLASH_ADAPTIVE_GROUP_NAME`] (`type: fallback` with `DIRECT` first and
+/// the auto-detected proxy group as fallback) and are single-quoted in YAML.
+/// Otherwise, this falls back gracefully to `DIRECT` rules and removes any stale
+/// managed proxy-group block.
+pub fn patch_clash_profile_with_fallback(
+    yaml: &str,
+    rules: &[DomainRule],
+    selected: &[ClashServiceGroup],
+) -> Result<ClashFallbackPatchOutcome, ClashPatchError> {
+    if yaml.as_bytes().contains(&0) {
+        return Err(ClashPatchError::BinaryContent);
+    }
+
+    let newline = detect_newline(yaml);
+    let lines = split_lines_preserving(yaml);
+    let existing_rules_block = find_managed_block(&lines)?;
+    let existing_group_block = find_managed_group_block(&lines)?;
+    ensure_blocks_disjoint(existing_rules_block.as_ref(), existing_group_block.as_ref())?;
+
+    let groups_idx = lines
+        .iter()
+        .position(|line| is_top_level_proxy_groups_line(line.content));
+    let fallback_group = detect_fallback_group(yaml);
+    let use_adaptive_group = groups_idx.is_some() && fallback_group.is_some();
+
+    let (target, formatted_rules) = if use_adaptive_group {
+        let raw_rules = collect_target_rules(rules, CLASH_ADAPTIVE_GROUP_NAME, selected);
+        validate_rules(&raw_rules)?;
+        let quoted = raw_rules
+            .iter()
+            .map(|r| format!("'{}'", escape_single_quoted(r)))
+            .collect::<Vec<_>>();
+        (CLASH_ADAPTIVE_GROUP_NAME.to_owned(), quoted)
+    } else {
+        let raw_rules = collect_target_rules(rules, "DIRECT", selected);
+        validate_rules(&raw_rules)?;
+        ("DIRECT".to_owned(), raw_rules)
+    };
+
+    let selected_services: Vec<String> = selected
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|g| g.as_str().to_owned())
+        .collect();
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut append_rules_at_eof: Option<String> = None;
+
+    // Plan proxy-groups edit.
+    if use_adaptive_group {
+        let fb = fallback_group.as_deref().unwrap_or("");
+        let health_url = select_health_check_url(selected);
+        if let Some(block) = existing_group_block {
+            let start = lines[block.begin_line].start;
+            let end = lines[block.end_line].end;
+            let replacement = format_group_block(&block.indent, fb, health_url, newline)?;
+            if yaml[start..end] != replacement {
+                edits.push((start, end, replacement));
+            }
+        } else if let Some(idx) = groups_idx {
+            let header = lines[idx];
+            let indent = detect_proxy_groups_indent(&lines, idx)?;
+            let mut replacement = format_group_block(&indent, fb, health_url, newline)?;
+            if header.ending.is_empty() {
+                replacement.insert_str(0, newline);
+            }
+            edits.push((header.end, header.end, replacement));
+        }
+    } else if let Some(block) = existing_group_block {
+        let start = lines[block.begin_line].start;
+        let end = lines[block.end_line].end;
+        edits.push((start, end, String::new()));
+    }
+
+    // Plan rules edit.
+    if let Some(block) = existing_rules_block {
+        let start = lines[block.begin_line].start;
+        let end = lines[block.end_line].end;
+        let replacement = format_block(&block.indent, &formatted_rules, newline);
+        if yaml[start..end] != replacement {
+            edits.push((start, end, replacement));
+        }
+    } else if let Some(rules_idx) = lines
+        .iter()
+        .position(|line| is_top_level_rules_line(line.content))
+    {
+        let rules_line = lines[rules_idx];
+        let after_key = rules_line
+            .content
+            .strip_prefix("rules:")
+            .unwrap_or("")
+            .trim();
+        let after_key_no_comment = strip_inline_comment(after_key).trim();
+
+        if after_key_no_comment.starts_with('[') {
+            if !after_key_no_comment.ends_with(']') {
+                return Err(ClashPatchError::InvalidRulesSection(
+                    "unclosed flow array in rules:".to_owned(),
+                ));
+            }
+            let inner = after_key_no_comment[1..after_key_no_comment.len() - 1].trim();
+            if !inner.is_empty() {
+                return Err(ClashPatchError::InvalidRulesSection(
+                    "non-empty inline flow-style rules array is not supported; use block sequence"
+                        .to_owned(),
+                ));
+            }
+            let mut replacement = String::from("rules:");
+            replacement.push_str(newline);
+            replacement.push_str(&format_block("  ", &formatted_rules, newline));
+            edits.push((rules_line.start, rules_line.end, replacement));
+        } else if !after_key_no_comment.is_empty() {
+            return Err(ClashPatchError::InvalidRulesSection(
+                "unexpected scalar value on rules: header".to_owned(),
+            ));
+        } else {
+            let indent = validate_rules_body(&lines, rules_idx)?;
+            let mut replacement = format_block(&indent, &formatted_rules, newline);
+            if rules_line.ending.is_empty() {
+                replacement.insert_str(0, newline);
+            }
+            edits.push((rules_line.end, rules_line.end, replacement));
+        }
+    } else {
+        let mut appended = String::new();
+        if !yaml.is_empty() && !yaml.ends_with('\n') {
+            appended.push_str(newline);
+        }
+        appended.push_str("rules:");
+        appended.push_str(newline);
+        appended.push_str(&format_block("  ", &formatted_rules, newline));
+        append_rules_at_eof = Some(appended);
+    }
+
+    let changed = !edits.is_empty() || append_rules_at_eof.is_some();
+    let rule_count = formatted_rules.len();
+    if !changed {
+        return Ok(ClashFallbackPatchOutcome {
+            yaml: yaml.to_owned(),
+            changed: false,
+            rule_count,
+            target,
+            fallback_group,
+            has_adaptive_group: use_adaptive_group,
+            selected_services,
+        });
+    }
+
+    // Apply edits bottom-to-top so byte offsets stay valid regardless of section order.
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = yaml.to_owned();
+    for (start, end, replacement) in edits {
+        out.replace_range(start..end, &replacement);
+    }
+    if let Some(appended) = append_rules_at_eof {
+        out.push_str(&appended);
+    }
+
+    Ok(ClashFallbackPatchOutcome {
+        yaml: out,
+        changed: true,
+        rule_count,
+        target,
+        fallback_group,
+        has_adaptive_group: use_adaptive_group,
+        selected_services,
+    })
+}
+
+/// Removes managed AdaptiveDPI blocks (`proxy-groups:` and `rules:`), preserving all other bytes verbatim.
 pub fn restore_clash_profile(yaml: &str) -> Result<ClashRestoreOutcome, ClashPatchError> {
     if yaml.as_bytes().contains(&0) {
         return Err(ClashPatchError::BinaryContent);
     }
     let lines = split_lines_preserving(yaml);
-    let Some(block) = find_managed_block(&lines)? else {
+    let rules_block = find_managed_block(&lines)?;
+    let group_block = find_managed_group_block(&lines)?;
+    ensure_blocks_disjoint(rules_block.as_ref(), group_block.as_ref())?;
+
+    let mut removals: Vec<(usize, usize)> = Vec::new();
+    let mut removed_rules = 0_usize;
+    if let Some(block) = rules_block {
+        removed_rules = block.rule_count;
+        removals.push((lines[block.begin_line].start, lines[block.end_line].end));
+    }
+    if let Some(block) = group_block {
+        removals.push((lines[block.begin_line].start, lines[block.end_line].end));
+    }
+
+    if removals.is_empty() {
         return Ok(ClashRestoreOutcome {
             yaml: yaml.to_owned(),
             changed: false,
             removed_rules: 0,
         });
-    };
-    let start = lines[block.begin_line].start;
-    let end = lines[block.end_line].end;
-    let mut out = String::with_capacity(yaml.len().saturating_sub(end - start));
-    out.push_str(&yaml[..start]);
-    out.push_str(&yaml[end..]);
+    }
+
+    removals.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = yaml.to_owned();
+    for (start, end) in removals {
+        out.replace_range(start..end, "");
+    }
     Ok(ClashRestoreOutcome {
         yaml: out,
         changed: true,
-        removed_rules: block.rule_count,
+        removed_rules,
     })
 }
 
@@ -586,24 +1469,52 @@ pub fn inspect_clash_profile(yaml: &str) -> Result<ClashProfileStatus, ClashPatc
     let has_rules_section = lines
         .iter()
         .any(|line| is_top_level_rules_line(line.content));
-    match find_managed_block(&lines) {
-        Ok(Some(block)) => Ok(ClashProfileStatus {
-            patched: true,
-            managed_rule_count: block.rule_count,
-            has_rules_section,
-            malformed_markers: false,
-        }),
-        Ok(None) => Ok(ClashProfileStatus {
-            patched: false,
-            managed_rule_count: 0,
-            has_rules_section,
-            malformed_markers: false,
-        }),
-        Err(_) => Ok(ClashProfileStatus {
+    let has_proxy_groups_section = lines
+        .iter()
+        .any(|line| is_top_level_proxy_groups_line(line.content));
+    let detected_fallback = detect_fallback_group(yaml);
+
+    let rules_res = find_managed_block(&lines);
+    let group_res = find_managed_group_block(&lines);
+
+    match (rules_res, group_res) {
+        (Ok(rules_block), Ok(group_block))
+            if ensure_blocks_disjoint(rules_block.as_ref(), group_block.as_ref()).is_ok() =>
+        {
+            let (patched, managed_rule_count, active_services) = match rules_block {
+                Some(ref block) => (
+                    true,
+                    block.rule_count,
+                    infer_active_services_from_block(&lines, block),
+                ),
+                None => (false, 0, Vec::new()),
+            };
+            let has_adaptive_group = group_block.is_some();
+            let fallback_group = group_block
+                .as_ref()
+                .and_then(|block| extract_fallback_from_managed_block(&lines, block))
+                .or(detected_fallback);
+
+            Ok(ClashProfileStatus {
+                patched,
+                managed_rule_count,
+                has_rules_section,
+                malformed_markers: false,
+                has_proxy_groups_section,
+                has_adaptive_group,
+                fallback_group,
+                active_services,
+            })
+        }
+        _ => Ok(ClashProfileStatus {
             patched: false,
             managed_rule_count: 0,
             has_rules_section,
             malformed_markers: true,
+            has_proxy_groups_section,
+            has_adaptive_group: false,
+            fallback_group: detected_fallback,
+            active_services: Vec::new(),
         }),
     }
 }

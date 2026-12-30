@@ -382,6 +382,17 @@ impl CliAction {
         profile_path: Option<&str>,
         calibrate_target: CalibrateTarget,
     ) -> Vec<String> {
+        self.args_with_clash_services(profile_path, calibrate_target, None)
+    }
+
+    /// Builds argv with optional `--profile <path>`, `--service <target>`, and `--services <csv>` (ClashSetup).
+    #[must_use]
+    pub fn args_with_clash_services(
+        self,
+        profile_path: Option<&str>,
+        calibrate_target: CalibrateTarget,
+        clash_services: Option<&str>,
+    ) -> Vec<String> {
         if self == Self::Calibrate {
             return vec![
                 "calibrate".to_owned(),
@@ -398,6 +409,12 @@ impl CliAction {
             if let Some(path) = profile_path.map(str::trim).filter(|p| !p.is_empty()) {
                 args.push("--profile".to_owned());
                 args.push(path.to_owned());
+            }
+        }
+        if self == Self::ClashSetup {
+            if let Some(csv) = clash_services.map(str::trim).filter(|s| !s.is_empty()) {
+                args.push("--services".to_owned());
+                args.push(csv.to_owned());
             }
         }
         args
@@ -954,6 +971,18 @@ pub trait CliRunner: Send {
         }
         self.run_with_profile(action, profile_path)
     }
+
+    /// Runs the given action with optional profile, calibration target, Clash services CSV, and cancellation.
+    fn run_cancellable_with_clash_services(
+        &self,
+        action: CliAction,
+        profile_path: Option<&str>,
+        calibrate_target: CalibrateTarget,
+        _clash_services: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<CliOutput, String> {
+        self.run_cancellable(action, profile_path, calibrate_target, cancel)
+    }
 }
 
 /// Production `CliRunner` that invokes `adpi-cli` directly via `std::process::Command`.
@@ -1016,10 +1045,27 @@ impl CliRunner for ProcessCliRunner {
         calibrate_target: CalibrateTarget,
         cancel: &AtomicBool,
     ) -> Result<CliOutput, String> {
+        self.run_cancellable_with_clash_services(
+            action,
+            profile_path,
+            calibrate_target,
+            None,
+            cancel,
+        )
+    }
+
+    fn run_cancellable_with_clash_services(
+        &self,
+        action: CliAction,
+        profile_path: Option<&str>,
+        calibrate_target: CalibrateTarget,
+        clash_services: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<CliOutput, String> {
         if cancel.load(Ordering::Relaxed) {
             return Err("Операция отменена пользователем".to_owned());
         }
-        let args = action.args_with_options(profile_path, calibrate_target);
+        let args = action.args_with_clash_services(profile_path, calibrate_target, clash_services);
         let mut cmd = ProcessCommand::new(&self.executable);
         cmd.args(&args)
             .stdout(Stdio::piped())

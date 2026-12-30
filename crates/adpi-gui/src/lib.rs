@@ -592,6 +592,29 @@ mod tests {
             CliAction::Diagnose.args_with_profile(Some(r"C:\profiles\my.yaml")),
             vec!["diagnose", "--suite", "--json"]
         );
+        assert_eq!(
+            CliAction::ClashSetup.args_with_clash_services(
+                Some(r"C:\profiles\my.yaml"),
+                crate::ipc_client::CalibrateTarget::All,
+                Some("discord,roblox,x,github,other"),
+            ),
+            vec![
+                "clash",
+                "patch",
+                "--profile",
+                r"C:\profiles\my.yaml",
+                "--services",
+                "discord,roblox,x,github,other",
+            ]
+        );
+        assert_eq!(
+            CliAction::ClashStatus.args_with_clash_services(
+                Some(r"C:\profiles\my.yaml"),
+                crate::ipc_client::CalibrateTarget::All,
+                Some("discord"),
+            ),
+            vec!["clash", "status", "--json", "--profile", r"C:\profiles\my.yaml"]
+        );
     }
 
     #[test]
@@ -717,6 +740,35 @@ mod tests {
             crate::model::format_clash_action_summary(false, "changed: maybe\n"),
             None
         );
+
+        let fallback_status = r#"{"backup_exists":true,"has_rules_section":true,"malformed_markers":false,"managed_rule_count":12,"patched":true,"profile":"C:\\p.yaml","has_adaptive_group":true,"fallback_group":"🚀 Proxy"}"#;
+        let ftext =
+            crate::model::format_clash_status_summary(fallback_status).expect("fallback summary");
+        assert!(ftext.contains("🛡️ AdaptiveDPI"), "got: {ftext}");
+        assert!(ftext.contains("авторезерв: 🚀 Proxy"), "got: {ftext}");
+
+        let legacy_status = r#"{"backup_exists":true,"has_rules_section":true,"has_proxy_groups_section":true,"malformed_markers":false,"managed_rule_count":12,"patched":true,"profile":"C:\\p.yaml","has_adaptive_group":false,"fallback_group":"Proxy"}"#;
+        let ltext =
+            crate::model::format_clash_status_summary(legacy_status).expect("legacy summary");
+        assert!(ltext.contains("старый DIRECT-патч"), "got: {ltext}");
+
+        let no_groups_status = r#"{"backup_exists":true,"has_rules_section":true,"has_proxy_groups_section":false,"malformed_markers":false,"managed_rule_count":12,"patched":true,"profile":"C:\\p.yaml","has_adaptive_group":false,"fallback_group":null}"#;
+        let ngtext =
+            crate::model::format_clash_status_summary(no_groups_status).expect("no-groups summary");
+        assert!(
+            ngtext.contains("нет секции proxy-groups"),
+            "got: {ngtext}"
+        );
+        assert!(
+            !ngtext.contains("старый DIRECT-патч"),
+            "must not warn legacy when no proxy-groups: {ngtext}"
+        );
+
+        let fallback_patch = "profile: C:\\p.yaml\nchanged: true\nmanaged_rules: 12\nbackup_created: false\nhas_adaptive_group: true\nfallback_group: 🚀 Proxy\n";
+        let fptext =
+            crate::model::format_clash_action_summary(false, fallback_patch).expect("fb patch");
+        assert!(fptext.contains("🛡️ AdaptiveDPI"), "got: {fptext}");
+        assert!(fptext.contains("авторезерв: 🚀 Proxy"), "got: {fptext}");
     }
 
     #[test]
@@ -799,7 +851,10 @@ mod tests {
             "profile": r"C:\Users\Roman\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev\profiles\LLrXjvcXBWvW.yaml",
             "patched": true,
             "managed_rule_count": 36,
-            "backup_exists": true
+            "backup_exists": true,
+            "has_adaptive_group": true,
+            "fallback_group": "🚀 Proxy",
+            "active_services": ["discord", "roblox", "x", "github", "other"]
         }));
         base_state.ladder.push(crate::model::LadderEntry {
             strategy: "tls_fake_sni".to_owned(),
@@ -982,6 +1037,65 @@ mod tests {
             state.effective_clash_profile_path(),
             Some(r"C:\manual.yaml")
         );
+
+        let default_sel = crate::model::ClashServiceSelection::default();
+        assert!(default_sel.is_recommended_default());
+        assert!(!default_sel.youtube);
+        assert_eq!(
+            default_sel.as_cli_csv().as_deref(),
+            Some("discord,roblox,x,github,other")
+        );
+
+        // Syncs active services from clash status when not edited yet.
+        let mut sync_state = GuiState::new();
+        sync_state.apply_clash_status_json(&serde_json::json!({
+            "profile": r"C:\a.yaml",
+            "patched": true,
+            "has_adaptive_group": true,
+            "fallback_group": "Proxy",
+            "active_services": ["discord", "youtube"]
+        }));
+        assert!(sync_state.clash_services.discord);
+        assert!(sync_state.clash_services.youtube);
+        assert!(!sync_state.clash_services.roblox);
+        assert!(!sync_state.clash_services.is_recommended_default());
+
+        // Preserves manual edits across refreshes.
+        sync_state.clash_services.youtube = false;
+        sync_state.clash_services_edited = true;
+        sync_state.apply_clash_status_json(&serde_json::json!({
+            "profile": r"C:\a.yaml",
+            "patched": true,
+            "active_services": ["discord", "youtube"]
+        }));
+        assert!(!sync_state.clash_services.youtube);
+
+        let empty_sel = crate::model::ClashServiceSelection::from_service_names(&[]);
+        assert!(!empty_sel.any_selected());
+        assert_eq!(empty_sel.as_cli_csv(), None);
+
+        // Default summary reflects fallback vs DIRECT and stores has_proxy_groups_section.
+        let mut no_groups_state = GuiState::new();
+        no_groups_state.apply_clash_status_json(&serde_json::json!({
+            "profile": r"C:\ng.yaml",
+            "patched": true,
+            "has_proxy_groups_section": false,
+            "has_adaptive_group": false,
+            "fallback_group": null
+        }));
+        assert!(!no_groups_state.clash.has_proxy_groups_section);
+        assert_eq!(no_groups_state.clash.summary, "DIRECT rules active");
+
+        let mut fb_state = GuiState::new();
+        fb_state.apply_clash_status_json(&serde_json::json!({
+            "profile": r"C:\fb.yaml",
+            "patched": true,
+            "has_proxy_groups_section": true,
+            "has_adaptive_group": true,
+            "fallback_group": "Proxy"
+        }));
+        assert!(fb_state.clash.has_proxy_groups_section);
+        assert_eq!(fb_state.clash.summary, "🛡️ AdaptiveDPI fallback active");
     }
 
     #[test]

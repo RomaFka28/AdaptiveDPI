@@ -11,8 +11,7 @@ use crate::ipc_client::CalibrateTarget;
 use crate::model::{NavTab, PillStatus, StatusPill, VerdictKind};
 use crate::state::GuiState;
 use crate::theme::{
-    self, accent_button, format_bytes_human, glass_card, glass_subpanel, liquid_completed_pill,
-    secondary_button, status_badge, BackdropMood, MetricIcon,
+    self, accent_button, format_bytes_human, glass_card, glass_subpanel, secondary_button, status_badge, BackdropMood, MetricIcon,
 };
 
 /// User action emitted by rendering controls.
@@ -481,7 +480,7 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             &mut cols[1],
             MetricIcon::ClashLayers,
             "Clash Verge",
-            friendly_clash_value(&pills[3]),
+            friendly_clash_value(&pills[3], state.clash.has_adaptive_group),
             pills[3].status,
             true,
         );
@@ -659,8 +658,9 @@ fn friendly_dns_value(pill: &StatusPill) -> (&'static str, &str) {
     }
 }
 
-fn friendly_clash_value(pill: &StatusPill) -> (&'static str, &str) {
+fn friendly_clash_value(pill: &StatusPill, has_adaptive_group: bool) -> (&'static str, &'static str) {
     match pill.status {
+        PillStatus::Healthy if has_adaptive_group => ("Настроен", "Группа 🛡️ AdaptiveDPI"),
         PillStatus::Healthy => ("Настроен", "DIRECT-правила добавлены"),
         PillStatus::Warning => ("Нужна настройка", "Нажмите, чтобы открыть"),
         _ => ("Не проверен", "Нажмите, чтобы выбрать .yaml"),
@@ -734,19 +734,19 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
         render_step_row(
             ui,
             "1",
-            "В режиме «Автопоиск» программа сама читает активный профиль из Clash Verge (profiles.yaml → current) — или выберите любой .yaml вручную.",
+            "Выберите профиль Clash Verge (автопоиск profiles.yaml → current или вручную) и отметьте сервисы, которые должны идти через AdaptiveDPI.",
         );
         ui.add_space(6.0_f32);
         render_step_row(
             ui,
             "2",
-            "Нажмите «Добавить правила в файл» — файл обновится на месте (ничего не скачивается), рядом создастся копия .adpi-backup.",
+            "Патчер создаст группу 🛡️ AdaptiveDPI (fallback): при работе обход идёт через DIRECT, при сбое службы — автоматически переключается на ваш прокси.",
         );
         ui.add_space(6.0_f32);
         render_step_row(
             ui,
             "3",
-            "Откройте Clash Verge → раздел «Профили» (Profiles) → нажмите кнопку обновления профиля, чтобы применить новые правила.",
+            "YouTube выключен по умолчанию, чтобы видео всегда работало через прокси Clash. После записи обновите профиль в Clash Verge.",
         );
     });
 
@@ -870,34 +870,141 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             });
             if state.clash_profile_path != before {
                 state.clash = Default::default();
+                state.clash_services_edited = false;
                 action = Some(UiAction::CheckClashVerge);
             }
         }
 
-        ui.add_space(14.0_f32);
-        ui.horizontal_wrapped(|ui| {
-            let patch_label = if already_patched {
-                if state.clash.managed_rule_count > 0 {
-                    format!("Уже настроено ({} правил)", state.clash.managed_rule_count)
-                } else {
-                    "Уже настроено".to_owned()
-                }
-            } else {
-                "Добавить правила в файл".to_owned()
-            };
-            if already_patched {
-                liquid_completed_pill(
-                    ui,
-                    &patch_label,
-                    theme::ACCENT_GREEN,
-                    vec2(216.0_f32, 36.0_f32),
+        ui.add_space(12.0_f32);
+        glass_subpanel(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Какие сервисы вести через AdaptiveDPI")
+                        .size(13.5_f32)
+                        .strong(),
                 );
-            } else if accent_button(
+                if !state.clash_services.is_recommended_default() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(
+                            ui,
+                            !state.busy,
+                            "Рекомендуемые (без YouTube)",
+                        )
+                        .clicked()
+                        {
+                            state.clash_services = Default::default();
+                            state.clash_services_edited = true;
+                        }
+                    });
+                }
+            });
+            ui.add_space(6.0_f32);
+            ui.add_enabled_ui(!state.busy, |ui| {
+                ui.columns(2, |cols| {
+                    if cols[0]
+                        .checkbox(
+                            &mut state.clash_services.discord,
+                            "Discord (чаты, голос, медиа)",
+                        )
+                        .changed()
+                    {
+                        state.clash_services_edited = true;
+                    }
+                    if cols[0]
+                        .checkbox(
+                            &mut state.clash_services.roblox,
+                            "Roblox (сайт, API, ассеты)",
+                        )
+                        .changed()
+                    {
+                        state.clash_services_edited = true;
+                    }
+                    if cols[0]
+                        .checkbox(
+                            &mut state.clash_services.x,
+                            "X (Twitter) (x.com, t.co, twimg)",
+                        )
+                        .changed()
+                    {
+                        state.clash_services_edited = true;
+                    }
+                    if cols[1]
+                        .checkbox(
+                            &mut state.clash_services.github,
+                            "GitHub (github.com, ассеты)",
+                        )
+                        .changed()
+                    {
+                        state.clash_services_edited = true;
+                    }
+                    if cols[1]
+                        .checkbox(
+                            &mut state.clash_services.other,
+                            "Прочие и свои домены (domains.user.toml, ECH)",
+                        )
+                        .changed()
+                    {
+                        state.clash_services_edited = true;
+                    }
+                    if cols[1]
+                        .checkbox(
+                            &mut state.clash_services.youtube,
+                            "YouTube (выкл. по умолчанию — лучше через прокси Clash)",
+                        )
+                        .changed()
+                    {
+                        state.clash_services_edited = true;
+                    }
+                });
+            });
+
+            if let Some(fb) = state.clash.fallback_group.as_deref() {
+                ui.add_space(6.0_f32);
+                ui.label(
+                    RichText::new(format!(
+                        "Цель правил: 🛡️ AdaptiveDPI · авторезерв при сбое: {fb}"
+                    ))
+                    .size(12.0_f32)
+                    .color(theme::TEXT_SECONDARY),
+                );
+            }
+            if state.clash.checked && state.clash.patched && !state.clash.has_adaptive_group {
+                ui.add_space(4.0_f32);
+                if state.clash.fallback_group.is_some() {
+                    ui.label(
+                        RichText::new(
+                            "Обнаружен старый DIRECT-патч без авторезерва — нажмите «Обновить правила в файле», чтобы перейти на 🛡️ AdaptiveDPI.",
+                        )
+                        .size(12.0_f32)
+                        .color(theme::ACCENT_AMBER),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "В профиле нет секции proxy-groups — правила работают в прямом режиме DIRECT.",
+                        )
+                        .size(12.0_f32)
+                        .color(theme::TEXT_SECONDARY),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(14.0_f32);
+        let any_selected = state.clash_services.any_selected();
+        let can_apply = !state.busy && any_selected;
+        let patch_label = if already_patched {
+            "Обновить правила в файле"
+        } else {
+            "Добавить правила в файл"
+        };
+        ui.horizontal_wrapped(|ui| {
+            if accent_button(
                 ui,
-                !state.busy,
-                &patch_label,
+                can_apply,
+                patch_label,
                 theme::ACCENT_BLUE,
-                vec2(204.0_f32, 36.0_f32),
+                vec2(216.0_f32, 36.0_f32),
             )
             .clicked()
             {
@@ -915,6 +1022,16 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
                 action = Some(UiAction::RevealClashProfile);
             }
         });
+        if !any_selected {
+            ui.add_space(4.0_f32);
+            ui.label(
+                RichText::new(
+                    "Выберите хотя бы один сервис или нажмите «Отменить изменения».",
+                )
+                .size(12.0_f32)
+                .color(theme::ACCENT_AMBER),
+            );
+        }
 
         let is_clash_result = state.last_action_label.as_deref().is_some_and(|l| {
             l.contains("Clash")
