@@ -727,6 +727,72 @@ pub fn elevated_exit_code_to_output(action: CliAction, code: i32, raw_stderr: &s
     }
 }
 
+fn is_valid_install_root_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    !raw.is_empty() && path.is_absolute() && !is_unc_or_nul(&raw)
+}
+
+/// Resolves `ADPI_INSTALL_ROOT` for unprivileged `adpi-cli update` actions invoked from the GUI.
+#[must_use]
+pub fn resolve_install_root_for_cli(
+    cli_exe: &Path,
+    existing_env: Option<&std::ffi::OsStr>,
+    program_files: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(val) = existing_env.filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(val);
+        if is_valid_install_root_path(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(service_dir) = cli_exe.parent() {
+        let is_service_dir = service_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("service"));
+        if is_service_dir {
+            if let Some(parent_dir) = service_dir.parent() {
+                if is_valid_install_root_path(parent_dir) {
+                    return Some(parent_dir.to_path_buf());
+                }
+            }
+        }
+    }
+    program_files
+        .filter(|v| !v.is_empty())
+        .map(|pf| PathBuf::from(pf).join("AdaptiveDPI"))
+        .filter(|p| is_valid_install_root_path(p))
+}
+
+/// Strictly resolves `ADPI_INSTALL_ROOT` for elevated `adpi-cli update` without reading env vars.
+#[must_use]
+pub fn resolve_elevated_install_root(cli_exe: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let service_dir = cli_exe.parent()?;
+    let is_service_dir = service_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("service"));
+    if !is_service_dir {
+        return None;
+    }
+    let root = service_dir.parent()?;
+    if !is_valid_install_root_path(root) {
+        return None;
+    }
+    if root
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    if !root.is_dir() || has_reparse_point_ancestor(root) {
+        return None;
+    }
+    Some(root.to_path_buf())
+}
+
 /// Executes one allowlisted privileged `adpi-cli` action without spawning any console window.
 ///
 /// Resolves `adpi-cli.exe` strictly beside the current executable (never via `PATH`).
@@ -750,7 +816,15 @@ pub fn run_elevated_helper(action: CliAction) -> i32 {
         return 3;
     }
     let mut cmd = ProcessCommand::new(&cli_exe);
-    cmd.args(action.args()).stdin(Stdio::null());
+    cmd.args(action.args())
+        .env_remove("ADPI_INSTALL_ROOT")
+        .stdin(Stdio::null());
+    if action == CliAction::UpdateApply {
+        let Some(root) = resolve_elevated_install_root(&cli_exe) else {
+            return 3;
+        };
+        cmd.env("ADPI_INSTALL_ROOT", root);
+    }
     hide_console_window(&mut cmd);
     match cmd.output() {
         Ok(output) => {
@@ -1070,6 +1144,18 @@ impl CliRunner for ProcessCliRunner {
         cmd.args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if matches!(
+            action,
+            CliAction::UpdateCheck | CliAction::UpdateApply | CliAction::UpdateSetup
+        ) {
+            if let Some(root) = resolve_install_root_for_cli(
+                &self.executable,
+                std::env::var_os("ADPI_INSTALL_ROOT").as_deref(),
+                std::env::var_os("ProgramFiles").as_deref(),
+            ) {
+                cmd.env("ADPI_INSTALL_ROOT", root);
+            }
+        }
         hide_console_window(&mut cmd);
         let mut child = cmd
             .spawn()

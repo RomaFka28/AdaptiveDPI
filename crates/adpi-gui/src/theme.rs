@@ -683,10 +683,27 @@ pub fn glass_card<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
+    glass_card_with_margin(ui, egui::Margin::same(18), add_contents)
+}
+
+/// Renders a vertically compact Liquid Glass card container (`18px` horizontal, `12px` vertical).
+pub fn glass_card_compact<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    glass_card_with_margin(ui, egui::Margin::symmetric(18, 12), add_contents)
+}
+
+/// Renders a Liquid Glass card container with an explicit inner margin.
+pub fn glass_card_with_margin<R>(
+    ui: &mut egui::Ui,
+    inner_margin: egui::Margin,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
     let bg_idx = ui.painter().add(Shape::Noop);
     let inner = egui::Frame::new()
         .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin::same(18))
+        .inner_margin(inner_margin)
         .show(ui, |ui| {
             let w = ui.available_width();
             ui.set_width(w);
@@ -708,6 +725,72 @@ pub fn glass_card<R>(
     );
     ui.painter().set(bg_idx, Shape::Vec(shapes));
     inner
+}
+
+/// Renders a crisp rounded-square Liquid Glass checkbox without `glow` circle tessellation artifacts.
+pub fn glass_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
+    let box_size = 18.0_f32;
+    let gap = 8.0_f32;
+    let font_id = egui::FontId::proportional(13.0_f32);
+    let enabled = ui.is_enabled();
+    let text_color = if enabled {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    let text_max_w = (ui.available_width() - box_size - gap).max(40.0_f32);
+    let galley = ui
+        .painter()
+        .layout(label.to_owned(), font_id, text_color, text_max_w);
+    let row_h = box_size.max(galley.size().y + 4.0_f32);
+    let desired_w =
+        (box_size + gap + galley.size().x + 2.0_f32).min(ui.available_width().max(box_size));
+    let (row_rect, mut resp) = ui.allocate_exact_size(vec2(desired_w, row_h), Sense::click());
+    if enabled && resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    if enabled {
+        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+
+    let box_rect = Rect::from_min_size(
+        pos2(row_rect.left(), row_rect.center().y - box_size * 0.5_f32),
+        vec2(box_size, box_size),
+    );
+    let cr = CornerRadius::same(5);
+    let (fill, stroke) = if *checked {
+        (ACCENT_BLUE, Stroke::new(1.0_f32, ACCENT_CYAN))
+    } else if resp.hovered() {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+            Stroke::new(1.0_f32, BORDER_HOVER),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        )
+    };
+    ui.painter().rect_filled(box_rect, cr, fill);
+    ui.painter()
+        .rect_stroke(box_rect, cr, stroke, StrokeKind::Inside);
+
+    if *checked {
+        let p0 = pos2(box_rect.left() + 4.2_f32, box_rect.top() + 9.2_f32);
+        let p1 = pos2(box_rect.left() + 7.6_f32, box_rect.top() + 12.8_f32);
+        let p2 = pos2(box_rect.left() + 13.8_f32, box_rect.top() + 5.6_f32);
+        let check_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+        ui.painter().line_segment([p0, p1], check_stroke);
+        ui.painter().line_segment([p1, p2], check_stroke);
+    }
+
+    let text_pos = pos2(
+        box_rect.right() + gap,
+        row_rect.center().y - galley.size().y * 0.5_f32,
+    );
+    ui.painter().galley(text_pos, galley, text_color);
+    resp
 }
 
 /// Renders a recessed translucent inner glass subpanel (for profile rows and feedback boxes).

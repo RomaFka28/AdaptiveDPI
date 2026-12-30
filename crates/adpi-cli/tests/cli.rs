@@ -597,3 +597,54 @@ fn doctor_issue_flag_and_redaction_work() {
     assert!(!issue_md.contains("secret.example.test"), "{issue_md}");
     assert!(issue_md.contains("tracked_domains=1"), "{issue_md}");
 }
+
+#[test]
+fn clash_patch_accepts_services_without_profile_and_with_profile() {
+    use adpi_cli::ClashAction;
+    use adpi_config::clash_verge::ClashServiceGroup;
+
+    let without_profile = parse([
+        "adpi",
+        "clash",
+        "patch",
+        "--services",
+        "discord,roblox,x,github,other",
+    ])
+    .expect("clash patch --services without --profile must parse");
+    assert_eq!(
+        without_profile.command,
+        CliCommand::Clash(ClashAction::Patch {
+            profile: None,
+            config_dir: None,
+            services: Some(vec![
+                ClashServiceGroup::Discord,
+                ClashServiceGroup::Roblox,
+                ClashServiceGroup::X,
+                ClashServiceGroup::Github,
+                ClashServiceGroup::Other,
+            ]),
+        })
+    );
+
+    let with_profile = parse([
+        "adpi",
+        "clash",
+        "patch",
+        "--profile",
+        "profile.yaml",
+        "--services",
+        "discord,roblox",
+    ])
+    .expect("clash patch --profile --services must parse");
+    assert_eq!(
+        with_profile.command,
+        CliCommand::Clash(ClashAction::Patch {
+            profile: Some("profile.yaml".to_owned()),
+            config_dir: None,
+            services: Some(vec![
+                ClashServiceGroup::Discord,
+                ClashServiceGroup::Roblox,
+            ]),
+        })
+    );
+}
