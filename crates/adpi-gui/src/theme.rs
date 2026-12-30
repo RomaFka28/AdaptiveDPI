@@ -1216,6 +1216,24 @@ pub fn paint_nav_icon(painter: &egui::Painter, rect: Rect, tab: NavTab, color: C
             ];
             painter.add(Shape::line(wave, stroke));
         }
+        NavTab::Settings => {
+            // Minimalist vector gear: outer teeth + inner ring.
+            painter.circle_stroke(c, r * 0.42_f32, stroke);
+            let outer = r * 0.96_f32;
+            let inner = r * 0.68_f32;
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = angle.sin_cos();
+                painter.line_segment(
+                    [
+                        pos2(c.x + cos * inner, c.y + sin * inner),
+                        pos2(c.x + cos * outer, c.y + sin * outer),
+                    ],
+                    stroke,
+                );
+            }
+            painter.circle_stroke(c, r * 0.70_f32, stroke);
+        }
     }
 }
 

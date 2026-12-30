@@ -40,7 +40,9 @@
    ```toml
    eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
    ```
-2. Запретить Electron, WebView/admin UI, запросы повышения прав (UAC) и прямые вызовы WinDivert/SCM/реестра из `adpi-gui`. Вся коммуникация идёт через `adpi-ipc` и фиксированный набор безопасных команд `adpi-cli` (без shell-интерполяции).
+2. Запретить Electron, WebView/admin UI, постоянную работу GUI с правами администратора и прямые вызовы WinDivert/SCM/реестра из `adpi-gui`. Вся коммуникация идёт через `adpi-ipc` и фиксированный набор безопасных команд `adpi-cli` (без shell-интерполяции).
+
+   *Уточнение:* сам интерфейс `adpi-gui` по-прежнему работает без прав администратора и без `unsafe`, а 7 фиксированных привилегированных команд `adpi-cli` (`start`, `stop`, `pause`, `resume`, `autostart enable`, `autostart disable`, `update`) выполняются по явному действию пользователя через headless-режим `--elevated-action` с `CREATE_NO_WINDOW` (без показа консольных окон и без запуска GUI-окна от имени администратора).
 3. Разделить крейт на:
    - чистый headless-слой (`model.rs`, `ipc_client.rs`, `state.rs`, `redact.rs`, `tray.rs`), покрытый unit-тестами;
    - тонкий UI-слой (`views.rs`, `app.rs`, `main.rs`) поверх `eframe::App`.

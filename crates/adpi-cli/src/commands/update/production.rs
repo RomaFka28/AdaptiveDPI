@@ -19,7 +19,7 @@ use adpi_service::update::{
 use adpi_service::{ServiceControl, ServiceError, ServiceState};
 use adpi_win::installer::PRODUCT_NAME;
 use adpi_win::installer_windows::{system_program_data_directory, validate_local_filesystem_path};
-use adpi_win::service_manager::{ServiceControl as ScmControl, ServiceState as ScmState};
+use adpi_win::service_manager::{Scm, ServiceControl as ScmControl, ServiceState as ScmState};
 use adpi_win::service_manager_windows::WindowsScm;
 use serde_json::Value;
 
@@ -62,6 +62,14 @@ pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
     }
     if matches!(command, CliCommand::UpdateRecover) {
         return recover(&options.install_root, &data_root, json);
+    }
+    if !options.check {
+        if let Ok(false) = WindowsScm::new().and_then(|scm| scm.is_elevated()) {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                error_output(json, "admin_required", "administrator rights are required"),
+            );
+        }
     }
     options.data_root = Some(data_root);
     let trust = match P256AttestationTrust::production() {

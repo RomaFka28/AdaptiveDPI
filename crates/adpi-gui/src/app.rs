@@ -10,12 +10,13 @@ use eframe::egui;
 use serde_json::Value;
 
 use crate::ipc_client::{
-    pick_yaml_file_dialog, reveal_file_in_explorer, CliAction, CliRunner, ProcessCliRunner,
+    launch_installed_uninstaller, open_releases_page, open_settings_folder, pick_yaml_file_dialog,
+    reveal_file_in_explorer, CliAction, CliRunner, ProcessCliRunner,
 };
 use crate::model::{
     default_clash_profiles_dir, discover_clash_profiles, format_calibrate_summary,
     format_clash_action_summary, format_clash_status_summary, format_cli_error,
-    format_diagnose_summary,
+    format_diagnose_summary, format_update_apply_summary,
 };
 use crate::redact::format_issue_report;
 use crate::state::GuiState;
@@ -27,6 +28,7 @@ enum WorkerEvent {
         status: Result<Value, String>,
         selection: Option<Value>,
         clash: Option<Value>,
+        autostart: Option<Value>,
     },
     ActionDone {
         action: CliAction,
@@ -82,6 +84,11 @@ impl AdaptiveDpiApp {
 
     /// Starts a background refresh via the configured `CliRunner`.
     pub fn start_refresh(&mut self) {
+        self.start_refresh_with_status_retries(0);
+    }
+
+    /// Starts a background refresh, optionally retrying `Status` while a newly started service binds IPC.
+    pub fn start_refresh_with_status_retries(&mut self, retries: usize) {
         if self.state.busy {
             return;
         }
@@ -95,13 +102,22 @@ impl AdaptiveDpiApp {
         self.rx = Some(rx);
 
         thread::spawn(move || {
-            let status = run_json(runner.as_ref(), CliAction::Status, None);
+            let mut status = run_json(runner.as_ref(), CliAction::Status, None);
+            for _ in 0..retries {
+                if status.is_ok() {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(500));
+                status = run_json(runner.as_ref(), CliAction::Status, None);
+            }
             let selection = run_json(runner.as_ref(), CliAction::ListSelection, None).ok();
             let clash = run_json(runner.as_ref(), CliAction::ClashStatus, profile.as_deref()).ok();
+            let autostart = run_json(runner.as_ref(), CliAction::AutostartStatus, None).ok();
             let _ = tx.send(WorkerEvent::Refreshed {
                 status,
                 selection,
                 clash,
+                autostart,
             });
         });
     }
@@ -190,6 +206,7 @@ impl AdaptiveDpiApp {
                     status,
                     selection,
                     clash,
+                    autostart,
                 }) => {
                     self.state.busy = false;
                     self.state.active_action = None;
@@ -198,13 +215,19 @@ impl AdaptiveDpiApp {
                     keep = None;
                     match status {
                         Ok(val) => self.state.apply_status_json(&val),
-                        Err(err) => self.state.mark_unavailable(err),
+                        Err(err) => self.state.mark_unavailable(format_cli_error(&err)),
                     }
                     if let Some(sel) = selection {
                         self.state.apply_selection_json(&sel);
                     }
                     if let Some(clash_val) = clash {
                         self.state.apply_clash_status_json(&clash_val);
+                    }
+                    if let Some(auto_val) = autostart {
+                        self.state.apply_autostart_status_json(&auto_val);
+                    } else {
+                        self.state.autostart_enabled = None;
+                        self.state.autostart_start_mode = None;
                     }
                     self.tray.update(&self.state.tray);
                 }
@@ -214,14 +237,37 @@ impl AdaptiveDpiApp {
                     self.state.action_started_at = None;
                     self.cancel_flag = None;
                     keep = None;
+                    let action_ok = result.is_ok();
                     match result {
                         Ok(out) => {
                             if action == CliAction::ClashStatus {
                                 if let Ok(val) = serde_json::from_str::<Value>(&out) {
                                     self.state.apply_clash_status_json(&val);
                                 }
+                            } else if action == CliAction::UpdateCheck {
+                                self.state.apply_update_check_json(&out);
                             }
                             let summary = match action {
+                                CliAction::StartService => {
+                                    Some("Служба AdaptiveDPI запущена.".to_owned())
+                                }
+                                CliAction::StopService => {
+                                    Some("Служба AdaptiveDPI остановлена.".to_owned())
+                                }
+                                CliAction::AutostartEnable => Some(
+                                    "Автозапуск с Windows включён — защита будет запускаться автоматически после каждой перезагрузки."
+                                        .to_owned(),
+                                ),
+                                CliAction::AutostartDisable => Some(
+                                    "Автозапуск с Windows выключен — после перезагрузки службу нужно запускать вручную."
+                                        .to_owned(),
+                                ),
+                                CliAction::UpdateCheck => self
+                                    .state
+                                    .update_check
+                                    .checked
+                                    .then(|| self.state.update_check.summary.clone()),
+                                CliAction::UpdateApply => format_update_apply_summary(&out),
                                 CliAction::Diagnose => format_diagnose_summary(&out),
                                 CliAction::Calibrate => format_calibrate_summary(&out),
                                 CliAction::ClashStatus => format_clash_status_summary(&out),
@@ -240,10 +286,17 @@ impl AdaptiveDpiApp {
                             .apply_action_result(format!("{} (ошибка)", action.label()), err),
                     }
                     self.tray.update(&self.state.tray);
-                    if matches!(
+                    if action == CliAction::StartService && action_ok {
+                        self.start_refresh_with_status_retries(6);
+                    } else if matches!(
                         action,
-                        CliAction::Pause
+                        CliAction::StartService
+                            | CliAction::StopService
+                            | CliAction::Pause
                             | CliAction::Resume
+                            | CliAction::AutostartEnable
+                            | CliAction::AutostartDisable
+                            | CliAction::UpdateApply
                             | CliAction::ClashSetup
                             | CliAction::ClashRestore
                     ) {
@@ -288,15 +341,51 @@ impl AdaptiveDpiApp {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn trigger_ui_action(&mut self, ctx: &egui::Context, action: UiAction) {
+        self.handle_action(ctx, action);
+    }
+
     fn handle_action(&mut self, ctx: &egui::Context, action: UiAction) {
         match action {
             UiAction::PrimaryToggle => {
-                if self.state.service_available {
-                    self.start_action(self.state.primary_action());
-                } else {
-                    self.start_refresh();
+                self.start_action(self.state.primary_action());
+            }
+            UiAction::ToggleAutostart => {
+                self.start_action(self.state.autostart_toggle_action());
+            }
+            UiAction::StopService => {
+                self.start_action(CliAction::StopService);
+            }
+            UiAction::CheckUpdate => {
+                self.start_action(CliAction::UpdateCheck);
+            }
+            UiAction::ApplyUpdate => {
+                self.start_action(CliAction::UpdateApply);
+            }
+            UiAction::OpenReleasesPage => {
+                if let Err(err) = open_releases_page() {
+                    self.state
+                        .apply_action_result("Страница релизов (ошибка)", err);
                 }
             }
+            UiAction::OpenSettingsFolder => {
+                if let Err(err) = open_settings_folder() {
+                    self.state
+                        .apply_action_result("Папка настроек (ошибка)", err);
+                }
+            }
+            UiAction::UninstallApp => match launch_installed_uninstaller() {
+                Ok(()) => {
+                    self.state.confirm_uninstall = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(err) => {
+                    self.state.confirm_uninstall = false;
+                    self.state
+                        .apply_action_result("Удаление AdaptiveDPI (ошибка)", err);
+                }
+            },
             UiAction::Refresh => self.start_refresh(),
             UiAction::SelectTab(tab) => self.state.set_tab(tab),
             UiAction::PickClashProfile => self.start_file_picker(),
@@ -391,6 +480,7 @@ impl eframe::App for AdaptiveDpiApp {
                     crate::model::NavTab::ClashVerge => "Связка с Clash Verge",
                     crate::model::NavTab::Calibrate => "Подбор стратегии",
                     crate::model::NavTab::Expert => "Для профи",
+                    crate::model::NavTab::Settings => "Настройки",
                 };
                 let status_pill = match mood {
                     crate::theme::BackdropMood::Active => {
@@ -428,6 +518,9 @@ impl eframe::App for AdaptiveDpiApp {
                             }
                             crate::model::NavTab::Expert => {
                                 views::render_expert_tab(ui, &mut self.state)
+                            }
+                            crate::model::NavTab::Settings => {
+                                views::render_settings_tab(ui, &mut self.state)
                             }
                         };
                         if let Some(a) = tab_action {

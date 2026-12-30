@@ -98,6 +98,7 @@ fn remove_service_with(
         }
     };
     let setup_copy = install_root.join(SETUP_EXE);
+    let root_shortcut = install_root.join(shortcuts::ROOT_UNINSTALL_SHORTCUT);
     let parked_setup = match park_setup_copy(&setup_copy, &parking) {
         Ok(parked) => parked,
         Err(error) => {
@@ -107,6 +108,23 @@ fn remove_service_with(
                 service_dir,
                 None,
                 &setup_copy,
+                None,
+                &root_shortcut,
+            );
+            return Err(error);
+        }
+    };
+    let parked_shortcut = match park_root_file(&root_shortcut, &parking, "uninstall-shortcut") {
+        Ok(parked) => parked,
+        Err(error) => {
+            restore_and_cleanup_parking(
+                &parking,
+                service_parked.then_some(parked_service.as_path()),
+                service_dir,
+                parked_setup.as_deref(),
+                &setup_copy,
+                None,
+                &root_shortcut,
             );
             return Err(error);
         }
@@ -125,6 +143,8 @@ fn remove_service_with(
                     service_dir,
                     parked_setup.as_deref(),
                     &setup_copy,
+                    parked_shortcut.as_deref(),
+                    &root_shortcut,
                 );
                 return Err(error.into());
             }
@@ -141,6 +161,8 @@ fn remove_service_with(
                 service_dir,
                 parked_setup.as_deref(),
                 &setup_copy,
+                parked_shortcut.as_deref(),
+                &root_shortcut,
             );
             return Err(SetupFailure::plain(
                 "Не найден adpi-cli.exe: удаление невозможно. Переустановите AdaptiveDPI."
@@ -155,6 +177,8 @@ fn remove_service_with(
             service_dir,
             parked_setup.as_deref(),
             &setup_copy,
+            parked_shortcut.as_deref(),
+            &root_shortcut,
         );
         return Err(SetupFailure::plain(
             "Не найден adpi-cli.exe: удаление невозможно. Переустановите AdaptiveDPI.".to_owned(),
@@ -169,6 +193,8 @@ fn remove_service_with(
             service_dir,
             parked_setup.as_deref(),
             &setup_copy,
+            parked_shortcut.as_deref(),
+            &root_shortcut,
         );
         return Err(error);
     }
@@ -177,6 +203,12 @@ fn remove_service_with(
         remove_parked_package(&parked_service)?;
     }
     let mut parked_scheduled = false;
+    if let Some(parked) = parked_shortcut {
+        if fs::remove_file(&parked).is_err() {
+            let _ = schedule_delete_on_reboot(&parked);
+            parked_scheduled = true;
+        }
+    }
     if let Some(parked) = parked_setup {
         if fs::remove_file(&parked).is_err() {
             let _ = schedule_delete_on_reboot(&parked);
@@ -198,11 +230,14 @@ fn restore_and_cleanup_parking(
     service_dir: &Path,
     parked_setup: Option<&Path>,
     setup_copy: &Path,
+    parked_shortcut: Option<&Path>,
+    root_shortcut: &Path,
 ) {
     if let Some(parked) = parked_service {
         restore(parked, service_dir, true);
     }
     restore_setup(parked_setup, setup_copy);
+    restore_setup(parked_shortcut, root_shortcut);
     // Only remove empty parking; leftovers are preserved intentionally.
     let _ = fs::remove_dir(parking);
 }
@@ -216,6 +251,28 @@ fn restore(parked_service: &Path, service_dir: &Path, service_parked: bool) {
 fn restore_setup(parked_setup: Option<&Path>, setup_copy: &Path) {
     if let Some(parked) = parked_setup {
         let _ = fs::rename(parked, setup_copy);
+    }
+}
+
+/// Moves an optional root file (such as `Удалить AdaptiveDPI.lnk`) into parking so
+/// `adpi-cli uninstall` sees a clean root and failed uninstalls can restore it.
+fn park_root_file(path: &Path, parking: &Path, label: &str) -> Result<Option<PathBuf>, SetupFailure> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(SetupFailure::plain(format!(
+            "Не удалось проверить {}: {error}",
+            path.display()
+        ))),
+        Ok(_) => {
+            let parked = parking.join(format!("{label}.parked-{}", std::process::id()));
+            fs::rename(path, &parked).map_err(|error| {
+                SetupFailure::plain(format!(
+                    "Не удалось временно переместить {}: {error}",
+                    path.display()
+                ))
+            })?;
+            Ok(Some(parked))
+        }
     }
 }
 
@@ -493,5 +550,63 @@ mod tests {
         assert!(!parked.exists(), "parked dir must be removed when empty");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_parks_root_shortcut_and_restores_on_failure() {
+        let program_files = scratch("root-shortcut-rollback");
+        let install_root = program_files.join(PRODUCT_DIR);
+        let service_dir = install_root.join(SERVICE_SUBDIR);
+        fs::create_dir_all(&service_dir).expect("service dir");
+        fs::write(service_dir.join("adpi-cli.exe"), b"cli").expect("cli stub");
+        let shortcut = install_root.join(crate::shortcuts::ROOT_UNINSTALL_SHORTCUT);
+        fs::write(&shortcut, b"lnk").expect("shortcut stub");
+
+        let err = remove_service_with(
+            &install_root,
+            &service_dir,
+            |pf| {
+                let p = pf.join("parking");
+                fs::create_dir_all(&p).expect("parking");
+                Ok(p)
+            },
+            |_| panic!("extract must not be called when parked cli exists"),
+            |_cli, _args, _parking| {
+                assert!(
+                    !shortcut.exists(),
+                    "root uninstall shortcut must be parked before adpi-cli uninstall"
+                );
+                Err(crate::SetupFailure::plain("simulated failure".to_owned()))
+            },
+        )
+        .expect_err("simulated cli failure must propagate");
+
+        assert!(err.to_string().contains("simulated failure"));
+        assert!(
+            shortcut.is_file(),
+            "root uninstall shortcut must be restored on failure"
+        );
+        assert_eq!(fs::read(&shortcut).expect("read restored"), b"lnk");
+
+        // Now verify successful uninstall removes the parked shortcut.
+        let removed = remove_service_with(
+            &install_root,
+            &service_dir,
+            |pf| {
+                let p = pf.join("parking-ok");
+                fs::create_dir_all(&p).expect("parking");
+                Ok(p)
+            },
+            |_| panic!("extract must not be called when parked cli exists"),
+            |_cli, _args, _parking| {
+                assert!(!shortcut.exists());
+                Ok(())
+            },
+        )
+        .expect("uninstall succeeds");
+        assert!(removed);
+        assert!(!shortcut.exists());
+
+        let _ = fs::remove_dir_all(&program_files);
     }
 }

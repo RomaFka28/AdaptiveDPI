@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Compile-time version of the `adpi-gui` binary.
+pub const GUI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Primary sidebar navigation tab in the redesigned macOS-style window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavTab {
@@ -17,15 +20,18 @@ pub enum NavTab {
     Calibrate,
     /// Expert telemetry screen (Ladder + Verdict Board + Issue report).
     Expert,
+    /// Settings screen (service control, updates, files, uninstall).
+    Settings,
 }
 
 impl NavTab {
     /// All tabs in sidebar display order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Overview,
         Self::ClashVerge,
         Self::Calibrate,
         Self::Expert,
+        Self::Settings,
     ];
 
     /// Short Russian label shown in the sidebar.
@@ -36,6 +42,7 @@ impl NavTab {
             Self::ClashVerge => "Clash Verge",
             Self::Calibrate => "Подбор",
             Self::Expert => "Для профи",
+            Self::Settings => "Настройки",
         }
     }
 
@@ -44,7 +51,7 @@ impl NavTab {
     pub const fn to_gui_mode(self) -> GuiMode {
         match self {
             Self::Expert => GuiMode::Expert,
-            Self::Overview | Self::ClashVerge | Self::Calibrate => GuiMode::Simple,
+            Self::Overview | Self::ClashVerge | Self::Calibrate | Self::Settings => GuiMode::Simple,
         }
     }
 }
@@ -700,20 +707,51 @@ pub fn classify_verdict(entry: &SelectionEntry) -> VerdictKind {
     VerdictKind::Valid
 }
 
-/// Builds the Expert Verdict Board from explicit selection data (falling back to embedded status data).
+fn selection_entry_info_score(entry: &SelectionEntry) -> u8 {
+    let mut score = 0u8;
+    if entry.active_strategy.is_some() {
+        score += 4;
+    }
+    if entry.server_bytes_after_hello.is_some_and(|b| b > 0) {
+        score += 4;
+    } else if entry.server_bytes_after_hello.is_some() {
+        score += 1;
+    }
+    if entry.switches > 0 {
+        score += 2;
+    }
+    if entry
+        .last_probe_outcome
+        .as_deref()
+        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
+        score += 2;
+    }
+    if entry.quarantined {
+        score += 1;
+    }
+    score
+}
+
+/// Builds the Expert Verdict Board by merging explicit selection entries with embedded status entries.
 #[must_use]
 pub fn build_verdict_board(
     snapshot: &ServiceSnapshot,
     selection: &[SelectionEntry],
 ) -> Vec<VerdictEntry> {
-    let source = if selection.is_empty() {
-        &snapshot.embedded_selection
-    } else {
-        selection
-    };
+    let mut merged: BTreeMap<String, &SelectionEntry> = BTreeMap::new();
+    for entry in selection.iter().chain(snapshot.embedded_selection.iter()) {
+        match merged.get(&entry.domain) {
+            Some(existing)
+                if selection_entry_info_score(existing) >= selection_entry_info_score(entry) => {}
+            _ => {
+                merged.insert(entry.domain.clone(), entry);
+            }
+        }
+    }
 
-    let mut rows: Vec<VerdictEntry> = source
-        .iter()
+    merged
+        .into_values()
         .map(|entry| VerdictEntry {
             domain: entry.domain.clone(),
             active_strategy: entry
@@ -734,10 +772,7 @@ pub fn build_verdict_board(
                 .unwrap_or_else(|| "unknown".to_owned()),
             score_hint: entry.score_hint,
         })
-        .collect();
-
-    rows.sort_by(|a, b| a.domain.cmp(&b.domain));
-    rows
+        .collect()
 }
 
 /// Aggregates Verdict Board rows into a sorted strategy Ladder (highest score and goodput first).
@@ -1015,6 +1050,131 @@ pub fn default_clash_profiles_dir() -> Option<std::path::PathBuf> {
     dirs.into_iter().find(|d| d.is_dir())
 }
 
+/// Parses the JSON output of `adpi-cli autostart status --json`.
+#[must_use]
+pub fn parse_autostart_status(value: &Value) -> (Option<bool>, Option<String>) {
+    let enabled = value.get("enabled").and_then(Value::as_bool);
+    let start_mode = value
+        .get("start_mode")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    (enabled, start_mode)
+}
+
+/// Snapshot of the last `adpi-cli update --check --json` result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateCheckSnapshot {
+    /// True once an update check succeeded.
+    pub checked: bool,
+    /// Latest available release version reported by the checker.
+    pub available_version: Option<String>,
+    /// Installed service version reported by the checker, if present.
+    pub installed_version: Option<String>,
+    /// True when the installed version is already up to date.
+    pub up_to_date: bool,
+    /// Short Russian user-facing summary of the check result.
+    pub summary: String,
+}
+
+/// Parses `adpi-cli update --check --json` output into an `UpdateCheckSnapshot`.
+#[must_use]
+pub fn parse_update_check(raw: &str) -> Option<UpdateCheckSnapshot> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let available = value
+        .get("available")
+        .or_else(|| value.get("available_version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let update = value.get("update");
+    let status = update
+        .and_then(|u| u.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let installed = update
+        .and_then(|u| u.get("installed_version"))
+        .or_else(|| value.get("installed_version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let up_to_date = value
+        .get("up_to_date")
+        .and_then(Value::as_bool)
+        .unwrap_or(status == "up_to_date");
+
+    let summary = if up_to_date {
+        match (&installed, &available) {
+            (Some(ver), _) => format!("Установлена актуальная версия v{ver}."),
+            (None, Some(ver)) => format!("Установлена актуальная версия v{ver}."),
+            (None, None) => "Установлена актуальная версия.".to_owned(),
+        }
+    } else if let Some(ver) = &available {
+        format!(
+            "Доступно обновление v{ver}. Можно обновить службу кнопкой ниже или скачать AdaptiveDPI-Setup.exe."
+        )
+    } else {
+        "Проверка обновлений завершена.".to_owned()
+    };
+
+    Some(UpdateCheckSnapshot {
+        checked: true,
+        available_version: available,
+        installed_version: installed,
+        up_to_date,
+        summary,
+    })
+}
+
+/// Formats `adpi-cli update --json` output into a clear Russian summary.
+#[must_use]
+pub fn format_update_apply_summary(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("OK") {
+        return Some(
+            "Обновление службы выполнено. Если в релизе обновлялся интерфейс (GUI) или драйвер WinDivert — скачайте новый AdaptiveDPI-Setup.exe."
+                .to_owned(),
+        );
+    }
+    let value: Value = serde_json::from_str(trimmed).ok()?;
+    if value.get("status").and_then(Value::as_str) == Some("ok")
+        && value.get("elevated").and_then(Value::as_bool) == Some(true)
+    {
+        return Some(
+            "Обновление службы выполнено. Если в релизе обновлялся интерфейс (GUI) или драйвер WinDivert — скачайте новый AdaptiveDPI-Setup.exe."
+                .to_owned(),
+        );
+    }
+    let update = value.get("update")?;
+    let status = update.get("status").and_then(Value::as_str)?;
+    let installed = update.get("installed_version").and_then(Value::as_str);
+    let previous = update.get("previous_version").and_then(Value::as_str);
+    let text = match status {
+        "up_to_date" => match installed {
+            Some(ver) => format!("Служба уже обновлена до актуальной версии v{ver}."),
+            None => "Уже установлена актуальная версия.".to_owned(),
+        },
+        "installed" => format!(
+            "Служба обновлена: v{} → v{}. Если в релизе обновлялся интерфейс или WinDivert, запустите новый AdaptiveDPI-Setup.exe.",
+            previous.unwrap_or("?"),
+            installed.unwrap_or("?"),
+        ),
+        "rolled_back" => match installed {
+            Some(ver) => format!("Обновление не удалось, выполнен откат на v{ver}."),
+            None => "Обновление не удалось и было безопасно отменено (выполнен откат).".to_owned(),
+        },
+        "rollback_failed" => match installed {
+            Some(ver) => format!(
+                "Обновление и откат завершились с ошибкой. Проверьте установку (v{ver})."
+            ),
+            None => "Ошибка обновления и неполный откат — проверьте состояние службы или переустановите AdaptiveDPI-Setup.exe.".to_owned(),
+        },
+        _ => return None,
+    };
+    Some(text)
+}
+
 /// Formats structured CLI JSON errors (`{"code":...,"message":...,"status":"error"}`) for users.
 #[must_use]
 pub fn format_cli_error(raw: &str) -> String {
@@ -1023,6 +1183,22 @@ pub fn format_cli_error(raw: &str) -> String {
         let code = value.get("code").and_then(Value::as_str).unwrap_or("");
         let message = value.get("message").and_then(Value::as_str);
         return match code {
+            "transport_closed" => {
+                "Служба AdaptiveDPI остановлена. Нажмите «Включить службу», чтобы запустить защиту."
+                    .to_owned()
+            }
+            "uac_cancelled" => {
+                "Операция отменена: для управления службой нужны права администратора (UAC)."
+                    .to_owned()
+            }
+            "admin_required" | "access_denied" => {
+                "Требуются права администратора. Подтвердите запрос UAC и повторите попытку."
+                    .to_owned()
+            }
+            "service_not_installed" => {
+                "Служба AdaptiveDPI не установлена. Запустите установщик AdaptiveDPI-Setup.exe."
+                    .to_owned()
+            }
             "clash_profile_not_found" => {
                 "Профиль Clash Verge не найден автоматически. Нажмите «Выбрать файл...» и укажите ваш .yaml профиль.".to_owned()
             }
