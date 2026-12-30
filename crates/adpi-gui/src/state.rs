@@ -247,6 +247,13 @@ impl GuiState {
         (service_ver != GUI_VERSION).then_some((GUI_VERSION, service_ver))
     }
 
+    /// Returns the newer available version if an update is available relative to GUI or service.
+    #[must_use]
+    pub fn available_update_version(&self) -> Option<&str> {
+        self.update_check
+            .available_update_version(self.gui_version(), self.snapshot.version.as_deref())
+    }
+
     /// Applies a raw JSON payload from `adpi-cli update --check --json`.
     pub fn apply_update_check_json(&mut self, raw: &str) {
         if let Some(snapshot) = parse_update_check(raw) {

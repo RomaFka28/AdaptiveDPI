@@ -4,19 +4,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use serde_json::Value;
 
 use crate::ipc_client::{
-    launch_installed_uninstaller, open_releases_page, open_settings_folder, pick_yaml_file_dialog,
-    reveal_file_in_explorer, CliAction, CliRunner, ProcessCliRunner,
+    cleanup_stale_downloaded_setups, launch_downloaded_setup, launch_installed_uninstaller,
+    open_releases_page, open_settings_folder, pick_yaml_file_dialog, reveal_file_in_explorer,
+    CliAction, CliRunner, ProcessCliRunner,
 };
 use crate::model::{
     default_clash_profiles_dir, discover_clash_profiles, format_calibrate_summary,
     format_clash_action_summary, format_clash_status_summary, format_cli_error,
-    format_diagnose_summary, format_update_apply_summary,
+    format_diagnose_summary, format_update_apply_summary, parse_setup_update_result, NavTab,
+    SetupUpdateResult,
 };
 use crate::redact::format_issue_report;
 use crate::state::GuiState;
@@ -37,13 +39,27 @@ enum WorkerEvent {
     FilePicked(Result<Option<String>, String>),
 }
 
+struct SilentRefreshEvent {
+    status: Result<Value, String>,
+    selection: Option<Value>,
+    autostart: Option<Value>,
+}
+
+const AUTO_POLL_INTERVAL: Duration = Duration::from_secs(8);
+const TAB_REFRESH_DEBOUNCE: Duration = Duration::from_secs(3);
+
 /// Top-level `eframe` application struct for AdaptiveDPI.
 pub struct AdaptiveDpiApp {
     state: GuiState,
     runner: Arc<dyn CliRunner + Sync>,
     tray: Box<dyn TrayController>,
     rx: Option<Receiver<WorkerEvent>>,
+    silent_rx: Option<Receiver<SilentRefreshEvent>>,
+    update_check_rx: Option<Receiver<Result<String, String>>>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    auto_poll_enabled: bool,
+    last_refresh_at: Option<Instant>,
+    pending_close: bool,
 }
 
 impl AdaptiveDpiApp {
@@ -51,6 +67,7 @@ impl AdaptiveDpiApp {
     /// Leaves `clash_profile_path` empty so `adpi-cli` auto-discovers the active `current:` profile.
     #[must_use]
     pub fn new_live() -> Self {
+        cleanup_stale_downloaded_setups();
         let mut state = GuiState::new();
         state.detected_clash_profiles = discover_clash_profiles();
         let mut app = Self {
@@ -58,9 +75,15 @@ impl AdaptiveDpiApp {
             runner: Arc::new(ProcessCliRunner::discover()),
             tray: Box::new(NoopTrayController::new()),
             rx: None,
+            silent_rx: None,
+            update_check_rx: None,
             cancel_flag: None,
+            auto_poll_enabled: true,
+            last_refresh_at: None,
+            pending_close: false,
         };
         app.start_refresh();
+        app.start_background_update_check();
         app
     }
 
@@ -72,7 +95,12 @@ impl AdaptiveDpiApp {
             runner,
             tray: Box::new(NoopTrayController::new()),
             rx: None,
+            silent_rx: None,
+            update_check_rx: None,
             cancel_flag: None,
+            auto_poll_enabled: false,
+            last_refresh_at: None,
+            pending_close: false,
         }
     }
 
@@ -194,8 +222,91 @@ impl AdaptiveDpiApp {
         }
     }
 
+    /// Starts a non-blocking background refresh (`Status`, `ListSelection`, `AutostartStatus`)
+    /// without setting `state.busy` or showing the busy banner.
+    pub fn start_silent_refresh(&mut self) {
+        if self.state.busy || self.silent_rx.is_some() {
+            return;
+        }
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        self.silent_rx = Some(rx);
+        thread::spawn(move || {
+            let status = run_json(runner.as_ref(), CliAction::Status, None);
+            let selection = run_json(runner.as_ref(), CliAction::ListSelection, None).ok();
+            let autostart = run_json(runner.as_ref(), CliAction::AutostartStatus, None).ok();
+            let _ = tx.send(SilentRefreshEvent {
+                status,
+                selection,
+                autostart,
+            });
+        });
+    }
+
+    /// Runs a single silent background `update --check` without blocking the UI.
+    fn start_background_update_check(&mut self) {
+        if self.update_check_rx.is_some() {
+            return;
+        }
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        self.update_check_rx = Some(rx);
+        thread::spawn(move || {
+            let result = match runner.run_with_profile(CliAction::UpdateCheck, None) {
+                Ok(output) if output.success => Ok(output.stdout),
+                Ok(output) => {
+                    let msg = if output.stderr.trim().is_empty() {
+                        output.stdout
+                    } else {
+                        output.stderr
+                    };
+                    Err(msg)
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn drain_silent_events(&mut self) {
+        if let Some(rx) = self.silent_rx.take() {
+            match rx.try_recv() {
+                Ok(event) => {
+                    self.last_refresh_at = Some(Instant::now());
+                    match event.status {
+                        Ok(val) => self.state.apply_status_json(&val),
+                        Err(err) => self.state.mark_unavailable(format_cli_error(&err)),
+                    }
+                    if let Some(sel) = event.selection {
+                        self.state.apply_selection_json(&sel);
+                    }
+                    if let Some(auto_val) = event.autostart {
+                        self.state.apply_autostart_status_json(&auto_val);
+                    }
+                    self.tray.update(&self.state.tray);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.silent_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.update_check_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(raw)) => {
+                    self.state.apply_update_check_json(&raw);
+                }
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.update_check_rx = Some(rx);
+                }
+            }
+        }
+    }
+
     /// Drains any completed background worker event into `GuiState`.
     pub fn drain_events(&mut self) {
+        self.drain_silent_events();
         let Some(rx) = self.rx.take() else {
             return;
         };
@@ -213,6 +324,7 @@ impl AdaptiveDpiApp {
                     self.state.action_started_at = None;
                     self.cancel_flag = None;
                     keep = None;
+                    self.last_refresh_at = Some(Instant::now());
                     match status {
                         Ok(val) => self.state.apply_status_json(&val),
                         Err(err) => self.state.mark_unavailable(format_cli_error(&err)),
@@ -268,6 +380,31 @@ impl AdaptiveDpiApp {
                                     .checked
                                     .then(|| self.state.update_check.summary.clone()),
                                 CliAction::UpdateApply => format_update_apply_summary(&out),
+                                CliAction::UpdateSetup => match parse_setup_update_result(&out) {
+                                    Some(SetupUpdateResult::Downloaded {
+                                        version,
+                                        setup_path,
+                                    }) => match launch_downloaded_setup(&setup_path) {
+                                        Ok(()) => {
+                                            self.pending_close = true;
+                                            Some(format!(
+                                                "Запущен установщик v{version}. Окно закроется, чтобы обновить все файлы и сохранить настройки."
+                                            ))
+                                        }
+                                        Err(err) => {
+                                            self.state.apply_action_result(
+                                                "Загрузка обновления (ошибка)",
+                                                err,
+                                            );
+                                            self.tray.update(&self.state.tray);
+                                            return;
+                                        }
+                                    },
+                                    Some(SetupUpdateResult::UpToDate { version }) => {
+                                        Some(format!("Уже установлена актуальная версия v{version}."))
+                                    }
+                                    None => None,
+                                },
                                 CliAction::Diagnose => format_diagnose_summary(&out),
                                 CliAction::Calibrate => format_calibrate_summary(&out),
                                 CliAction::ClashStatus => format_clash_status_summary(&out),
@@ -363,6 +500,9 @@ impl AdaptiveDpiApp {
             UiAction::ApplyUpdate => {
                 self.start_action(CliAction::UpdateApply);
             }
+            UiAction::FullAppUpdate => {
+                self.start_action(CliAction::UpdateSetup);
+            }
             UiAction::OpenReleasesPage => {
                 if let Err(err) = open_releases_page() {
                     self.state
@@ -387,7 +527,18 @@ impl AdaptiveDpiApp {
                 }
             },
             UiAction::Refresh => self.start_refresh(),
-            UiAction::SelectTab(tab) => self.state.set_tab(tab),
+            UiAction::SelectTab(tab) => {
+                self.state.set_tab(tab);
+                if matches!(tab, NavTab::Overview | NavTab::Expert)
+                    && !self.state.busy
+                    && self.silent_rx.is_none()
+                    && self
+                        .last_refresh_at
+                        .is_none_or(|t| t.elapsed() >= TAB_REFRESH_DEBOUNCE)
+                {
+                    self.start_silent_refresh();
+                }
+            }
             UiAction::PickClashProfile => self.start_file_picker(),
             UiAction::RevealClashProfile => {
                 let target = self
@@ -422,8 +573,26 @@ impl eframe::App for AdaptiveDpiApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        if self.pending_close {
+            self.pending_close = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if self.state.busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.silent_rx.is_some() || self.update_check_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        } else if self.auto_poll_enabled
+            && matches!(self.state.active_tab, NavTab::Overview | NavTab::Expert)
+        {
+            let elapsed = self.last_refresh_at.map_or(AUTO_POLL_INTERVAL, |t| t.elapsed());
+            if elapsed >= AUTO_POLL_INTERVAL {
+                self.start_silent_refresh();
+                ctx.request_repaint_after(Duration::from_millis(200));
+            } else {
+                let remaining = AUTO_POLL_INTERVAL.saturating_sub(elapsed);
+                ctx.request_repaint_after(remaining.min(Duration::from_secs(2)));
+            }
         }
 
         let outer_radius = 18.0_f32;

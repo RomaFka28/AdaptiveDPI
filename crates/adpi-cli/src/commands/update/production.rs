@@ -25,7 +25,9 @@ use serde_json::Value;
 
 use crate::{owner_transport, CliCommand, ExitCode, RunResult, IPC_RESPONSE_TIMEOUT};
 
-use super::{run_update, P256AttestationTrust, UpdateOptions, WinHttpReleaseTransport};
+use super::{
+    run_setup_update, run_update, P256AttestationTrust, UpdateOptions, WinHttpReleaseTransport,
+};
 use crate::commands::error_output;
 
 /// How long `start`/`stop` wait for the SCM to reach the target state.
@@ -33,6 +35,9 @@ const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Runs the update command against the real SCM, transport and trust anchor.
 pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
+    if matches!(command, CliCommand::UpdateSetup) {
+        return run_setup(json);
+    }
     let mut options = match UpdateOptions::from_command(command, |name| std::env::var_os(name)) {
         Ok(options) => options,
         Err(error) => {
@@ -106,6 +111,95 @@ pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
                 outcome.summary()
             };
             RunResult::ok(outcome.exit_code(), output)
+        }
+        Err(error) => RunResult::failed(
+            ExitCode::Runtime,
+            error_output(json, "update_failed", &error.to_string()),
+        ),
+    }
+}
+
+fn run_setup(json: bool) -> RunResult {
+    let cli_version = match ReleaseVersion::parse(env!("CARGO_PKG_VERSION")) {
+        Ok(version) => version,
+        Err(error) => {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                error_output(json, "update_failed", &error.to_string()),
+            )
+        }
+    };
+    let install_root = std::env::var_os(super::INSTALL_ROOT_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let data_root =
+        system_program_data_directory().map(|directory| directory.join(PRODUCT_NAME));
+    let installed_version = install_root.as_deref().and_then(|root| {
+        let mut installer = InstallRoot::new(root);
+        if let Some(data) = data_root.as_deref() {
+            installer = installer.with_data_root(data);
+        }
+        installer.effective_installed_version().ok().flatten()
+    });
+    // If either the CLI/GUI package or the installed service is older than the
+    // release, allow downloading the newer installer while still blocking downgrades.
+    let current_version = match installed_version {
+        Some(installed) if installed < cli_version => installed,
+        _ => cli_version,
+    };
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    else {
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(
+                json,
+                "update_failed",
+                "cannot resolve LOCALAPPDATA directory for setup download",
+            ),
+        );
+    };
+    let dest_dir = local_app_data.join(PRODUCT_NAME).join("updates");
+    if let Err(error) = validate_local_filesystem_path(&dest_dir, "setup update directory") {
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(json, "update_failed", &error.to_string()),
+        );
+    }
+    let trust = match P256AttestationTrust::production() {
+        Ok(trust) => trust,
+        Err(error) => {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                error_output(json, "update_unavailable", &error.to_string()),
+            )
+        }
+    };
+    let token = super::sanitize_update_token(std::env::var_os(super::UPDATE_TOKEN_ENV));
+    match run_setup_update(
+        &current_version,
+        WinHttpReleaseTransport::with_token(token),
+        &trust,
+        &dest_dir,
+    ) {
+        Ok(outcome) => {
+            let output = if json {
+                outcome.to_json()
+            } else {
+                outcome.summary()
+            };
+            RunResult::ok(ExitCode::Ok, output)
+        }
+        Err(UpdateError::MissingAsset(name)) if name == adpi_service::update::SETUP_MANIFEST_ASSET => {
+            RunResult::failed(
+                ExitCode::Runtime,
+                error_output(
+                    json,
+                    "setup_manifest_unavailable",
+                    "в последнем релизе нет подписанного setup-release.json; скачайте AdaptiveDPI-Setup.exe со страницы релизов",
+                ),
+            )
         }
         Err(error) => RunResult::failed(
             ExitCode::Runtime,

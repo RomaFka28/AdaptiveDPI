@@ -24,6 +24,183 @@ fn staging_attempt(root: &Path, sequence: u64) -> PathBuf {
 }
 
 #[test]
+fn setup_release_metadata_round_trip_and_verification() {
+    struct MapTransport {
+        responses: BTreeMap<String, Vec<u8>>,
+        calls: Vec<String>,
+    }
+
+    impl ReleaseTransport for MapTransport {
+        fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse, UpdateError> {
+            self.calls.push(request.url.clone());
+            match self.responses.get(&request.url) {
+                Some(body) => Ok(HttpResponse {
+                    status: 200,
+                    body: body.clone(),
+                }),
+                None => Err(UpdateError::HttpStatus {
+                    url: request.url.clone(),
+                    status: 404,
+                }),
+            }
+        }
+    }
+
+    struct ExpectedSigTrust(&'static str);
+    impl AttestationTrust for ExpectedSigTrust {
+        fn verify(
+            &self,
+            statement: &AttestationStatement,
+            signature: &str,
+        ) -> Result<(), UpdateError> {
+            let canonical = String::from_utf8(statement.canonical_bytes()).unwrap();
+            assert!(canonical.starts_with("adaptivedpi-attestation-v1\n"));
+            assert!(canonical.contains("subject=AdaptiveDPI-Setup.exe\n"));
+            if signature == self.0 {
+                Ok(())
+            } else {
+                Err(UpdateError::AttestationSignatureRejected {
+                    reason: "bad signature".to_owned(),
+                })
+            }
+        }
+    }
+
+    let setup_bytes = b"MZ-fake-setup-installer-payload".to_vec();
+    let setup_hash = hex(&setup_bytes);
+    let setup_browser_url =
+        "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v1.3.0/AdaptiveDPI-Setup.exe";
+    let setup_api_url = "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/9002";
+    let manifest_api_url =
+        "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/9001";
+    let manifest_json = format!(
+        r#"{{
+            "version": "1.3.0",
+            "channel": "stable",
+            "assets": [{{
+                "name": "AdaptiveDPI-Setup.exe",
+                "url": "{setup_browser_url}",
+                "size": {}
+            }}],
+            "checksums": {{
+                "AdaptiveDPI-Setup.exe": "{setup_hash}"
+            }},
+            "attestation": {{
+                "predicate_type": "https://adaptivedpi.local/release/v1",
+                "subjects": [{{
+                    "name": "AdaptiveDPI-Setup.exe",
+                    "sha256": "{setup_hash}"
+                }}],
+                "signature": "valid-sig"
+            }}
+        }}"#,
+        setup_bytes.len()
+    );
+    let index_json = format!(
+        r#"{{
+            "tag_name": "v1.3.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {{
+                    "name": "setup-release.json",
+                    "url": "{manifest_api_url}",
+                    "browser_download_url": "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v1.3.0/setup-release.json",
+                    "size": {}
+                }},
+                {{
+                    "name": "AdaptiveDPI-Setup.exe",
+                    "url": "{setup_api_url}",
+                    "browser_download_url": "{setup_browser_url}",
+                    "size": {}
+                }}
+            ]
+        }}"#,
+        manifest_json.len(),
+        setup_bytes.len()
+    );
+
+    // 1. Happy path
+    let mut responses = BTreeMap::new();
+    responses.insert(LATEST_STABLE_RELEASE_URL.to_owned(), index_json.into_bytes());
+    responses.insert(manifest_api_url.to_owned(), manifest_json.into_bytes());
+    responses.insert(setup_api_url.to_owned(), setup_bytes.clone());
+    let mut client = ReleaseClient::new(MapTransport {
+        responses: responses.clone(),
+        calls: Vec::new(),
+    });
+    let metadata = client.latest_stable_setup().unwrap();
+    assert_eq!(metadata.version, ReleaseVersion::parse("1.3.0").unwrap());
+    assert_eq!(metadata.asset.url, setup_api_url);
+    let dest = temp_dir("setup-ok");
+    let path = client
+        .download_verified_setup(&metadata, &ExpectedSigTrust("valid-sig"), &dest)
+        .unwrap();
+    assert_eq!(path, dest.join("AdaptiveDPI-Setup-v1.3.0.exe"));
+    assert_eq!(fs::read(&path).unwrap(), setup_bytes);
+    let _ = fs::remove_dir_all(&dest);
+
+    // 2. Bad signature fails BEFORE downloading setup binary
+    let mut bad_sig_client = ReleaseClient::new(MapTransport {
+        responses: responses.clone(),
+        calls: Vec::new(),
+    });
+    let bad_meta = bad_sig_client.latest_stable_setup().unwrap();
+    let calls_before = bad_sig_client.transport.calls.len();
+    let dest_bad = temp_dir("setup-badsig");
+    let err = bad_sig_client
+        .download_verified_setup(&bad_meta, &ExpectedSigTrust("other-sig"), &dest_bad)
+        .unwrap_err();
+    assert!(matches!(err, UpdateError::AttestationSignatureRejected { .. }));
+    assert_eq!(bad_sig_client.transport.calls.len(), calls_before);
+    let _ = fs::remove_dir_all(&dest_bad);
+
+    // 3. Bad SHA-256 fails and cleans up temp file
+    let mut bad_hash_responses = responses.clone();
+    bad_hash_responses.insert(setup_api_url.to_owned(), b"tampered-installer-payload-0000".to_vec());
+    let mut bad_hash_client = ReleaseClient::new(MapTransport {
+        responses: bad_hash_responses,
+        calls: Vec::new(),
+    });
+    let bad_hash_meta = bad_hash_client.latest_stable_setup().unwrap();
+    let dest_hash = temp_dir("setup-badhash");
+    let err = bad_hash_client
+        .download_verified_setup(&bad_hash_meta, &ExpectedSigTrust("valid-sig"), &dest_hash)
+        .unwrap_err();
+    assert!(matches!(err, UpdateError::ChecksumMismatch { .. }));
+    assert!(!dest_hash.join("AdaptiveDPI-Setup-v1.3.0.exe").exists());
+    let _ = fs::remove_dir_all(&dest_hash);
+
+    // 4. Missing setup-release.json returns MissingAsset
+    let missing_index = r#"{"tag_name":"v1.3.0","draft":false,"prerelease":false,"assets":[]}"#;
+    let mut missing_responses = BTreeMap::new();
+    missing_responses.insert(
+        LATEST_STABLE_RELEASE_URL.to_owned(),
+        missing_index.as_bytes().to_vec(),
+    );
+    let mut missing_client = ReleaseClient::new(MapTransport {
+        responses: missing_responses,
+        calls: Vec::new(),
+    });
+    let err = missing_client.latest_stable_setup().unwrap_err();
+    assert!(matches!(err, UpdateError::MissingAsset(name) if name == SETUP_MANIFEST_ASSET));
+
+    // 5. Draft / prerelease is rejected
+    let draft_index = r#"{"tag_name":"v1.3.0","draft":true,"prerelease":false,"assets":[]}"#;
+    let mut draft_responses = BTreeMap::new();
+    draft_responses.insert(
+        LATEST_STABLE_RELEASE_URL.to_owned(),
+        draft_index.as_bytes().to_vec(),
+    );
+    let mut draft_client = ReleaseClient::new(MapTransport {
+        responses: draft_responses,
+        calls: Vec::new(),
+    });
+    let err = draft_client.latest_stable_setup().unwrap_err();
+    assert!(matches!(err, UpdateError::NotStable { .. }));
+}
+
+#[test]
 fn every_installable_asset_is_known_to_uninstall() {
     for name in adpi_config::UPDATE_PAYLOAD_FILES {
         assert!(classify_asset(name).is_ok(), "{name} must be installable");

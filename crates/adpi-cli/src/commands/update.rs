@@ -424,6 +424,88 @@ where
     })
 }
 
+/// Outcome of downloading and verifying the full-app installer (`update --setup`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupUpdateOutcome {
+    /// Current installation is already at or newer than the latest release.
+    UpToDate {
+        /// Latest stable release version.
+        version: ReleaseVersion,
+    },
+    /// A newer installer was verified and written to disk.
+    Downloaded {
+        /// Downloaded release version.
+        version: ReleaseVersion,
+        /// Full path to the verified installer executable.
+        setup_path: PathBuf,
+    },
+}
+
+impl SetupUpdateOutcome {
+    /// JSON representation for `--json` output mode.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        match self {
+            Self::UpToDate { version } => serde_json::json!({
+                "status": "up_to_date",
+                "version": version.to_string(),
+            })
+            .to_string(),
+            Self::Downloaded {
+                version,
+                setup_path,
+            } => serde_json::json!({
+                "status": "downloaded",
+                "version": version.to_string(),
+                "setup_path": setup_path.display().to_string(),
+            })
+            .to_string(),
+        }
+    }
+
+    /// Human-readable one-line summary.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::UpToDate { version } => format!("{version} is already up to date"),
+            Self::Downloaded {
+                version,
+                setup_path,
+            } => format!(
+                "downloaded verified AdaptiveDPI-Setup v{version} to {}",
+                setup_path.display()
+            ),
+        }
+    }
+}
+
+/// Checks `setup-release.json`, verifies its P-256 signature fail-closed, and
+/// downloads `AdaptiveDPI-Setup.exe` when the release is newer than `current_version`.
+pub fn run_setup_update<Transport>(
+    current_version: &ReleaseVersion,
+    transport: Transport,
+    trust: &dyn AttestationTrust,
+    dest_dir: &Path,
+) -> Result<SetupUpdateOutcome, UpdateError>
+where
+    Transport: ReleaseTransport,
+{
+    let mut client = ReleaseClient::new(transport);
+    let metadata = client.latest_stable_setup()?;
+    // Fail closed on attestation signature before reporting up-to-date or downloading.
+    metadata.verify_attestation(trust)?;
+    if metadata.version <= *current_version {
+        return Ok(SetupUpdateOutcome::UpToDate {
+            version: metadata.version,
+        });
+    }
+    let setup_path = client.download_verified_setup(&metadata, trust, dest_dir)?;
+    Ok(SetupUpdateOutcome::Downloaded {
+        version: metadata.version,
+        setup_path,
+    })
+}
+
 /// Returns true when the staging directory is the one the installer knows.
 ///
 /// The check is lexical on purpose: it rejects relative roots and any path that
@@ -1443,5 +1525,131 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn run_setup_update_downloads_when_newer_and_reports_up_to_date_otherwise() {
+        let setup_bytes = b"MZ-setup-test-payload".to_vec();
+        let setup_hash = adpi_service::update::sha256(&setup_bytes).to_string();
+        let setup_browser_url =
+            "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v1.4.0/AdaptiveDPI-Setup.exe";
+        let setup_api_url =
+            "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/4202";
+        let manifest_api_url =
+            "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/4201";
+        let manifest_json = format!(
+            r#"{{
+                "version": "1.4.0",
+                "channel": "stable",
+                "assets": [{{
+                    "name": "AdaptiveDPI-Setup.exe",
+                    "url": "{setup_browser_url}",
+                    "size": {}
+                }}],
+                "checksums": {{
+                    "AdaptiveDPI-Setup.exe": "{setup_hash}"
+                }},
+                "attestation": {{
+                    "predicate_type": "https://adaptivedpi.local/release/v1",
+                    "subjects": [{{
+                        "name": "AdaptiveDPI-Setup.exe",
+                        "sha256": "{setup_hash}"
+                    }}],
+                    "signature": "ok-sig"
+                }}
+            }}"#,
+            setup_bytes.len()
+        );
+        let index_json = format!(
+            r#"{{
+                "tag_name": "v1.4.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {{
+                        "name": "setup-release.json",
+                        "url": "{manifest_api_url}",
+                        "browser_download_url": "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v1.4.0/setup-release.json",
+                        "size": {}
+                    }},
+                    {{
+                        "name": "AdaptiveDPI-Setup.exe",
+                        "url": "{setup_api_url}",
+                        "browser_download_url": "{setup_browser_url}",
+                        "size": {}
+                    }}
+                ]
+            }}"#,
+            manifest_json.len(),
+            setup_bytes.len()
+        );
+
+        let mut routes_map = std::collections::BTreeMap::new();
+        routes_map.insert(
+            adpi_service::update::LATEST_STABLE_RELEASE_URL.to_owned(),
+            index_json.into_bytes(),
+        );
+        routes_map.insert(manifest_api_url.to_owned(), manifest_json.into_bytes());
+        routes_map.insert(setup_api_url.to_owned(), setup_bytes.clone());
+
+        let dest = temp_dir("setup-update-ok");
+        let outcome = run_setup_update(
+            &ReleaseVersion::new(1, 3, 0),
+            FakeTransport {
+                routes: routes_map.clone(),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            SetupUpdateOutcome::Downloaded {
+                version: ReleaseVersion::new(1, 4, 0),
+                setup_path: dest.join("AdaptiveDPI-Setup-v1.4.0.exe"),
+            }
+        );
+        assert_eq!(fs::read(dest.join("AdaptiveDPI-Setup-v1.4.0.exe")).unwrap(), setup_bytes);
+
+        let up_to_date = run_setup_update(
+            &ReleaseVersion::new(1, 4, 0),
+            FakeTransport {
+                routes: routes_map.clone(),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(
+            up_to_date,
+            SetupUpdateOutcome::UpToDate {
+                version: ReleaseVersion::new(1, 4, 0),
+            }
+        );
+
+        // Missing setup-release.json
+        let mut missing_routes = std::collections::BTreeMap::new();
+        missing_routes.insert(
+            adpi_service::update::LATEST_STABLE_RELEASE_URL.to_owned(),
+            br#"{"tag_name":"v1.4.0","draft":false,"prerelease":false,"assets":[]}"#.to_vec(),
+        );
+        let err = run_setup_update(
+            &ReleaseVersion::new(1, 3, 0),
+            FakeTransport {
+                routes: missing_routes,
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            &dest,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            UpdateError::MissingAsset(name) if name == adpi_service::update::SETUP_MANIFEST_ASSET
+        ));
+
+        let _ = fs::remove_dir_all(dest);
     }
 }

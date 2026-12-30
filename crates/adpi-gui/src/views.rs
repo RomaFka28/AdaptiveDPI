@@ -28,6 +28,8 @@ pub enum UiAction {
     CheckUpdate,
     /// Apply a verified AdaptiveDPI service update.
     ApplyUpdate,
+    /// Download, verify, and launch the full-app installer (`AdaptiveDPI-Setup.exe`).
+    FullAppUpdate,
     /// Open the GitHub releases page in the browser.
     OpenReleasesPage,
     /// Open `%ProgramData%\AdaptiveDPI` in Windows Explorer.
@@ -256,6 +258,20 @@ pub fn render_sidebar(ui: &mut Ui, state: &mut GuiState, mood: BackdropMood) -> 
             ],
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
         );
+        if let Some(new_ver) = state.available_update_version() {
+            ui.add_space(8.0_f32);
+            if accent_button(
+                ui,
+                !state.busy,
+                &format!("Обновить до v{new_ver}"),
+                theme::ACCENT_GREEN,
+                vec2(ui.available_width(), 34.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::FullAppUpdate);
+            }
+        }
     });
 
     theme::set_glass_sidebar_backdrop(ui, bg_idx, sidebar_rect);
@@ -1294,7 +1310,24 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
         }
 
         ui.add_space(10.0_f32);
+        let available_update = state.available_update_version().map(str::to_owned);
         ui.horizontal_wrapped(|ui| {
+            if let Some(new_ver) = &available_update {
+                if accent_button(
+                    ui,
+                    !state.busy,
+                    &format!("Обновить приложение (v{new_ver})"),
+                    theme::ACCENT_GREEN,
+                    vec2(236.0_f32, 36.0_f32),
+                )
+                .clicked()
+                {
+                    action = Some(UiAction::FullAppUpdate);
+                }
+                if secondary_button(ui, !state.busy, "Только службу").clicked() {
+                    action = Some(UiAction::ApplyUpdate);
+                }
+            }
             if accent_button(
                 ui,
                 !state.busy,
@@ -1306,31 +1339,21 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
             {
                 action = Some(UiAction::CheckUpdate);
             }
-            if state.update_check.checked
-                && !state.update_check.up_to_date
-                && accent_button(
-                    ui,
-                    !state.busy,
-                    "Обновить службу",
-                    theme::ACCENT_GREEN,
-                    vec2(168.0_f32, 36.0_f32),
-                )
-                .clicked()
-            {
-                action = Some(UiAction::ApplyUpdate);
-            }
             if secondary_button(ui, true, "Открыть релизы GitHub").clicked() {
                 action = Some(UiAction::OpenReleasesPage);
             }
         });
         ui.add_space(6.0_f32);
+        let update_hint = if available_update.is_some() {
+            "Скачает подписанный установщик, проверит цифровую подпись, автоматически заменит старую версию на новую и сохранит настройки и автозапуск."
+        } else {
+            "Если в релизе обновлялся интерфейс или драйвер WinDivert, запустите новый AdaptiveDPI-Setup.exe — настройки и автозапуск сохранятся."
+        };
         ui.add(
             egui::Label::new(
-                RichText::new(
-                    "Если в релизе обновлялся интерфейс или драйвер WinDivert, запустите новый AdaptiveDPI-Setup.exe — настройки и автозапуск сохранятся.",
-                )
-                .size(12.0_f32)
-                .color(theme::TEXT_SECONDARY),
+                RichText::new(update_hint)
+                    .size(12.0_f32)
+                    .color(theme::TEXT_SECONDARY),
             )
             .wrap(),
         );
@@ -1338,6 +1361,7 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
         if state.last_action_label.as_deref().is_some_and(|label| {
             label.starts_with("Проверка обновлений")
                 || label.starts_with("Обновление службы")
+                || label.starts_with("Загрузка обновления")
                 || label.starts_with("Страница релизов")
         }) {
             render_action_feedback(ui, state);

@@ -216,8 +216,8 @@ fn remove_service_with(
         }
     }
     // Only an empty parking directory is removed immediately; if removal fails
-    // or the parked setup binary was scheduled for reboot deletion, schedule
-    // the parking directory as well.
+    // or a parked shortcut or setup binary was scheduled for reboot deletion,
+    // schedule the parking directory as well.
     if fs::remove_dir(&parking).is_err() || parked_scheduled {
         let _ = schedule_delete_on_reboot(&parking);
     }

@@ -70,6 +70,12 @@ pub const LATEST_STABLE_RELEASE_URL: &str =
     "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/latest";
 /// Asset name of the signed release manifest.
 pub const RELEASE_MANIFEST_ASSET: &str = "release.json";
+/// Asset name of the signed full-app setup manifest.
+pub const SETUP_MANIFEST_ASSET: &str = "setup-release.json";
+/// Asset name of the full-app installer binary.
+pub const SETUP_BINARY_ASSET: &str = "AdaptiveDPI-Setup.exe";
+/// Maximum accepted size of `AdaptiveDPI-Setup.exe` (64 MiB).
+pub const MAX_SETUP_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 /// Asset name of the staging manifest written next to downloaded files.
 pub const STAGED_MANIFEST_FILE: &str = "staged.json";
 /// File that records the installed version inside the install root.
@@ -646,6 +652,145 @@ impl ReleaseMetadata {
     }
 }
 
+/// Signed release metadata for the full-app installer (`setup-release.json`).
+///
+/// Kept separate from [`ReleaseMetadata`] (`release.json`) so legacy clients
+/// only see updater artifacts while newer clients can verify and download
+/// `AdaptiveDPI-Setup.exe` using the same P-256 attestation key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupReleaseMetadata {
+    /// Released version.
+    pub version: ReleaseVersion,
+    /// Release channel.
+    pub channel: ReleaseChannel,
+    /// Single installer asset (`AdaptiveDPI-Setup.exe`).
+    pub asset: ReleaseAsset,
+    /// Expected SHA-256 digest of the installer asset.
+    pub sha256: Sha256Digest,
+    /// Detached attestation covering the installer asset.
+    pub attestation: Attestation,
+}
+
+impl SetupReleaseMetadata {
+    /// Parses `setup-release.json` and validates its structure and invariants.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, UpdateError> {
+        let wire: ReleaseMetadataWire = serde_json::from_slice(bytes).map_err(|error| {
+            UpdateError::Parse(format!("setup release manifest is not valid JSON: {error}"))
+        })?;
+        let version = ReleaseVersion::parse(&wire.version)?;
+        let channel = ReleaseChannel::parse(&wire.channel)?;
+        if wire.assets.len() != 1 {
+            return Err(UpdateError::AttestationMismatch {
+                reason: format!(
+                    "setup manifest must declare exactly 1 asset ({SETUP_BINARY_ASSET}), found {}",
+                    wire.assets.len()
+                ),
+            });
+        }
+        let asset = wire.assets.into_iter().next().expect("checked len == 1");
+        if asset.name != SETUP_BINARY_ASSET {
+            return Err(forbidden_asset(
+                &asset.name,
+                "setup manifest may only declare AdaptiveDPI-Setup.exe",
+            ));
+        }
+        let Some(sha256) = wire.checksums.get(SETUP_BINARY_ASSET).copied() else {
+            return Err(UpdateError::MissingChecksum(SETUP_BINARY_ASSET.to_owned()));
+        };
+        if wire.checksums.len() != 1 {
+            let extra = wire
+                .checksums
+                .keys()
+                .find(|name| name.as_str() != SETUP_BINARY_ASSET)
+                .cloned()
+                .unwrap_or_default();
+            return Err(UpdateError::UnknownChecksum(extra));
+        }
+        let metadata = Self {
+            version,
+            channel,
+            asset,
+            sha256,
+            attestation: wire.attestation,
+        };
+        metadata.validate()?;
+        Ok(metadata)
+    }
+
+    /// Validates that the setup manifest declares only `AdaptiveDPI-Setup.exe`
+    /// with a safe URL, non-zero bounded size, matching checksum and attestation.
+    pub fn validate(&self) -> Result<(), UpdateError> {
+        if self.asset.name != SETUP_BINARY_ASSET {
+            return Err(forbidden_asset(
+                &self.asset.name,
+                "setup manifest may only declare AdaptiveDPI-Setup.exe",
+            ));
+        }
+        check_release_asset_url(&self.asset.name, &self.asset.url)?;
+        if self.asset.size == 0 {
+            return Err(UpdateError::EmptyAsset(self.asset.name.clone()));
+        }
+        if self.asset.size > MAX_SETUP_ASSET_BYTES {
+            return Err(UpdateError::ResponseTooLarge {
+                url: self.asset.url.clone(),
+                limit: usize::try_from(MAX_SETUP_ASSET_BYTES).unwrap_or(usize::MAX),
+            });
+        }
+        if self.attestation.predicate_type.trim().is_empty() {
+            return Err(UpdateError::AttestationMismatch {
+                reason: "attestation predicate_type is empty".to_owned(),
+            });
+        }
+        if self.attestation.signature.trim().is_empty() {
+            return Err(UpdateError::AttestationMismatch {
+                reason: "attestation signature is empty".to_owned(),
+            });
+        }
+        if self.attestation.subjects.len() != 1 {
+            return Err(UpdateError::AttestationMismatch {
+                reason: format!(
+                    "setup attestation must cover exactly 1 subject ({SETUP_BINARY_ASSET}), found {}",
+                    self.attestation.subjects.len()
+                ),
+            });
+        }
+        let subject = &self.attestation.subjects[0];
+        if subject.name != SETUP_BINARY_ASSET {
+            return Err(UpdateError::AttestationMismatch {
+                reason: format!(
+                    "setup attestation covers unexpected asset {}",
+                    subject.name
+                ),
+            });
+        }
+        if subject.sha256 != self.sha256 {
+            return Err(UpdateError::AttestationMismatch {
+                reason: format!(
+                    "attestation digest of {SETUP_BINARY_ASSET} does not match the release checksum"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Verifies the detached attestation over this setup manifest.
+    pub fn verify_attestation(&self, trust: &dyn AttestationTrust) -> Result<(), UpdateError> {
+        trust.verify(&self.attestation_statement(), &self.attestation.signature)
+    }
+
+    /// Builds the canonical statement the release signature must cover.
+    #[must_use]
+    pub fn attestation_statement(&self) -> AttestationStatement {
+        let mut subjects = self.attestation.subjects.clone();
+        subjects.sort();
+        AttestationStatement {
+            version: self.version,
+            channel: self.channel,
+            subjects,
+        }
+    }
+}
+
 /// Media type the release transport must request.
 ///
 /// The GitHub asset endpoint answers with JSON metadata unless the client asks
@@ -909,6 +1054,126 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         }
         metadata.validate()?;
         Ok(metadata)
+    }
+
+    /// Loads the latest stable GitHub release and parses `setup-release.json`.
+    ///
+    /// Drafts and pre-releases are refused, `setup-release.json` must be
+    /// present, its version must match the git tag, and its single asset
+    /// `AdaptiveDPI-Setup.exe` must match the release index.
+    pub fn latest_stable_setup(&mut self) -> Result<SetupReleaseMetadata, UpdateError> {
+        let url = self.latest_url.clone();
+        let body = self.get_bytes(&url, Accept::Json, MAX_MANIFEST_BYTES)?;
+        let index: ReleaseIndex = serde_json::from_slice(&body).map_err(|error| {
+            UpdateError::Parse(format!("release index is not valid JSON: {error}"))
+        })?;
+        if index.draft || index.prerelease {
+            return Err(UpdateError::NotStable {
+                reason: "latest GitHub release is a draft or pre-release".to_owned(),
+            });
+        }
+        let tag_version = ReleaseVersion::parse(&index.tag_name)?;
+        let manifest = index
+            .assets
+            .iter()
+            .find(|asset| asset.name == SETUP_MANIFEST_ASSET)
+            .ok_or_else(|| UpdateError::MissingAsset(SETUP_MANIFEST_ASSET.to_owned()))?;
+        let manifest_url = manifest.download_url().to_owned();
+        check_release_asset_url(SETUP_MANIFEST_ASSET, &manifest_url)?;
+
+        let body = self.get_bytes(&manifest_url, Accept::OctetStream, MAX_MANIFEST_BYTES)?;
+        let mut metadata = SetupReleaseMetadata::from_json(&body)?;
+        if metadata.version != tag_version {
+            return Err(UpdateError::VersionMismatch {
+                manifest: metadata.version,
+                tag: tag_version,
+            });
+        }
+        let indexed = index
+            .assets
+            .iter()
+            .find(|candidate| candidate.name == SETUP_BINARY_ASSET)
+            .ok_or_else(|| UpdateError::MissingAsset(SETUP_BINARY_ASSET.to_owned()))?;
+        if indexed.browser_download_url != metadata.asset.url {
+            return Err(UpdateError::AssetUrlRejected {
+                name: metadata.asset.name.clone(),
+                url: metadata.asset.url.clone(),
+            });
+        }
+        if indexed.size != 0 && metadata.asset.size != indexed.size {
+            return Err(UpdateError::AssetSizeMismatch {
+                name: metadata.asset.name.clone(),
+                declared: indexed.size,
+                actual: metadata.asset.size,
+            });
+        }
+        metadata.asset.url = indexed.download_url().to_owned();
+        metadata.validate()?;
+        Ok(metadata)
+    }
+
+    /// Verifies the attestation signature, downloads `AdaptiveDPI-Setup.exe`,
+    /// verifies its size and SHA-256, and writes it atomically into `dest_dir`.
+    ///
+    /// The P-256 signature is always checked BEFORE downloading any bytes.
+    pub fn download_verified_setup(
+        &mut self,
+        metadata: &SetupReleaseMetadata,
+        trust: &dyn AttestationTrust,
+        dest_dir: &Path,
+    ) -> Result<PathBuf, UpdateError> {
+        metadata.validate()?;
+        metadata.verify_attestation(trust)?;
+
+        if metadata.asset.size > MAX_SETUP_ASSET_BYTES {
+            return Err(UpdateError::ResponseTooLarge {
+                url: metadata.asset.url.clone(),
+                limit: usize::try_from(MAX_SETUP_ASSET_BYTES).unwrap_or(usize::MAX),
+            });
+        }
+        let limit = usize::try_from(MAX_SETUP_ASSET_BYTES).unwrap_or(usize::MAX);
+        let bytes = self.get_bytes(&metadata.asset.url, Accept::OctetStream, limit)?;
+        let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if metadata.asset.size != 0 && actual_size != metadata.asset.size {
+            return Err(UpdateError::AssetSizeMismatch {
+                name: metadata.asset.name.clone(),
+                declared: metadata.asset.size,
+                actual: actual_size,
+            });
+        }
+        let actual_digest = sha256(&bytes);
+        if actual_digest != metadata.sha256 {
+            return Err(UpdateError::ChecksumMismatch {
+                name: metadata.asset.name.clone(),
+                expected: metadata.sha256,
+                actual: actual_digest,
+            });
+        }
+
+        validate_plain_local_dir(dest_dir, "setup update directory", DirPresence::MayBeCreated)?;
+        fs::create_dir_all(dest_dir).map_err(|error| io_error(dest_dir, error))?;
+        let final_path = dest_dir.join(format!("AdaptiveDPI-Setup-v{}.exe", metadata.version));
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp_path = dest_dir.join(format!(
+            ".AdaptiveDPI-Setup-v{}.{}.{sequence}.tmp",
+            metadata.version,
+            std::process::id()
+        ));
+        let write_result = (|| -> Result<(), UpdateError> {
+            let mut file = fs::File::create(&temp_path).map_err(|error| io_error(&temp_path, error))?;
+            file.write_all(&bytes)
+                .map_err(|error| io_error(&temp_path, error))?;
+            file.sync_all()
+                .map_err(|error| io_error(&temp_path, error))?;
+            drop(file);
+            fs::rename(&temp_path, &final_path).map_err(|error| io_error(&final_path, error))?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        Ok(final_path)
     }
 
     /// Downloads, verifies and stages every asset of a release.

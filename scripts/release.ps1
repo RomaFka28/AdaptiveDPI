@@ -509,8 +509,44 @@ try {
         }
         Copy-Item -LiteralPath $setupSource -Destination (Join-Path $dist $setupName)
         if (-not $isPayloadOnly) {
-            $setupHash = (Get-FileHash -LiteralPath (Join-Path $dist $setupName) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $setupFile = Get-Item -LiteralPath (Join-Path $dist $setupName)
+            if (-not ($setupFile -is [System.IO.FileInfo])) {
+                throw "Release asset is not a file: $setupName"
+            }
+            $setupHash = (Get-FileHash -LiteralPath $setupFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             Add-Content -LiteralPath (Join-Path $dist 'checksums.txt') -Value "$setupHash  $setupName" -Encoding ASCII
+
+            # Separate signed manifest for full-app setup updates so legacy
+            # clients reading release.json remain 100% compatible.
+            $setupManifest = [ordered]@{
+                version = $Version
+                channel = $channel
+                assets = @(
+                    [ordered]@{
+                        name = $setupName
+                        url = "$downloadBase/v$Version/$setupName"
+                        size = $setupFile.Length
+                    }
+                )
+                checksums = [ordered]@{
+                    $setupName = $setupHash
+                }
+                attestation = [ordered]@{
+                    predicate_type = $attestationType
+                    subjects = @(
+                        [ordered]@{
+                            name = $setupName
+                            sha256 = $setupHash
+                        }
+                    )
+                    signature = $unsignedSignature
+                }
+            }
+            $setupManifestJson = ConvertTo-Json -InputObject $setupManifest -Depth 6
+            [System.IO.File]::WriteAllText(
+                (Join-Path $dist 'setup-release.json'),
+                $setupManifestJson,
+                [System.Text.UTF8Encoding]::new($false))
         }
     }
     finally {
