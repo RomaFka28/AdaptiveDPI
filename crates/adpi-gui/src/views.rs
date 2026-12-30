@@ -865,6 +865,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             });
             if state.clash_profile_path != before {
                 state.clash = Default::default();
+                state.clash_services = Default::default();
                 state.clash_services_edited = false;
                 action = Some(UiAction::CheckClashVerge);
             }
@@ -953,26 +954,37 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
                 });
             });
 
-            if let Some(fb) = state.clash.fallback_group.as_deref() {
-                ui.add_space(6.0_f32);
-                let fb_clean = sanitize_ui_emoji(fb);
-                ui.label(
-                    RichText::new(format!(
-                        "Цель правил: AdaptiveDPI (fallback) · авторезерв при сбое: {fb_clean}"
-                    ))
-                    .size(12.0_f32)
-                    .color(theme::TEXT_SECONDARY),
-                );
+            if state.clash.has_adaptive_group {
+                if let Some(fb) = state.clash.fallback_group.as_deref() {
+                    ui.add_space(6.0_f32);
+                    let fb_clean = sanitize_ui_emoji(fb);
+                    ui.label(
+                        RichText::new(format!(
+                            "Цель правил: AdaptiveDPI (fallback) · авторезерв при сбое: {fb_clean}"
+                        ))
+                        .size(12.0_f32)
+                        .color(theme::TEXT_SECONDARY),
+                    );
+                }
             }
             if state.clash.checked && state.clash.patched && !state.clash.has_adaptive_group {
                 ui.add_space(4.0_f32);
-                if state.clash.fallback_group.is_some() {
+                if let Some(fb) = state.clash.fallback_group.as_deref() {
+                    let fb_clean = sanitize_ui_emoji(fb);
                     ui.label(
-                        RichText::new(
-                            "Обнаружен старый DIRECT-патч без авторезерва — нажмите «Обновить правила в файле», чтобы перейти на AdaptiveDPI (fallback).",
-                        )
+                        RichText::new(format!(
+                            "Цель правил: DIRECT (требуется обновление для авторезерва {fb_clean})."
+                        ))
                         .size(12.0_f32)
                         .color(theme::ACCENT_AMBER),
+                    );
+                } else if state.clash.has_proxy_groups_section {
+                    ui.label(
+                        RichText::new(
+                            "В секции proxy-groups не найдена подходящая резервная группа — правила работают в прямом режиме DIRECT.",
+                        )
+                        .size(12.0_f32)
+                        .color(theme::TEXT_SECONDARY),
                     );
                 } else {
                     ui.label(
@@ -1009,8 +1021,16 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             if secondary_button(ui, !state.busy, "Проверить").clicked() {
                 action = Some(UiAction::CheckClashVerge);
             }
-            let can_restore = !state.busy && (!state.clash.checked || state.clash.patched);
-            if secondary_button(ui, can_restore, "Отменить изменения").clicked() {
+            let can_restore_backup =
+                state.clash.malformed_markers && state.clash.backup_exists;
+            let can_restore =
+                !state.busy && (!state.clash.checked || state.clash.patched || can_restore_backup);
+            let restore_label = if can_restore_backup {
+                "Восстановить из бэкапа"
+            } else {
+                "Отменить изменения"
+            };
+            if secondary_button(ui, can_restore, restore_label).clicked() {
                 action = Some(UiAction::RestoreClashVerge);
             }
             if secondary_button(ui, effective_path.is_some(), "Показать в папке").clicked()
@@ -1248,15 +1268,15 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
             None => ("Статус неизвестен", theme::TEXT_SECONDARY),
         };
         ui.horizontal_wrapped(|ui| {
-            status_badge(
-                ui,
-                state.service_status_headline(),
-                if state.service_available {
-                    theme::ACCENT_GREEN
-                } else {
+            let service_badge_color =
+                if !state.service_available || state.snapshot.fatal.is_some() {
                     theme::ACCENT_RED
-                },
-            );
+                } else if state.snapshot.paused {
+                    theme::ACCENT_AMBER
+                } else {
+                    theme::ACCENT_GREEN
+                };
+            status_badge(ui, state.service_status_headline(), service_badge_color);
             status_badge(ui, auto_text, auto_color);
         });
         ui.add_space(10.0_f32);
@@ -1355,13 +1375,15 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
             });
         }
 
+        let available_update = state.available_update_version().map(str::to_owned);
         if state.update_check.checked {
             ui.add_space(8.0_f32);
+            let is_up_to_date_display = available_update.is_none() && state.update_check.up_to_date;
             ui.add(
                 egui::Label::new(
                     RichText::new(&state.update_check.summary)
                         .size(13.0_f32)
-                        .color(if state.update_check.up_to_date {
+                        .color(if is_up_to_date_display {
                             theme::ACCENT_GREEN
                         } else {
                             theme::ACCENT_AMBER
@@ -1372,7 +1394,6 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
         }
 
         ui.add_space(10.0_f32);
-        let available_update = state.available_update_version().map(str::to_owned);
         ui.horizontal_wrapped(|ui| {
             if let Some(new_ver) = &available_update {
                 if accent_button(
@@ -1386,7 +1407,12 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
                 {
                     action = Some(UiAction::FullAppUpdate);
                 }
-                if secondary_button(ui, !state.busy, "Только службу").clicked() {
+                let service_lagging = state
+                    .snapshot
+                    .version
+                    .as_deref()
+                    .is_some_and(|svc| crate::model::is_version_newer(new_ver, svc));
+                if service_lagging && secondary_button(ui, !state.busy, "Только службу").clicked() {
                     action = Some(UiAction::ApplyUpdate);
                 }
             }

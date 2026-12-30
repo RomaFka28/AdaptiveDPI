@@ -43,7 +43,14 @@ function Sign-ManifestFile {
         throw "$Path has no attestation block; regenerate it with scripts/release.ps1"
     }
 
-    $subjects = @($manifest.attestation.subjects | Sort-Object -Property name -CaseSensitive)
+    $subjects = @($manifest.attestation.subjects)
+    [System.Array]::Sort(
+        $subjects,
+        [System.Comparison[object]]{
+            param($a, $b)
+            [System.StringComparer]::Ordinal.Compare([string]$a.name, [string]$b.name)
+        }
+    )
     $builder = New-Object System.Text.StringBuilder
     [void]$builder.Append("adaptivedpi-attestation-v1`n")
     [void]$builder.Append("version=$($manifest.version)`n")

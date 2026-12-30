@@ -48,8 +48,8 @@ pub const P256_SIGNATURE_BYTES: usize = 64;
 pub const P256_PUBLIC_KEY_BYTES: usize = 65;
 /// Coordinate length of a P-256 point.
 const P256_COORDINATE_BYTES: usize = 32;
-/// Maximum body size accepted from one HTTPS response (32 MiB).
-pub const MAX_HTTPS_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum body size accepted from one HTTPS response (64 MiB).
+pub const MAX_HTTPS_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Total wall-clock deadline for one HTTPS request.
 pub const HTTPS_TOTAL_DEADLINE: Duration = Duration::from_secs(120);
 /// Resolver timeout passed to WinHttpSetTimeouts.

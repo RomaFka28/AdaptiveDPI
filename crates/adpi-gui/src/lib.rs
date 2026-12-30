@@ -2076,4 +2076,124 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn parse_status_snapshot_handles_boolean_fatal_and_detached_pill() {
+        use crate::model::{build_pills, parse_status_snapshot, ClashSnapshot, PillStatus};
+
+        let fatal_bool = parse_status_snapshot(&serde_json::json!({
+            "state": "running",
+            "fatal": true,
+            "pipeline": "detached"
+        }));
+        assert!(fatal_bool.fatal.is_some());
+        let pills = build_pills(&fatal_bool, &ClashSnapshot::default(), true);
+        assert_eq!(pills[0].status, PillStatus::Offline);
+        assert_eq!(pills[0].value, "Fault");
+
+        let detached = parse_status_snapshot(&serde_json::json!({
+            "state": "running",
+            "fatal": false,
+            "pipeline": "detached"
+        }));
+        assert!(detached.fatal.is_none());
+        let pills = build_pills(&detached, &ClashSnapshot::default(), true);
+        assert_eq!(pills[0].status, PillStatus::Warning);
+        assert_eq!(pills[0].value, "detached");
+    }
+
+    #[test]
+    fn not_installed_code_is_classified_and_formatted() {
+        use crate::ipc_client::classify_elevated_helper_exit_code;
+        use crate::model::format_cli_error;
+
+        assert_eq!(
+            classify_elevated_helper_exit_code(
+                CliAction::StartService,
+                false,
+                "",
+                r#"{"code":"not_installed","message":"missing"}"#
+            ),
+            20
+        );
+        assert!(format_cli_error(r#"{"code":"not_installed","message":"missing"}"#)
+            .contains("не установлена"));
+    }
+
+    #[test]
+    fn sanitize_ui_emoji_converts_flags_and_strips_zwj_modifiers() {
+        use crate::model::sanitize_ui_emoji;
+
+        let raw = "🇺🇸\u{FE0F} US\u{200D}Node \u{1F3FB}\u{FE0E}\u{20E3}";
+        assert_eq!(sanitize_ui_emoji(raw), "[US] USNode");
+    }
+
+    #[test]
+    fn clash_status_distinguishes_no_groups_from_no_fallback_and_keeps_malformed_flag() {
+        use crate::model::{format_clash_status_summary, parse_clash_status};
+
+        let no_fallback = serde_json::json!({
+            "profile": "C:\\p.yaml",
+            "has_rules_section": true,
+            "has_proxy_groups_section": true,
+            "has_adaptive_group": false,
+            "patched": true,
+            "managed_rule_count": 3,
+            "backup_exists": true,
+            "malformed_markers": false
+        });
+        let summary = format_clash_status_summary(&no_fallback.to_string()).unwrap();
+        assert!(summary.contains("не найдена подходящая резервная группа"));
+
+        let no_section = serde_json::json!({
+            "profile": "C:\\p.yaml",
+            "has_rules_section": true,
+            "has_proxy_groups_section": false,
+            "has_adaptive_group": false,
+            "patched": true,
+            "managed_rule_count": 3,
+            "backup_exists": true,
+            "malformed_markers": true
+        });
+        let parsed = parse_clash_status(&no_section);
+        assert!(parsed.malformed_markers);
+        assert!(parsed.backup_exists);
+        assert_eq!(
+            CliAction::ClashRestoreFromBackup.args(),
+            &["clash", "restore", "--from-backup"]
+        );
+    }
+
+    #[test]
+    fn full_app_update_switches_to_settings_tab() {
+        use std::sync::Arc;
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use crate::model::NavTab;
+        use crate::views::UiAction;
+
+        struct NoopRunner;
+        impl CliRunner for NoopRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: r#"{"status":"up_to_date","version":"1.0.0"}"#.to_owned(),
+                    stderr: String::new(),
+                })
+            }
+            fn run_with_profile(
+                &self,
+                action: CliAction,
+                _profile_path: Option<&str>,
+            ) -> Result<CliOutput, String> {
+                self.run(action)
+            }
+        }
+
+        let ctx = eframe::egui::Context::default();
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(NoopRunner));
+        app.trigger_ui_action(&ctx, UiAction::SelectTab(NavTab::Overview));
+        app.trigger_ui_action(&ctx, UiAction::FullAppUpdate);
+        assert_eq!(app.state().active_tab, NavTab::Settings);
+    }
 }

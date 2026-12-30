@@ -481,6 +481,7 @@ impl SetupUpdateOutcome {
 
 /// Checks `setup-release.json`, verifies its P-256 signature fail-closed, and
 /// downloads `AdaptiveDPI-Setup.exe` when the release is newer than `current_version`.
+#[cfg(test)]
 pub fn run_setup_update<Transport>(
     current_version: &ReleaseVersion,
     transport: Transport,
@@ -490,13 +491,38 @@ pub fn run_setup_update<Transport>(
 where
     Transport: ReleaseTransport,
 {
+    run_setup_update_for_versions(current_version, current_version, transport, trust, dest_dir)
+}
+
+/// Checks `setup-release.json`, verifies its P-256 signature fail-closed, and
+/// prevents downgrades below `max(version_a, version_b)`.
+///
+/// Downloading the setup matching `max` is permitted only when `min < max`
+/// so a lagging component can be aligned without allowing a downgrade.
+pub fn run_setup_update_for_versions<Transport>(
+    version_a: &ReleaseVersion,
+    version_b: &ReleaseVersion,
+    transport: Transport,
+    trust: &dyn AttestationTrust,
+    dest_dir: &Path,
+) -> Result<SetupUpdateOutcome, UpdateError>
+where
+    Transport: ReleaseTransport,
+{
+    let (min_version, max_version) = if version_a <= version_b {
+        (version_a, version_b)
+    } else {
+        (version_b, version_a)
+    };
     let mut client = ReleaseClient::new(transport);
     let metadata = client.latest_stable_setup()?;
     // Fail closed on attestation signature before reporting up-to-date or downloading.
     metadata.verify_attestation(trust)?;
-    if metadata.version <= *current_version {
+    let should_download =
+        metadata.version > *max_version || (metadata.version == *max_version && min_version < max_version);
+    if !should_download {
         return Ok(SetupUpdateOutcome::UpToDate {
-            version: metadata.version,
+            version: *max_version,
         });
     }
     let setup_path = client.download_verified_setup(&metadata, trust, dest_dir)?;
@@ -1666,7 +1692,68 @@ mod tests {
         assert_eq!(
             downgrade,
             SetupUpdateOutcome::UpToDate {
+                version: ReleaseVersion::new(1, 5, 0),
+            }
+        );
+
+        // Component alignment matrix (remote = 1.4.0):
+        // Case 1: remote == max && min < max -> downloads 1.4.0 to align lagging component.
+        let align = run_setup_update_for_versions(
+            &ReleaseVersion::new(1, 4, 0),
+            &ReleaseVersion::new(1, 3, 0),
+            FakeTransport {
+                routes: routes_map.clone(),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(
+            align,
+            SetupUpdateOutcome::Downloaded {
                 version: ReleaseVersion::new(1, 4, 0),
+                setup_path: dest.join("AdaptiveDPI-Setup-v1.4.0.exe"),
+            }
+        );
+
+        // Case 2: remote == max && min == max -> UpToDate.
+        let aligned = run_setup_update_for_versions(
+            &ReleaseVersion::new(1, 4, 0),
+            &ReleaseVersion::new(1, 4, 0),
+            FakeTransport {
+                routes: routes_map.clone(),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(
+            aligned,
+            SetupUpdateOutcome::UpToDate {
+                version: ReleaseVersion::new(1, 4, 0),
+            }
+        );
+
+        // Case 3: remote < max && remote > min -> MUST NOT downgrade.
+        let mut no_downgrade_routes = routes_map.clone();
+        no_downgrade_routes.remove(setup_api_url);
+        let no_downgrade = run_setup_update_for_versions(
+            &ReleaseVersion::new(1, 5, 0),
+            &ReleaseVersion::new(1, 3, 0),
+            FakeTransport {
+                routes: no_downgrade_routes,
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(
+            no_downgrade,
+            SetupUpdateOutcome::UpToDate {
+                version: ReleaseVersion::new(1, 5, 0),
             }
         );
 

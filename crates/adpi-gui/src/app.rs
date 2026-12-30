@@ -124,6 +124,7 @@ impl AdaptiveDpiApp {
         self.state.active_action = Some("Обновление статуса".to_owned());
         self.state.action_started_at = Some(Instant::now());
         self.cancel_flag = None;
+        self.silent_rx = None;
         let runner = Arc::clone(&self.runner);
         let profile = optional_profile(&self.state.clash_profile_path);
         let (tx, rx) = mpsc::channel();
@@ -159,6 +160,13 @@ impl AdaptiveDpiApp {
         self.state.active_action = Some(action.label().to_owned());
         self.state.action_started_at = Some(Instant::now());
         self.cancel_flag = Some(Arc::clone(&cancel));
+        self.silent_rx = None;
+        if matches!(
+            action,
+            CliAction::UpdateCheck | CliAction::UpdateApply | CliAction::UpdateSetup
+        ) {
+            self.update_check_rx = None;
+        }
         let runner = Arc::clone(&self.runner);
         let profile = optional_profile(&self.state.clash_profile_path);
         let calibrate_target = self.state.calibrate_target;
@@ -242,7 +250,11 @@ impl AdaptiveDpiApp {
         self.silent_rx = Some(rx);
         thread::spawn(move || {
             let status = run_json(runner.as_ref(), CliAction::Status, None);
-            let selection = run_json(runner.as_ref(), CliAction::ListSelection, None).ok();
+            let selection = if status.is_ok() {
+                run_json(runner.as_ref(), CliAction::ListSelection, None).ok()
+            } else {
+                None
+            };
             let autostart = run_json(runner.as_ref(), CliAction::AutostartStatus, None).ok();
             let _ = tx.send(SilentRefreshEvent {
                 status,
@@ -292,6 +304,9 @@ impl AdaptiveDpiApp {
                         }
                         if let Some(auto_val) = event.autostart {
                             self.state.apply_autostart_status_json(&auto_val);
+                        } else {
+                            self.state.autostart_enabled = None;
+                            self.state.autostart_start_mode = None;
                         }
                         self.tray.update(&self.state.tray);
                     }
@@ -299,7 +314,9 @@ impl AdaptiveDpiApp {
                 Err(mpsc::TryRecvError::Empty) => {
                     self.silent_rx = Some(rx);
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.last_refresh_at = Some(Instant::now());
+                }
             }
         }
         if let Some(rx) = self.update_check_rx.take() {
@@ -369,11 +386,15 @@ impl AdaptiveDpiApp {
                                 }
                             } else if matches!(
                                 action,
-                                CliAction::ClashSetup | CliAction::ClashRestore
+                                CliAction::ClashSetup
+                                    | CliAction::ClashRestore
+                                    | CliAction::ClashRestoreFromBackup
                             ) {
                                 self.state.clash_services_edited = false;
                             } else if action == CliAction::UpdateCheck {
                                 self.state.apply_update_check_json(&out);
+                            } else if action == CliAction::UpdateApply {
+                                self.state.update_check = Default::default();
                             }
                             let summary = match action {
                                 CliAction::StartService => {
@@ -425,7 +446,9 @@ impl AdaptiveDpiApp {
                                 CliAction::Calibrate => format_calibrate_summary(&out),
                                 CliAction::ClashStatus => format_clash_status_summary(&out),
                                 CliAction::ClashSetup => format_clash_action_summary(false, &out),
-                                CliAction::ClashRestore => format_clash_action_summary(true, &out),
+                                CliAction::ClashRestore | CliAction::ClashRestoreFromBackup => {
+                                    format_clash_action_summary(true, &out)
+                                }
                                 _ => None,
                             };
                             self.state.apply_action_result_with_summary(
@@ -452,8 +475,12 @@ impl AdaptiveDpiApp {
                             | CliAction::UpdateApply
                             | CliAction::ClashSetup
                             | CliAction::ClashRestore
+                            | CliAction::ClashRestoreFromBackup
                     ) {
                         self.start_refresh();
+                    }
+                    if action == CliAction::UpdateApply && action_ok {
+                        self.start_background_update_check();
                     }
                 }
                 Ok(WorkerEvent::FilePicked(result)) => {
@@ -466,6 +493,7 @@ impl AdaptiveDpiApp {
                         Ok(Some(path)) => {
                             self.state.clash_profile_path = path.clone();
                             self.state.clash = Default::default();
+                            self.state.clash_services = Default::default();
                             self.state.clash_services_edited = false;
                             self.state.apply_action_result_with_summary(
                                 "Профиль Clash Verge выбран",
@@ -518,6 +546,7 @@ impl AdaptiveDpiApp {
                 self.start_action(CliAction::UpdateApply);
             }
             UiAction::FullAppUpdate => {
+                self.state.set_tab(NavTab::Settings);
                 self.start_action(CliAction::UpdateSetup);
             }
             UiAction::OpenReleasesPage => {
@@ -571,7 +600,16 @@ impl AdaptiveDpiApp {
             UiAction::CancelAction => self.cancel_active_action(),
             UiAction::CheckClashVerge => self.start_action(CliAction::ClashStatus),
             UiAction::SetupClashVerge => self.start_action(CliAction::ClashSetup),
-            UiAction::RestoreClashVerge => self.start_action(CliAction::ClashRestore),
+            UiAction::RestoreClashVerge => {
+                let restore_action = if self.state.clash.malformed_markers
+                    && self.state.clash.backup_exists
+                {
+                    CliAction::ClashRestoreFromBackup
+                } else {
+                    CliAction::ClashRestore
+                };
+                self.start_action(restore_action);
+            }
             UiAction::Diagnose => self.start_action(CliAction::Diagnose),
             UiAction::Calibrate => self.start_action(CliAction::Calibrate),
             UiAction::CopyIssueReport => {

@@ -26,7 +26,8 @@ use serde_json::Value;
 use crate::{owner_transport, CliCommand, ExitCode, RunResult, IPC_RESPONSE_TIMEOUT};
 
 use super::{
-    run_setup_update, run_update, P256AttestationTrust, UpdateOptions, WinHttpReleaseTransport,
+    run_setup_update_for_versions, run_update, P256AttestationTrust, UpdateOptions,
+    WinHttpReleaseTransport,
 };
 use crate::commands::error_output;
 
@@ -129,14 +130,23 @@ fn run_setup(json: bool) -> RunResult {
             )
         }
     };
-    let install_root = std::env::var_os(super::INSTALL_ROOT_ENV)
+    let install_root = match std::env::var_os(super::INSTALL_ROOT_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("ProgramFiles")
-                .filter(|value| !value.is_empty())
-                .map(|value| PathBuf::from(value).join(PRODUCT_NAME))
-        });
+    {
+        Some(path) => {
+            if let Err(error) = validate_local_filesystem_path(&path, "updater install root") {
+                return RunResult::failed(
+                    ExitCode::Runtime,
+                    error_output(json, "update_failed", &error.to_string()),
+                );
+            }
+            Some(path)
+        }
+        None => std::env::var_os("ProgramFiles")
+            .filter(|value| !value.is_empty())
+            .map(|value| PathBuf::from(value).join(PRODUCT_NAME)),
+    };
     let data_root =
         system_program_data_directory().map(|directory| directory.join(PRODUCT_NAME));
     let installed_version = install_root.as_deref().and_then(|root| {
@@ -146,12 +156,9 @@ fn run_setup(json: bool) -> RunResult {
         }
         installer.effective_installed_version().ok().flatten()
     });
-    // If either the CLI/GUI package or the installed service is older than the
-    // release, allow downloading the newer installer while still blocking downgrades.
-    let current_version = match installed_version {
-        Some(installed) if installed < cli_version => installed,
-        _ => cli_version,
-    };
+    // Never allow downloading an installer older than max(cli_version, installed_version).
+    // Equal-to-max is allowed only when one component lags behind the other.
+    let other_version = installed_version.unwrap_or(cli_version);
     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -182,8 +189,9 @@ fn run_setup(json: bool) -> RunResult {
         }
     };
     let token = super::sanitize_update_token(std::env::var_os(super::UPDATE_TOKEN_ENV));
-    match run_setup_update(
-        &current_version,
+    match run_setup_update_for_versions(
+        &cli_version,
+        &other_version,
         WinHttpReleaseTransport::with_token(token),
         &trust,
         &dest_dir,

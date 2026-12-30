@@ -17,7 +17,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn next_temp_suffix() -> String {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{seq}", std::process::id())
+}
 
 use adpi_win::installer_windows::{
     create_secured_directory, pinned_windivert_trust_anchor, read_windivert_record,
@@ -772,6 +780,10 @@ fn copy_package(payload_dir: &Path, service_dir: &Path) -> Result<(), SetupFailu
             replace_binary_in_dir(payload_dir, service_dir, GUI_EXE)?;
             continue;
         }
+        if file_name_str.eq_ignore_ascii_case(CLI_EXE) {
+            replace_binary_in_dir(payload_dir, service_dir, CLI_EXE)?;
+            continue;
+        }
         let destination = service_dir.join(&file_name);
         fs::copy(&source, &destination).map_err(|error| copy_error(&destination, &error))?;
     }
@@ -854,7 +866,8 @@ fn stage_setup_copy_with(
     mut rename_fn: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<PathBuf, SetupFailure> {
     let destination = install_root.join(SETUP_EXE);
-    let staging = install_root.join(format!("{SETUP_EXE}.new"));
+    let suffix = next_temp_suffix();
+    let staging = install_root.join(format!("{SETUP_EXE}.new-{suffix}"));
     fs::copy(source, &staging).map_err(|error| setup_copy_error(&destination, &error))?;
     match rename_fn(&staging, &destination) {
         Ok(()) => Ok(destination),
@@ -863,7 +876,7 @@ fn stage_setup_copy_with(
                 let _ = fs::remove_file(&staging);
                 return Err(setup_copy_error(&destination, &rename_error));
             }
-            let old = install_root.join(format!("{SETUP_EXE}.old-{}", std::process::id()));
+            let old = install_root.join(format!("{SETUP_EXE}.old-{suffix}"));
             rename_fn(&destination, &old).map_err(|error| {
                 let _ = fs::remove_file(&staging);
                 setup_copy_error(&destination, &error)
@@ -909,9 +922,10 @@ pub(crate) fn replace_binary_in_dir(
         )));
     }
     let destination = dest_dir.join(binary_name);
-    let staging = dest_dir.join(format!("{binary_name}.new"));
+    let suffix = next_temp_suffix();
+    let staging = dest_dir.join(format!("{binary_name}.new-{suffix}"));
     fs::copy(&source, &staging).map_err(|error| copy_error(&staging, &error))?;
-    let old = dest_dir.join(format!("{binary_name}.old-{}", std::process::id()));
+    let old = dest_dir.join(format!("{binary_name}.old-{suffix}"));
     let had_old = match fs::rename(&destination, &old) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -1116,6 +1130,11 @@ fn synchronize_legacy_version(root: &Path) -> Result<(), SetupFailure> {
         serde_json::Value::String(env!("CARGO_PKG_VERSION").to_owned()),
     );
     let temporary = root.join("install.json.setup-tmp");
+    if let Ok(metadata) = fs::symlink_metadata(&temporary) {
+        if metadata.is_file() && !is_reparse_point(&metadata) {
+            let _ = fs::remove_file(&temporary);
+        }
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1126,8 +1145,15 @@ fn synchronize_legacy_version(root: &Path) -> Result<(), SetupFailure> {
         .write_all(state.to_string().as_bytes())
         .and_then(|()| file.sync_all());
     drop(file);
-    result.map_err(|error| copy_error(&temporary, &error))?;
-    fs::rename(&temporary, &path).map_err(|error| copy_error(&path, &error))
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(copy_error(&temporary, &error));
+    }
+    if let Err(error) = fs::rename(&temporary, &path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(copy_error(&path, &error));
+    }
+    Ok(())
 }
 
 /// Polls the service until the bypass pipeline is attached or the budget ends.
@@ -1436,20 +1462,20 @@ mod tests {
         })
         .expect("rename-aside fallback succeeds");
 
-        let expected_staging = root.join(format!("{SETUP_EXE}.new"));
-        let expected_old = root.join(format!("{SETUP_EXE}.old-{}", std::process::id()));
         assert_eq!(staged, destination);
         assert_eq!(fs::read(&destination).expect("read"), b"new setup bytes");
-        assert_eq!(
-            calls,
-            vec![
-                (expected_staging.clone(), destination.clone()),
-                (destination.clone(), expected_old.clone()),
-                (expected_staging.clone(), destination),
-            ]
-        );
-        assert!(!expected_staging.exists());
-        assert!(!expected_old.exists());
+        assert_eq!(calls.len(), 3);
+        let staging_name = calls[0].0.file_name().unwrap().to_string_lossy();
+        let old_name = calls[1].1.file_name().unwrap().to_string_lossy();
+        let pid_prefix = format!("-{}-", std::process::id());
+        assert!(staging_name.starts_with(&format!("{SETUP_EXE}.new{pid_prefix}")));
+        assert!(old_name.starts_with(&format!("{SETUP_EXE}.old{pid_prefix}")));
+        assert_eq!(calls[0].1, destination);
+        assert_eq!(calls[1].0, destination);
+        assert_eq!(calls[2].0, calls[0].0);
+        assert_eq!(calls[2].1, destination);
+        assert!(!calls[0].0.exists());
+        assert!(!calls[1].1.exists());
 
         let _ = fs::remove_dir_all(&source_dir);
         let _ = fs::remove_dir_all(&root);
@@ -1583,7 +1609,76 @@ mod tests {
             fs::read(service.join(crate::GUI_EXE)).expect("read gui"),
             b"new-gui"
         );
-        assert!(!service.join(format!("{}.new", crate::GUI_EXE)).exists());
+        assert!(
+            !service
+                .read_dir()
+                .expect("read service dir")
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".new-")),
+            "no leftover .new-* staging file"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_package_replaces_existing_cli_binary() {
+        let root = scratch("copy-package-cli");
+        let payload = root.join("payload");
+        let service = root.join("service");
+        fs::create_dir_all(&payload).expect("payload dir");
+        fs::create_dir_all(&service).expect("service dir");
+        fs::write(payload.join(crate::CLI_EXE), b"new-cli").expect("new cli");
+        fs::write(service.join(crate::CLI_EXE), b"old-cli").expect("old cli");
+
+        super::copy_package(&payload, &service).expect("copy_package succeeds");
+        assert_eq!(
+            fs::read(service.join(crate::CLI_EXE)).expect("read cli"),
+            b"new-cli"
+        );
+        assert!(
+            !service
+                .read_dir()
+                .expect("read service dir")
+                .flatten()
+                .any(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.contains(".new-") || name.contains(".old-")
+                }),
+            "no leftover staging or backup files"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn next_temp_suffix_is_monotonic() {
+        let a = super::next_temp_suffix();
+        let b = super::next_temp_suffix();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn synchronize_legacy_version_cleans_stale_tmp_and_updates_record() {
+        let root = scratch("sync-legacy-version");
+        fs::create_dir_all(&root).expect("root dir");
+        let record = root.join(super::INSTALL_RECORD);
+        fs::write(
+            &record,
+            r#"{"version":"0.0.1","channel":"stable"}"#,
+        )
+        .expect("write record");
+        let stale_tmp = root.join("install.json.setup-tmp");
+        fs::write(&stale_tmp, b"stale").expect("write stale tmp");
+
+        super::synchronize_legacy_version(&root).expect("synchronize_legacy_version succeeds");
+        assert!(!stale_tmp.exists(), "stale setup-tmp must be removed");
+        let updated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).expect("read record")).expect("parse json");
+        assert_eq!(
+            updated.get("version").and_then(|v| v.as_str()),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

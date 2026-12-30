@@ -276,7 +276,8 @@ fn park_root_file(path: &Path, parking: &Path, label: &str) -> Result<Option<Pat
     }
 }
 
-/// Moves or deletes the installed setup copy, which blocks the CLI uninstall.
+/// Parks the installed setup copy in `parking` so `adpi-cli uninstall` sees a
+/// clean root and a failed uninstall can restore it.
 fn park_setup_copy(setup_copy: &Path, parking: &Path) -> Result<Option<PathBuf>, SetupFailure> {
     match fs::symlink_metadata(setup_copy) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -284,19 +285,30 @@ fn park_setup_copy(setup_copy: &Path, parking: &Path) -> Result<Option<PathBuf>,
             "Не удалось проверить {}: {error}",
             setup_copy.display()
         ))),
-        Ok(_) => match fs::remove_file(setup_copy) {
-            Ok(()) => Ok(None),
-            Err(_) => {
-                let parked = parking.join(format!("{SETUP_EXE}.old-{}", std::process::id()));
-                fs::rename(setup_copy, &parked).map_err(|error| {
-                    SetupFailure::plain(format!(
-                        "Закройте окно AdaptiveDPI и повторите удаление: {error}"
-                    ))
-                })?;
-                Ok(Some(parked))
-            }
-        },
+        Ok(_) => {
+            let parked = parking.join(format!("{SETUP_EXE}.old-{}", std::process::id()));
+            fs::rename(setup_copy, &parked).map_err(|error| {
+                SetupFailure::plain(format!(
+                    "Закройте окно AdaptiveDPI и повторите удаление: {error}"
+                ))
+            })?;
+            Ok(Some(parked))
+        }
     }
+}
+
+fn is_old_binary_backup(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("adpi-gui.exe.old-") || lower.starts_with("adpi-cli.exe.old-")
+}
+
+fn is_file_locked_error(error: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
 }
 
 /// Removes the package files from the parked directory and the directory
@@ -313,6 +325,35 @@ fn remove_parked_package(parked: &Path) -> Result<(), SetupFailure> {
             }
         }
     }
+    let mut reboot_scheduled = false;
+    if let Ok(entries) = fs::read_dir(parked) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name_str = file_name.to_string_lossy();
+            if !is_old_binary_backup(&name_str) {
+                continue;
+            }
+            let path = entry.path();
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if is_file_locked_error(&error) => {
+                    if schedule_delete_on_reboot(&path).is_ok() {
+                        reboot_scheduled = true;
+                    } else {
+                        println!(
+                            "Не удалось запланировать удаление старого файла {name_str}: {error}"
+                        );
+                    }
+                }
+                Err(error) => {
+                    return Err(SetupFailure::plain(format!(
+                        "Не удалось удалить файл пакета {name_str}: {error}"
+                    )))
+                }
+            }
+        }
+    }
     let remaining: Vec<String> = fs::read_dir(parked)
         .map(|entries| {
             entries
@@ -323,11 +364,13 @@ fn remove_parked_package(parked: &Path) -> Result<(), SetupFailure> {
         .unwrap_or_default();
     if remaining.is_empty() {
         let _ = fs::remove_dir(parked);
-    } else {
+    } else if !reboot_scheduled {
         println!(
             "В папке службы остались посторонние файлы ({}); они сохранены.",
             remaining.join(", ")
         );
+    } else {
+        let _ = schedule_delete_on_reboot(parked);
     }
     Ok(())
 }
@@ -542,7 +585,13 @@ mod tests {
         let root = scratch("remove-parked-gui");
         let parked = root.join("service");
         fs::create_dir_all(&parked).expect("parked service dir");
-        for name in ["adpi-cli.exe", "adpi-service.exe", "adpi-gui.exe"] {
+        for name in [
+            "adpi-cli.exe",
+            "adpi-service.exe",
+            "adpi-gui.exe",
+            "adpi-gui.exe.old-123-0",
+            "adpi-cli.exe.old-123-1",
+        ] {
             fs::write(parked.join(name), b"bin").expect("write stub");
         }
 
@@ -550,6 +599,43 @@ mod tests {
         assert!(!parked.exists(), "parked dir must be removed when empty");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_parks_setup_copy_and_restores_on_failure() {
+        let program_files = scratch("setup-copy-rollback");
+        let install_root = program_files.join(PRODUCT_DIR);
+        let service_dir = install_root.join(SERVICE_SUBDIR);
+        fs::create_dir_all(&service_dir).expect("service dir");
+        fs::write(service_dir.join("adpi-cli.exe"), b"cli").expect("cli stub");
+        let setup_copy = install_root.join(crate::SETUP_EXE);
+        fs::write(&setup_copy, b"setup").expect("setup stub");
+
+        let err = remove_service_with(
+            &install_root,
+            &service_dir,
+            |pf| {
+                let p = pf.join("parking");
+                fs::create_dir_all(&p).expect("parking");
+                Ok(p)
+            },
+            |_| panic!("extract must not be called when parked cli exists"),
+            |_cli, _args, _parking| {
+                assert!(
+                    !setup_copy.exists(),
+                    "adpi-setup.exe must be parked before adpi-cli uninstall"
+                );
+                Err(crate::SetupFailure::plain("simulated failure".to_owned()))
+            },
+        )
+        .expect_err("simulated cli failure must propagate");
+        assert!(err.to_string().contains("simulated failure"));
+        assert_eq!(
+            fs::read(&setup_copy).expect("setup copy restored after failure"),
+            b"setup"
+        );
+
+        let _ = fs::remove_dir_all(&program_files);
     }
 
     #[test]
