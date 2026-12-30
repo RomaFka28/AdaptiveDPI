@@ -1503,4 +1503,52 @@ rules:
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn patch_with_explicit_youtube_and_profile_without_proxy_groups() {
+        let dir = temp_dir("yt-and-nogroups");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(
+            cfg.join("domains.toml"),
+            concat!(
+                "version = 1\n",
+                "[[rules]]\npattern = \"discord.com\"\naction = \"allow\"\nstrategy_candidates = []\n",
+                "[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = []\n",
+            ),
+        )
+        .unwrap();
+
+        let profile_no_groups = dir.join("nogroups.yaml");
+        fs::write(&profile_no_groups, "rules:\n  - MATCH,DIRECT\n").unwrap();
+        let res = run(
+            &ClashAction::Patch {
+                profile: Some(profile_no_groups.display().to_string()),
+                config_dir: Some(cfg.display().to_string()),
+                services: Some(vec![ClashServiceGroup::Youtube]),
+            },
+            true,
+        );
+        assert_eq!(res.code, ExitCode::Ok);
+        let json_out: serde_json::Value = serde_json::from_str(&res.stdout).unwrap();
+        assert_eq!(json_out["has_adaptive_group"], json!(false));
+        assert_eq!(json_out["target"], json!("DIRECT"));
+        assert_eq!(json_out["services"], json!(["youtube"]));
+        assert_eq!(json_out["managed_rule_count"], json!(1));
+
+        let status = run(
+            &ClashAction::Status {
+                profile: Some(profile_no_groups.display().to_string()),
+            },
+            true,
+        );
+        assert_eq!(status.code, ExitCode::Ok);
+        let st: serde_json::Value = serde_json::from_str(&status.stdout).unwrap();
+        assert_eq!(st["has_proxy_groups_section"], json!(false));
+        assert_eq!(st["has_adaptive_group"], json!(false));
+        assert_eq!(st["active_services"], json!(["youtube"]));
+        assert!(st["fallback_group"].is_null());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -747,10 +747,22 @@ mod tests {
         assert!(ftext.contains("🛡️ AdaptiveDPI"), "got: {ftext}");
         assert!(ftext.contains("авторезерв: 🚀 Proxy"), "got: {ftext}");
 
-        let legacy_status = r#"{"backup_exists":true,"has_rules_section":true,"malformed_markers":false,"managed_rule_count":12,"patched":true,"profile":"C:\\p.yaml","has_adaptive_group":false,"fallback_group":"Proxy"}"#;
+        let legacy_status = r#"{"backup_exists":true,"has_rules_section":true,"has_proxy_groups_section":true,"malformed_markers":false,"managed_rule_count":12,"patched":true,"profile":"C:\\p.yaml","has_adaptive_group":false,"fallback_group":"Proxy"}"#;
         let ltext =
             crate::model::format_clash_status_summary(legacy_status).expect("legacy summary");
         assert!(ltext.contains("старый DIRECT-патч"), "got: {ltext}");
+
+        let no_groups_status = r#"{"backup_exists":true,"has_rules_section":true,"has_proxy_groups_section":false,"malformed_markers":false,"managed_rule_count":12,"patched":true,"profile":"C:\\p.yaml","has_adaptive_group":false,"fallback_group":null}"#;
+        let ngtext =
+            crate::model::format_clash_status_summary(no_groups_status).expect("no-groups summary");
+        assert!(
+            ngtext.contains("нет секции proxy-groups"),
+            "got: {ngtext}"
+        );
+        assert!(
+            !ngtext.contains("старый DIRECT-патч"),
+            "must not warn legacy when no proxy-groups: {ngtext}"
+        );
 
         let fallback_patch = "profile: C:\\p.yaml\nchanged: true\nmanaged_rules: 12\nbackup_created: false\nhas_adaptive_group: true\nfallback_group: 🚀 Proxy\n";
         let fptext =
@@ -1061,6 +1073,29 @@ mod tests {
         let empty_sel = crate::model::ClashServiceSelection::from_service_names(&[]);
         assert!(!empty_sel.any_selected());
         assert_eq!(empty_sel.as_cli_csv(), None);
+
+        // Default summary reflects fallback vs DIRECT and stores has_proxy_groups_section.
+        let mut no_groups_state = GuiState::new();
+        no_groups_state.apply_clash_status_json(&serde_json::json!({
+            "profile": r"C:\ng.yaml",
+            "patched": true,
+            "has_proxy_groups_section": false,
+            "has_adaptive_group": false,
+            "fallback_group": null
+        }));
+        assert!(!no_groups_state.clash.has_proxy_groups_section);
+        assert_eq!(no_groups_state.clash.summary, "DIRECT rules active");
+
+        let mut fb_state = GuiState::new();
+        fb_state.apply_clash_status_json(&serde_json::json!({
+            "profile": r"C:\fb.yaml",
+            "patched": true,
+            "has_proxy_groups_section": true,
+            "has_adaptive_group": true,
+            "fallback_group": "Proxy"
+        }));
+        assert!(fb_state.clash.has_proxy_groups_section);
+        assert_eq!(fb_state.clash.summary, "🛡️ AdaptiveDPI fallback active");
     }
 
     #[test]

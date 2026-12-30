@@ -484,3 +484,173 @@ fn upgrade_old_direct_patch_and_fallback_when_no_proxy_groups() {
     let filtered = collect_target_rules(&rules, CLASH_ADAPTIVE_GROUP_NAME, &[ClashServiceGroup::Roblox]);
     assert!(filtered.is_empty());
 }
+
+#[test]
+fn fallback_handles_zero_and_four_space_indents_and_crlf_roundtrip() {
+    let rules = vec![allow_rule("discord.com", &[])];
+
+    // 0-space indent in proxy-groups:.
+    let zero_indent = "proxy-groups:\n- name: Proxy\n  type: select\nrules:\n- MATCH,Proxy\n";
+    let out0 = patch_clash_profile_with_fallback(
+        zero_indent,
+        &rules,
+        &ClashServiceGroup::DEFAULT_CLASH,
+    )
+    .expect("0-space indent");
+    assert!(out0.has_adaptive_group);
+    assert!(out0.yaml.contains(&format!("{CLASH_GROUP_BLOCK_BEGIN}\n- name:")));
+    assert_eq!(
+        restore_clash_profile(&out0.yaml).expect("restore 0").yaml,
+        zero_indent
+    );
+
+    // 4-space indent in proxy-groups:.
+    let four_indent = "proxy-groups:\n    - name: Proxy\n      type: select\nrules:\n    - MATCH,Proxy\n";
+    let out4 = patch_clash_profile_with_fallback(
+        four_indent,
+        &rules,
+        &ClashServiceGroup::DEFAULT_CLASH,
+    )
+    .expect("4-space indent");
+    assert!(out4.has_adaptive_group);
+    assert!(out4.yaml.contains(&format!("    {CLASH_GROUP_BLOCK_BEGIN}\n")));
+    assert_eq!(
+        restore_clash_profile(&out4.yaml).expect("restore 4").yaml,
+        four_indent
+    );
+
+    // CRLF roundtrip.
+    let crlf_yaml = "proxy-groups:\r\n  - name: Proxy\r\n    type: select\r\nrules:\r\n  - MATCH,Proxy\r\n";
+    let out_crlf = patch_clash_profile_with_fallback(
+        crlf_yaml,
+        &rules,
+        &ClashServiceGroup::DEFAULT_CLASH,
+    )
+    .expect("crlf patch");
+    assert!(out_crlf.yaml.contains("\r\n"));
+    assert!(!out_crlf.yaml.replace("\r\n", "").contains('\n'));
+    let restored = restore_clash_profile(&out_crlf.yaml).expect("crlf restore");
+    assert_eq!(restored.yaml, crlf_yaml);
+
+    // Tab-indented proxy-groups: is rejected.
+    let tab_groups = "proxy-groups:\n\t- name: Proxy\n\t  type: select\nrules:\n  - MATCH,Proxy\n";
+    assert!(matches!(
+        patch_clash_profile_with_fallback(tab_groups, &rules, &ClashServiceGroup::DEFAULT_CLASH),
+        Err(ClashPatchError::InvalidRulesSection(_))
+    ));
+}
+
+#[test]
+fn detect_fallback_decodes_unicode_escapes_quotes_key_order_and_flow_style() {
+    let unicode_escaped = concat!(
+        "proxy-groups:\n",
+        "  - name: \"\\uD83D\\uDE80 Proxy\"\n",
+        "    type: select\n",
+    );
+    assert_eq!(detect_fallback_group(unicode_escaped), Some("🚀 Proxy".to_owned()));
+
+    let u8_escaped = concat!(
+        "proxy-groups:\n",
+        "  - name: \"\\U0001F680 Proxy\"\n",
+        "    type: select\n",
+    );
+    assert_eq!(detect_fallback_group(u8_escaped), Some("🚀 Proxy".to_owned()));
+
+    // Single quote inside fallback group name is escaped in output YAML.
+    let quoted_name = concat!(
+        "proxy-groups:\n",
+        "  - name: 'Team''s Select'\n",
+        "    type: select\n",
+        "rules:\n",
+        "  - MATCH,DIRECT\n",
+    );
+    let out = patch_clash_profile_with_fallback(
+        quoted_name,
+        &[allow_rule("discord.com", &[])],
+        &ClashServiceGroup::DEFAULT_CLASH,
+    )
+    .expect("patch quoted name");
+    assert!(out.yaml.contains("- 'Team''s Select'\n"));
+    let st = inspect_clash_profile(&out.yaml).expect("inspect quoted");
+    assert_eq!(st.fallback_group.as_deref(), Some("Team's Select"));
+
+    // Nested proxies: list items must not close group before type: appears;
+    // type: before name: and flow-style must also be detected.
+    let complex_order = concat!(
+        "proxy-groups:\n",
+        "  - name: FirstFallback\n",
+        "    proxies:\n",
+        "      - node-a\n",
+        "      - node-b\n",
+        "    type: url-test\n",
+        "  - type: select\n",
+        "    name: TypeFirstSelect\n",
+        "---\n",
+        "ignored: true\n",
+    );
+    assert_eq!(
+        detect_fallback_group(complex_order),
+        Some("TypeFirstSelect".to_owned())
+    );
+
+    let flow_style = concat!(
+        "proxy-groups:\n",
+        "  - { name: 'AutoNode', type: url-test }\n",
+        "  - { type: 'select', name: 'FlowSelect' }\n",
+    );
+    assert_eq!(detect_fallback_group(flow_style), Some("FlowSelect".to_owned()));
+
+    // Control characters and Unicode line separators are rejected as unsafe.
+    let bad_ctrl = "proxy-groups:\n  - name: \"Bad\\nName\"\n    type: select\n";
+    assert_eq!(detect_fallback_group(bad_ctrl), None);
+    let bad_ls = "proxy-groups:\n  - name: \"Bad\\u2028Name\"\n    type: select\n";
+    assert_eq!(detect_fallback_group(bad_ls), None);
+    let bad_unknown = "proxy-groups:\n  - name: \"Bad\\qName\"\n    type: select\n";
+    assert_eq!(detect_fallback_group(bad_unknown), None);
+}
+
+#[test]
+fn overlapping_rule_and_group_markers_are_rejected_without_panicking() {
+    let overlapping = format!(
+        "proxy-groups:\n  {CLASH_GROUP_BLOCK_BEGIN}\n  {CLASH_BLOCK_BEGIN}\n  {CLASH_GROUP_BLOCK_END}\n  {CLASH_BLOCK_END}\n"
+    );
+    let status = inspect_clash_profile(&overlapping).expect("inspect overlapping");
+    assert!(status.malformed_markers);
+    assert!(!status.patched);
+    assert!(!status.has_adaptive_group);
+
+    assert!(matches!(
+        patch_clash_profile_with_fallback(
+            &overlapping,
+            &[allow_rule("discord.com", &[])],
+            &ClashServiceGroup::DEFAULT_CLASH,
+        ),
+        Err(ClashPatchError::MalformedMarkers(_))
+    ));
+    assert!(matches!(
+        restore_clash_profile(&overlapping),
+        Err(ClashPatchError::MalformedMarkers(_))
+    ));
+}
+
+#[test]
+fn shipped_domains_toml_allow_rules_classify_as_expected() {
+    let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/domains.toml"))
+        .expect("read config/domains.toml");
+    let parsed = adpi_config::parse_domains_file(&raw).expect("parse config/domains.toml");
+    let allow_rules: Vec<_> = parsed
+        .rules
+        .iter()
+        .filter(|r| r.action == RuleAction::Allow)
+        .collect();
+    assert!(!allow_rules.is_empty());
+
+    let with_yt = collect_target_rules(&parsed.rules, CLASH_ADAPTIVE_GROUP_NAME, &ClashServiceGroup::ALL);
+    let without_yt = collect_target_rules(
+        &parsed.rules,
+        CLASH_ADAPTIVE_GROUP_NAME,
+        &ClashServiceGroup::DEFAULT_CLASH,
+    );
+    assert!(with_yt.len() > without_yt.len(), "default clash must exclude YouTube rules");
+    assert!(!without_yt.iter().any(|r| r.contains("youtube") || r.contains("googlevideo")));
+}

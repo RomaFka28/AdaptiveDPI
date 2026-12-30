@@ -367,6 +367,11 @@ impl AdaptiveDpiApp {
                                 if let Ok(val) = serde_json::from_str::<Value>(&out) {
                                     self.state.apply_clash_status_json(&val);
                                 }
+                            } else if matches!(
+                                action,
+                                CliAction::ClashSetup | CliAction::ClashRestore
+                            ) {
+                                self.state.clash_services_edited = false;
                             } else if action == CliAction::UpdateCheck {
                                 self.state.apply_update_check_json(&out);
                             }

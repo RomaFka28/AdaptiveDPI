@@ -586,7 +586,38 @@ fn escape_single_quoted(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-fn unquote_yaml_value(raw: &str) -> String {
+fn is_safe_yaml_scalar(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}'))
+}
+
+fn ensure_blocks_disjoint(
+    a: Option<&BlockRange>,
+    b: Option<&BlockRange>,
+) -> Result<(), ClashPatchError> {
+    if let (Some(a), Some(b)) = (a, b) {
+        if a.begin_line <= b.end_line && b.begin_line <= a.end_line {
+            return Err(ClashPatchError::MalformedMarkers(
+                "overlapping AdaptiveDPI rule and proxy-group blocks".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_hex_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, count: usize) -> Option<u32> {
+    let mut val = 0_u32;
+    for _ in 0..count {
+        let ch = chars.next()?;
+        let digit = ch.to_digit(16)?;
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+fn unquote_yaml_value(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix('\'') {
         let mut out = String::new();
@@ -597,31 +628,71 @@ fn unquote_yaml_value(raw: &str) -> String {
                     out.push('\'');
                     chars.next();
                 } else {
-                    break;
+                    return Some(out);
                 }
             } else {
                 out.push(ch);
             }
         }
-        return out;
+        return None;
     }
     if let Some(rest) = trimmed.strip_prefix('"') {
         let mut out = String::new();
-        let mut chars = rest.chars();
+        let mut chars = rest.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
+                let esc = chars.next()?;
+                match esc {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '/' => out.push('/'),
+                    '0' => out.push('\0'),
+                    'a' => out.push('\x07'),
+                    'b' => out.push('\x08'),
+                    't' => out.push('\t'),
+                    'n' => out.push('\n'),
+                    'v' => out.push('\x0b'),
+                    'f' => out.push('\x0c'),
+                    'r' => out.push('\r'),
+                    'e' => out.push('\x1b'),
+                    'x' => {
+                        let code = parse_hex_digits(&mut chars, 2)?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    'u' => {
+                        let code = parse_hex_digits(&mut chars, 4)?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if chars.next()? != '\\' || chars.next()? != 'u' {
+                                return None;
+                            }
+                            let low = parse_hex_digits(&mut chars, 4)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let combined =
+                                0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            out.push(char::from_u32(combined)?);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(code)?);
+                        }
+                    }
+                    'U' => {
+                        let code = parse_hex_digits(&mut chars, 8)?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
                 }
             } else if ch == '"' {
-                break;
+                return Some(out);
             } else {
                 out.push(ch);
             }
         }
-        return out;
+        return None;
     }
-    strip_inline_comment(trimmed).trim().to_owned()
+    Some(strip_inline_comment(trimmed).trim().to_owned())
 }
 
 fn extract_yaml_field_value(line: &str, field: &str) -> Option<String> {
@@ -637,7 +708,81 @@ fn extract_yaml_field_value(line: &str, field: &str) -> Option<String> {
     if val.is_empty() {
         return None;
     }
-    Some(unquote_yaml_value(val))
+    unquote_yaml_value(val)
+}
+
+fn split_flow_entries(inner: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b',' => {
+                    entries.push(&inner[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if start <= inner.len() {
+        entries.push(&inner[start..]);
+    }
+    entries
+}
+
+fn parse_flow_group_mapping(after_dash: &str) -> Option<(Option<String>, Option<String>)> {
+    let no_comment = strip_inline_comment(after_dash).trim();
+    let inner = no_comment.strip_prefix('{')?.strip_suffix('}')?;
+    let mut name: Option<String> = None;
+    let mut kind: Option<String> = None;
+    for entry in split_flow_entries(inner) {
+        let e = entry.trim();
+        if e.is_empty() {
+            continue;
+        }
+        if let Some(rest) = e.strip_prefix("name").and_then(|s| s.trim_start().strip_prefix(':')) {
+            name = unquote_yaml_value(rest);
+        } else if let Some(rest) = e.strip_prefix("type").and_then(|s| s.trim_start().strip_prefix(':')) {
+            kind = unquote_yaml_value(rest);
+        }
+    }
+    Some((name, kind))
+}
+
+fn is_yaml_doc_marker(content: &str) -> bool {
+    let Some(rest) = content
+        .strip_prefix("---")
+        .or_else(|| content.strip_prefix("..."))
+    else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') || rest.starts_with('#')
 }
 
 fn section_end_line(lines: &[LineSpan<'_>], header_idx: usize) -> usize {
@@ -645,6 +790,9 @@ fn section_end_line(lines: &[LineSpan<'_>], header_idx: usize) -> usize {
         let content = line.content;
         if content.is_empty() {
             continue;
+        }
+        if is_yaml_doc_marker(content) {
+            return idx;
         }
         let first = content.as_bytes()[0];
         if first != b' ' && first != b'\t' && first != b'#' && first != b'-' && content.contains(':')
@@ -670,8 +818,9 @@ pub fn detect_fallback_group(yaml: &str) -> Option<String> {
         .position(|line| is_top_level_proxy_groups_line(line.content))?;
     let end_idx = section_end_line(&lines, header_idx);
 
-    let mut groups: Vec<(String, Option<String>)> = Vec::new();
-    let mut current: Option<(String, Option<String>)> = None;
+    let mut groups: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut current: Option<(Option<String>, Option<String>)> = None;
+    let mut item_indent: Option<usize> = None;
     let mut in_managed_block = false;
 
     for line in &lines[header_idx + 1..end_idx] {
@@ -690,17 +839,34 @@ pub fn detect_fallback_group(yaml: &str) -> Option<String> {
         if in_managed_block || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        let leading_ws_len = line.content.len() - line.content.trim_start().len();
         if trimmed.starts_with('-') {
-            if let Some(g) = current.take() {
-                groups.push(g);
+            if item_indent.is_none() {
+                item_indent = Some(leading_ws_len);
             }
-            if let Some(name) = extract_yaml_field_value(line.content, "name") {
+            if Some(leading_ws_len) == item_indent {
+                if let Some(g) = current.take() {
+                    groups.push(g);
+                }
+                let after_dash = trimmed.strip_prefix('-').unwrap_or("").trim_start();
+                if after_dash.starts_with('{') {
+                    if let Some(parsed) = parse_flow_group_mapping(after_dash) {
+                        groups.push(parsed);
+                    }
+                    continue;
+                }
+                let name = extract_yaml_field_value(line.content, "name");
                 let kind = extract_yaml_field_value(line.content, "type");
                 current = Some((name, kind));
             }
             continue;
         }
-        if let Some((_, ref mut kind)) = current {
+        if let Some((ref mut name, ref mut kind)) = current {
+            if name.is_none() {
+                if let Some(n) = extract_yaml_field_value(line.content, "name") {
+                    *name = Some(n);
+                }
+            }
             if kind.is_none() {
                 if let Some(t) = extract_yaml_field_value(line.content, "type") {
                     *kind = Some(t);
@@ -714,7 +880,8 @@ pub fn detect_fallback_group(yaml: &str) -> Option<String> {
 
     let candidates: Vec<(String, Option<String>)> = groups
         .into_iter()
-        .filter(|(name, _)| name != CLASH_ADAPTIVE_GROUP_NAME)
+        .filter_map(|(name, kind)| name.map(|n| (n, kind)))
+        .filter(|(name, _)| name != CLASH_ADAPTIVE_GROUP_NAME && is_safe_yaml_scalar(name))
         .collect();
 
     if let Some((name, _)) = candidates
@@ -737,7 +904,17 @@ fn format_group_block(
     fallback_group: &str,
     health_check_url: &str,
     newline: &str,
-) -> String {
+) -> Result<String, ClashPatchError> {
+    if !is_safe_yaml_scalar(fallback_group) {
+        return Err(ClashPatchError::InvalidRule(
+            "fallback proxy-group name contains invalid control characters".to_owned(),
+        ));
+    }
+    if !is_safe_yaml_scalar(health_check_url) {
+        return Err(ClashPatchError::InvalidRule(
+            "health-check URL contains invalid control characters".to_owned(),
+        ));
+    }
     let mut out = String::new();
     let push = |out: &mut String, text: &str| {
         out.push_str(indent);
@@ -765,25 +942,31 @@ fn format_group_block(
     push(&mut out, "  max-failed-times: 2");
     push(&mut out, "  lazy: false");
     push(&mut out, CLASH_GROUP_BLOCK_END);
-    out
+    Ok(out)
 }
 
-fn detect_proxy_groups_indent(lines: &[LineSpan<'_>], header_idx: usize) -> String {
+fn detect_proxy_groups_indent(
+    lines: &[LineSpan<'_>],
+    header_idx: usize,
+) -> Result<String, ClashPatchError> {
     let end_idx = section_end_line(lines, header_idx);
     for line in &lines[header_idx + 1..end_idx] {
         let trimmed = line.content.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        let ws_len = line.content.len() - line.content.trim_start().len();
+        let ws = &line.content[..ws_len];
+        if ws.contains('\t') {
+            return Err(ClashPatchError::InvalidRulesSection(
+                "tab-indented line in proxy-groups: is not valid YAML".to_owned(),
+            ));
+        }
         if trimmed.starts_with('-') {
-            let ws_len = line.content.len() - line.content.trim_start().len();
-            let ws = &line.content[..ws_len];
-            if !ws.contains('\t') {
-                return ws.to_owned();
-            }
+            return Ok(ws.to_owned());
         }
     }
-    "  ".to_owned()
+    Ok("  ".to_owned())
 }
 
 fn extract_fallback_from_managed_block(lines: &[LineSpan<'_>], block: &BlockRange) -> Option<String> {
@@ -799,8 +982,8 @@ fn extract_fallback_from_managed_block(lines: &[LineSpan<'_>], block: &BlockRang
         }
         if in_proxies {
             if let Some(rest) = trimmed.strip_prefix("- ") {
-                let candidate = unquote_yaml_value(rest);
-                if !candidate.is_empty() && !candidate.eq_ignore_ascii_case("DIRECT") {
+                let candidate = unquote_yaml_value(rest)?;
+                if is_safe_yaml_scalar(&candidate) && !candidate.eq_ignore_ascii_case("DIRECT") {
                     return Some(candidate);
                 }
             } else if trimmed.contains(':') {
@@ -818,7 +1001,9 @@ fn infer_active_services_from_block(lines: &[LineSpan<'_>], block: &BlockRange) 
         let Some(rest) = trimmed.strip_prefix("- ") else {
             continue;
         };
-        let body = unquote_yaml_value(rest);
+        let Some(body) = unquote_yaml_value(rest) else {
+            continue;
+        };
         let mut parts = body.split(',');
         let Some(rule_type) = parts.next().map(|s| s.trim().to_ascii_uppercase()) else {
             continue;
@@ -1081,6 +1266,7 @@ pub fn patch_clash_profile_with_fallback(
     let lines = split_lines_preserving(yaml);
     let existing_rules_block = find_managed_block(&lines)?;
     let existing_group_block = find_managed_group_block(&lines)?;
+    ensure_blocks_disjoint(existing_rules_block.as_ref(), existing_group_block.as_ref())?;
 
     let groups_idx = lines
         .iter()
@@ -1120,14 +1306,14 @@ pub fn patch_clash_profile_with_fallback(
         if let Some(block) = existing_group_block {
             let start = lines[block.begin_line].start;
             let end = lines[block.end_line].end;
-            let replacement = format_group_block(&block.indent, fb, health_url, newline);
+            let replacement = format_group_block(&block.indent, fb, health_url, newline)?;
             if yaml[start..end] != replacement {
                 edits.push((start, end, replacement));
             }
         } else if let Some(idx) = groups_idx {
             let header = lines[idx];
-            let indent = detect_proxy_groups_indent(&lines, idx);
-            let mut replacement = format_group_block(&indent, fb, health_url, newline);
+            let indent = detect_proxy_groups_indent(&lines, idx)?;
+            let mut replacement = format_group_block(&indent, fb, health_url, newline)?;
             if header.ending.is_empty() {
                 replacement.insert_str(0, newline);
             }
@@ -1242,6 +1428,7 @@ pub fn restore_clash_profile(yaml: &str) -> Result<ClashRestoreOutcome, ClashPat
     let lines = split_lines_preserving(yaml);
     let rules_block = find_managed_block(&lines)?;
     let group_block = find_managed_group_block(&lines)?;
+    ensure_blocks_disjoint(rules_block.as_ref(), group_block.as_ref())?;
 
     let mut removals: Vec<(usize, usize)> = Vec::new();
     let mut removed_rules = 0_usize;
@@ -1291,7 +1478,9 @@ pub fn inspect_clash_profile(yaml: &str) -> Result<ClashProfileStatus, ClashPatc
     let group_res = find_managed_group_block(&lines);
 
     match (rules_res, group_res) {
-        (Ok(rules_block), Ok(group_block)) => {
+        (Ok(rules_block), Ok(group_block))
+            if ensure_blocks_disjoint(rules_block.as_ref(), group_block.as_ref()).is_ok() =>
+        {
             let (patched, managed_rule_count, active_services) = match rules_block {
                 Some(ref block) => (
                     true,

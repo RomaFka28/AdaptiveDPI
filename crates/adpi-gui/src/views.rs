@@ -870,13 +870,14 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             });
             if state.clash_profile_path != before {
                 state.clash = Default::default();
+                state.clash_services_edited = false;
                 action = Some(UiAction::CheckClashVerge);
             }
         }
 
         ui.add_space(12.0_f32);
         glass_subpanel(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Какие сервисы вести через AdaptiveDPI")
                         .size(13.5_f32)
@@ -969,13 +970,23 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             }
             if state.clash.checked && state.clash.patched && !state.clash.has_adaptive_group {
                 ui.add_space(4.0_f32);
-                ui.label(
-                    RichText::new(
-                        "Обнаружен старый DIRECT-патч без авторезерва — нажмите «Обновить правила в файле», чтобы перейти на 🛡️ AdaptiveDPI.",
-                    )
-                    .size(12.0_f32)
-                    .color(theme::ACCENT_AMBER),
-                );
+                if state.clash.fallback_group.is_some() {
+                    ui.label(
+                        RichText::new(
+                            "Обнаружен старый DIRECT-патч без авторезерва — нажмите «Обновить правила в файле», чтобы перейти на 🛡️ AdaptiveDPI.",
+                        )
+                        .size(12.0_f32)
+                        .color(theme::ACCENT_AMBER),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "В профиле нет секции proxy-groups — правила работают в прямом режиме DIRECT.",
+                        )
+                        .size(12.0_f32)
+                        .color(theme::TEXT_SECONDARY),
+                    );
+                }
             }
         });
 
@@ -1015,7 +1026,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             ui.add_space(4.0_f32);
             ui.label(
                 RichText::new(
-                    "Выберите хотя бы один сервис или нажмите «Откатить изменения».",
+                    "Выберите хотя бы один сервис или нажмите «Отменить изменения».",
                 )
                 .size(12.0_f32)
                 .color(theme::ACCENT_AMBER),

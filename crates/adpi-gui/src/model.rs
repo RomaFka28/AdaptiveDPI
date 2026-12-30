@@ -273,6 +273,8 @@ pub struct ClashSnapshot {
     pub managed_rule_count: u64,
     /// Whether an `.adpi-backup` file exists alongside the profile.
     pub backup_exists: bool,
+    /// Whether the profile contains a top-level `proxy-groups:` section.
+    pub has_proxy_groups_section: bool,
     /// Whether the managed `🛡️ AdaptiveDPI` fallback proxy-group is present.
     pub has_adaptive_group: bool,
     /// Auto-detected or active fallback proxy-group name.
@@ -453,6 +455,14 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
                 .map(|s| !s.trim().is_empty())
         })
         .unwrap_or(patched);
+    let has_proxy_groups_section = value
+        .get("has_proxy_groups_section")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_adaptive_group = value
+        .get("has_adaptive_group")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let summary = value
         .get("status")
         .and_then(Value::as_str)
@@ -460,7 +470,11 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| {
             if patched {
-                "DIRECT rules active".to_owned()
+                if has_adaptive_group {
+                    "🛡️ AdaptiveDPI fallback active".to_owned()
+                } else {
+                    "DIRECT rules active".to_owned()
+                }
             } else if detected {
                 "profile found (unpatched)".to_owned()
             } else {
@@ -480,10 +494,6 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
         .unwrap_or(0);
     let backup_exists = value
         .get("backup_exists")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let has_adaptive_group = value
-        .get("has_adaptive_group")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let fallback_group = value
@@ -511,6 +521,7 @@ pub fn parse_clash_status(value: &Value) -> ClashSnapshot {
         profile_path,
         managed_rule_count,
         backup_exists,
+        has_proxy_groups_section,
         has_adaptive_group,
         fallback_group,
         active_services,
@@ -1509,9 +1520,13 @@ pub fn format_clash_status_summary(raw: &str) -> Option<String> {
             Some(format!(
                 "Профиль настроен: {rule_count} правил → 🛡️ AdaptiveDPI{fb_note}{backup_note}."
             ))
-        } else {
+        } else if fallback_group.is_some() {
             Some(format!(
                 "Обнаружен старый DIRECT-патч ({rule_count} правил) без авторезерва{backup_note}. Нажмите «Обновить правила в файле», чтобы перейти на 🛡️ AdaptiveDPI."
+            ))
+        } else {
+            Some(format!(
+                "В профиле нет секции proxy-groups — {rule_count} правил работают в прямом режиме DIRECT{backup_note}."
             ))
         }
     } else {
