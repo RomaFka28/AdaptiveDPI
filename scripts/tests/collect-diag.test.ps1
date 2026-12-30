@@ -80,7 +80,7 @@ try {
     Assert-Case 'IPv4/IPv6 pseudo values stay stable and non-IP numbers survive' {
         . $collectorScript
         Reset-IpPseudonymMap
-        $first = Protect-DiagnosticText 'peer=203.0.113.10 alt=198.51.100.7 v6=2001:db8::1 version=1.1.4 at 2026-12-28T12:34:56Z clock=12:34:56'
+        $first = Protect-DiagnosticText 'peer=203.0.113.10 alt=198.51.100.7 v6=2001:db8::1 version=1.2.0 at 2026-12-28T12:34:56Z clock=12:34:56'
         $second = Protect-DiagnosticText 'same=203.0.113.10 full=2001:db8:0:0:0:0:0:1'
 
         Assert-True (-not $first.Contains('203.0.113.10')) 'IPv4 must be removed'
@@ -89,7 +89,7 @@ try {
         Assert-True ($first.Contains('<IP-1>')) 'first IPv4 must become <IP-1>'
         Assert-True ($first.Contains('<IP-2>')) 'second IPv4 must become <IP-2>'
         Assert-True ($first.Contains('<IP-3>')) 'IPv6 must become <IP-3>'
-        Assert-True ($first.Contains('version=1.1.4')) 'version 1.1.4 must survive'
+        Assert-True ($first.Contains('version=1.2.0')) 'version 1.2.0 must survive'
         Assert-True ($first.Contains('2026-12-28T12:34:56Z')) 'ISO timestamp must survive'
         Assert-True ($first.Contains('clock=12:34:56')) 'clock time must survive'
         Assert-True ($second.Contains('<IP-1>')) 'repeated IPv4 must keep its alias'
@@ -189,10 +189,10 @@ Basic information should stay intact
                 return (New-CaptureResult -ErrorCode 'cli_missing')
             }
             if ($Arguments -like '*Invoke-AdaptiveDPIDoctor.ps1*') {
-                return (New-CaptureResult -ExitCode 0 -StdOut '{"outcome":"ok","path":"C:\\Users\\Alice\\AppData\\Roaming","unc":"\\\\fileserver\\teamshare\\Users\\Alice\\AppData","peer":"203.0.113.10","note":"Authorization: Bearer doctor-secret-token-1","version":"1.1.4"}')
+                return (New-CaptureResult -ExitCode 0 -StdOut '{"outcome":"ok","path":"C:\\Users\\Alice\\AppData\\Roaming","unc":"\\\\fileserver\\teamshare\\Users\\Alice\\AppData","peer":"203.0.113.10","note":"Authorization: Bearer doctor-secret-token-1","version":"1.2.0"}')
             }
             if ($Arguments -eq 'status --json') {
-                return (New-CaptureResult -ExitCode 0 -StdOut '{"state":"running","pipeline":"attached","peer":"203.0.113.10","ipv6":"2001:db8::1","version":"1.1.4"}')
+                return (New-CaptureResult -ExitCode 0 -StdOut '{"state":"running","pipeline":"attached","peer":"203.0.113.10","ipv6":"2001:db8::1","version":"1.2.0"}')
             }
             if ($Arguments -eq 'doctor --local --json') {
                 return (New-CaptureResult -ExitCode 1 -StdOut '{"verdict":"degraded","service":{"state":"running"}}')
@@ -227,7 +227,7 @@ Basic information should stay intact
         Assert-True ($text.Contains('<IP-1>')) 'IPv4 must be pseudonymized in the bundle'
         Assert-True (([regex]::Matches($text, [regex]::Escape('<IP-1>'))).Count -ge 2) 'the same IPv4 must share one alias across sections'
         Assert-True ($text.Contains('<IP-2>')) 'IPv6 must be pseudonymized in the bundle'
-        Assert-True ($text.Contains('1.1.4')) 'the application version must survive in the bundle'
+        Assert-True ($text.Contains('1.2.0')) 'the application version must survive in the bundle'
         Assert-True (-not $text.Contains('203.0.113.10')) 'raw IPv4 must not reach the bundle'
         Assert-True (-not $text.Contains('2001:db8')) 'raw IPv6 must not reach the bundle'
         Assert-True (-not $text.Contains('Alice')) 'raw user name must not reach the bundle'
@@ -252,7 +252,7 @@ Basic information should stay intact
         Assert-Equal 1 $document.schema_version 'JSON bundle must carry schema_version 1'
         Assert-Equal 0 $document.sections.doctor.exit_code 'doctor exit code must be numeric'
         Assert-Equal '<IP-1>' $document.sections.status.document.peer 'sanitized JSON document must keep its alias'
-        Assert-Equal '1.1.4' $document.sections.status.document.version 'version must survive JSON serialization'
+        Assert-Equal '1.2.0' $document.sections.status.document.version 'version must survive JSON serialization'
         Assert-Equal '\\<host>\<share>\Users\<user>\AppData' $document.sections.doctor.document.unc 'JSON UNC must be masked while keeping its trailing path'
         Assert-Equal 1 $document.sections.doctor_local.exit_code 'doctor --local exit code must be kept'
         Assert-True ($null -ne $document.sections.log_tail.document) 'log-tail JSON must be parsed into a document'

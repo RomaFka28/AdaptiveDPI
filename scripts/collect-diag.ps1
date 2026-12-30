@@ -138,7 +138,7 @@ function Protect-DiagnosticText {
         '$1<host>$3<share>'
     )
 
-    # IPv4 addresses; expect 4 octets so versions like 1.1.4 stay intact.
+    # IPv4 addresses; expect 4 octets so versions like 1.2.0 stay intact.
     $ipv4Pattern = '(?<![\d.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])'
     $ipv4Evaluator = [System.Text.RegularExpressions.MatchEvaluator]{
         param($match)
@@ -411,7 +411,7 @@ function Invoke-CollectDiagSelfTest {
 127.0.0.1 [::1]:10808 0.0.0.0 :: 224.0.0.251 ff02::fb 169.254.10.20 fe80::1%12
 203.0.113.10 203.0.113.10 198.51.100.7
 2001:db8::1 2001:db8::2
-version 1.1.4 timestamp 12:34:56 iso 2026-12-28T12:34:56Z
+version 1.2.0 timestamp 12:34:56 iso 2026-12-28T12:34:56Z
 C:\Users\Alice\AppData\Local\AdaptiveDPI\adaptivedpi.log
 %USERPROFILE%\AppData\Roaming\AdaptiveDPI
 /Users/alice/Library/Application Support/AdaptiveDPI
@@ -430,7 +430,7 @@ ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
         'ipv4 addresses are pseudonymized consistently' = ((-not $out.Contains('203.0.113.10')) -and (@([regex]::Matches($out, [regex]::Escape('<IP-1>'))).Count -eq 2) -and $out.Contains('<IP-2>') -and (-not $out.Contains('198.51.100.7')))
         'special-purpose addresses stay readable without consuming aliases' = $out.Contains('127.0.0.1 [::1]:10808 0.0.0.0 :: 224.0.0.251 ff02::fb 169.254.10.20 fe80::1%12')
         'ipv6 addresses are pseudonymized' = ((-not $out.Contains('2001:db8')) -and $out.Contains('<IP-3>') -and $out.Contains('<IP-4>'))
-        'version and timestamps are preserved' = ($out.Contains('1.1.4') -and $out.Contains('12:34:56') -and $out.Contains('2026-12-28T12:34:56Z'))
+        'version and timestamps are preserved' = ($out.Contains('1.2.0') -and $out.Contains('12:34:56') -and $out.Contains('2026-12-28T12:34:56Z'))
         'windows user path is masked' = ((-not $out.Contains('Alice')) -and $out.Contains('C:\Users\<user>\AppData\Local\AdaptiveDPI\adaptivedpi.log'))
         'userprofile variable is masked' = ((-not $out.Contains('%USERPROFILE%')) -and $out.Contains('<user>\AppData\Roaming\AdaptiveDPI'))
         'macos user path is masked' = ((-not $out.Contains('/Users/alice')) -and $out.Contains('/Users/<user>/Library/Application Support/AdaptiveDPI'))

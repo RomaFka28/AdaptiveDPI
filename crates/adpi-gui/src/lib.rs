@@ -57,7 +57,7 @@ mod tests {
                 true,
                 Some(json!({
                     "service": "AdaptiveDPI",
-                    "version": "1.1.4",
+                    "version": "1.2.0",
                     "state": "running",
                     "paused": false,
                     "pipeline": "active",
@@ -463,7 +463,7 @@ mod tests {
                 let body = match action {
                     CliAction::Status => json!({
                         "service": "AdaptiveDPI",
-                        "version": "1.1.4",
+                        "version": "1.2.0",
                         "state": "running",
                         "paused": false,
                         "pipeline": "attached"
