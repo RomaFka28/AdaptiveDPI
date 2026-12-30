@@ -3147,6 +3147,11 @@ impl App for ServiceApp {
                 // control-plane domain view in both cases so it never shows
                 // the previous candidate after a policy_apply_failed response.
                 self.replace_domains_from_bundle(&store.current());
+                // Release calibration_session and test_override_owner before
+                // acquiring pause_gate to preserve lock order
+                // (pause_gate -> calibration_session -> test_override_owner).
+                drop(owner);
+                drop(session);
                 if !self.vpn_auto_pause_enabled() {
                     self.resume_if_vpn_auto_paused();
                 }

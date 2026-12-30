@@ -1579,12 +1579,32 @@ fn discover_install_root(
     exe_dir: Option<PathBuf>,
     program_files_driver: Option<PathBuf>,
 ) -> Option<PathBuf> {
+    let pf_root = program_files_driver
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|d| is_candidate_install_root(d));
     if let Some(dir) = exe_dir.filter(|d| is_candidate_install_root(d)) {
+        let has_service_artifacts =
+            dir.join(DRIVER_FILE).exists() || dir.join("adpi-service.exe").exists();
+        if !has_service_artifacts {
+            let is_service_subdir = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("service"));
+            if is_service_subdir {
+                if let Some(parent) = dir.parent().filter(|p| is_candidate_install_root(p)) {
+                    if parent.join(DRIVER_FILE).exists() || parent.join("adpi-service.exe").exists()
+                    {
+                        return Some(parent.to_path_buf());
+                    }
+                }
+            }
+            if let Some(pf) = pf_root {
+                return Some(pf);
+            }
+        }
         return Some(dir);
     }
-    program_files_driver
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .filter(|d| is_candidate_install_root(d))
+    pf_root
 }
 
 fn is_candidate_install_root(path: &Path) -> bool {
@@ -2765,5 +2785,45 @@ mod tests {
             active_ts_strategies(&bundle),
             vec!["tls_fake_ts_md5".to_owned()]
         );
+    }
+
+    #[test]
+    fn discover_install_root_handles_split_service_and_portable_layouts() {
+        let base = std::env::temp_dir().join(format!("adpi-doctor-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Split layout: install_root has WinDivert64.sys / adpi-service.exe,
+        // install_root/service has adpi-cli.exe / adpi-gui.exe.
+        let split_root = base.join("split");
+        let split_service = split_root.join("service");
+        std::fs::create_dir_all(&split_service).expect("create split layout");
+        std::fs::write(split_root.join(DRIVER_FILE), b"").expect("write driver");
+        std::fs::write(split_root.join("adpi-service.exe"), b"").expect("write service exe");
+        std::fs::write(split_service.join("adpi-cli.exe"), b"").expect("write cli exe");
+
+        assert_eq!(
+            discover_install_root(Some(split_service.clone()), None),
+            Some(split_root.clone())
+        );
+
+        // Portable layout: exe_dir itself has WinDivert64.sys / adpi-service.exe.
+        let portable_root = base.join("portable");
+        std::fs::create_dir_all(&portable_root).expect("create portable layout");
+        std::fs::write(portable_root.join(DRIVER_FILE), b"").expect("write portable driver");
+        assert_eq!(
+            discover_install_root(Some(portable_root.clone()), None),
+            Some(portable_root.clone())
+        );
+
+        // Unrelated exe_dir without service artifacts prefers program_files_driver parent.
+        let unrelated = base.join("unrelated");
+        std::fs::create_dir_all(&unrelated).expect("create unrelated dir");
+        let pf_driver = split_root.join(DRIVER_FILE);
+        assert_eq!(
+            discover_install_root(Some(unrelated), Some(pf_driver)),
+            Some(split_root)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

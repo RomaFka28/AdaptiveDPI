@@ -1080,6 +1080,7 @@ impl Selector {
         self.pins.clear();
         self.ip_states.clear();
         self.last_ip_prune = None;
+        self.plan_wide_failures.clear();
         self.global = Breaker::new(self.policy.global_breaker);
         self.bump_status_generation();
     }
@@ -4272,5 +4273,24 @@ mod tests {
             super::verdict_label(Verdict::DpiRedirect),
             super::DPI_REDIRECT_LABEL
         );
+    }
+
+    #[test]
+    fn network_changed_clears_plan_wide_failures() {
+        let policy = SelectionPolicy::default();
+        let mut selector = Selector::new(policy);
+        let strategy = StrategyId::new("split_test");
+        let now = Duration::from_secs(10);
+        for idx in 0..super::PLAN_WIDE_HOST_THRESHOLD {
+            let host = RuleKey::Domain(
+                DomainName::parse(&format!("host{idx}.example")).expect("valid domain"),
+            );
+            let ip = Ipv4Addr::new(198, 51, 100, u8::try_from(idx + 1).expect("small idx"));
+            selector.note_reachable_host_failure(&host, ip, &strategy, now);
+        }
+        assert!(selector.is_plan_wide_penalized(&strategy));
+
+        selector.network_changed();
+        assert!(!selector.is_plan_wide_penalized(&strategy));
     }
 }

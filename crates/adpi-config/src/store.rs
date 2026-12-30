@@ -8,7 +8,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -178,10 +178,51 @@ impl FileConfigStore {
             .as_ref()
             .is_ok_and(|metadata| metadata.is_file())
         {
-            let raw = fs::read_to_string(&active_path).map_err(|source| ConfigError::Io {
+            let file = fs::File::open(&active_path).map_err(|source| ConfigError::Io {
                 path: active_path.clone(),
                 source,
             })?;
+            let meta = file.metadata().map_err(|source| ConfigError::Io {
+                path: active_path.clone(),
+                source,
+            })?;
+            if !meta.is_file() {
+                return Err(ConfigError::IncompatibleSnapshot {
+                    path: active_path.clone(),
+                    message: "active snapshot path is not a regular file".to_owned(),
+                });
+            }
+            if meta.len() > crate::schema::MAX_CONFIG_FILE_BYTES {
+                return Err(ConfigError::Io {
+                    path: active_path.clone(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "configuration file exceeds {} bytes",
+                            crate::schema::MAX_CONFIG_FILE_BYTES
+                        ),
+                    ),
+                });
+            }
+            let mut raw = String::new();
+            io::Read::take(file, crate::schema::MAX_CONFIG_FILE_BYTES + 1)
+                .read_to_string(&mut raw)
+                .map_err(|source| ConfigError::Io {
+                    path: active_path.clone(),
+                    source,
+                })?;
+            if raw.len() as u64 > crate::schema::MAX_CONFIG_FILE_BYTES {
+                return Err(ConfigError::Io {
+                    path: active_path.clone(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "configuration file exceeds {} bytes",
+                            crate::schema::MAX_CONFIG_FILE_BYTES
+                        ),
+                    ),
+                });
+            }
             let mut snapshot: PersistedSnapshot =
                 toml::from_str(&raw).map_err(|error| ConfigError::IncompatibleSnapshot {
                     path: active_path.clone(),
@@ -618,6 +659,27 @@ mod tests {
         assert!(!path.exists(), "drop cleans up released lock file");
         let reacquired = DirectoryLock::acquire(&directory).expect("reacquire after drop");
         drop(reacquired);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn open_with_warnings_rejects_oversized_active_snapshot() {
+        let directory = std::env::temp_dir().join(format!(
+            "adpi-oversized-active-{}-{}",
+            process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).expect("create test directory");
+        let active_path = directory.join(ACTIVE_FILE_NAME);
+        let oversized = vec![b'#'; (crate::schema::MAX_CONFIG_FILE_BYTES + 1) as usize];
+        fs::write(&active_path, oversized).expect("write oversized active.toml");
+
+        let clock: Arc<dyn Clock + Send + Sync> = Arc::new(SystemClock::new());
+        let err = match FileConfigStore::open_with_warnings(&directory, clock) {
+            Ok(_) => panic!("oversized active.toml must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ConfigError::Io { .. }));
         let _ = fs::remove_dir_all(directory);
     }
 }

@@ -775,3 +775,39 @@ fn leased_override_commands_require_admin() {
         assert_eq!(decoded, request);
     }
 }
+
+#[test]
+fn concurrent_config_apply_and_pause_do_not_deadlock() {
+    let temp = TestConfigDir::new("apply-pause-deadlock");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    let candidate = sources.to_string_lossy().into_owned();
+    let app = Arc::new(ServiceApp::new(None).with_config_store(open_store(&sources)));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let app_apply = Arc::clone(&app);
+    let tx_apply = done_tx.clone();
+    let apply_handle = std::thread::spawn(move || {
+        for _ in 0..30 {
+            let _ = app_apply.config(&ConfigCommand::Apply(candidate.clone()));
+        }
+        let _ = tx_apply.send("apply");
+    });
+
+    let app_pause = Arc::clone(&app);
+    let tx_pause = done_tx;
+    let pause_handle = std::thread::spawn(move || {
+        for _ in 0..30 {
+            let _ = app_pause.pause();
+            let _ = app_pause.resume();
+        }
+        let _ = tx_pause.send("pause");
+    });
+
+    for _ in 0..2 {
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("concurrent apply and pause deadlocked");
+    }
+    apply_handle.join().expect("apply thread panicked");
+    pause_handle.join().expect("pause thread panicked");
+}

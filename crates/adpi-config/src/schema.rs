@@ -1181,11 +1181,25 @@ pub fn parse_domains_file(raw: &str) -> ConfigResult<DomainsFile> {
 
 /// Loads and validates a `domains.toml` file from a local path.
 pub fn load_domains_file(path: &Path) -> ConfigResult<DomainsFile> {
+    use std::io::Read;
     validate_local_config_path(path)?;
-    let meta = std::fs::metadata(path).map_err(|source| ConfigError::Io {
+    let file = std::fs::File::open(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    let meta = file.metadata().map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "configuration entry is not a regular file",
+            ),
+        });
+    }
     if meta.len() > MAX_CONFIG_FILE_BYTES {
         return Err(ConfigError::Io {
             path: path.to_path_buf(),
@@ -1195,10 +1209,23 @@ pub fn load_domains_file(path: &Path) -> ConfigResult<DomainsFile> {
             ),
         });
     }
-    let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let mut limited = file.take(MAX_CONFIG_FILE_BYTES + 1);
+    let mut raw = String::new();
+    limited
+        .read_to_string(&mut raw)
+        .map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if raw.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("configuration file exceeds {MAX_CONFIG_FILE_BYTES} bytes"),
+            ),
+        });
+    }
     parse_domains_file(&raw)
 }
 

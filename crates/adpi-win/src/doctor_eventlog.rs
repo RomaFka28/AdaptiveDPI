@@ -31,9 +31,14 @@ pub const MOTW_ZONE_ID_THRESHOLD: u32 = 3;
 pub const INSTALLED_BINARIES: &[&str] = &[
     "adpi-service.exe",
     "adpi-cli.exe",
+    "adpi-gui.exe",
     "WinDivert.dll",
     "WinDivert64.sys",
 ];
+
+/// Binaries placed under `install_root\service\` in the split installer layout
+/// (falling back to `install_root\` for portable layout).
+const SERVICE_SUBDIR_BINARIES: &[&str] = &["adpi-cli.exe", "adpi-gui.exe"];
 
 /// SCM event IDs relevant to service startup failures and crashes.
 pub const SCM_EVENT_IDS: &[u32] = &[7000, 7009, 7024, 7031, 7034];
@@ -244,6 +249,18 @@ pub fn parse_zone_identifier(contents: &str) -> Option<u32> {
 /// Maximum number of bytes read from an NTFS `:Zone.Identifier` stream.
 const MAX_ZONE_IDENTIFIER_BYTES: u64 = 64 * 1024;
 
+/// Resolves the path of an installed binary, preferring `install_root\service\`
+/// for CLI/GUI binaries in the split installer layout with fallback to `install_root\`.
+fn resolve_installed_binary(install_root: &Path, name: &str) -> std::path::PathBuf {
+    if SERVICE_SUBDIR_BINARIES.contains(&name) {
+        let in_service = install_root.join("service").join(name);
+        if in_service.exists() {
+            return in_service;
+        }
+    }
+    install_root.join(name)
+}
+
 /// Checks installed binaries for Mark of the Web (`ZoneId >= 3`) read-only.
 #[must_use]
 pub fn check_zone_identifiers(install_root: &Path) -> Vec<String> {
@@ -251,7 +268,7 @@ pub fn check_zone_identifiers(install_root: &Path) -> Vec<String> {
 
     let mut flagged = Vec::new();
     for name in INSTALLED_BINARIES {
-        let mut ads_path = install_root.join(name).into_os_string();
+        let mut ads_path = resolve_installed_binary(install_root, name).into_os_string();
         ads_path.push(":Zone.Identifier");
         let Ok(file) = std::fs::File::open(Path::new(&ads_path)) else {
             continue;
@@ -1199,5 +1216,53 @@ mod tests {
             note: Some("event log unavailable or access denied".to_owned()),
         };
         assert_eq!(report.status(), CheckStatus::Ok);
+    }
+
+    #[test]
+    fn resolve_installed_binary_prefers_service_subdir_with_portable_fallback() {
+        let base = std::env::temp_dir().join(format!("adpi-doctor-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Split layout: cli/gui live under install_root/service, service/driver stay at install_root.
+        let split_root = base.join("split");
+        let service_dir = split_root.join("service");
+        std::fs::create_dir_all(&service_dir).expect("create split dir");
+        std::fs::write(service_dir.join("adpi-cli.exe"), b"").expect("write cli in service");
+        std::fs::write(service_dir.join("adpi-gui.exe"), b"").expect("write gui in service");
+
+        assert_eq!(
+            resolve_installed_binary(&split_root, "adpi-cli.exe"),
+            service_dir.join("adpi-cli.exe")
+        );
+        assert_eq!(
+            resolve_installed_binary(&split_root, "adpi-gui.exe"),
+            service_dir.join("adpi-gui.exe")
+        );
+        assert_eq!(
+            resolve_installed_binary(&split_root, "adpi-service.exe"),
+            split_root.join("adpi-service.exe")
+        );
+        assert_eq!(
+            resolve_installed_binary(&split_root, "WinDivert.dll"),
+            split_root.join("WinDivert.dll")
+        );
+        assert_eq!(
+            resolve_installed_binary(&split_root, "WinDivert64.sys"),
+            split_root.join("WinDivert64.sys")
+        );
+
+        // Portable layout: cli/gui are not in service/, so fallback to install_root.
+        let portable_root = base.join("portable");
+        std::fs::create_dir_all(&portable_root).expect("create portable dir");
+        assert_eq!(
+            resolve_installed_binary(&portable_root, "adpi-cli.exe"),
+            portable_root.join("adpi-cli.exe")
+        );
+        assert_eq!(
+            resolve_installed_binary(&portable_root, "adpi-gui.exe"),
+            portable_root.join("adpi-gui.exe")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

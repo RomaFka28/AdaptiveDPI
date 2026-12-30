@@ -531,13 +531,26 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
             ),
         );
     }
-    for name in pin.static_hosts.keys() {
+    for (name, ip) in &pin.static_hosts {
         if !valid_pin_host(name) {
             push(
                 issues,
                 ValidationCode::InvalidDnsPin,
                 "service.dns_pin.static_hosts",
                 format!("{name:?} is not a plain lower-case DNS name"),
+            );
+        }
+        if ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || ip.is_link_local()
+        {
+            push(
+                issues,
+                ValidationCode::InvalidDnsPin,
+                "service.dns_pin.static_hosts",
+                format!("{name:?} maps to disallowed IPv4 address {ip}"),
             );
         }
     }
@@ -589,10 +602,12 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
 }
 
 /// Accepted shape of one pinned host: lower-case labels of ASCII letters,
-/// digits, hyphen or underscore.
+/// digits, hyphen or underscore, containing at least one dot and not an IP literal.
 fn valid_pin_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
+        && host.contains('.')
+        && host.parse::<std::net::IpAddr>().is_err()
         && host.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -2609,4 +2624,56 @@ fn push_threshold<T: fmt::Display>(
         field,
         format!("value {value} must be between {min} and {max}"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_pin_host_requires_dot_and_rejects_ip_literals() {
+        assert!(valid_pin_host("example.com"));
+        assert!(valid_pin_host("sub.example.com"));
+        assert!(!valid_pin_host("localhost"));
+        assert!(!valid_pin_host("127.0.0.1"));
+        assert!(!valid_pin_host("198.51.100.1"));
+        assert!(!valid_pin_host("::1"));
+    }
+
+    #[test]
+    fn dns_pin_static_hosts_rejects_disallowed_ipv4_addresses() {
+        for raw_ip in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "169.254.1.1",
+        ] {
+            let mut service = crate::schema::ServiceConfig::default();
+            service.dns_pin.enabled = true;
+            service.dns_pin.static_hosts.insert(
+                "example.com".to_owned(),
+                raw_ip.parse().expect("valid ipv4"),
+            );
+            let mut issues = Vec::new();
+            validate_dns_pin(&service, &mut issues);
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue.field == "service.dns_pin.static_hosts"),
+                "expected {raw_ip} to be rejected"
+            );
+        }
+
+        // Public/documentation IPv4 address is allowed.
+        let mut service = crate::schema::ServiceConfig::default();
+        service.dns_pin.enabled = true;
+        service
+            .dns_pin
+            .static_hosts
+            .insert("example.com".to_owned(), "93.184.216.34".parse().unwrap());
+        let mut issues = Vec::new();
+        validate_dns_pin(&service, &mut issues);
+        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+    }
 }

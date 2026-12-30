@@ -370,6 +370,17 @@ impl TryFrom<RequestWire> for Request {
             ref domain,
             ref strategy,
             ttl_secs,
+        }
+        | Command::SetLeasedTestOverride {
+            ref domain,
+            ref strategy,
+            ttl_secs,
+        }
+        | Command::SetSessionTestOverride {
+            ref domain,
+            ref strategy,
+            ttl_secs,
+            ..
         } = command
         {
             if !(MIN_TEST_OVERRIDE_TTL_SECS..=MAX_TEST_OVERRIDE_TTL_SECS).contains(&ttl_secs) {
@@ -768,4 +779,73 @@ pub struct VpnPauseStatus {
     /// Ограниченный список имён обнаруженных VPN-адаптеров.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_vpns: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn override_request(command_json: &str) -> Result<Request, ProtocolError> {
+        let json =
+            format!(r#"{{"version":{PROTOCOL_VERSION},"request_id":1,"command":{command_json}}}"#);
+        Request::from_json(&json)
+    }
+
+    #[test]
+    fn test_override_variants_reject_invalid_ttl_domain_and_strategy() {
+        let cases = [
+            ("set-test-override", ""),
+            ("set-leased-test-override", ""),
+            ("set-session-test-override", r#","session":"tok-1""#),
+        ];
+        for (cmd, extra) in cases {
+            // Valid request passes.
+            let ok = format!(
+                r#"{{"{cmd}":{{"domain":"example.com","strategy":"split_1","ttl_secs":5{extra}}}}}"#
+            );
+            assert!(override_request(&ok).is_ok(), "{cmd} valid should pass");
+
+            // Invalid ttl_secs (0 and > MAX).
+            for ttl in [0, MAX_TEST_OVERRIDE_TTL_SECS + 1] {
+                let bad_ttl = format!(
+                    r#"{{"{cmd}":{{"domain":"example.com","strategy":"split_1","ttl_secs":{ttl}{extra}}}}}"#
+                );
+                assert!(
+                    matches!(
+                        override_request(&bad_ttl),
+                        Err(ProtocolError::InvalidCommandShape(_))
+                    ),
+                    "{cmd} ttl={ttl} must fail"
+                );
+            }
+
+            // Invalid domain.
+            for domain in ["", "-bad.example", "not a domain", "exa_mple.com"] {
+                let bad_domain = format!(
+                    r#"{{"{cmd}":{{"domain":"{domain}","strategy":"split_1","ttl_secs":5{extra}}}}}"#
+                );
+                assert!(
+                    matches!(
+                        override_request(&bad_domain),
+                        Err(ProtocolError::InvalidCommandShape(_))
+                    ),
+                    "{cmd} domain={domain:?} must fail"
+                );
+            }
+
+            // Empty / whitespace strategy.
+            for strategy in ["", "   "] {
+                let bad_strategy = format!(
+                    r#"{{"{cmd}":{{"domain":"example.com","strategy":"{strategy}","ttl_secs":5{extra}}}}}"#
+                );
+                assert!(
+                    matches!(
+                        override_request(&bad_strategy),
+                        Err(ProtocolError::InvalidCommandShape(_))
+                    ),
+                    "{cmd} strategy={strategy:?} must fail"
+                );
+            }
+        }
+    }
 }

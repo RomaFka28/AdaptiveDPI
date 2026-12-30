@@ -273,20 +273,50 @@ fn rejects_nested_multiple_and_orphaned_end_markers() {
 #[test]
 fn service_group_classification_defaults_and_health_url() {
     assert!(!ClashServiceGroup::DEFAULT_CLASH.contains(&ClashServiceGroup::Youtube));
-    assert_eq!(ClashServiceGroup::parse("twitter"), Some(ClashServiceGroup::X));
-    assert_eq!(ClashServiceGroup::parse("YOUTUBE"), Some(ClashServiceGroup::Youtube));
+    assert_eq!(
+        ClashServiceGroup::parse("twitter"),
+        Some(ClashServiceGroup::X)
+    );
+    assert_eq!(
+        ClashServiceGroup::parse("YOUTUBE"),
+        Some(ClashServiceGroup::Youtube)
+    );
     assert_eq!(ClashServiceGroup::parse("unknown"), None);
 
-    assert_eq!(classify_domain_group("*.discord.com"), ClashServiceGroup::Discord);
-    assert_eq!(classify_domain_group("cdn.discordapp.net."), ClashServiceGroup::Discord);
-    assert_eq!(classify_domain_group("*.rbxcdn.com"), ClashServiceGroup::Roblox);
-    assert_eq!(classify_domain_group("roblox-api.arkoselabs.com"), ClashServiceGroup::Roblox);
+    assert_eq!(
+        classify_domain_group("*.discord.com"),
+        ClashServiceGroup::Discord
+    );
+    assert_eq!(
+        classify_domain_group("cdn.discordapp.net."),
+        ClashServiceGroup::Discord
+    );
+    assert_eq!(
+        classify_domain_group("*.rbxcdn.com"),
+        ClashServiceGroup::Roblox
+    );
+    assert_eq!(
+        classify_domain_group("roblox-api.arkoselabs.com"),
+        ClashServiceGroup::Roblox
+    );
     assert_eq!(classify_domain_group("x.com"), ClashServiceGroup::X);
     assert_eq!(classify_domain_group("pbs.twimg.com"), ClashServiceGroup::X);
-    assert_eq!(classify_domain_group("github.com"), ClashServiceGroup::Github);
-    assert_eq!(classify_domain_group("*.googlevideo.com"), ClashServiceGroup::Youtube);
-    assert_eq!(classify_domain_group("youtube.com"), ClashServiceGroup::Youtube);
-    assert_eq!(classify_domain_group("my.custom.example"), ClashServiceGroup::Other);
+    assert_eq!(
+        classify_domain_group("github.com"),
+        ClashServiceGroup::Github
+    );
+    assert_eq!(
+        classify_domain_group("*.googlevideo.com"),
+        ClashServiceGroup::Youtube
+    );
+    assert_eq!(
+        classify_domain_group("youtube.com"),
+        ClashServiceGroup::Youtube
+    );
+    assert_eq!(
+        classify_domain_group("my.custom.example"),
+        ClashServiceGroup::Other
+    );
 
     assert_eq!(
         select_health_check_url(&[ClashServiceGroup::Youtube, ClashServiceGroup::Discord]),
@@ -317,7 +347,10 @@ fn detect_fallback_group_respects_priority_and_skips_managed() {
         "  - name: \"🚀 Proxy\" # primary\n",
         "    type: select\n",
     );
-    assert_eq!(detect_fallback_group(yaml_rocket), Some("🚀 Proxy".to_owned()));
+    assert_eq!(
+        detect_fallback_group(yaml_rocket),
+        Some("🚀 Proxy".to_owned())
+    );
 
     let yaml_select = concat!(
         "proxy-groups:\n",
@@ -326,14 +359,20 @@ fn detect_fallback_group_respects_priority_and_skips_managed() {
         "  - name: MainSelect\n",
         "    type: select\n",
     );
-    assert_eq!(detect_fallback_group(yaml_select), Some("MainSelect".to_owned()));
+    assert_eq!(
+        detect_fallback_group(yaml_select),
+        Some("MainSelect".to_owned())
+    );
 
     let yaml_first = concat!(
         "proxy-groups:\n",
         "  - name: OnlyFallback\n",
         "    type: fallback\n",
     );
-    assert_eq!(detect_fallback_group(yaml_first), Some("OnlyFallback".to_owned()));
+    assert_eq!(
+        detect_fallback_group(yaml_first),
+        Some("OnlyFallback".to_owned())
+    );
 }
 
 #[test]
@@ -355,31 +394,33 @@ fn patch_with_fallback_handles_both_section_orders_idempotency_and_restore() {
         "rules:\n",
         "  - MATCH,🚀 Proxy\n",
     );
-    let out1 = patch_clash_profile_with_fallback(
-        groups_first,
-        &rules,
-        &ClashServiceGroup::DEFAULT_CLASH,
-    )
-    .expect("patch groups first");
+    let out1 =
+        patch_clash_profile_with_fallback(groups_first, &rules, &ClashServiceGroup::DEFAULT_CLASH)
+            .expect("patch groups first");
     assert!(out1.changed);
     assert!(out1.has_adaptive_group);
     assert_eq!(out1.target, CLASH_ADAPTIVE_GROUP_NAME);
     assert_eq!(out1.fallback_group.as_deref(), Some("🚀 Proxy"));
     assert_eq!(out1.rule_count, 3);
     assert!(!out1.yaml.contains("youtube.com"));
-    assert!(out1.yaml.contains(&format!("  {CLASH_GROUP_BLOCK_BEGIN}\n")));
+    assert!(out1
+        .yaml
+        .contains(&format!("  {CLASH_GROUP_BLOCK_BEGIN}\n")));
     assert!(out1.yaml.contains("  - name: '🛡️ AdaptiveDPI'\n"));
-    assert!(out1.yaml.contains("  - 'DOMAIN,discord.com,🛡️ AdaptiveDPI'\n"));
-    assert!(out1.yaml.contains("  - 'DOMAIN-SUFFIX,rbxcdn.com,🛡️ AdaptiveDPI'\n"));
-    assert!(out1.yaml.contains("  - 'IP-CIDR,198.51.100.0/24,🛡️ AdaptiveDPI,no-resolve'\n"));
+    assert!(out1
+        .yaml
+        .contains("  - 'DOMAIN,discord.com,🛡️ AdaptiveDPI'\n"));
+    assert!(out1
+        .yaml
+        .contains("  - 'DOMAIN-SUFFIX,rbxcdn.com,🛡️ AdaptiveDPI'\n"));
+    assert!(out1
+        .yaml
+        .contains("  - 'IP-CIDR,198.51.100.0/24,🛡️ AdaptiveDPI,no-resolve'\n"));
 
     // Idempotent second run.
-    let out1_again = patch_clash_profile_with_fallback(
-        &out1.yaml,
-        &rules,
-        &ClashServiceGroup::DEFAULT_CLASH,
-    )
-    .expect("idempotent re-patch");
+    let out1_again =
+        patch_clash_profile_with_fallback(&out1.yaml, &rules, &ClashServiceGroup::DEFAULT_CLASH)
+            .expect("idempotent re-patch");
     assert!(!out1_again.changed);
     assert_eq!(out1_again.yaml, out1.yaml);
 
@@ -393,12 +434,9 @@ fn patch_with_fallback_handles_both_section_orders_idempotency_and_restore() {
     assert!(!status.malformed_markers);
 
     // Switching selected services updates both blocks in place.
-    let out_yt = patch_clash_profile_with_fallback(
-        &out1.yaml,
-        &rules,
-        &[ClashServiceGroup::Youtube],
-    )
-    .expect("switch to youtube");
+    let out_yt =
+        patch_clash_profile_with_fallback(&out1.yaml, &rules, &[ClashServiceGroup::Youtube])
+            .expect("switch to youtube");
     assert!(out_yt.changed);
     assert_eq!(out_yt.rule_count, 1);
     assert!(out_yt.yaml.contains("https://www.youtube.com/generate_204"));
@@ -419,12 +457,9 @@ fn patch_with_fallback_handles_both_section_orders_idempotency_and_restore() {
         "  - name: Proxy\n",
         "    type: select\n",
     );
-    let out2 = patch_clash_profile_with_fallback(
-        rules_first,
-        &rules,
-        &[ClashServiceGroup::Discord],
-    )
-    .expect("patch rules first");
+    let out2 =
+        patch_clash_profile_with_fallback(rules_first, &rules, &[ClashServiceGroup::Discord])
+            .expect("patch rules first");
     assert!(out2.changed);
     assert!(out2.has_adaptive_group);
     assert_eq!(out2.fallback_group.as_deref(), Some("Proxy"));
@@ -451,26 +486,22 @@ fn upgrade_old_direct_patch_and_fallback_when_no_proxy_groups() {
     assert_eq!(old_status.fallback_group.as_deref(), Some("Proxy"));
     assert_eq!(old_status.active_services, vec!["discord"]);
 
-    let upgraded = patch_clash_profile_with_fallback(
-        old_yaml,
-        &rules,
-        &ClashServiceGroup::DEFAULT_CLASH,
-    )
-    .expect("upgrade");
+    let upgraded =
+        patch_clash_profile_with_fallback(old_yaml, &rules, &ClashServiceGroup::DEFAULT_CLASH)
+            .expect("upgrade");
     assert!(upgraded.changed);
     assert!(upgraded.has_adaptive_group);
     assert!(upgraded.yaml.contains(CLASH_GROUP_BLOCK_BEGIN));
     assert!(upgraded.yaml.contains(CLASH_GROUP_BLOCK_END));
-    assert!(upgraded.yaml.contains("  - 'DOMAIN,discord.com,🛡️ AdaptiveDPI'\n"));
+    assert!(upgraded
+        .yaml
+        .contains("  - 'DOMAIN,discord.com,🛡️ AdaptiveDPI'\n"));
 
     // Without proxy-groups:, gracefully falls back to DIRECT.
     let no_groups = "rules:\n  - MATCH,PROXY\n";
-    let direct = patch_clash_profile_with_fallback(
-        no_groups,
-        &rules,
-        &ClashServiceGroup::DEFAULT_CLASH,
-    )
-    .expect("direct fallback");
+    let direct =
+        patch_clash_profile_with_fallback(no_groups, &rules, &ClashServiceGroup::DEFAULT_CLASH)
+            .expect("direct fallback");
     assert!(!direct.has_adaptive_group);
     assert_eq!(direct.target, "DIRECT");
     assert!(direct.yaml.contains("  - DOMAIN,discord.com,DIRECT\n"));
@@ -481,7 +512,11 @@ fn upgrade_old_direct_patch_and_fallback_when_no_proxy_groups() {
     assert!(broken_status.malformed_markers);
     assert!(!broken_status.has_adaptive_group);
 
-    let filtered = collect_target_rules(&rules, CLASH_ADAPTIVE_GROUP_NAME, &[ClashServiceGroup::Roblox]);
+    let filtered = collect_target_rules(
+        &rules,
+        CLASH_ADAPTIVE_GROUP_NAME,
+        &[ClashServiceGroup::Roblox],
+    );
     assert!(filtered.is_empty());
 }
 
@@ -491,42 +526,39 @@ fn fallback_handles_zero_and_four_space_indents_and_crlf_roundtrip() {
 
     // 0-space indent in proxy-groups:.
     let zero_indent = "proxy-groups:\n- name: Proxy\n  type: select\nrules:\n- MATCH,Proxy\n";
-    let out0 = patch_clash_profile_with_fallback(
-        zero_indent,
-        &rules,
-        &ClashServiceGroup::DEFAULT_CLASH,
-    )
-    .expect("0-space indent");
+    let out0 =
+        patch_clash_profile_with_fallback(zero_indent, &rules, &ClashServiceGroup::DEFAULT_CLASH)
+            .expect("0-space indent");
     assert!(out0.has_adaptive_group);
-    assert!(out0.yaml.contains(&format!("{CLASH_GROUP_BLOCK_BEGIN}\n- name:")));
+    assert!(out0
+        .yaml
+        .contains(&format!("{CLASH_GROUP_BLOCK_BEGIN}\n- name:")));
     assert_eq!(
         restore_clash_profile(&out0.yaml).expect("restore 0").yaml,
         zero_indent
     );
 
     // 4-space indent in proxy-groups:.
-    let four_indent = "proxy-groups:\n    - name: Proxy\n      type: select\nrules:\n    - MATCH,Proxy\n";
-    let out4 = patch_clash_profile_with_fallback(
-        four_indent,
-        &rules,
-        &ClashServiceGroup::DEFAULT_CLASH,
-    )
-    .expect("4-space indent");
+    let four_indent =
+        "proxy-groups:\n    - name: Proxy\n      type: select\nrules:\n    - MATCH,Proxy\n";
+    let out4 =
+        patch_clash_profile_with_fallback(four_indent, &rules, &ClashServiceGroup::DEFAULT_CLASH)
+            .expect("4-space indent");
     assert!(out4.has_adaptive_group);
-    assert!(out4.yaml.contains(&format!("    {CLASH_GROUP_BLOCK_BEGIN}\n")));
+    assert!(out4
+        .yaml
+        .contains(&format!("    {CLASH_GROUP_BLOCK_BEGIN}\n")));
     assert_eq!(
         restore_clash_profile(&out4.yaml).expect("restore 4").yaml,
         four_indent
     );
 
     // CRLF roundtrip.
-    let crlf_yaml = "proxy-groups:\r\n  - name: Proxy\r\n    type: select\r\nrules:\r\n  - MATCH,Proxy\r\n";
-    let out_crlf = patch_clash_profile_with_fallback(
-        crlf_yaml,
-        &rules,
-        &ClashServiceGroup::DEFAULT_CLASH,
-    )
-    .expect("crlf patch");
+    let crlf_yaml =
+        "proxy-groups:\r\n  - name: Proxy\r\n    type: select\r\nrules:\r\n  - MATCH,Proxy\r\n";
+    let out_crlf =
+        patch_clash_profile_with_fallback(crlf_yaml, &rules, &ClashServiceGroup::DEFAULT_CLASH)
+            .expect("crlf patch");
     assert!(out_crlf.yaml.contains("\r\n"));
     assert!(!out_crlf.yaml.replace("\r\n", "").contains('\n'));
     let restored = restore_clash_profile(&out_crlf.yaml).expect("crlf restore");
@@ -547,14 +579,20 @@ fn detect_fallback_decodes_unicode_escapes_quotes_key_order_and_flow_style() {
         "  - name: \"\\uD83D\\uDE80 Proxy\"\n",
         "    type: select\n",
     );
-    assert_eq!(detect_fallback_group(unicode_escaped), Some("🚀 Proxy".to_owned()));
+    assert_eq!(
+        detect_fallback_group(unicode_escaped),
+        Some("🚀 Proxy".to_owned())
+    );
 
     let u8_escaped = concat!(
         "proxy-groups:\n",
         "  - name: \"\\U0001F680 Proxy\"\n",
         "    type: select\n",
     );
-    assert_eq!(detect_fallback_group(u8_escaped), Some("🚀 Proxy".to_owned()));
+    assert_eq!(
+        detect_fallback_group(u8_escaped),
+        Some("🚀 Proxy".to_owned())
+    );
 
     // Single quote inside fallback group name is escaped in output YAML.
     let quoted_name = concat!(
@@ -598,7 +636,10 @@ fn detect_fallback_decodes_unicode_escapes_quotes_key_order_and_flow_style() {
         "  - { name: 'AutoNode', type: url-test }\n",
         "  - { type: 'select', name: 'FlowSelect' }\n",
     );
-    assert_eq!(detect_fallback_group(flow_style), Some("FlowSelect".to_owned()));
+    assert_eq!(
+        detect_fallback_group(flow_style),
+        Some("FlowSelect".to_owned())
+    );
 
     // Control characters and Unicode line separators are rejected as unsafe.
     let bad_ctrl = "proxy-groups:\n  - name: \"Bad\\nName\"\n    type: select\n";
@@ -635,8 +676,11 @@ fn overlapping_rule_and_group_markers_are_rejected_without_panicking() {
 
 #[test]
 fn shipped_domains_toml_allow_rules_classify_as_expected() {
-    let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/domains.toml"))
-        .expect("read config/domains.toml");
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config/domains.toml"
+    ))
+    .expect("read config/domains.toml");
     let parsed = adpi_config::parse_domains_file(&raw).expect("parse config/domains.toml");
     let allow_rules: Vec<_> = parsed
         .rules
@@ -645,12 +689,239 @@ fn shipped_domains_toml_allow_rules_classify_as_expected() {
         .collect();
     assert!(!allow_rules.is_empty());
 
-    let with_yt = collect_target_rules(&parsed.rules, CLASH_ADAPTIVE_GROUP_NAME, &ClashServiceGroup::ALL);
+    let with_yt = collect_target_rules(
+        &parsed.rules,
+        CLASH_ADAPTIVE_GROUP_NAME,
+        &ClashServiceGroup::ALL,
+    );
     let without_yt = collect_target_rules(
         &parsed.rules,
         CLASH_ADAPTIVE_GROUP_NAME,
         &ClashServiceGroup::DEFAULT_CLASH,
     );
-    assert!(with_yt.len() > without_yt.len(), "default clash must exclude YouTube rules");
-    assert!(!without_yt.iter().any(|r| r.contains("youtube") || r.contains("googlevideo")));
+    assert!(
+        with_yt.len() > without_yt.len(),
+        "default clash must exclude YouTube rules"
+    );
+    assert!(!without_yt
+        .iter()
+        .any(|r| r.contains("youtube") || r.contains("googlevideo")));
+}
+
+#[test]
+fn utf8_bom_is_handled_and_preserved_across_inspect_patch_and_restore() {
+    let input =
+        "\u{FEFF}proxy-groups:\n  - name: Proxy\n    type: select\nrules:\n  - MATCH,Proxy\n";
+    let status = inspect_clash_profile(input).expect("inspect with BOM");
+    assert!(status.has_rules_section);
+    assert!(status.has_proxy_groups_section);
+    assert_eq!(status.fallback_group.as_deref(), Some("Proxy"));
+
+    let rules = vec![allow_rule("discord.com", &[])];
+    let patched = patch_clash_profile_with_fallback(input, &rules, &[ClashServiceGroup::Discord])
+        .expect("patch with BOM");
+    assert!(patched.changed);
+    assert!(patched.yaml.starts_with('\u{FEFF}'));
+    assert!(patched.has_adaptive_group);
+    assert!(patched.yaml.contains(CLASH_BLOCK_BEGIN));
+    assert!(patched.yaml.contains(CLASH_GROUP_BLOCK_BEGIN));
+
+    let restored = restore_clash_profile(&patched.yaml).expect("restore with BOM");
+    assert!(restored.changed);
+    assert_eq!(restored.yaml, input);
+
+    let legacy = patch_clash_profile(input, &["DOMAIN,discord.com,DIRECT".to_owned()])
+        .expect("legacy patch with BOM");
+    assert!(legacy.yaml.starts_with('\u{FEFF}'));
+    assert!(legacy.yaml.contains(CLASH_BLOCK_BEGIN));
+}
+
+#[test]
+fn plain_scalars_with_apostrophes_and_flow_mappings_parse_cleanly() {
+    let yaml = "\
+proxy-groups:
+  - { name: Bob's Proxy # main
+    , type: select, proxies: [Node1, Node2] }
+  - name: Alice's Group # secondary
+    type: url-test
+    proxies: [Node3]
+rules:
+  - MATCH,DIRECT
+";
+    assert_eq!(detect_fallback_group(yaml).as_deref(), Some("Bob's Proxy"));
+
+    let yaml_quoted_flow = "\
+proxy-groups:
+  - { \"name\": \"Carol's Node\", \"type\": \"select\", \"proxies\": [\"A\", \"B\"] }
+rules:
+  - MATCH,DIRECT
+";
+    assert_eq!(
+        detect_fallback_group(yaml_quoted_flow).as_deref(),
+        Some("Carol's Node")
+    );
+}
+
+#[test]
+fn multiline_flow_mapping_and_nested_keys_are_handled() {
+    let yaml = "\
+proxy-groups:
+  - {
+      name: MultiLineSelect,
+      type: select,
+      proxies: [A, B],
+    }
+rules:
+  - MATCH,DIRECT
+";
+    assert_eq!(
+        detect_fallback_group(yaml).as_deref(),
+        Some("MultiLineSelect")
+    );
+
+    let nested = "\
+proxy-groups:
+  - name: OuterGroup
+    extra:
+      name: WrongNestedName
+      type: select
+    type: url-test
+  - name: RealSelect
+    type: select
+rules:
+  - MATCH,DIRECT
+";
+    assert_eq!(detect_fallback_group(nested).as_deref(), Some("RealSelect"));
+}
+
+#[test]
+fn yaml_block_scalars_aliases_tags_anchors_and_escapes() {
+    let yaml = "\
+proxy-groups:
+  - name: |
+      NotValid
+    type: select
+  - name: |-
+      AlsoNotValid
+    type: select
+  - name: >2+
+      Folded
+    type: select
+  - name: *alias_name
+    type: select
+  - name: !custom_tag value
+    type: select
+  - name: &empty_anchor
+    type: select
+  - name: &good_anchor \"Anchored\\ Space\\_NBSP\"
+    type: select
+rules:
+  - MATCH,DIRECT
+";
+    assert_eq!(
+        detect_fallback_group(yaml).as_deref(),
+        Some("Anchored Space\u{00A0}NBSP")
+    );
+}
+
+#[test]
+fn duplicate_unmanaged_adaptive_group_is_rejected() {
+    let yaml = format!(
+        "proxy-groups:\n  - name: '{CLASH_ADAPTIVE_GROUP_NAME}'\n    type: select\n  - name: Proxy\n    type: select\nrules:\n  - MATCH,Proxy\n"
+    );
+    let rules = vec![allow_rule("discord.com", &[])];
+    let err = patch_clash_profile_with_fallback(&yaml, &rules, &[ClashServiceGroup::Discord])
+        .expect_err("duplicate unmanaged adaptive group must fail");
+    assert!(matches!(err, ClashPatchError::MalformedMarkers(_)));
+}
+
+#[test]
+fn youtube_extended_domains_and_github_health_url() {
+    for domain in [
+        "youtubei.googleapis.com",
+        "youtube.googleapis.com",
+        "yt.be",
+        "youtubekids.com",
+        "withyoutube.com",
+        "youtube-ui.l.google.com",
+    ] {
+        assert_eq!(
+            classify_domain_group(domain),
+            ClashServiceGroup::Youtube,
+            "expected {domain} to classify as Youtube"
+        );
+    }
+    assert_eq!(
+        select_health_check_url(&[ClashServiceGroup::Github]),
+        "https://github.com/robots.txt"
+    );
+}
+
+#[test]
+fn rules_doc_marker_and_null_or_tilde_headers() {
+    for header in ["rules: null", "rules: ~", "rules: NULL"] {
+        let yaml = format!("{header}\n---\nother: value\n");
+        let patched = patch_clash_profile(&yaml, &["DOMAIN,discord.com,DIRECT".to_owned()])
+            .expect("patch null/tilde rules");
+        assert!(patched.changed);
+        assert!(patched.yaml.contains(CLASH_BLOCK_BEGIN));
+        assert!(patched.yaml.contains("DOMAIN,discord.com,DIRECT"));
+        assert!(patched.yaml.contains("---\nother: value\n"));
+    }
+
+    let with_doc_end = "rules:\n  - MATCH,DIRECT\n...\n";
+    let patched = patch_clash_profile(with_doc_end, &["DOMAIN,discord.com,DIRECT".to_owned()])
+        .expect("patch rules terminated by doc marker");
+    assert!(patched.changed);
+    assert!(patched.yaml.contains("...\n"));
+}
+
+#[test]
+fn legacy_patch_removes_stale_managed_group_and_empty_rules_skips_group() {
+    let base = "proxy-groups:\n  - name: Proxy\n    type: select\nrules:\n  - MATCH,Proxy\n";
+    let rules = vec![allow_rule("discord.com", &[])];
+    let with_group = patch_clash_profile_with_fallback(base, &rules, &[ClashServiceGroup::Discord])
+        .expect("patch with group");
+    assert!(with_group.has_adaptive_group);
+    assert!(with_group.yaml.contains(CLASH_GROUP_BLOCK_BEGIN));
+
+    // Legacy direct patch removes stale managed proxy-group block.
+    let legacy = patch_clash_profile(&with_group.yaml, &["DOMAIN,discord.com,DIRECT".to_owned()])
+        .expect("legacy patch removes group");
+    assert!(!legacy.yaml.contains(CLASH_GROUP_BLOCK_BEGIN));
+    assert!(legacy.yaml.contains("DOMAIN,discord.com,DIRECT"));
+
+    // Empty formatted rules must not insert or keep 🛡️ AdaptiveDPI group.
+    let empty_selected =
+        patch_clash_profile_with_fallback(&with_group.yaml, &rules, &[ClashServiceGroup::Youtube])
+            .expect("patch with empty matching rules");
+    assert!(!empty_selected.has_adaptive_group);
+    assert!(!empty_selected.yaml.contains(CLASH_GROUP_BLOCK_BEGIN));
+    assert_eq!(empty_selected.target, "DIRECT");
+}
+
+#[test]
+fn validate_rules_rejects_line_separators_and_inline_proxies_extract() {
+    for bad in [
+        "DOMAIN,a.com\u{2028}b,DIRECT",
+        "DOMAIN,a.com\u{0085}b,DIRECT",
+    ] {
+        assert!(matches!(
+            patch_clash_profile("rules:\n", &[bad.to_owned()]),
+            Err(ClashPatchError::InvalidRule(_))
+        ));
+    }
+
+    let inline = format!(
+        "proxy-groups:\n  {CLASH_GROUP_BLOCK_BEGIN}\n  - name: '{CLASH_ADAPTIVE_GROUP_NAME}'\n    type: fallback\n    proxies: [DIRECT, 'MyFallback']\n  {CLASH_GROUP_BLOCK_END}\nrules:\n  - MATCH,MyFallback\n"
+    );
+    let status = inspect_clash_profile(&inline).expect("inspect inline proxies");
+    assert!(status.has_adaptive_group);
+    assert_eq!(status.fallback_group.as_deref(), Some("MyFallback"));
+
+    let bad_first = format!(
+        "proxy-groups:\n  {CLASH_GROUP_BLOCK_BEGIN}\n  - name: '{CLASH_ADAPTIVE_GROUP_NAME}'\n    type: fallback\n    proxies:\n      - *bad_alias\n      - 'GoodFallback'\n  {CLASH_GROUP_BLOCK_END}\nrules:\n  - MATCH,GoodFallback\n"
+    );
+    let status2 = inspect_clash_profile(&bad_first).expect("inspect skips bad scalar");
+    assert_eq!(status2.fallback_group.as_deref(), Some("GoodFallback"));
 }
