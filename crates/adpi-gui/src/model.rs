@@ -184,6 +184,8 @@ pub struct ServiceSnapshot {
     pub dns_pin_failed: Option<u64>,
     /// Optional explicit voice/game status string reported by newer services.
     pub voice_game_state: Option<String>,
+    /// Whether `[voice]` is enabled in the service's active `service.toml` config store.
+    pub voice_enabled: Option<bool>,
     /// Domain selection summaries embedded in the `status` payload.
     pub embedded_selection: Vec<SelectionEntry>,
     /// Redaction-ready JSON summary fields (kept as structured text).
@@ -549,6 +551,7 @@ pub fn parse_status_snapshot(value: &Value) -> ServiceSnapshot {
         },
         domains_count: value.get("domains").and_then(Value::as_u64),
         voice_game_state: str_field(value, "voice_game"),
+        voice_enabled: value.get("voice_enabled").and_then(Value::as_bool),
         ..ServiceSnapshot::default()
     };
 

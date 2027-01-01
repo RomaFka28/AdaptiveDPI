@@ -2529,6 +2529,10 @@ impl ServiceApp {
             "state_seq": state_seq,
             "uptime_secs": self.started.elapsed().as_secs(),
             "domains": lock(&self.domains).len(),
+            "voice_enabled": self
+                .config_store
+                .as_ref()
+                .map(|store| store.current().service.voice.enabled),
             "ipc_requests": self.ipc_requests.load(Ordering::Relaxed),
             "pipe": self.pipe,
             "windivert": report.windivert,

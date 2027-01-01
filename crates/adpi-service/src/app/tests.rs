@@ -217,6 +217,7 @@ fn status_json_reports_learning_provenance_and_fingerprint() {
 
     let status = app.status_json();
 
+    assert_eq!(status["voice_enabled"], false);
     assert_eq!(status["learning"]["passive_failover"], false);
     assert_eq!(status["learning"]["source"], "learning");
     assert_eq!(status["learning"]["learning_value"], false);
@@ -225,6 +226,25 @@ fn status_json_reports_learning_provenance_and_fingerprint() {
         status["learning"]["fingerprint"].as_u64(),
         Some(crate::learned::fingerprint_for_directory(&sources))
     );
+}
+
+#[test]
+fn status_json_reports_voice_enabled_from_config_store() {
+    let app_without_store = ServiceApp::new(None);
+    assert_eq!(
+        app_without_store.status_json()["voice_enabled"],
+        serde_json::Value::Null
+    );
+
+    let temp = TestConfigDir::new("voice-status");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    fs::write(
+        sources.join("service.toml"),
+        "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = true\nquic = false\nports = [80, 443]\n\n[voice]\nenabled = true\n\n[voice.fake]\nttl = 0\nrepeats = 6\n\n[limits]\nstart_mode = \"demand\"\nauto_switch = false\nmax_switches_per_domain_per_hour = 6\nmin_dwell_seconds = 60\nhandshake_budget_micros = 5000\n\n[limits.updates]\nmode = \"automatic\"\nsource = \"github_releases\"\n",
+    )
+    .expect("write voice service config");
+    let app_enabled = ServiceApp::new(None).with_config_store(open_store(&sources));
+    assert_eq!(app_enabled.status_json()["voice_enabled"], true);
 }
 
 #[test]

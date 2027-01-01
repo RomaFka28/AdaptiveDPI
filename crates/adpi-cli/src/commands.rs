@@ -35,6 +35,7 @@ const REQUEST_ID: u64 = 1;
 pub const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub mod doctor;
+pub mod voice;
 
 /// Код выхода CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +267,11 @@ pub enum CliCommand {
     Shutdown,
     /// Read or change delayed autostart in Windows SCM.
     Autostart(Option<bool>),
+    /// Enable or disable the `[voice]` UDP contour in `service.toml`.
+    Voice {
+        /// True enables `[voice]`; false disables it.
+        enable: bool,
+    },
     /// Установить службу из portable package.
     Install,
     /// Запустить установленную службу.
@@ -490,6 +496,13 @@ where
                 ))
             }
         }),
+        "voice" if rest.len() == 1 => CliCommand::Voice {
+            enable: match rest[0].as_str() {
+                "enable" => true,
+                "disable" => false,
+                _ => return Err(CliError::Usage("expected voice enable|disable".to_owned())),
+            },
+        },
         "install" if rest.is_empty() => CliCommand::Install,
         "start" if rest.is_empty() => CliCommand::Start,
         "stop" if rest.is_empty() => CliCommand::Stop,
@@ -1008,6 +1021,7 @@ pub fn render_help() -> String {
 
 Service management (local; no IPC):
   autostart status|enable|disable [--json]  Manage delayed autostart (administrator)
+  voice enable|disable [--json]             Toggle [voice] UDP contour in service.toml (administrator)
   install                    run from the portable package directory containing
                              adpi-service.exe and service.toml/domains.toml/strategies.toml;
                              registers a demand-start service
@@ -1090,6 +1104,7 @@ impl Cli {
             CliCommand::LogTail(lines) => Command::LogTail { lines: *lines },
             CliCommand::Shutdown => Command::Shutdown,
             CliCommand::Autostart(_)
+            | CliCommand::Voice { .. }
             | CliCommand::Install
             | CliCommand::Start
             | CliCommand::Stop
@@ -1198,6 +1213,9 @@ pub fn run_with_streams_timeout(
         }
         #[cfg(not(windows))]
         return platform_unavailable(cli.json);
+    }
+    if let CliCommand::Voice { enable } = cli.command {
+        return voice::run(enable, cli.json);
     }
     if matches!(
         &cli.command,

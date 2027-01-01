@@ -23,6 +23,8 @@ pub enum UiAction {
     PrimaryToggle,
     /// Enable or disable Windows SCM delayed autostart.
     ToggleAutostart,
+    /// Enable or disable the `[voice]` UDP contour (`adpi-cli voice enable|disable`).
+    ToggleVoice,
     /// Stop the running Windows service.
     StopService,
     /// Check for available AdaptiveDPI updates.
@@ -83,6 +85,16 @@ fn pill_color(status: PillStatus) -> Color32 {
         PillStatus::Warning => theme::ACCENT_AMBER,
         PillStatus::Offline => theme::ACCENT_RED,
         PillStatus::Unknown => theme::TEXT_SECONDARY,
+    }
+}
+
+/// Non-color-only text symbol paired with [`pill_color`] for accessibility.
+pub(crate) const fn pill_symbol(status: PillStatus) -> &'static str {
+    match status {
+        PillStatus::Healthy => "✓",
+        PillStatus::Warning => "!",
+        PillStatus::Offline => "✕",
+        PillStatus::Unknown => "○",
     }
 }
 
@@ -571,7 +583,11 @@ pub fn render_overview_tab(
             pills[3].status,
             true,
         );
-        if resp.clicked() {
+        if resp.clicked()
+            || (resp.has_focus()
+                && cols[1]
+                    .input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)))
+        {
             action = Some(UiAction::SelectTab(NavTab::ClashVerge));
         }
     });
@@ -911,7 +927,7 @@ fn render_simple_card(
                         .color(theme::TEXT_SECONDARY),
                 );
                 ui.label(
-                    RichText::new(value)
+                    RichText::new(format!("{} {value}", pill_symbol(status)))
                         .size(17.5_f32)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
@@ -940,6 +956,7 @@ fn render_simple_card(
             .response
             .interact(Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Открыть раздел (клик, Enter или Пробел)")
     } else {
         inner.response
     }
@@ -1690,13 +1707,16 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
                 },
                 vec2(190.0_f32, 36.0_f32),
             )
+            .on_hover_text("Включить или выключить отложенный автозапуск службы AdaptiveDPI (требуются права администратора)")
             .clicked()
             {
                 action = Some(UiAction::ToggleAutostart);
             }
 
             if state.service_available {
-                if secondary_button(ui, !state.busy, "Остановить службу").clicked()
+                if secondary_button(ui, !state.busy, "Остановить службу")
+                    .on_hover_text("Остановить системную службу AdaptiveDPI")
+                    .clicked()
                 {
                     action = Some(UiAction::StopService);
                 }
@@ -1707,6 +1727,7 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
                 theme::ACCENT_GREEN,
                 vec2(168.0_f32, 36.0_f32),
             )
+            .on_hover_text("Запустить системную службу AdaptiveDPI")
             .clicked()
             {
                 action = Some(UiAction::PrimaryToggle);
@@ -1820,6 +1841,7 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
                 theme::ACCENT_BLUE,
                 vec2(190.0_f32, 36.0_f32),
             )
+            .on_hover_text("Проверить наличие новой подписанной версии AdaptiveDPI на GitHub")
             .clicked()
             {
                 action = Some(UiAction::CheckUpdate);
@@ -1874,12 +1896,17 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
         ui.add_space(8.0_f32);
         ui.horizontal_wrapped(|ui| {
             let input_w = (ui.available_width() - 250.0_f32).clamp(160.0_f32, 320.0_f32);
-            ui.add_enabled(
+            let domain_resp = ui.add_enabled(
                 !state.busy,
                 egui::TextEdit::singleline(&mut state.user_domain_input)
                     .hint_text("example.com")
                     .desired_width(input_w),
             );
+            let enter_pressed =
+                domain_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter_pressed && !state.busy {
+                action = Some(UiAction::AddUserDomain);
+            }
             if accent_button(
                 ui,
                 !state.busy,
@@ -1887,11 +1914,15 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
                 theme::ACCENT_GREEN,
                 vec2(106.0_f32, 32.0_f32),
             )
+            .on_hover_text("Добавить введённый домен в конфигурацию (Enter)")
             .clicked()
             {
                 action = Some(UiAction::AddUserDomain);
             }
-            if secondary_button(ui, !state.busy, "Удалить").clicked() {
+            if secondary_button(ui, !state.busy, "Удалить")
+                .on_hover_text("Удалить введённый пользовательский домен")
+                .clicked()
+            {
                 action = Some(UiAction::RemoveUserDomain);
             }
         });
@@ -1902,6 +1933,75 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
         if state.last_action_slot == Some(ActionSlot::Settings)
             && state.last_action_label.as_deref().is_some_and(|label| {
                 label.starts_with("Добавление домена") || label.starts_with("Удаление домена")
+            })
+        {
+            render_action_feedback(ui, state);
+        }
+    });
+
+    ui.add_space(14.0_f32);
+
+    // Card 2c: Voice/UDP contour (`[voice]`).
+    glass_card(ui, |ui| {
+        ui.label(
+            RichText::new("Голос и игры ([voice])")
+                .size(16.5_f32)
+                .strong(),
+        );
+        ui.add_space(6.0_f32);
+        let (voice_badge, voice_color, voice_btn_label, voice_btn_color) =
+            match state.voice_enabled() {
+                Some(true) => (
+                    "✓ Включён",
+                    theme::ACCENT_GREEN,
+                    "Выключить [voice]",
+                    theme::ACCENT_BLUE,
+                ),
+                Some(false) => (
+                    "○ Выключен",
+                    theme::ACCENT_AMBER,
+                    "Включить [voice]",
+                    theme::ACCENT_GREEN,
+                ),
+                None => (
+                    "○ Неизвестно",
+                    theme::TEXT_SECONDARY,
+                    "Включить [voice]",
+                    theme::ACCENT_GREEN,
+                ),
+            };
+        ui.horizontal_wrapped(|ui| {
+            status_badge(ui, voice_badge, voice_color);
+        });
+        ui.add_space(6.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Переключает секцию [voice] и filter.udp в service.toml (только IPv4). Для применения нужна перезагрузка службы и права администратора.",
+                )
+                .size(12.5_f32)
+                .color(theme::TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0_f32);
+        if accent_button(
+            ui,
+            !state.busy,
+            voice_btn_label,
+            voice_btn_color,
+            vec2(180.0_f32, 34.0_f32),
+        )
+        .on_hover_text(
+            "Вызывает adpi-cli voice enable|disable с проверкой инвариантов service.toml",
+        )
+        .clicked()
+        {
+            action = Some(UiAction::ToggleVoice);
+        }
+        if state.last_action_slot == Some(ActionSlot::Settings)
+            && state.last_action_label.as_deref().is_some_and(|label| {
+                label.starts_with("Включение [voice]") || label.starts_with("Отключение [voice]")
             })
         {
             render_action_feedback(ui, state);

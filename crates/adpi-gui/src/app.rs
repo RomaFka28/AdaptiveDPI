@@ -707,6 +707,14 @@ impl AdaptiveDpiApp {
                                     "Автозапуск с Windows выключен — после перезагрузки службу нужно запускать вручную."
                                         .to_owned(),
                                 ),
+                                CliAction::VoiceEnable => Some(
+                                    "Секция [voice] включена (filter.udp = true). Перезапустите службу AdaptiveDPI, чтобы применить изменение."
+                                        .to_owned(),
+                                ),
+                                CliAction::VoiceDisable => Some(
+                                    "Секция [voice] выключена. Перезапустите службу AdaptiveDPI, чтобы применить изменение."
+                                        .to_owned(),
+                                ),
                                 CliAction::UpdateCheck => self
                                     .state
                                     .update_check
@@ -784,6 +792,14 @@ impl AdaptiveDpiApp {
                                 format!(
                                     "Для добавления или удаления своих доменов нужны права администратора (или меню adpi-setup [S]).\n{err}"
                                 )
+                            } else if matches!(
+                                action,
+                                CliAction::VoiceEnable | CliAction::VoiceDisable
+                            ) && is_admin_required_error(&err)
+                            {
+                                format!(
+                                    "Для переключения [voice] нужны права администратора.\n{err}"
+                                )
                             } else {
                                 err
                             };
@@ -805,6 +821,8 @@ impl AdaptiveDpiApp {
                             | CliAction::Resume
                             | CliAction::AutostartEnable
                             | CliAction::AutostartDisable
+                            | CliAction::VoiceEnable
+                            | CliAction::VoiceDisable
                             | CliAction::UpdateApply
                             | CliAction::CalibrateApply
                             | CliAction::DomainsAdd
@@ -900,6 +918,9 @@ impl AdaptiveDpiApp {
             }
             UiAction::ToggleAutostart => {
                 self.start_action(self.state.autostart_toggle_action());
+            }
+            UiAction::ToggleVoice => {
+                self.start_action(self.state.voice_toggle_action());
             }
             UiAction::StopService => {
                 self.start_action(CliAction::StopService);
@@ -1243,7 +1264,9 @@ fn action_slot_for_cli(action: CliAction) -> ActionSlot {
         | CliAction::UpdateApply
         | CliAction::UpdateSetup
         | CliAction::DomainsAdd
-        | CliAction::DomainsRemove => ActionSlot::Settings,
+        | CliAction::DomainsRemove
+        | CliAction::VoiceEnable
+        | CliAction::VoiceDisable => ActionSlot::Settings,
         CliAction::Status
         | CliAction::ListSelection
         | CliAction::StartService

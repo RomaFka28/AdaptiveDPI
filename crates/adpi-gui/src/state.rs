@@ -272,6 +272,22 @@ impl GuiState {
         }
     }
 
+    /// Returns whether the `[voice]` UDP contour is reported enabled, disabled, or unknown.
+    #[must_use]
+    pub fn voice_enabled(&self) -> Option<bool> {
+        self.snapshot.voice_enabled
+    }
+
+    /// Returns the `CliAction` triggered by toggling `[voice]` in `service.toml`.
+    #[must_use]
+    pub fn voice_toggle_action(&self) -> CliAction {
+        if matches!(self.voice_enabled(), Some(true)) {
+            CliAction::VoiceDisable
+        } else {
+            CliAction::VoiceEnable
+        }
+    }
+
     /// Applies a raw JSON `status` payload.
     pub fn apply_status_json(&mut self, value: &Value) {
         self.service_available = true;
