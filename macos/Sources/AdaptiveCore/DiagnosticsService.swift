@@ -362,6 +362,32 @@ public struct PublicReportSanitizer: Sendable {
         "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"
     ]
 
+    private static let ipRegex = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_.])(?:\d{1,3}(?:\.\d{1,3}){3}|(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[A-Za-z0-9._-]+)?)(?![A-Za-z0-9_])"#
+    )
+    private static let domainRegex = try! NSRegularExpression(
+        pattern: #"<(?:user|host|share|DOMAIN-\d+|IP-\d+)>|[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?(?:\.[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?)+"#
+    )
+    private static let proxyURLRegex = try! NSRegularExpression(
+        pattern: #"(?i)([a-z][a-z0-9+.-]*://)([^/\s?#"')]+)@"#
+    )
+    private static let bearerBasicTokenRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?<![A-Za-z0-9_])(bearer|basic|token)\s+([^\s"',;)}]+)"#
+    )
+    private static let githubTokenRegex: NSRegularExpression = {
+        let prefixAlt = githubTokenPrefixes.joined(separator: "|")
+        return try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_])(?:\(prefixAlt))[A-Za-z0-9_]{16,}")
+    }()
+    private static let keyValueKeyRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?<![A-Za-z0-9_.-])(["']?)([A-Za-z][A-Za-z0-9_-]*)\1(\s*[:=]\s*)"#
+    )
+    private static let posixUserPathRegex = try! NSRegularExpression(
+        pattern: #"(?i)(/{1,2}(?:Users|home)/{1,2})[^/\s"'\\,:;)}\],|]+"#
+    )
+    private static let winUserPathRegex = try! NSRegularExpression(
+        pattern: #"(?i)(\\{1,2}(?:Users|home)\\{1,2})[^\\\s"'/:;)}\],|]+"#
+    )
+
     private var ipMap: [String: String] = [:]
     private var ipCounter: Int = 0
     private var domainMap: [String: String] = [:]
@@ -464,32 +490,83 @@ public struct PublicReportSanitizer: Sendable {
         return octets
     }
 
-    private static func isPreservedIPv6(_ token: String) -> Bool {
-        let lower = token.lowercased()
-        if lower == "::1" || lower == "::" { return true }
-        if lower.hasPrefix("ff") { return true }
-        if lower.hasPrefix("fe8") || lower.hasPrefix("fe9") || lower.hasPrefix("fea") || lower.hasPrefix("feb") {
-            return true
+    private static func parseIPv6Hextets(_ part: Substring) -> [UInt16]? {
+        guard !part.isEmpty else { return [] }
+        let groups = part.split(separator: ":", omittingEmptySubsequences: false)
+        var hextets: [UInt16] = []
+        hextets.reserveCapacity(groups.count)
+        for group in groups {
+            guard !group.isEmpty, group.count <= 4,
+                  group.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                  let value = UInt16(group, radix: 16) else {
+                return nil
+            }
+            hextets.append(value)
         }
-        if lower.hasPrefix("fec") || lower.hasPrefix("fed") || lower.hasPrefix("fee") || lower.hasPrefix("fef") {
+        return hextets
+    }
+
+    private static func parseIPv6Bytes(_ token: String) -> [UInt8]? {
+        var address = token
+        if let percentIdx = address.firstIndex(of: "%") {
+            let zone = address[address.index(after: percentIdx)...]
+            guard !zone.isEmpty else { return nil }
+            address = String(address[..<percentIdx])
+        }
+        guard address.contains(":") else { return nil }
+        let doubleColonParts = address.components(separatedBy: "::")
+        guard doubleColonParts.count == 1 || doubleColonParts.count == 2 else { return nil }
+
+        let hextets: [UInt16]
+        if doubleColonParts.count == 2 {
+            guard let left = parseIPv6Hextets(Substring(doubleColonParts[0])),
+                  let right = parseIPv6Hextets(Substring(doubleColonParts[1])),
+                  left.count + right.count < 8 else {
+                return nil
+            }
+            hextets = left + Array(repeating: 0, count: 8 - left.count - right.count) + right
+        } else {
+            guard let full = parseIPv6Hextets(Substring(doubleColonParts[0])),
+                  full.count == 8 else {
+                return nil
+            }
+            hextets = full
+        }
+
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(16)
+        for word in hextets {
+            bytes.append(UInt8(word >> 8))
+            bytes.append(UInt8(word & 0xff))
+        }
+        return bytes
+    }
+
+    private static func isPreservedIPv6(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16 else { return false }
+        if bytes.allSatisfy({ $0 == 0 }) { return true } // unspecified ::
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true } // loopback ::1
+        if bytes[0] == 0xff { return true } // multicast ff00::/8
+        // Link-local fe80::/10 or site-local fec0::/10.
+        if bytes[0] == 0xfe && ((bytes[1] & 0xc0) == 0x80 || (bytes[1] & 0xc0) == 0xc0) {
             return true
         }
         return false
     }
 
-    private static func isLikelyIPv6(_ token: String) -> Bool {
-        guard token.contains(":") else { return false }
-        let allowed = CharacterSet(charactersIn: "0123456789abcdefABCDEF:")
-        guard token.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
-        let parts = token.split(separator: ":", omittingEmptySubsequences: false)
-        return parts.count >= 3 && parts.count <= 9
+    private static func canonicalIPv6Key(_ bytes: [UInt8]) -> String {
+        var groups: [String] = []
+        groups.reserveCapacity(8)
+        for i in stride(from: 0, to: 16, by: 2) {
+            let word = (UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1])
+            groups.append(String(word, radix: 16))
+        }
+        return groups.joined(separator: ":")
     }
 
     private mutating func pseudonymizeIPs(_ line: String) -> String {
-        let pattern = #"(?<![A-Za-z0-9_.])(?:\d{1,3}(?:\.\d{1,3}){3}|(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![A-Za-z0-9_])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
         let ns = line as NSString
-        let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        let matches = Self.ipRegex.matches(in: line, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return line }
 
         var result = ""
@@ -506,11 +583,11 @@ public struct PublicReportSanitizer: Sendable {
                 } else {
                     result += ipPseudonym(for: token)
                 }
-            } else if Self.isLikelyIPv6(token) {
-                if Self.isPreservedIPv6(token) {
+            } else if let ipv6Bytes = Self.parseIPv6Bytes(token) {
+                if Self.isPreservedIPv6(ipv6Bytes) {
                     result += token
                 } else {
-                    result += ipPseudonym(for: token.lowercased())
+                    result += ipPseudonym(for: Self.canonicalIPv6Key(ipv6Bytes))
                 }
             } else {
                 result += token
@@ -523,22 +600,23 @@ public struct PublicReportSanitizer: Sendable {
         return result
     }
 
-    private static func isKnownPlaceholder(_ token: String) -> Bool {
-        if token == "user" || token == "host" || token == "share" { return true }
-        if token.hasPrefix("DOMAIN-") {
-            let suffix = token.dropFirst("DOMAIN-".count)
-            return !suffix.isEmpty && suffix.allSatisfy({ $0.isASCII && $0.isNumber })
+    private static func isValidTLD(_ tld: String) -> Bool {
+        if tld.count >= 2, tld.count <= 24, tld.allSatisfy({ $0.isLetter }) {
+            return true
         }
-        if token.hasPrefix("IP-") {
-            let suffix = token.dropFirst("IP-".count)
-            return !suffix.isEmpty && suffix.allSatisfy({ $0.isASCII && $0.isNumber })
+        let lower = tld.lowercased()
+        if lower.hasPrefix("xn--") {
+            let rest = lower.dropFirst(4)
+            return !rest.isEmpty
+                && rest.last != "-"
+                && rest.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
         }
         return false
     }
 
     private static func isDomainLike(_ token: String) -> Bool {
         let trimmed = token.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard trimmed.contains(".") else { return false }
+        guard trimmed.contains("."), !trimmed.contains("..") else { return false }
         let labels = trimmed.split(separator: ".", omittingEmptySubsequences: false)
         guard labels.count >= 2 else { return false }
         for label in labels {
@@ -546,19 +624,17 @@ public struct PublicReportSanitizer: Sendable {
             guard label.first != "-", label.last != "-" else { return false }
             guard label.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else { return false }
         }
-        let tld = String(labels.last!).lowercased()
-        guard tld.count >= 2, tld.count <= 24, tld.allSatisfy({ $0.isASCII && $0.isLetter }) else {
-            return false
+        let tld = String(labels.last!)
+        guard isValidTLD(tld) else { return false }
+        if nonDomainTLDs.contains(tld.lowercased()) { return false }
+        return labels.dropLast().contains { label in
+            label.contains { $0.isLetter }
         }
-        if nonDomainTLDs.contains(tld) { return false }
-        return true
     }
 
     private mutating func pseudonymizeDomains(_ line: String) -> String {
-        let pattern = #"<(?:user|host|share|DOMAIN-\d+|IP-\d+)>|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
         let ns = line as NSString
-        let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        let matches = Self.domainRegex.matches(in: line, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return line }
 
         var result = ""
@@ -570,12 +646,7 @@ public struct PublicReportSanitizer: Sendable {
             }
             let token = ns.substring(with: range)
             if token.hasPrefix("<"), token.hasSuffix(">") {
-                let inner = String(token.dropFirst().dropLast())
-                if Self.isKnownPlaceholder(inner) {
-                    result += token
-                } else {
-                    result += token
-                }
+                result += token
             } else if Self.isDomainLike(token) {
                 let normalized = token.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
                 if allowlistDomains.contains(normalized) {
@@ -595,9 +666,7 @@ public struct PublicReportSanitizer: Sendable {
     }
 
     private static func redactProxyURLs(_ line: String) -> String {
-        let pattern = #"(?i)([a-z][a-z0-9+.-]*://)([^/\s@]+)@"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
-        return regex.stringByReplacingMatches(
+        Self.proxyURLRegex.stringByReplacingMatches(
             in: line,
             range: NSRange(location: 0, length: (line as NSString).length),
             withTemplate: "$1\(redactedMarker)@"
@@ -605,10 +674,8 @@ public struct PublicReportSanitizer: Sendable {
     }
 
     private static func redactBearerAndBasicTokens(_ line: String) -> String {
-        let pattern = #"(?i)(?<![A-Za-z0-9_])(bearer|basic|token)\s+([^\s"',;)}]+)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
         let ns = line as NSString
-        let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        let matches = Self.bearerBasicTokenRegex.matches(in: line, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return line }
 
         var result = ""
@@ -644,38 +711,87 @@ public struct PublicReportSanitizer: Sendable {
     }
 
     private static func redactGitHubTokens(_ line: String) -> String {
-        let prefixAlt = githubTokenPrefixes.joined(separator: "|")
-        let pattern = "(?<![A-Za-z0-9_])(?:\(prefixAlt))[A-Za-z0-9_]{16,}"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
-        return regex.stringByReplacingMatches(
+        Self.githubTokenRegex.stringByReplacingMatches(
             in: line,
             range: NSRange(location: 0, length: (line as NSString).length),
             withTemplate: redactedMarker
         )
     }
 
+    private static func isSecretKey(_ lowerKey: String) -> Bool {
+        secretKeys.contains { lowerKey.contains($0) }
+    }
+
+    private static func isAuthHeaderKey(_ lowerKey: String) -> Bool {
+        lowerKey.contains("authorization") || lowerKey.contains("cookie")
+    }
+
+    private static func findKeyValueEnd(in ns: NSString, from start: Int, isAuthHeader: Bool) -> (end: Int, quote: unichar?, closed: Bool) {
+        guard start < ns.length else { return (start, nil, false) }
+        let first = ns.character(at: start)
+        if first == 0x22 || first == 0x27 { // '"' or "'"
+            var i = start + 1
+            var escaped = false
+            while i < ns.length {
+                let ch = ns.character(at: i)
+                if escaped {
+                    escaped = false
+                } else if ch == 0x5C { // '\'
+                    escaped = true
+                } else if ch == first {
+                    return (i + 1, first, true)
+                }
+                i += 1
+            }
+            return (ns.length, first, false)
+        }
+
+        let stopChars = CharacterSet(charactersIn: isAuthHeader ? ",;)}&" : " \t\r\n,;)}&\"'")
+        var i = start
+        while i < ns.length {
+            let code = ns.character(at: i)
+            if let scalar = UnicodeScalar(code), stopChars.contains(scalar) {
+                break
+            }
+            i += 1
+        }
+        return (i, nil, false)
+    }
+
     private static func redactKeyValues(_ line: String) -> String {
-        let pattern = #"(?i)(?<![A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_-]*)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;)}]+)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
         let ns = line as NSString
-        let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        let matches = Self.keyValueKeyRegex.matches(in: line, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return line }
 
         var result = ""
         var lastEnd = 0
         for match in matches {
             let range = match.range
+            if range.location < lastEnd {
+                continue
+            }
+            let key = ns.substring(with: match.range(at: 2))
+            let lowerKey = key.lowercased()
+            guard isSecretKey(lowerKey) else {
+                continue
+            }
             if range.location > lastEnd {
                 result += ns.substring(with: NSRange(location: lastEnd, length: range.location - lastEnd))
             }
-            let key = ns.substring(with: match.range(at: 1))
-            let sep = ns.substring(with: match.range(at: 2))
-            if secretKeys.contains(key.lowercased()) {
-                result += "\(key)\(sep)\(redactedMarker)"
-            } else {
-                result += ns.substring(with: range)
+            result += ns.substring(with: range)
+            let valStart = range.location + range.length
+            let (valEnd, quote, closed) = findKeyValueEnd(
+                in: ns,
+                from: valStart,
+                isAuthHeader: isAuthHeaderKey(lowerKey)
+            )
+            if let quote, let scalar = UnicodeScalar(quote) {
+                let q = String(scalar)
+                result += q + redactedMarker + (closed ? q : "")
+            } else if valEnd > valStart {
+                result += redactedMarker
             }
-            lastEnd = range.location + range.length
+            lastEnd = valEnd
         }
         if lastEnd < ns.length {
             result += ns.substring(with: NSRange(location: lastEnd, length: ns.length - lastEnd))
@@ -684,23 +800,16 @@ public struct PublicReportSanitizer: Sendable {
     }
 
     private static func redactUserPaths(_ line: String) -> String {
-        var s = line
-        let posixPattern = #"(/(?:Users|home)/)[^/\s"'\\,:;]+"#
-        if let regex = try? NSRegularExpression(pattern: posixPattern) {
-            s = regex.stringByReplacingMatches(
-                in: s,
-                range: NSRange(location: 0, length: (s as NSString).length),
-                withTemplate: "$1\(userMarker)"
-            )
-        }
-        let winPattern = #"(?i)(\\(?:Users|home)\\)[^\\\s"'/:;]+"#
-        if let regex = try? NSRegularExpression(pattern: winPattern) {
-            s = regex.stringByReplacingMatches(
-                in: s,
-                range: NSRange(location: 0, length: (s as NSString).length),
-                withTemplate: "$1\(userMarker)"
-            )
-        }
+        var s = Self.posixUserPathRegex.stringByReplacingMatches(
+            in: line,
+            range: NSRange(location: 0, length: (line as NSString).length),
+            withTemplate: "$1\(userMarker)"
+        )
+        s = Self.winUserPathRegex.stringByReplacingMatches(
+            in: s,
+            range: NSRange(location: 0, length: (s as NSString).length),
+            withTemplate: "$1\(userMarker)"
+        )
         return s
     }
 }

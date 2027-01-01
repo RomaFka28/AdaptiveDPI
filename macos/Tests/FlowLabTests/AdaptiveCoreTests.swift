@@ -788,4 +788,97 @@ final class AdaptiveCoreTests: XCTestCase {
         XCTAssertFalse(out.contains("youtube.com"))
         XCTAssertEqual(out.components(separatedBy: "<DOMAIN-1>").count - 1, 2)
     }
+
+    func testPublicReportSanitizerEdgeCasesAndExportJSON() throws {
+        var sanitizer = PublicReportSanitizer()
+        let raw = #"""
+        time=12:34:56 mac=aa:bb:cc:dd:ee:ff
+        ipv6_short=2001:db8::1 ipv6_full=2001:db8:0:0:0:0:0:1
+        ipv6_loopback=0:0:0:0:0:0:0:1 ipv6_unspec=:: ipv6_ll=fe80::1%12
+        ipv6_not_ll=fe8::1 ipv6_not_mc=ff::1
+        json={"token": "secret123", "api_key": "sk_123", "password": "hunter2"}
+        compound auth_token=tok123 proxy_password=pw123 session_id=sid123 user_secret=sec123
+        Authorization: CustomScheme rawsecret, next=ok
+        Cookie: sid=abc; theme=dark
+        proxy=http://alice:p@ss@203.0.113.10:7890/path?x=a@b
+        paths /users/alice/docs (path=/home/bob) C:\\Users\\Alice\\AppData
+        domains xn--p1ai-test.xn--p1ai пример.рф
+        """#
+        let out = sanitizer.sanitize(raw)
+
+        // Timestamps and MAC addresses stay untouched.
+        XCTAssertTrue(out.contains("time=12:34:56"))
+        XCTAssertTrue(out.contains("mac=aa:bb:cc:dd:ee:ff"))
+
+        // IPv6 canonicalization and strict preservation.
+        XCTAssertFalse(out.contains("2001:db8::1"))
+        XCTAssertFalse(out.contains("2001:db8:0:0:0:0:0:1"))
+        XCTAssertEqual(out.components(separatedBy: "<IP-1>").count - 1, 2)
+        XCTAssertTrue(out.contains("ipv6_loopback=0:0:0:0:0:0:0:1"))
+        XCTAssertTrue(out.contains("ipv6_unspec=::"))
+        XCTAssertTrue(out.contains("ipv6_ll=fe80::1%12"))
+        XCTAssertFalse(out.contains("fe8::1"))
+        XCTAssertFalse(out.contains("ff::1"))
+        XCTAssertTrue(out.contains("ipv6_not_ll=<IP-2>"))
+        XCTAssertTrue(out.contains("ipv6_not_mc=<IP-3>"))
+
+        // JSON-quoted and compound secret keys.
+        XCTAssertFalse(out.contains("secret123"))
+        XCTAssertFalse(out.contains("sk_123"))
+        XCTAssertFalse(out.contains("hunter2"))
+        XCTAssertTrue(out.contains(#""token": "[REDACTED]""#))
+        XCTAssertTrue(out.contains(#""api_key": "[REDACTED]""#))
+        XCTAssertTrue(out.contains(#""password": "[REDACTED]""#))
+        XCTAssertTrue(out.contains("auth_token=[REDACTED]"))
+        XCTAssertTrue(out.contains("proxy_password=[REDACTED]"))
+        XCTAssertTrue(out.contains("session_id=[REDACTED]"))
+        XCTAssertTrue(out.contains("user_secret=[REDACTED]"))
+
+        // Auth/Cookie headers redact spaces up to delimiter.
+        XCTAssertFalse(out.contains("CustomScheme"))
+        XCTAssertFalse(out.contains("rawsecret"))
+        XCTAssertTrue(out.contains("Authorization: [REDACTED], next=ok"))
+        XCTAssertFalse(out.contains("sid=abc"))
+        XCTAssertTrue(out.contains("Cookie: [REDACTED]; theme=dark"))
+
+        // Proxy URL authority bounded and redacted up to last '@'.
+        XCTAssertFalse(out.contains("alice:p@ss"))
+        XCTAssertTrue(out.contains("proxy=http://[REDACTED]@<IP-4>:7890/path?x=a@b"))
+
+        // User paths: case-insensitive POSIX, delimiter preservation, JSON-escaped Windows.
+        XCTAssertTrue(out.contains("/users/<user>/docs"))
+        XCTAssertTrue(out.contains("(path=/home/<user>)"))
+        XCTAssertTrue(out.contains(#"C:\\Users\\<user>\\AppData"#))
+        XCTAssertFalse(out.contains("alice"))
+        XCTAssertFalse(out.contains("bob"))
+        XCTAssertFalse(out.contains("Alice"))
+
+        // Punycode and IDN domains are pseudonymized.
+        XCTAssertFalse(out.contains("xn--p1ai-test.xn--p1ai"))
+        XCTAssertFalse(out.contains("пример.рф"))
+        XCTAssertTrue(out.contains("<DOMAIN-1>"))
+        XCTAssertTrue(out.contains("<DOMAIN-2>"))
+
+        // exportPublicDiagnosticsJSON redacts logs and verdicts and sets schema_version.
+        let verdict = DiagnosticsService.makeVerdict(
+            code: .ok,
+            controlOK: true,
+            hint: "user=/Users/roman token=supersecret123"
+        )
+        let text = DiagnosticsService.exportPublicDiagnosticsJSON(
+            verdicts: [verdict],
+            logs: [
+                RedactedLogEntry(category: "auth", message: "Authorization: CustomScheme topsecret"),
+                RedactedLogEntry(category: "probe", message: "host=youtube.com ip=203.0.113.10")
+            ]
+        )
+        XCTAssertFalse(text.contains("roman"))
+        XCTAssertFalse(text.contains("supersecret123"))
+        XCTAssertFalse(text.contains("topsecret"))
+        XCTAssertFalse(text.contains("youtube.com"))
+        XCTAssertFalse(text.contains("203.0.113.10"))
+        let data = try XCTUnwrap(text.data(using: .utf8))
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(obj["schema_version"] as? Int, 1)
+    }
 }
