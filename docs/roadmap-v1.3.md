@@ -45,7 +45,7 @@ ID `B01–B16` приведены в точное соответствие с `r
 | `B06` | P1 | 2 | Отделение локального лимита чтения Stage-2 (`STAGE2_MAX_BODY_BYTES = 24 * 1024`, `local_read_limit` в `crates/adpi-cli/src/commands/calibrate/probe.rs:25`) от сетевого сбоя без ослабления apply-gate | `adpi-cli` |
 | `B07` | P1 | 2 | Единый контракт состояния службы и владельца паузы (`pause_origin`, `driver_handle`, `state_seq`, честная Hero-карточка в GUI) | `adpi-service`, `adpi-ipc`, `adpi-gui` |
 | `D04` | P1 | 2 | QUIC v2 (RFC 9369) + per-domain `quic_action` + `UdpLen` / `IpFrag` | `adpi-core`, `adpi-strategies`, `adpi-config` |
-| `U02` | P1 | 2 | Паритет GUI с `adpi-setup`: свои домены + `[voice]` + реальный трей | `adpi-gui`, `adpi-setup` |
+| `U02` | P1 | 2 | Паритет GUI с `adpi-setup`: свои домены (Win32-трей и тумблер `[voice]` удалены в `v1.2.2`) | `adpi-gui`, `adpi-setup` |
 | `D03` | P2 | 3 | IPv6 TCP data-path в перехвате, классификации и стратегиях | `adpi-core`, `adpi-win`, `adpi-strategies` |
 | `D05` | P2 | 3 | Поддержка TLS ECH (`0xfe0d`) | `adpi-core`, `adpi-strategies`, `tests/` |
 | `B12-lite` | P2 | 3 | Проброс `ClassificationEvidence::label()` | `adpi-core`, `adpi-cli`, `adpi-gui` |
@@ -80,6 +80,7 @@ ID `B01–B16` приведены в точное соответствие с `r
 - VM / Hyper-V тесты жизненного цикла (запрещены решением владельца от 2026-12-22)
 - Переключатель включения/выключения `[voice]` в GUI (противоречит принципу «включил и забыл»; удалён в `v1.2.2`)
 - Модальное окно подтверждения при закрытии GUI (окно закрывается сразу, служба продолжает работать в фоне; удалено в `v1.2.2`)
+- Системный трей Windows (`NativeTray` / системный трей Win32 — противоречит принципу «включил и забыл»; удалён в `v1.2.2`)
 
 ---
 
@@ -117,8 +118,8 @@ ID `B01–B16` приведены в точное соответствие с `r
 | :--- | :--- | :--- | :--- |
 | **2A** | `feat/w2a-quic-udp` | Влита (`65d4156`) | `D04`: QUIC v2 (RFC 9369), per-domain `quic_action`, `udplen`/`ipfrag`, 2-шаговый rollout без правки `config/*.toml`. |
 | **2B** | `feat/w2b-diag-calibrate` | Влита (`1f94233`) | `B02` + `B06` + `B04` backend/CLI: детализация фаз TLS, локальный лимит чтения Stage-2, парное сравнение до/после калибровки, `CALIBRATE_SCHEMA_VERSION = 1`. |
-| **2C** | `feat/w2c-selector-tray` | Влита (`ca6f296`) | `B05` + `B07` backend + нативный Win32-трей в `crates/adpi-win/src/tray.rs` (без UB в `TrackPopupMenuEx`). |
-| **2D** | `feat/w2d-gui-wave2` | Влита (`9356091`) | Потребитель `B02`/`B04`/`B05`/`B06`/`B07` в GUI + `U02` (свои домены, системный трей, подтверждение закрытия по `Escape`). |
+| **2C** | `feat/w2c-selector-tray` | Влита (`ca6f296`) | `B05` + `B07` backend + нативный Win32-трей в `crates/adpi-win/src/tray.rs` (позднее удалён в `v1.2.2` по принципу «включил и забыл»). |
+| **2D** | `feat/w2d-gui-wave2` | Влита (`9356091`) | Потребитель `B02`/`B04`/`B05`/`B06`/`B07` в GUI + `U02` (свои домены; системный трей и модалка подтверждения закрытия позднее удалены в `v1.2.2`). |
 
 ### Задачи Волны 2 (P1)
 
@@ -128,7 +129,7 @@ ID `B01–B16` приведены в точное соответствие с `r
 4. **`B05` (`adpi-core`, `adpi-service`, `adpi-gui`)** — объяснение последнего решения селектора и ожидания (`SwitchHoldReason`, карантин, остаток бюджета, `dwell`, раскрытие строки Verdict Board в «Эксперт»). *Зависимость*: 1C (`4634db5`).
 5. **`B07` (`adpi-service`, `adpi-ipc`, `adpi-gui`)** — единый контракт состояния службы и владельца паузы (`pause_origin`, `driver_handle`, `state_seq`, честная Hero-карточка в GUI). *Зависимость*: 1C (`4634db5`).
 6. **`D04` (`adpi-core`, `adpi-strategies`, `adpi-config`)** — поддержка QUIC v2 (RFC 9369), per-domain `quic_action` и `UdpLen` / `IpFrag`. *Зависимость*: 1B (`768a135`).
-7. **`U02` (`adpi-gui`, `adpi-setup`)** — паритет GUI с `adpi-setup`: свои домены, секция `[voice]` и реальный системный трей. *Зависимость*: 1C (`4634db5`), `B07`.
+7. **`U02` (`adpi-gui`, `adpi-setup`)** — паритет GUI с `adpi-setup`: свои домены (тумблер `[voice]` и системный трей удалены в `v1.2.2`). *Зависимость*: 1C (`4634db5`), `B07`.
 
 ### Статус Волны 3 (P2)
 
