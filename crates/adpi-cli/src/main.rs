@@ -146,6 +146,7 @@ fn requires_ipc(cli: &Cli) -> bool {
                 | CliCommand::Uninstall
                 | CliCommand::Update { .. }
                 | CliCommand::UpdateRecover
+                | CliCommand::UpdateApplyStaged(_)
         )
 }
 

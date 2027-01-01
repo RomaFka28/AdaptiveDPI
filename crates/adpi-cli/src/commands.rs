@@ -289,6 +289,8 @@ pub enum CliCommand {
     UpdateSetup,
     /// Recover a local update interrupted before file changes.
     UpdateRecover,
+    /// Internal handoff: apply an already-staged release attempt.
+    UpdateApplyStaged(std::path::PathBuf),
     /// Manage AdaptiveDPI DIRECT rules inside a Clash Verge `.yaml` profile.
     Clash(clash::ClashAction),
     /// Patch a Clash Verge `.yaml` profile with local AdaptiveDPI `DIRECT` rules.
@@ -511,6 +513,9 @@ where
         "update" if rest.len() == 1 && rest[0] == "--check" => CliCommand::Update { check: true },
         "update" if rest.len() == 1 && rest[0] == "--setup" => CliCommand::UpdateSetup,
         "update" if rest.len() == 1 && rest[0] == "--recover" => CliCommand::UpdateRecover,
+        "update" if rest.len() == 2 && rest[0] == "--apply-staged" => {
+            CliCommand::UpdateApplyStaged(std::path::PathBuf::from(&rest[1]))
+        }
         "clash" => parse_clash(rest)?,
         _ => {
             return Err(CliError::Usage(format!(
@@ -1112,6 +1117,7 @@ impl Cli {
             | CliCommand::Update { .. }
             | CliCommand::UpdateSetup
             | CliCommand::UpdateRecover
+            | CliCommand::UpdateApplyStaged(_)
             | CliCommand::Clash(_)
             | CliCommand::ClashPatch { .. } => {
                 return Err(CliError::Usage("command has no IPC request".to_owned()))
@@ -1219,7 +1225,10 @@ pub fn run_with_streams_timeout(
     }
     if matches!(
         &cli.command,
-        CliCommand::Update { .. } | CliCommand::UpdateSetup | CliCommand::UpdateRecover
+        CliCommand::Update { .. }
+            | CliCommand::UpdateSetup
+            | CliCommand::UpdateRecover
+            | CliCommand::UpdateApplyStaged(_)
     ) {
         #[cfg(windows)]
         {

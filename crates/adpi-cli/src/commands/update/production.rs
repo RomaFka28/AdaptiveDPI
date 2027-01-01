@@ -6,7 +6,9 @@
 //! the WinHTTP transport. Every check stays fail-closed: without a pinned key
 //! the trust anchor refuses the release before any download.
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 use std::time::{Duration, Instant};
 
 use adpi_ipc::{
@@ -26,7 +28,8 @@ use serde_json::Value;
 use crate::{owner_transport, CliCommand, ExitCode, RunResult, IPC_RESPONSE_TIMEOUT};
 
 use super::{
-    run_setup_update_for_versions, run_update, P256AttestationTrust, UpdateOptions,
+    run_apply_staged, run_setup_update_for_versions, run_update, run_update_with_handoff,
+    HandoffOutcome, P256AttestationTrust, StagedHandoff, UpdateOptions, UpdateOutcome,
     WinHttpReleaseTransport,
 };
 use crate::commands::error_output;
@@ -97,14 +100,49 @@ pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
         }
     };
 
+    if let CliCommand::UpdateApplyStaged(attempt_dir) = command {
+        if let Err(error) = validate_local_filesystem_path(attempt_dir, "updater staged attempt") {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                error_output(json, "update_failed", &error.to_string()),
+            );
+        }
+        return match run_apply_staged(&options, attempt_dir, &trust, control, RunningProbe) {
+            Ok(outcome) => {
+                let output = if json {
+                    outcome.to_json()
+                } else {
+                    outcome.summary()
+                };
+                RunResult::ok(outcome.exit_code(), output)
+            }
+            Err(error) => RunResult::failed(
+                ExitCode::Runtime,
+                error_output(json, "update_failed", &error.to_string()),
+            ),
+        };
+    }
+
     let token = super::sanitize_update_token(std::env::var_os(super::UPDATE_TOKEN_ENV));
-    match run_update(
-        &options,
-        WinHttpReleaseTransport::with_token(token),
-        &trust,
-        control,
-        RunningProbe,
-    ) {
+    let result = if options.check {
+        run_update(
+            &options,
+            WinHttpReleaseTransport::with_token(token),
+            &trust,
+            control,
+            RunningProbe,
+        )
+    } else {
+        run_update_with_handoff(
+            &options,
+            WinHttpReleaseTransport::with_token(token),
+            &trust,
+            control,
+            RunningProbe,
+            &mut WindowsStagedHandoff,
+        )
+    };
+    match result {
         Ok(outcome) => {
             let output = if json {
                 outcome.to_json()
@@ -117,6 +155,49 @@ pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
             ExitCode::Runtime,
             error_output(json, "update_failed", &error.to_string()),
         ),
+    }
+}
+
+/// Launches the verified staged `adpi-cli.exe` directly without a shell or window.
+struct WindowsStagedHandoff;
+
+impl StagedHandoff for WindowsStagedHandoff {
+    fn run(
+        &mut self,
+        staged_cli: &Path,
+        attempt_dir: &Path,
+        options: &UpdateOptions,
+    ) -> Result<HandoffOutcome, UpdateError> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = ProcessCommand::new(staged_cli)
+            .args(["--json", "update", "--apply-staged"])
+            .arg(attempt_dir)
+            .env(super::INSTALL_ROOT_ENV, &options.install_root)
+            .env(super::STAGING_DIR_ENV, &options.staging_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|error| {
+                UpdateError::Host(format!(
+                    "failed to launch staged CLI {}: {error}",
+                    staged_cli.display()
+                ))
+            })?;
+        if output.status.code() == Some(ExitCode::Usage.code()) {
+            return Ok(HandoffOutcome::Unsupported);
+        }
+        let stdout = String::from_utf8(output.stdout).map_err(|error| {
+            UpdateError::Host(format!("staged CLI returned non-UTF-8 stdout: {error}"))
+        })?;
+        UpdateOutcome::from_json(&stdout)
+            .map(HandoffOutcome::Completed)
+            .map_err(|error| {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                UpdateError::Host(format!(
+                    "staged CLI failed (exit {:?}): {error}; stderr: {}",
+                    output.status.code(),
+                    stderr.trim()
+                ))
+            })
     }
 }
 
