@@ -2303,7 +2303,10 @@ mod tests {
 
         // Opening preview must NOT mark copied or touch clipboard.
         app.trigger_ui_action(&ctx, UiAction::CopyIssueReport);
-        assert_eq!(app.state().issue_report_preview.as_deref(), Some(report.as_str()));
+        assert_eq!(
+            app.state().issue_report_preview.as_deref(),
+            Some(report.as_str())
+        );
         assert!(!app.state().issue_report_copied);
 
         // Cancelling preview must keep copied=false and clear preview.

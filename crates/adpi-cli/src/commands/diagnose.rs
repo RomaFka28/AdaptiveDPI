@@ -377,7 +377,8 @@ pub(crate) fn classify_diagnosis(
         TcpProbeStatus::Refused => {
             return DiagnosisVerdict {
                 code: "tcp_refused",
-                hint: "TCP port 443 actively refused the connection (not proof of DPI or IP blocking)",
+                hint:
+                    "TCP port 443 actively refused the connection (not proof of DPI or IP blocking)",
             };
         }
         TcpProbeStatus::Reset => {
@@ -905,7 +906,9 @@ pub(crate) fn build_suite_report(
     let likely_blocked = if control_ok {
         entries
             .iter()
-            .filter(|entry| certainty_for_verdict(entry.probe.verdict.code, control_ok) == "likely_dpi")
+            .filter(|entry| {
+                certainty_for_verdict(entry.probe.verdict.code, control_ok) == "likely_dpi"
+            })
             .count()
     } else {
         0
@@ -1298,14 +1301,70 @@ mod tests {
     #[test]
     fn certainty_matrix_across_control_ok_and_probe_outcomes() {
         let matrix = [
-            ("ok", "match", TcpProbeStatus::Ok, TlsProbeStatus::Ok, "confirmed_ok", "confirmed_ok"),
-            ("dns_blocked", "dns_blocked", TcpProbeStatus::Skipped, TlsProbeStatus::Skipped, "likely_dpi", "observed_failure"),
-            ("tls_failed", "match", TcpProbeStatus::Ok, TlsProbeStatus::BlockedOrFailed, "likely_dpi", "observed_failure"),
-            ("tcp_refused", "match", TcpProbeStatus::Refused, TlsProbeStatus::Skipped, "observed_failure", "observed_failure"),
-            ("tcp_timeout", "match", TcpProbeStatus::Timeout, TlsProbeStatus::Skipped, "observed_failure", "observed_failure"),
-            ("tcp_reset", "match", TcpProbeStatus::Reset, TlsProbeStatus::Skipped, "observed_failure", "observed_failure"),
-            ("tcp_unreachable", "match", TcpProbeStatus::Unreachable, TlsProbeStatus::Skipped, "observed_failure", "observed_failure"),
-            ("inconclusive", "match", TcpProbeStatus::Skipped, TlsProbeStatus::Skipped, "inconclusive", "inconclusive"),
+            (
+                "ok",
+                "match",
+                TcpProbeStatus::Ok,
+                TlsProbeStatus::Ok,
+                "confirmed_ok",
+                "confirmed_ok",
+            ),
+            (
+                "dns_blocked",
+                "dns_blocked",
+                TcpProbeStatus::Skipped,
+                TlsProbeStatus::Skipped,
+                "likely_dpi",
+                "observed_failure",
+            ),
+            (
+                "tls_failed",
+                "match",
+                TcpProbeStatus::Ok,
+                TlsProbeStatus::BlockedOrFailed,
+                "likely_dpi",
+                "observed_failure",
+            ),
+            (
+                "tcp_refused",
+                "match",
+                TcpProbeStatus::Refused,
+                TlsProbeStatus::Skipped,
+                "observed_failure",
+                "observed_failure",
+            ),
+            (
+                "tcp_timeout",
+                "match",
+                TcpProbeStatus::Timeout,
+                TlsProbeStatus::Skipped,
+                "observed_failure",
+                "observed_failure",
+            ),
+            (
+                "tcp_reset",
+                "match",
+                TcpProbeStatus::Reset,
+                TlsProbeStatus::Skipped,
+                "observed_failure",
+                "observed_failure",
+            ),
+            (
+                "tcp_unreachable",
+                "match",
+                TcpProbeStatus::Unreachable,
+                TlsProbeStatus::Skipped,
+                "observed_failure",
+                "observed_failure",
+            ),
+            (
+                "inconclusive",
+                "match",
+                TcpProbeStatus::Skipped,
+                TlsProbeStatus::Skipped,
+                "inconclusive",
+                "inconclusive",
+            ),
         ];
         for (expected_code, dns, tcp, tls, cert_ctrl_ok, cert_ctrl_fail) in matrix {
             let verdict = classify_diagnosis(dns, &tcp, &tls);

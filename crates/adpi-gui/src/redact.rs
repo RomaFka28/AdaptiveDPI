@@ -33,7 +33,10 @@ pub fn format_issue_report(state: &GuiState) -> String {
         report.push_str(&format!("- Service version: `{version}`\n"));
     }
     if let Some(err) = &state.last_error {
-        report.push_str(&format!("- Last error: {}\n", sanitizer.sanitize(err.trim())));
+        report.push_str(&format!(
+            "- Last error: {}\n",
+            sanitizer.sanitize(err.trim())
+        ));
     }
 
     report.push_str("\n#### Status Pills\n");

@@ -8,9 +8,9 @@ use adpi_packet::{
 };
 use adpi_strategies::{
     mss, quic_fake, ApplyContext, AutoTtl, CompositeProfile, FakeClientHelloTemplate,
-    FakeTlsOptions, FakeTlsProfile,
-    IpFragProfile, OutPacketKind, ProfileError, Strategy, StrategyProfile, TcpSplitProfile,
-    TlsRecordSplitProfile, TlsSplitPosition, TransformPlan, UdpLenProfile,
+    FakeTlsOptions, FakeTlsProfile, IpFragProfile, OutPacketKind, ProfileError, Strategy,
+    StrategyProfile, TcpSplitProfile, TlsRecordSplitProfile, TlsSplitPosition, TransformPlan,
+    UdpLenProfile,
 };
 
 const SRC_IP: [u8; 4] = [203, 0, 113, 10];

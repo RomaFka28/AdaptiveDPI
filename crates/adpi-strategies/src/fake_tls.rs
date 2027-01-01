@@ -645,7 +645,8 @@ pub(crate) fn build_fakes_with_context(
             FakeClientHelloTemplate::Minimal => build_client_hello(sni, random, session_id)?,
             FakeClientHelloTemplate::BrowserTls13 => {
                 let effective_sid = if session_id.is_empty() {
-                    let fallback = expand_random(copy_seed_from(seed, copy) ^ 0x517c_c1b7_2722_0a95);
+                    let fallback =
+                        expand_random(copy_seed_from(seed, copy) ^ 0x517c_c1b7_2722_0a95);
                     fallback.to_vec()
                 } else {
                     session_id.to_vec()
@@ -1290,8 +1291,7 @@ mod tests {
         let label = "a".repeat(60);
         let long_sni = format!("{label}.{label}.{label}.{label}.com");
         assert!(long_sni.len() > 240);
-        let bytes =
-            build_browser_tls13_client_hello(&long_sni).expect("long valid SNI must build");
+        let bytes = build_browser_tls13_client_hello(&long_sni).expect("long valid SNI must build");
         let info = client_hello_info(&bytes).expect("adpi_packet parses long-SNI ClientHello");
         let parsed = std::str::from_utf8(
             &bytes[info.host_name_offset..info.host_name_offset + info.host_name_len],

@@ -1322,8 +1322,8 @@ impl CliRunner for ProcessCliRunner {
         if domain.starts_with('-') || domain.parse::<std::net::IpAddr>().is_ok() {
             return Err("недопустимый аргумент домена".to_owned());
         }
-        let parsed = adpi_model::DomainName::parse(domain)
-            .map_err(|_| "недопустимый домен".to_owned())?;
+        let parsed =
+            adpi_model::DomainName::parse(domain).map_err(|_| "недопустимый домен".to_owned())?;
         let clean = parsed.as_str();
         if !clean.contains('.') {
             return Err("недопустимый домен".to_owned());
@@ -1341,9 +1341,7 @@ impl ProcessCliRunner {
         cancel: &AtomicBool,
     ) -> Result<CliOutput, String> {
         let mut cmd = ProcessCommand::new(&self.executable);
-        cmd.args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.env_remove("ADPI_INSTALL_ROOT");
         if matches!(
             action,

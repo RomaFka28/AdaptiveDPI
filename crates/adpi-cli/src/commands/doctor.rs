@@ -440,7 +440,8 @@ mod tests {
             selection: None,
             environment: Some(EnvironmentCheck {
                 motw_files: vec![
-                    r"C:\Users\Имя\Downloads\secret_token=abc123 youtube.com 203.0.113.10".to_owned(),
+                    r"C:\Users\Имя\Downloads\secret_token=abc123 youtube.com 203.0.113.10"
+                        .to_owned(),
                 ],
                 path_issues: Vec::new(),
             }),

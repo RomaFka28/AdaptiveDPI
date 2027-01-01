@@ -732,8 +732,7 @@ fn has_tcp_md5_option(options: &[u8]) -> bool {
 fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
     use adpi_strategies::{
         ApplyContext, AutoTtl, CompositeProfile, FakeClientHelloTemplate, FakeTlsOptions,
-        FakeTlsProfile,
-        TlsRecordSplitProfile, TlsSplitPosition,
+        FakeTlsProfile, TlsRecordSplitProfile, TlsSplitPosition,
     };
 
     let hello = mlkem_grease_ech_client_hello(generate::ALLOWED_HOST);
@@ -2734,9 +2733,8 @@ fn voice_fake_pre_junk_pipeline_emits_burst_with_and_without_delay() {
 fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
     use adpi_strategies::{
         CompositeProfile, FakeClientHelloTemplate, FakeTlsOptions, FakeTlsProfile,
-        HostFakeSplitOptions,
-        HostFakeSplitProfile, SeqOvlPattern, SynDataProfile, TlsRecordSplitProfile,
-        TlsSplitPosition,
+        HostFakeSplitOptions, HostFakeSplitProfile, SeqOvlPattern, SynDataProfile,
+        TlsRecordSplitProfile, TlsSplitPosition,
     };
 
     let hello = mlkem_grease_ech_client_hello(generate::ALLOWED_HOST);
