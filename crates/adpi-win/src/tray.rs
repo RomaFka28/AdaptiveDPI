@@ -9,6 +9,7 @@
 //! `Shell_NotifyIconW(NIM_ADD, ...)` fails, [`NativeTray::spawn`] returns
 //! `Err(...)` without panicking so callers can fall back to a no-op tray.
 
+use std::cell::Cell;
 use std::fmt;
 use std::ptr;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,11 +24,12 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, InsertMenuW, LoadIconW, PostMessageW,
+    EndMenu, GetCursorPos, GetMessageW, GetWindowLongPtrW, InsertMenuW, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenuEx,
     TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, IDI_APPLICATION, MF_BYPOSITION, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    TPM_RETURNCMD, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSW,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -231,7 +233,9 @@ impl Drop for NativeTray {
 struct TrayContext {
     state: Arc<Mutex<TrayState>>,
     events: Sender<NativeTrayEvent>,
-    icon_added: bool,
+    icon_added: Cell<bool>,
+    in_menu: Cell<bool>,
+    quit_requested: Cell<bool>,
 }
 
 fn wide_null(text: &str) -> Vec<u16> {
@@ -280,6 +284,7 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_paused;
+    let events = ctx.events.clone();
 
     // SAFETY: `CreatePopupMenu` creates a menu owned by this function and
     // always destroyed with `DestroyMenu` before returning.
@@ -335,8 +340,11 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         );
     }
 
+    ctx.in_menu.set(true);
     let mut pt = POINT { x: 0, y: 0 };
     // SAFETY: `pt` is a valid writable `POINT` and `hwnd` belongs to this thread.
+    // `TrackPopupMenuEx` runs a nested modal message loop; `WM_TRAY_QUIT` checks
+    // `in_menu` and calls `EndMenu()` instead of destroying `hwnd` reentrantly.
     let cmd = unsafe {
         if GetCursorPos(&mut pt) != 0 {
             let _ = SetForegroundWindow(hwnd);
@@ -357,6 +365,13 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
     unsafe {
         let _ = DestroyMenu(menu);
     }
+    ctx.in_menu.set(false);
+
+    // SAFETY: Required by Microsoft KB135788 so tray popup menus dismiss reliably
+    // after `SetForegroundWindow` + `TrackPopupMenuEx`.
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+    }
 
     let event = match usize::try_from(cmd).ok() {
         Some(CMD_SHOW_WINDOW) => Some(NativeTrayEvent::ShowWindow),
@@ -367,7 +382,15 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         _ => None,
     };
     if let Some(event) = event {
-        let _ = ctx.events.send(event);
+        let _ = events.send(event);
+    }
+
+    if ctx.quit_requested.get() {
+        // SAFETY: Quit was requested while the modal menu loop was active;
+        // destroy `hwnd` safely now that `TrackPopupMenuEx` has returned.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
 
@@ -377,9 +400,11 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: `GWLP_USERDATA` holds either null or the `*mut TrayContext`
-    // pinned on the stack of `tray_thread_main` for the entire lifetime of `hwnd`.
-    let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext };
+    // SAFETY: `GWLP_USERDATA` holds either null or the `*const TrayContext`
+    // owned by `tray_thread_main` for the entire lifetime of `hwnd`. Only
+    // shared references (`&TrayContext`) are ever created, avoiding aliasing UB
+    // across reentrant `TrackPopupMenuEx` dispatches.
+    let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayContext };
 
     match msg {
         WM_TRAY_CALLBACK => {
@@ -401,7 +426,7 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_TRAY_UPDATE => {
             if let Some(ctx) = unsafe { ctx_ptr.as_ref() } {
-                if ctx.icon_added {
+                if ctx.icon_added.get() {
                     let snapshot = ctx
                         .state
                         .lock()
@@ -417,8 +442,9 @@ unsafe extern "system" fn tray_wnd_proc(
             0
         }
         WM_TRAY_QUIT => {
-            if let Some(ctx) = unsafe { ctx_ptr.as_mut() } {
-                if ctx.icon_added {
+            let mut defer_destroy = false;
+            if let Some(ctx) = unsafe { ctx_ptr.as_ref() } {
+                if ctx.icon_added.replace(false) {
                     let nid = NOTIFYICONDATAW {
                         cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
                         hWnd: hwnd,
@@ -429,12 +455,23 @@ unsafe extern "system" fn tray_wnd_proc(
                     unsafe {
                         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                     }
-                    ctx.icon_added = false;
+                }
+                ctx.quit_requested.set(true);
+                if ctx.in_menu.get() {
+                    defer_destroy = true;
+                    // SAFETY: Closes the active modal popup menu so
+                    // `show_context_menu` returns and destroys `hwnd` safely.
+                    unsafe {
+                        let _ = EndMenu();
+                    }
                 }
             }
-            // SAFETY: `hwnd` was created on this thread.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+            if !defer_destroy {
+                // SAFETY: `hwnd` was created on this thread and no modal menu
+                // loop is active.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             0
         }
@@ -503,14 +540,16 @@ fn tray_thread_main(
         return;
     }
 
-    let mut ctx = Box::new(TrayContext {
+    let ctx = Box::new(TrayContext {
         state: Arc::clone(&state),
         events,
-        icon_added: false,
+        icon_added: Cell::new(false),
+        in_menu: Cell::new(false),
+        quit_requested: Cell::new(false),
     });
-    let ctx_ptr = ctx.as_mut() as *mut TrayContext;
+    let ctx_ptr = std::ptr::from_ref(ctx.as_ref());
     // SAFETY: `ctx` stays alive on this thread until after the message loop ends
-    // (after `DestroyWindow` has completed).
+    // (after `DestroyWindow` has completed) and `GWLP_USERDATA` is cleared.
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
     }
@@ -531,7 +570,7 @@ fn tray_thread_main(
         let _ = init_tx.send(Err(NativeTrayError::IconAdd));
         return;
     }
-    ctx.icon_added = true;
+    ctx.icon_added.set(true);
 
     let _ = init_tx.send(Ok(hwnd as isize));
 
@@ -550,7 +589,7 @@ fn tray_thread_main(
         }
     }
 
-    if ctx.icon_added {
+    if ctx.icon_added.replace(false) {
         // SAFETY: Fallback cleanup in case the loop exited without `WM_TRAY_QUIT`.
         unsafe {
             let delete_nid = NOTIFYICONDATAW {
@@ -560,8 +599,12 @@ fn tray_thread_main(
                 ..std::mem::zeroed()
             };
             let _ = Shell_NotifyIconW(NIM_DELETE, &delete_nid);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
+    }
+    // SAFETY: Always clear `GWLP_USERDATA` before dropping `ctx` so no dangling
+    // pointer can ever remain on `hwnd`.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
 }
 

@@ -1018,3 +1018,56 @@ fn vpn_auto_pause_sets_origin_and_auto_resumes_when_cleared() {
     assert_eq!(auto_resumed["paused"], json!(false));
     assert!(auto_resumed["state_seq"].as_u64().unwrap() > seq_paused);
 }
+
+#[test]
+fn vpn_auto_pause_with_maintenance_control_bumps_state_seq_on_every_origin_change() {
+    struct NoopControl;
+    impl MaintenanceControl for NoopControl {
+        fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn resume(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let temp = TestConfigDir::new("vpn-pause-control-seq");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    fs::write(
+        sources.join("service.toml"),
+        "version = 1\n\n[limits]\nstart_mode = \"demand\"\nauto_switch = false\npassive_failover = true\nvpn_auto_pause = true\nmax_switches_per_domain_per_hour = 6\nmin_dwell_seconds = 60\nhandshake_budget_micros = 5000\n\n[limits.updates]\nmode = \"automatic\"\nsource = \"github_releases\"\n",
+    )
+    .expect("write vpn_auto_pause service config");
+
+    let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+    app.attach_maintenance(Arc::new(NoopControl));
+    app.service_start().expect("start");
+    let seq0 = app.status_json()["state_seq"].as_u64().unwrap();
+
+    // None -> VpnAuto via Some(control)
+    let vpn_active = adpi_win::vpn::VpnProbeReport {
+        checked: true,
+        vpn_adapters: vec!["tun0".to_owned()],
+        best_route_via_vpn: true,
+        ..adpi_win::vpn::VpnProbeReport::default()
+    };
+    app.apply_vpn_probe(&vpn_active);
+    let vpn_status = app.status_json();
+    assert_eq!(vpn_status["pause_origin"], json!("vpn_auto"));
+    let seq1 = vpn_status["state_seq"].as_u64().unwrap();
+    assert!(seq1 > seq0);
+
+    // VpnAuto -> Manual via App::pause() Some(control)
+    app.pause().expect("manual pause override");
+    let manual_status = app.status_json();
+    assert_eq!(manual_status["pause_origin"], json!("manual"));
+    let seq2 = manual_status["state_seq"].as_u64().unwrap();
+    assert!(seq2 > seq1);
+
+    // Manual -> None via App::resume() Some(control)
+    app.resume().expect("manual resume");
+    let resumed_status = app.status_json();
+    assert_eq!(resumed_status["pause_origin"], json!("none"));
+    let seq3 = resumed_status["state_seq"].as_u64().unwrap();
+    assert!(seq3 > seq2);
+}

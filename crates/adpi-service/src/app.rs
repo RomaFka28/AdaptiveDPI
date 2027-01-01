@@ -2036,6 +2036,7 @@ impl ServiceApp {
                             };
                             if auto_paused {
                                 lock(&self.vpn_status).auto_paused = true;
+                                self.bump_state_seq();
                                 self.record(
                                     "vpn auto-pause enabled: full-tunnel VPN owns default route",
                                 );
@@ -2091,6 +2092,7 @@ impl ServiceApp {
                         state.pending = PendingTransition::None;
                         drop(state);
                         lock(&self.vpn_status).auto_paused = false;
+                        self.bump_state_seq();
                         self.record("vpn auto-pause cleared: service resumed");
                     }
                     Err(error) => {
@@ -3356,6 +3358,7 @@ impl App for ServiceApp {
                 state.pending = PendingTransition::None;
                 drop(state);
                 lock(&self.vpn_status).auto_paused = false;
+                self.bump_state_seq();
                 let mut session = lock(&self.calibration_session);
                 self.invalidate_calibration(&mut session);
                 if let Some(status) = self.attached_status() {
@@ -3385,6 +3388,7 @@ impl App for ServiceApp {
                 state.pending = PendingTransition::None;
                 drop(state);
                 lock(&self.vpn_status).auto_paused = false;
+                self.bump_state_seq();
             }
             None => self.service_resume().map_err(Self::lifecycle_error)?,
         }
