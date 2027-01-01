@@ -3047,13 +3047,16 @@ impl App for ServiceApp {
                     .as_ref()
                     .is_some_and(|started| *started != DnsPinSignature::of(&candidate));
                 let diff = adpi_config::diff_bundles(&store.current(), &candidate);
-                let invalidates_learned_state = match *lock(&self.cached_fingerprint) {
-                    Some(cached) => cached != crate::learned::fingerprint_for_directory(&directory),
-                    None => diff.invalidates_learned_state,
-                };
+                let changed = *store.current() != candidate;
+                // `ConfigStore::apply_prepared` calls `activate(..., persist_initial: false)`,
+                // so an unchanged candidate is always a no-op and never rewrites `active.toml`
+                // or changes the learned-state fingerprint. Comparing `cached_fingerprint`
+                // (which hashes `active.toml` after an apply) against raw source files produces
+                // false positives for unchanged configs.
+                let invalidates_learned_state = changed || diff.invalidates_learned_state;
                 Ok(json!({
                     "expected_version": config_version(store.as_ref()),
-                    "changed": *store.current() != candidate,
+                    "changed": changed,
                     "restart_required": restart_required,
                     "warnings": warnings,
                     "diff": diff,

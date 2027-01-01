@@ -2271,4 +2271,88 @@ mod render_tests {
         render_status(&value, &mut text);
         assert!(!text.contains("dns_pin"), "{text}");
     }
+
+    #[test]
+    fn config_preview_text_renders_empty_and_populated_diffs() {
+        use crate::commands::render_config_preview;
+        let empty = json!({
+            "expected_version": 2,
+            "changed": false,
+            "restart_required": false,
+            "invalidates_learned_state": false,
+            "diff": {
+                "service_changes": [],
+                "strategies_added": [],
+                "strategies_removed": [],
+                "strategies_modified": [],
+                "domains_added": [],
+                "domains_removed": [],
+                "domains_modified": [],
+                "ip_rules_added": [],
+                "ip_rules_removed": [],
+                "ip_rules_modified": [],
+            },
+        });
+        let mut empty_text = String::new();
+        render_config_preview(&empty, &mut empty_text);
+        assert!(empty_text.contains("expected_version: 2\n"), "{empty_text}");
+        assert!(empty_text.contains("changed: false\n"), "{empty_text}");
+        assert!(
+            empty_text.contains("invalidates_learned_state: false\n"),
+            "{empty_text}"
+        );
+        assert!(
+            empty_text.contains("diff: no semantic changes\n"),
+            "{empty_text}"
+        );
+        assert!(
+            !empty_text.contains("note: applying this config invalidates learned state"),
+            "{empty_text}"
+        );
+
+        let populated = json!({
+            "expected_version": 2,
+            "changed": true,
+            "restart_required": true,
+            "invalidates_learned_state": true,
+            "diff": {
+                "service_changes": ["filter.ipv6"],
+                "strategies_added": ["tls_multidisorder"],
+                "strategies_removed": [],
+                "strategies_modified": ["tls_split"],
+                "domains_added": ["youtube.com"],
+                "domains_removed": ["example.com"],
+                "domains_modified": [],
+                "ip_rules_added": ["198.51.100.0/24"],
+                "ip_rules_removed": ["192.0.2.0/24"],
+                "ip_rules_modified": [],
+            },
+        });
+        let mut populated_text = String::new();
+        render_config_preview(&populated, &mut populated_text);
+        assert!(
+            populated_text.contains("service_changes (1): filter.ipv6\n"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("strategies_added (1): tls_multidisorder\n"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("domains_added (1): youtube.com\n"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("ip_rules_removed (1): 192.0.2.0/24\n"),
+            "{populated_text}"
+        );
+        assert!(
+            !populated_text.contains("diff: no semantic changes"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("note: applying this config invalidates learned state\n"),
+            "{populated_text}"
+        );
+    }
 }

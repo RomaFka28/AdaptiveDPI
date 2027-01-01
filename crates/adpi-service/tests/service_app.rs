@@ -1721,6 +1721,7 @@ strategy_candidates = ["tls_multidisorder"]
 
 #[test]
 fn config_preview_emits_semantic_diff_and_invalidates_learned_state() {
+    use adpi_config::ConfigStore;
     use adpi_ipc::ConfigCommand;
     const STRATEGIES_BASE: &str = r#"version = 1
 
@@ -1783,7 +1784,7 @@ strategy_candidates = ["tls_split"]
 
     let dir = TestConfigDir::new("config-preview-semantic-diff");
     let store = dir.open_store("active", DOMAINS_BASE, STRATEGIES_BASE);
-    let app = ServiceApp::new(None).with_config_store(store);
+    let app = ServiceApp::new(None).with_config_store(store.clone());
 
     let same_dir = dir.write_sources("same", DOMAINS_BASE, STRATEGIES_BASE);
     let same_preview = dispatch(
@@ -1863,5 +1864,106 @@ strategy_candidates = ["tls_split"]
     assert_eq!(
         cand_preview["diff"]["invalidates_learned_state"],
         serde_json::json!(true)
+    );
+
+    // Apply the candidate so `active.toml` exists in the store directory and
+    // `cached_fingerprint` hashes `active.toml` instead of raw source files.
+    let applied = dispatch(
+        &app,
+        &request(
+            982,
+            Command::Config(ConfigCommand::Apply(
+                cand_dir.to_string_lossy().into_owned(),
+            )),
+        ),
+    )
+    .result
+    .expect("apply candidate succeeds");
+    assert_eq!(applied["new_version"], serde_json::json!(2));
+
+    // Previewing an unchanged config (with comment, whitespace, and key-order-only edits)
+    // after apply must NOT report a false-positive invalidation.
+    const DOMAINS_COMMENTED_KEY_REORDERED: &str = r#"# comment-only change
+version = 1
+
+[[rules]]
+action = "allow"
+strategy_candidates = ["tls_multidisorder"]
+pattern = "youtube.com"
+
+# second rule with reordered keys
+[[rules]]
+strategy_candidates = ["tls_split"]
+action = "allow"
+pattern = "198.51.100.0/24"
+"#;
+    let same_after_apply_dir = dir.write_sources(
+        "candidate-commented",
+        DOMAINS_COMMENTED_KEY_REORDERED,
+        STRATEGIES_CANDIDATE,
+    );
+    let same_after_apply = dispatch(
+        &app,
+        &request(
+            983,
+            Command::Config(ConfigCommand::Preview(
+                same_after_apply_dir.to_string_lossy().into_owned(),
+            )),
+        ),
+    )
+    .result
+    .expect("preview for unchanged config after apply succeeds");
+    assert_eq!(same_after_apply["expected_version"], serde_json::json!(2));
+    assert_eq!(same_after_apply["changed"], serde_json::json!(false));
+    assert_eq!(
+        same_after_apply["invalidates_learned_state"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        same_after_apply["diff"]["service_changes"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        same_after_apply["diff"]["domains_added"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        same_after_apply["diff"]["domains_removed"],
+        serde_json::json!([])
+    );
+
+    // Previewing a semantic service.toml change after apply must report
+    // `changed: true`, `invalidates_learned_state: true`, and `service_changes`.
+    let service_changed_dir =
+        dir.write_sources("service-changed", DOMAINS_CANDIDATE, STRATEGIES_CANDIDATE);
+    let current_narrow = store.current().service.filter.narrow_inbound;
+    std::fs::write(
+        service_changed_dir.join("service.toml"),
+        format!(
+            "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = false\nquic = false\nnarrow_inbound = {}\nports = [80, 443]\n",
+            !current_narrow
+        ),
+    )
+    .expect("write modified service.toml");
+    let service_changed = dispatch(
+        &app,
+        &request(
+            984,
+            Command::Config(ConfigCommand::Preview(
+                service_changed_dir.to_string_lossy().into_owned(),
+            )),
+        ),
+    )
+    .result
+    .expect("preview for service.toml change succeeds");
+    assert_eq!(service_changed["expected_version"], serde_json::json!(2));
+    assert_eq!(service_changed["changed"], serde_json::json!(true));
+    assert_eq!(
+        service_changed["invalidates_learned_state"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        service_changed["diff"]["service_changes"],
+        serde_json::json!(["filter.narrow_inbound"])
     );
 }
