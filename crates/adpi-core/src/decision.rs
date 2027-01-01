@@ -77,6 +77,10 @@ pub struct QuicPipelineConfig {
     /// injects fake QUIC-looking datagrams before discovery/STUN packets on
     /// the fixed voice port ranges; media and the original are untouched.
     pub voice: Option<VoiceFakeProfile>,
+    /// Optional UDP payload padding increment (in bytes) applied to outbound
+    /// voice discovery datagrams after the fake burst. Fail-open on error or
+    /// when padding would exceed the default IPv4 MTU.
+    pub udplen_increment: Option<usize>,
 }
 
 /// Rate-limited configuration for synthetic ICMP Port Unreachable on stuck

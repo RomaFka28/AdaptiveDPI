@@ -137,7 +137,7 @@ fn quic_is_default(quic: &QuicConfig) -> bool {
 
 /// Returns true when the voice section holds no operator settings.
 fn voice_is_default(voice: &VoiceConfig) -> bool {
-    !voice.enabled && voice.fake.is_none()
+    !voice.enabled && voice.fake.is_none() && voice.udplen_increment.is_none()
 }
 
 /// Returns true when the hosts pin section holds no operator settings.
@@ -232,6 +232,9 @@ pub enum QuicMode {
     /// Drop allowlisted QUIC Initial datagrams and inject an inbound ICMPv4 Port Unreachable.
     IcmpUnreachable,
 }
+
+/// Alias for per-domain QUIC action overrides (`fake`, `drop`, or `icmp_unreachable`).
+pub type QuicAction = QuicMode;
 
 /// QUIC/UDP bypass configuration (`[quic]` section in `service.toml`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +345,10 @@ pub struct VoiceConfig {
     /// Fake burst parameters; required when enabled is true.
     #[serde(default)]
     pub fake: Option<VoiceFakeConfig>,
+    /// Optional UDP payload padding increment (in bytes, 2..=64) applied to
+    /// outbound voice discovery datagrams after the fake burst.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udplen_increment: Option<usize>,
 }
 
 /// Payload mode for the voice/RakNet fake burst.
@@ -885,6 +892,9 @@ pub struct DomainRule {
     /// Fail-open on malformed packets or runtime errors still applies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_direct: bool,
+    /// Optional per-domain override for the global `[quic].mode` action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_action: Option<QuicAction>,
 }
 
 impl DomainRule {
@@ -917,6 +927,8 @@ struct DomainRuleWire {
     group: Option<String>,
     #[serde(default)]
     no_direct: bool,
+    #[serde(default)]
+    quic_action: Option<QuicAction>,
 }
 
 impl<'de> Deserialize<'de> for DomainRule {
@@ -941,6 +953,7 @@ impl<'de> Deserialize<'de> for DomainRule {
             exclusions,
             group: wire.group,
             no_direct: wire.no_direct,
+            quic_action: wire.quic_action,
         })
     }
 }

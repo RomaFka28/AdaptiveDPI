@@ -52,13 +52,16 @@ use adpi_model::{
 };
 use adpi_packet::{
     build_icmp_port_unreachable, fix_ipv4_checksum, fix_tcp_checksum, fnv1a64,
-    fragment_udp_datagram,
-    quic::{parse_quic_initial, QuicCryptoFragment, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1},
+    fragment_udp_datagram, pad_udp_datagram,
+    quic::{
+        is_quic_initial_header, parse_quic_initial, QuicCryptoFragment,
+        QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1, QUIC_VERSION_2,
+    },
     tls::{
         client_hello_record_len, extract_sni_from_partial_handshake, TLS_CONTENT_TYPE_HANDSHAKE,
     },
-    PacketView, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
-    TCP_MIN_HEADER_LEN,
+    PacketView, DEFAULT_IPV4_MTU, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
+    TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
 };
 use adpi_strategies::{
     mss::limit_plan, quic_fake, voice_fake, wssize, ApplyContext, OutPacket, OutPacketKind,
@@ -2614,7 +2617,12 @@ where
                                 || voice_fake::is_discovery_payload(datagram.payload))
                         {
                             let fakes = voice_fake::fake_datagrams(&view, profile);
-                            return self.process_voice(packet, fakes, profile.delay_ms());
+                            return self.process_voice(
+                                packet,
+                                fakes,
+                                profile.delay_ms(),
+                                config.udplen_increment,
+                            );
                         }
                     }
                 }
@@ -3875,18 +3883,41 @@ where
         packet: PacketRecord,
         fakes: Vec<OutPacket>,
         delay_ms: u16,
+        udplen_increment: Option<usize>,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         self.increment_id(CounterId::UdpCaptured, 1);
         if fakes.is_empty() {
             self.increment_id(CounterId::UdpFailOpen, 1);
-            return self.forward(packet);
+            return self.forward_voice_packet(packet, udplen_increment);
         }
         if !matches!(self.deliver_udp_fakes(&fakes), UdpFakeDelivery::All) {
-            return self.forward(packet);
+            return self.forward_voice_packet(packet, udplen_increment);
         }
         if delay_ms > 0 {
             let clamped = delay_ms.min(voice_fake::VoiceFakeProfile::MAX_DELAY_MS);
             std::thread::sleep(Duration::from_millis(u64::from(clamped)));
+        }
+        self.forward_voice_packet(packet, udplen_increment)
+    }
+
+    fn forward_voice_packet(
+        &mut self,
+        packet: PacketRecord,
+        udplen_increment: Option<usize>,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        if let Some(increment) = udplen_increment {
+            if let Some(padded) = pad_udp_datagram(&packet.bytes, increment, DEFAULT_IPV4_MTU) {
+                let padded_record = PacketRecord::new(padded, packet.addr);
+                if self
+                    .deliver_parts(&padded_record.bytes, &packet.addr)
+                    .is_ok()
+                {
+                    self.increment_id(CounterId::UdpTransformed, 1);
+                    return Ok(PipelineStep::Forwarded(padded_record));
+                }
+                self.increment_id(CounterId::SinkErrors, 1);
+                self.increment_id(CounterId::UdpFailOpen, 1);
+            }
         }
         self.forward(packet)
     }
@@ -3942,9 +3973,12 @@ where
         payload: &[u8],
         now: Duration,
     ) -> QuicOutcome {
-        if payload.len() < QUIC_INITIAL_MIN_DATAGRAM_LEN
-            || (payload[0] & 0xf0) != 0xc0
-            || payload[1..5] != QUIC_VERSION_1.to_be_bytes()
+        if payload.len() < QUIC_INITIAL_MIN_DATAGRAM_LEN {
+            return QuicOutcome::simple(QuicKind::NotInitial);
+        }
+        let version = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+        if (version != QUIC_VERSION_1 && version != QUIC_VERSION_2)
+            || !is_quic_initial_header(payload[0], version)
         {
             return QuicOutcome::simple(QuicKind::NotInitial);
         }
@@ -4076,7 +4110,11 @@ where
         if config.allowlist.candidates_for(&domain).is_none() {
             return QuicOutcome::simple(QuicKind::NotAllowed);
         }
-        match config.action {
+        let effective_action = config
+            .allowlist
+            .quic_action_for(&domain)
+            .unwrap_or(config.action);
+        match effective_action {
             crate::decision::QuicAction::Drop => return QuicOutcome::simple(QuicKind::Drop),
             crate::decision::QuicAction::IcmpUnreachable => {
                 return QuicOutcome::simple(QuicKind::IcmpUnreachable);
