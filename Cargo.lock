@@ -26,7 +26,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "adpi-cli"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adpi-config",
  "adpi-ipc",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-config"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adpi-core",
  "adpi-model",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-core"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adpi-model",
  "adpi-packet",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-gui"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adpi-ipc",
  "adpi-model",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-ipc"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-model"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-packet"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adpi-model",
  "proptest",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-service"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adpi-config",
  "adpi-core",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-setup"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adpi-config",
  "adpi-ipc",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-strategies"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adpi-model",
  "adpi-packet",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-win"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adpi-config",
  "adpi-core",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "adpi-window"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "adpi-config",
  "adpi-win",

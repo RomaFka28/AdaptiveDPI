@@ -88,13 +88,16 @@ fn pill_color(status: PillStatus) -> Color32 {
     }
 }
 
-/// Non-color-only text symbol paired with [`pill_color`] for accessibility.
+/// Non-color-only ASCII symbol paired with [`pill_color`] for accessibility.
+/// Avoids Unicode glyphs missing from `egui`'s bundled `default_fonts` (such as
+/// U+2713 checkmark / U+2715 cross) that render as tofu squares on Windows.
+#[cfg(test)]
 pub(crate) const fn pill_symbol(status: PillStatus) -> &'static str {
     match status {
-        PillStatus::Healthy => "✓",
-        PillStatus::Warning => "!",
-        PillStatus::Offline => "✕",
-        PillStatus::Unknown => "○",
+        PillStatus::Healthy => "[OK]",
+        PillStatus::Warning => "[!]",
+        PillStatus::Offline => "[X]",
+        PillStatus::Unknown => "[?]",
     }
 }
 
@@ -927,7 +930,7 @@ fn render_simple_card(
                         .color(theme::TEXT_SECONDARY),
                 );
                 ui.label(
-                    RichText::new(format!("{} {value}", pill_symbol(status)))
+                    RichText::new(value)
                         .size(17.5_f32)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
@@ -1533,9 +1536,9 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
                                 let is_expanded = state.expanded_verdict_domain.as_deref()
                                     == Some(row.domain.as_str());
                                 let domain_label = if is_expanded {
-                                    format!("▾ {}", row.domain)
+                                    format!("v {}", row.domain)
                                 } else {
-                                    format!("▸ {}", row.domain)
+                                    format!("> {}", row.domain)
                                 };
                                 if ui
                                     .add(
@@ -1952,19 +1955,19 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
         let (voice_badge, voice_color, voice_btn_label, voice_btn_color) =
             match state.voice_enabled() {
                 Some(true) => (
-                    "✓ Включён",
+                    "Включён",
                     theme::ACCENT_GREEN,
                     "Выключить [voice]",
                     theme::ACCENT_BLUE,
                 ),
                 Some(false) => (
-                    "○ Выключен",
+                    "Выключен",
                     theme::ACCENT_AMBER,
                     "Включить [voice]",
                     theme::ACCENT_GREEN,
                 ),
                 None => (
-                    "○ Неизвестно",
+                    "Неизвестно",
                     theme::TEXT_SECONDARY,
                     "Включить [voice]",
                     theme::ACCENT_GREEN,

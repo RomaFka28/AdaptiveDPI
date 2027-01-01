@@ -3196,10 +3196,11 @@ mod tests {
             pill_symbol(PillStatus::Offline),
             pill_symbol(PillStatus::Unknown),
         ];
-        assert!(symbols.iter().all(|s| !s.is_empty()));
+        assert!(symbols.iter().all(|s| !s.is_empty() && s.is_ascii()));
         assert_ne!(symbols[0], symbols[1]);
         assert_ne!(symbols[0], symbols[2]);
         assert_ne!(symbols[1], symbols[2]);
+        assert_ne!(symbols[0], symbols[3]);
 
         let mut state = GuiState::new();
         state.snapshot.voice_enabled = Some(true);
