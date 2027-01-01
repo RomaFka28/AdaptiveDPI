@@ -31,6 +31,41 @@ const TCP_OPTION_MD5: u8 = 19;
 /// Maximum TCP option area length with a 20-byte header.
 const MAX_TCP_OPTIONS_LEN: usize = 40;
 
+/// Шаблон синтетического TLS ClientHello, отправляемого fake-стратегией.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FakeClientHelloTemplate {
+    /// Минимальный ClientHello (SNI + `supported_versions`), совместимый с v1.x.
+    #[default]
+    Minimal,
+    /// Детерминированный TLS 1.3 ClientHello, похожий на браузерный
+    /// (GREASE, cipher suites, `supported_groups`, `key_share`, ALPN, padding).
+    BrowserTls13,
+}
+
+impl FakeClientHelloTemplate {
+    /// Поддерживаемые строковые имена шаблонов в конфигурации.
+    pub const NAMES: [&'static str; 2] = ["minimal", "tls13_browser"];
+
+    /// Разбирает имя шаблона из конфигурации.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "minimal" => Some(Self::Minimal),
+            "tls13_browser" => Some(Self::BrowserTls13),
+            _ => None,
+        }
+    }
+
+    /// Каноническое имя шаблона для конфигурации и диагностики.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::BrowserTls13 => "tls13_browser",
+        }
+    }
+}
+
 /// Параметры адаптивного расчёта TTL (`auto_ttl`) от дистанции до сервера.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoTtl {
@@ -103,6 +138,8 @@ pub struct FakeTlsOptions {
     pub tcp_seq_offset: Option<i32>,
     /// Снять флаг `TCP_FLAG_ACK` с поддельного сегмента и пропустить `ack_offset`.
     pub tcp_flags_unset_ack: bool,
+    /// Шаблон синтетического ClientHello (`Minimal` по умолчанию).
+    pub template: FakeClientHelloTemplate,
 }
 
 /// Проверенные параметры fake TLS.
@@ -131,6 +168,7 @@ pub struct FakeTlsProfile {
     tcp_ts_offset: i32,
     tcp_seq_offset: Option<i32>,
     tcp_flags_unset_ack: bool,
+    template: FakeClientHelloTemplate,
 }
 
 impl FakeTlsProfile {
@@ -144,10 +182,10 @@ impl FakeTlsProfile {
     ///
     /// Подделка лежит ниже текущего сегмента, поэтому поток она не портит при
     /// любом TTL. Но каждый экземпляр, дошедший до сервера, — старый дубль, и
-    /// сервер отвечает на него ACK. Восьми хопов достаточно, чтобы подделку
-    /// увидело промежуточное оборудование, и при этом она обычно не доходит
-    /// до сервера.
-    pub const MAX_TTL: u8 = 8;
+    /// сервер отвечает на него ACK. Шестнадцати хопов достаточно для длинных
+    /// маршрутов, где промежуточное оборудование стоит дальше 8 хопов, при этом
+    /// потолок ограничивает вероятность доставки подделки до целевого сервера.
+    pub const MAX_TTL: u8 = 16;
 
     /// Максимальный допустимый TTL при использовании `auto_ttl`.
     pub const MAX_AUTO_TTL: u8 = 32;
@@ -237,6 +275,7 @@ impl FakeTlsProfile {
             tcp_ts_offset: 0,
             tcp_seq_offset: None,
             tcp_flags_unset_ack: false,
+            template: FakeClientHelloTemplate::default(),
         })
     }
 
@@ -278,6 +317,7 @@ impl FakeTlsProfile {
             tcp_ts_offset: 0,
             tcp_seq_offset: None,
             tcp_flags_unset_ack: false,
+            template: FakeClientHelloTemplate::default(),
         })
     }
 
@@ -361,6 +401,7 @@ impl FakeTlsProfile {
             tcp_ts_offset: options.tcp_ts_offset,
             tcp_seq_offset: options.tcp_seq_offset,
             tcp_flags_unset_ack: options.tcp_flags_unset_ack,
+            template: options.template,
         })
     }
 
@@ -388,6 +429,7 @@ impl FakeTlsProfile {
             tcp_ts_offset: 0,
             tcp_seq_offset: None,
             tcp_flags_unset_ack: false,
+            template: FakeClientHelloTemplate::default(),
         }
     }
 
@@ -534,6 +576,12 @@ impl FakeTlsProfile {
         self.tcp_flags_unset_ack
     }
 
+    /// Возвращает шаблон синтетического ClientHello.
+    #[must_use]
+    pub const fn template(&self) -> FakeClientHelloTemplate {
+        self.template
+    }
+
     /// Вычисляет эффективный TTL поддельного пакета для контекста потока.
     fn resolve_ttl(&self, ctx: ApplyContext) -> u8 {
         match (self.auto_ttl, ctx.server_hops) {
@@ -593,7 +641,18 @@ pub(crate) fn build_fakes_with_context(
         };
         // rndsni, when present, replaces the fixed SNI for every copy.
         let sni = fake_sni(profile, copy, seed);
-        let fake_payload = build_client_hello(sni, random, session_id)?;
+        let fake_payload = match profile.template() {
+            FakeClientHelloTemplate::Minimal => build_client_hello(sni, random, session_id)?,
+            FakeClientHelloTemplate::BrowserTls13 => {
+                let effective_sid = if session_id.is_empty() {
+                    let fallback = expand_random(copy_seed_from(seed, copy) ^ 0x517c_c1b7_2722_0a95);
+                    fallback.to_vec()
+                } else {
+                    session_id.to_vec()
+                };
+                build_browser_tls13_client_hello_with(sni, random, &effective_sid)?
+            }
+        };
         // The fake ends below the current segment, so a compliant peer either
         // sees an old duplicate (end at or below RCV.NXT) or a segment far
         // outside the window; both are discarded and never buffered. On a fresh
@@ -773,6 +832,159 @@ pub(crate) fn build_client_hello(
 
     let record_len = u16::try_from(handshake.len()).ok()?;
     let mut record = vec![0x16, 0x03, 0x01];
+    record.extend_from_slice(&record_len.to_be_bytes());
+    record.extend_from_slice(&handshake);
+    Some(record)
+}
+
+/// Собирает детерминированный TLS 1.3 ClientHello, имитирующий современный
+/// браузер (GREASE, cipher suites, `supported_groups`, `key_share`,
+/// `signature_algorithms`, ALPN `h2`/`http/1.1`, `supported_versions`,
+/// `psk_key_exchange_modes`, `padding`).
+#[must_use]
+pub fn build_browser_tls13_client_hello(sni: &str) -> Option<Vec<u8>> {
+    let parsed = DomainName::parse(sni).ok()?;
+    let seed = fnv1a64(parsed.as_str().as_bytes());
+    let random = expand_random(seed);
+    let session_id = expand_random(seed ^ 0x517c_c1b7_2722_0a95);
+    build_browser_tls13_client_hello_with(&parsed, random, &session_id)
+}
+
+fn push_ext(extensions: &mut Vec<u8>, ext_type: u16, data: &[u8]) -> Option<()> {
+    extensions.extend_from_slice(&ext_type.to_be_bytes());
+    extensions.extend_from_slice(&u16::try_from(data.len()).ok()?.to_be_bytes());
+    extensions.extend_from_slice(data);
+    Some(())
+}
+
+/// Собирает детерминированный TLS 1.3 ClientHello для заданного `random` и
+/// `session_id`.
+pub(crate) fn build_browser_tls13_client_hello_with(
+    sni: &DomainName,
+    random: [u8; 32],
+    session_id: &[u8],
+) -> Option<Vec<u8>> {
+    const CIPHER_SUITES: [u8; 20] = [
+        0x2a, 0x2a, // GREASE
+        0x13, 0x01, // TLS_AES_128_GCM_SHA256
+        0x13, 0x02, // TLS_AES_256_GCM_SHA384
+        0x13, 0x03, // TLS_CHACHA20_POLY1305_SHA256
+        0xc0, 0x2b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        0xc0, 0x2f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        0xc0, 0x2c, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        0xc0, 0x30, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        0xcc, 0xa9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        0xcc, 0xa8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    ];
+    const SUPPORTED_GROUPS: [u8; 10] = [
+        0x00, 0x08, // list length
+        0x4a, 0x4a, // GREASE
+        0x00, 0x1d, // x25519
+        0x00, 0x17, // secp256r1
+        0x00, 0x18, // secp384r1
+    ];
+    const ALPN: [u8; 14] = [
+        0x00, 0x0c, // list length
+        0x02, b'h', b'2', // "h2"
+        0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1', // "http/1.1"
+    ];
+    const SIGNATURE_ALGORITHMS: [u8; 18] = [
+        0x00, 0x10, // list length
+        0x04, 0x03, // ecdsa_secp256r1_sha256
+        0x08, 0x04, // rsa_pss_rsae_sha256
+        0x04, 0x01, // rsa_pkcs1_sha256
+        0x05, 0x03, // ecdsa_secp384r1_sha384
+        0x08, 0x05, // rsa_pss_rsae_sha384
+        0x05, 0x01, // rsa_pkcs1_sha384
+        0x08, 0x06, // rsa_pss_rsae_sha512
+        0x06, 0x01, // rsa_pkcs1_sha512
+    ];
+    const SUPPORTED_VERSIONS: [u8; 7] = [
+        0x06, // list length
+        0x6a, 0x6a, // GREASE
+        0x03, 0x04, // TLS 1.3
+        0x03, 0x03, // TLS 1.2
+    ];
+    const TARGET_RECORD_LEN: usize = 517;
+
+    let name = sni.as_str().as_bytes();
+    let mut body = Vec::with_capacity(TARGET_RECORD_LEN);
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&random);
+    body.push(u8::try_from(session_id.len()).ok()?);
+    body.extend_from_slice(session_id);
+    body.extend_from_slice(&u16::try_from(CIPHER_SUITES.len()).ok()?.to_be_bytes());
+    body.extend_from_slice(&CIPHER_SUITES);
+    body.extend_from_slice(&[0x01, 0x00]); // null compression
+
+    let mut extensions = Vec::with_capacity(384);
+    // GREASE extension (empty)
+    push_ext(&mut extensions, 0x0a0a, &[])?;
+    // server_name
+    let sni_list_len = 1_usize.checked_add(2)?.checked_add(name.len())?;
+    let mut sni_data = Vec::with_capacity(2 + sni_list_len);
+    sni_data.extend_from_slice(&u16::try_from(sni_list_len).ok()?.to_be_bytes());
+    sni_data.push(0);
+    sni_data.extend_from_slice(&u16::try_from(name.len()).ok()?.to_be_bytes());
+    sni_data.extend_from_slice(name);
+    push_ext(&mut extensions, 0x0000, &sni_data)?;
+    // extended_master_secret
+    push_ext(&mut extensions, 0x0017, &[])?;
+    // renegotiation_info
+    push_ext(&mut extensions, 0xff01, &[0x00])?;
+    // supported_groups
+    push_ext(&mut extensions, 0x000a, &SUPPORTED_GROUPS)?;
+    // ec_point_formats
+    push_ext(&mut extensions, 0x000b, &[0x01, 0x00])?;
+    // session_ticket
+    push_ext(&mut extensions, 0x0023, &[])?;
+    // application_layer_protocol_negotiation
+    push_ext(&mut extensions, 0x0010, &ALPN)?;
+    // status_request (OCSP)
+    push_ext(&mut extensions, 0x0005, &[0x01, 0x00, 0x00, 0x00, 0x00])?;
+    // signature_algorithms
+    push_ext(&mut extensions, 0x000d, &SIGNATURE_ALGORITHMS)?;
+    // signed_certificate_timestamp
+    push_ext(&mut extensions, 0x0012, &[])?;
+    // key_share: GREASE (1 byte) + X25519 (32 deterministic bytes)
+    let key_seed = fnv1a64(&random);
+    let x25519_key = expand_random(key_seed ^ 0xa076_1d64_78bd_642f);
+    let mut key_share = Vec::with_capacity(2 + 5 + 36);
+    key_share.extend_from_slice(&41_u16.to_be_bytes());
+    key_share.extend_from_slice(&[0x4a, 0x4a, 0x00, 0x01, 0x00]); // GREASE
+    key_share.extend_from_slice(&[0x00, 0x1d, 0x00, 0x20]); // x25519, len 32
+    key_share.extend_from_slice(&x25519_key);
+    push_ext(&mut extensions, 0x0033, &key_share)?;
+    // psk_key_exchange_modes (psk_dhe_ke)
+    push_ext(&mut extensions, 0x002d, &[0x01, 0x01])?;
+    // supported_versions
+    push_ext(&mut extensions, 0x002b, &SUPPORTED_VERSIONS)?;
+    // compress_certificate (brotli)
+    push_ext(&mut extensions, 0x001b, &[0x02, 0x00, 0x02])?;
+    // trailing GREASE extension
+    push_ext(&mut extensions, 0xfafa, &[0x00])?;
+
+    // padding to reach a browser-typical ClientHello length (517 bytes).
+    let base_record_len = 5 + 4 + body.len() + 2 + extensions.len();
+    if base_record_len + 4 < TARGET_RECORD_LEN {
+        let pad_len = TARGET_RECORD_LEN - base_record_len - 4;
+        extensions.extend_from_slice(&0x0015_u16.to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(pad_len).ok()?.to_be_bytes());
+        extensions.resize(extensions.len() + pad_len, 0);
+    }
+
+    body.extend_from_slice(&u16::try_from(extensions.len()).ok()?.to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let handshake_len = u32::try_from(body.len()).ok()?;
+    let mut handshake = Vec::with_capacity(4 + body.len());
+    handshake.push(0x01);
+    handshake.extend_from_slice(&handshake_len.to_be_bytes()[1..]);
+    handshake.extend_from_slice(&body);
+
+    let record_len = u16::try_from(handshake.len()).ok()?;
+    let mut record = Vec::with_capacity(5 + handshake.len());
+    record.extend_from_slice(&[0x16, 0x03, 0x01]);
     record.extend_from_slice(&record_len.to_be_bytes());
     record.extend_from_slice(&handshake);
     Some(record)
@@ -1042,7 +1254,50 @@ mod tests {
             tcp_ts_offset: 0,
             tcp_seq_offset: None,
             tcp_flags_unset_ack: false,
+            template: FakeClientHelloTemplate::default(),
         }
+    }
+
+    #[test]
+    fn browser_tls13_client_hello_is_valid_and_deterministic() {
+        let a = build_browser_tls13_client_hello("www.google.com").expect("valid client hello");
+        let b = build_browser_tls13_client_hello("www.google.com").expect("valid client hello");
+        assert_eq!(a, b);
+        assert!(a.len() >= 512, "browser-like ClientHello should be padded");
+        let info = client_hello_info(&a).expect("adpi_packet parses browser ClientHello");
+        let host = std::str::from_utf8(
+            &a[info.host_name_offset..info.host_name_offset + info.host_name_len],
+        )
+        .expect("utf8 sni");
+        assert_eq!(host, "www.google.com");
+    }
+
+    #[test]
+    fn max_ttl_allows_up_to_16() {
+        let domain = DomainName::parse("decoy.example").expect("domain");
+        assert!(FakeTlsProfile::new(domain.clone(), 16).is_ok());
+        assert_eq!(
+            FakeTlsProfile::new(domain, 17),
+            Err(ProfileError::TtlTooLarge)
+        );
+    }
+
+    #[test]
+    fn browser_tls13_client_hello_rejects_empty_and_handles_long_sni() {
+        assert!(build_browser_tls13_client_hello("").is_none());
+
+        // Valid DNS name > 240 bytes (4 labels of 60 chars + ".com" = 247 bytes).
+        let label = "a".repeat(60);
+        let long_sni = format!("{label}.{label}.{label}.{label}.com");
+        assert!(long_sni.len() > 240);
+        let bytes =
+            build_browser_tls13_client_hello(&long_sni).expect("long valid SNI must build");
+        let info = client_hello_info(&bytes).expect("adpi_packet parses long-SNI ClientHello");
+        let parsed = std::str::from_utf8(
+            &bytes[info.host_name_offset..info.host_name_offset + info.host_name_len],
+        )
+        .expect("utf8 sni");
+        assert_eq!(parsed, long_sni);
     }
 
     #[test]

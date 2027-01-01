@@ -51,6 +51,22 @@ const PREFERRED_STRATEGY_ORDER: [&str; 7] = [
     "tls_fake_autottl",
 ];
 
+/// Расширенный порядок кандидатов для `--extended`: включает Phase-2 стратегии,
+/// если они включены в активной политике службы (SetTestOverride допускает только
+/// стратегии из `enabled_strategies`).
+const EXTENDED_STRATEGY_ORDER: [&str; 10] = [
+    "tls_multidisorder",
+    "tls_fake_sni",
+    "tls_fake_autottl",
+    "tls_fake_badsum",
+    "tls_fake_md5",
+    "tls_hostfakesplit",
+    "tls_seqovl_681",
+    "tls_fake_ts_md5",
+    "tls_split_wssize",
+    "tls_split",
+];
+
 /// Результат одной попытки TCP+TLS подключения.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TlsAttemptOutcome {
@@ -796,13 +812,34 @@ impl CalibrateProber for SystemProber {
 
 /// Упорядочивает активные TLS-стратегии в каноническом порядке калибровки.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn order_candidate_strategies(enabled: &[String]) -> Vec<String> {
+    order_candidate_strategies_with_extended(enabled, false)
+}
+
+/// Упорядочивает активные TLS-стратегии с учётом флага `--extended`.
+///
+/// Ограничение контракта `SetTestOverride` в `adpi-win`/`adpi-service`:
+/// служба отклоняет стратегии с `enabled = false` (`strategy '...' is not
+/// enabled in the active runtime policy`), поэтому `--extended` проверяет
+/// только стратегии из `enabled`, отдавая приоритет расширенному пулу Phase-2.
+#[must_use]
+pub(crate) fn order_candidate_strategies_with_extended(
+    enabled: &[String],
+    extended: bool,
+) -> Vec<String> {
     let mut ordered = Vec::new();
     let mut seen = BTreeSet::new();
 
-    for preferred in PREFERRED_STRATEGY_ORDER {
-        if enabled.iter().any(|item| item == preferred) && seen.insert(preferred.to_owned()) {
-            ordered.push(preferred.to_owned());
+    let order: &[&str] = if extended {
+        &EXTENDED_STRATEGY_ORDER
+    } else {
+        &PREFERRED_STRATEGY_ORDER
+    };
+
+    for preferred in order {
+        if enabled.iter().any(|item| item == preferred) && seen.insert((*preferred).to_owned()) {
+            ordered.push((*preferred).to_owned());
         }
     }
 

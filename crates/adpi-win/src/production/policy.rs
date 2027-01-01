@@ -358,6 +358,7 @@ pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfil
         })
         .transpose()?;
     let tcp_flags_unset_ack = optional_boolean_parameter(params, "tcp_flags_unset_ack")?;
+    let template = fake_template_parameter(params)?;
     FakeTlsProfile::with_options(FakeTlsOptions {
         sni: host,
         ttl: u8_parameter(params, "ttl")?,
@@ -379,6 +380,7 @@ pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfil
         tcp_ts_offset,
         tcp_seq_offset,
         tcp_flags_unset_ack,
+        template,
     })
     .map_err(|error| profile_error(&params.owner, error))
 }
@@ -713,9 +715,30 @@ pub(super) fn build_fake_tls_strategy(
         tcp_ts_offset,
         tcp_seq_offset,
         tcp_flags_unset_ack,
+        template: fake_template_parameter(params)?,
     };
     Strategy::fake_tls_with_options(id, options)
         .map_err(|error| profile_error(&params.owner, error))
+}
+
+fn fake_template_parameter(
+    params: &ParameterSet<'_>,
+) -> Result<adpi_strategies::FakeClientHelloTemplate, DataPathError> {
+    let Some(value) = params.parameters.get("fake_template") else {
+        return Ok(adpi_strategies::FakeClientHelloTemplate::default());
+    };
+    let name = value.as_str().ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter fake_template must be a string",
+            params.owner
+        ))
+    })?;
+    adpi_strategies::FakeClientHelloTemplate::from_name(name).ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter fake_template has unknown value '{name}'",
+            params.owner
+        ))
+    })
 }
 
 /// Rejects a profile that names both split forms before either is used.

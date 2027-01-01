@@ -22,8 +22,8 @@ use adpi_packet::{
     PacketView, IPV4_MIN_HEADER_LEN, TCP_FLAG_ACK, TCP_FLAG_PSH, UDP_MIN_HEADER_LEN,
 };
 use adpi_strategies::{
-    quic_fake, voice_fake, FakeTlsOptions, QuicFakeProfile, Strategy, StrategyProfile,
-    TransformPlan, VoiceFakeProfile,
+    quic_fake, voice_fake, FakeClientHelloTemplate, FakeTlsOptions, QuicFakeProfile, Strategy,
+    StrategyProfile, TransformPlan, VoiceFakeProfile,
 };
 
 /// Ordered Tier 1 adaptive TCP strategy candidates (proven `ttl>=8` first).
@@ -288,6 +288,7 @@ impl Tier1Adaptive {
                 tcp_ts_offset: 0,
                 tcp_seq_offset: None,
                 tcp_flags_unset_ack: false,
+                template: FakeClientHelloTemplate::default(),
             },
         )
         .ok()
@@ -320,6 +321,7 @@ impl Tier1Adaptive {
                 tcp_ts_offset: 0,
                 tcp_seq_offset: None,
                 tcp_flags_unset_ack: false,
+                template: FakeClientHelloTemplate::default(),
             },
         )
         .ok()
@@ -372,6 +374,7 @@ impl Tier1Adaptive {
                         tcp_ts_offset: 0,
                         tcp_seq_offset: None,
                         tcp_flags_unset_ack: false,
+                        template: FakeClientHelloTemplate::default(),
                     },
                 )
                 .ok()

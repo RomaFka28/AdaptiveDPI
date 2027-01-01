@@ -24,9 +24,12 @@ use serde_json::Value;
 use self::apply::{
     apply_calibration_results, has_applicable_winners, sweep_completeness, ApplySummary,
 };
+#[cfg(test)]
+use self::probe::order_candidate_strategies;
 use self::probe::{
-    calibrate_one_domain_with_cache, check_control_domain, order_candidate_strategies,
-    CalibrateProber, CalibrationCompleteness, SystemProber, YouTubeCdnCache, CONTROL_DOMAIN,
+    calibrate_one_domain_with_cache, check_control_domain,
+    order_candidate_strategies_with_extended, CalibrateProber, CalibrationCompleteness, SystemProber,
+    YouTubeCdnCache, CONTROL_DOMAIN,
 };
 use self::report::{append_apply_summary, render_report, CalibrationReport};
 use super::diagnose::OutputFormat;
@@ -463,6 +466,7 @@ pub(crate) fn run(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
     allow_partial: bool,
+    extended: bool,
     format: OutputFormat,
     transport: &mut dyn IpcTransport,
     budget: Duration,
@@ -470,10 +474,11 @@ pub(crate) fn run(
     let mut ipc = TransportIpc::new(transport, budget);
     let mut prober = SystemProber;
     let data_root = default_data_root();
-    run_with_deps_opts(
+    run_with_deps_extended(
         target,
         apply_mode,
         allow_partial,
+        extended,
         format,
         data_root.as_deref(),
         &mut ipc,
@@ -503,10 +508,35 @@ pub(crate) fn run_with_deps(
 }
 
 /// Выполняет полный цикл калибровки с явным флагом `allow_partial`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_with_deps_opts(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
     allow_partial: bool,
+    format: OutputFormat,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+) -> RunResult {
+    run_with_deps_extended(
+        target,
+        apply_mode,
+        allow_partial,
+        false,
+        format,
+        data_root,
+        ipc,
+        prober,
+    )
+}
+
+/// Выполняет полный цикл калибровки с явными флагами `allow_partial` и `extended`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_deps_extended(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    allow_partial: bool,
+    extended: bool,
     format: OutputFormat,
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
@@ -530,10 +560,11 @@ pub(crate) fn run_with_deps_opts(
         } else {
             apply_mode
         };
-        return run_with_interactive_deps_opts(
+        return run_with_interactive_deps_extended(
             target,
             apply_mode,
             allow_partial,
+            extended,
             format,
             data_root,
             ipc,
@@ -544,10 +575,11 @@ pub(crate) fn run_with_deps_opts(
     }
     let mut empty = std::io::empty();
     let mut sink = std::io::sink();
-    run_with_interactive_deps_opts(
+    run_with_interactive_deps_extended(
         target,
         apply_mode,
         allow_partial,
+        extended,
         format,
         data_root,
         ipc,
@@ -576,11 +608,40 @@ pub(crate) fn run_with_interactive_deps(
 }
 
 /// Выполняет полный цикл калибровки с инъектируемыми потоками и флагом `allow_partial`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_interactive_deps_opts(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
     allow_partial: bool,
+    format: OutputFormat,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    prober: &mut dyn CalibrateProber,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> RunResult {
+    run_with_interactive_deps_extended(
+        target,
+        apply_mode,
+        allow_partial,
+        false,
+        format,
+        data_root,
+        ipc,
+        prober,
+        reader,
+        writer,
+    )
+}
+
+/// Выполняет полный цикл калибровки с инъектируемыми потоками и флагами `allow_partial`/`extended`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_interactive_deps_extended(
+    target: &CalibrateTarget,
+    apply_mode: ApplyMode,
+    allow_partial: bool,
+    extended: bool,
     format: OutputFormat,
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
@@ -604,6 +665,7 @@ pub(crate) fn run_with_interactive_deps_opts(
         target,
         apply_mode,
         allow_partial,
+        extended,
         format,
         data_root,
         guard.0,
@@ -626,6 +688,7 @@ fn run_with_session(
     target: &CalibrateTarget,
     apply_mode: ApplyMode,
     allow_partial: bool,
+    extended: bool,
     format: OutputFormat,
     data_root: Option<&Path>,
     ipc: &mut dyn CalibrateIpc,
@@ -661,7 +724,7 @@ fn run_with_session(
             return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json))
         }
     };
-    let candidate_strategies = order_candidate_strategies(&enabled_strategies);
+    let candidate_strategies = order_candidate_strategies_with_extended(&enabled_strategies, extended);
 
     let control = check_control_domain(prober);
     if !control.ok {

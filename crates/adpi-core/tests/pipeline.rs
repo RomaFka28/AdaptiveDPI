@@ -2522,6 +2522,303 @@ fn segmented_client_hello_with_unsupported_strategy_stays_direct() {
     );
 }
 
+fn build_ml_kem_2048_client_hello(host: &str) -> Vec<u8> {
+    let name = host.as_bytes();
+    let mut extensions = Vec::new();
+    // Place a 1200-byte padding extension before SNI (so sniext+1 >= 681 for seqovl_681)
+    // and ensure the total TLS record reaches 2048 bytes.
+    let sni_list_len = 1 + 2 + name.len();
+    let sni_ext_len = 4 + 2 + sni_list_len;
+    let supported_versions_len = 4 + 3;
+    let prefix_fixed = 5 + 4 + 2 + 32 + 1 + 4 + 2 + 2; // record + hs + ver + rand + sid + cs + comp + exts_len
+    let pad_data_len = 2048_usize - (prefix_fixed + 4 + sni_ext_len + supported_versions_len);
+    extensions.extend_from_slice(&0x0015_u16.to_be_bytes());
+    extensions.extend_from_slice(&(pad_data_len as u16).to_be_bytes());
+    extensions.resize(extensions.len() + pad_data_len, 0x42);
+
+    extensions.extend_from_slice(&0x0000_u16.to_be_bytes());
+    extensions.extend_from_slice(&((2 + sni_list_len) as u16).to_be_bytes());
+    extensions.extend_from_slice(&(sni_list_len as u16).to_be_bytes());
+    extensions.push(0);
+    extensions.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(name);
+    extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+
+    let mut body = Vec::with_capacity(2048);
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x11; 32]);
+    body.push(0); // session_id_len
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let hs_len = body.len() as u32;
+    let mut handshake = Vec::with_capacity(4 + body.len());
+    handshake.push(0x01);
+    handshake.extend_from_slice(&hs_len.to_be_bytes()[1..]);
+    handshake.extend_from_slice(&body);
+
+    let mut record = Vec::with_capacity(5 + handshake.len());
+    record.extend_from_slice(&[0x16, 0x03, 0x01]);
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(&handshake);
+    assert_eq!(record.len(), 2048);
+    record
+}
+
+#[test]
+fn replay_ml_kem_2048_hostfakesplit_transforms_without_fail_open() {
+    let hello = build_ml_kem_2048_client_hello(generate::ALLOWED_HOST);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let segments = tls_segments_with_cuts(&hello, &[1400]);
+    let mut packets = vec![syn];
+    packets.extend(segments);
+    let scenario = adpi_core::testing::ReplayScenario::new(packets);
+
+    let strategy = Strategy::new(
+        StrategyId::new("tls_hostfakesplit"),
+        adpi_strategies::StrategyProfile::HostFakeSplit(
+            adpi_strategies::HostFakeSplitProfile::new(adpi_strategies::HostFakeSplitOptions {
+                fake_host: adpi_model::DomainName::parse("www.google.com").unwrap(),
+                ttl: 8,
+                auto_ttl: None,
+                midhost: Some(adpi_strategies::TlsSplitPosition::MID_SLD),
+                disorder_after: true,
+                altorder: 0,
+                nofake2: false,
+                badsum: false,
+                tcp_md5: false,
+                ip_id_zero: false,
+                ack_offset: 0,
+            })
+            .expect("valid hostfakesplit"),
+        ),
+    );
+
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(scenario.packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    while pipeline.run_next().expect("segment is processed") != PipelineStep::Shutdown {}
+
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
+    assert!(
+        !pipeline
+            .controller()
+            .reasons()
+            .iter()
+            .any(|r| r == REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED),
+        "must not emit transform_unavailable_reassembled"
+    );
+    assert!(metrics.counter(METRIC_INJECTED) > 0);
+    let sent = pipeline.sink().sent();
+    assert!(
+        sent.iter().any(|p| p.addr.impostor),
+        "hostfakesplit must emit fake host impostor segments"
+    );
+}
+
+#[test]
+fn replay_ml_kem_2048_seqovl_681_transforms_without_fail_open() {
+    let hello = build_ml_kem_2048_client_hello(generate::ALLOWED_HOST);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let segments = tls_segments_with_cuts(&hello, &[1400]);
+    let mut packets = vec![syn];
+    packets.extend(segments);
+    let scenario = adpi_core::testing::ReplayScenario::new(packets);
+
+    let split = adpi_strategies::TlsRecordSplitProfile::with_positions(vec![
+        adpi_strategies::TlsSplitPosition::from_name("sniext+1").expect("sniext+1"),
+    ])
+    .expect("positions")
+    .with_desync(true, 681)
+    .expect("desync")
+    .with_seqovl_pattern(adpi_strategies::SeqOvlPattern::Google)
+    .expect("google pattern");
+    let strategy = Strategy::new(
+        StrategyId::new("tls_seqovl_681"),
+        adpi_strategies::StrategyProfile::Composite(
+            adpi_strategies::CompositeProfile::new(None, Some(split)).expect("composite"),
+        ),
+    );
+
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(scenario.packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    while pipeline.run_next().expect("segment is processed") != PipelineStep::Shutdown {}
+
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
+    assert!(
+        !pipeline
+            .controller()
+            .reasons()
+            .iter()
+            .any(|r| r == REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED),
+        "must not emit transform_unavailable_reassembled"
+    );
+    assert!(metrics.counter(METRIC_INJECTED) > 0);
+    // SYN + at least 2 transformed TLS segments (sliced to MSS)
+    assert!(pipeline.sink().sent().len() >= 3);
+}
+
+#[test]
+fn replay_seqovl_disorder_preserves_psh_on_logically_last_chunk_when_split_by_mss() {
+    // Build a 2048B ClientHello where SNI starts well before the end so the
+    // logically last segment after `sniext+1` is > 300B (exceeds MSS = 300).
+    let hello = build_ml_kem_2048_client_hello(generate::ALLOWED_HOST);
+    let mut name_info_buf = Vec::new();
+    // Place padding AFTER SNI instead so the logically last piece after `sniext+1`
+    // is > 1000B and definitely gets split into multiple MSS=300 chunks.
+    {
+        let name = generate::ALLOWED_HOST.as_bytes();
+        let sni_list_len = 1 + 2 + name.len();
+        let sni_ext_len = 4 + 2 + sni_list_len;
+        let supported_versions_len = 4 + 3;
+        let prefix_fixed = 5 + 4 + 2 + 32 + 1 + 4 + 2 + 2;
+        let pad_after_len = 2048_usize - (prefix_fixed + sni_ext_len + 4 + supported_versions_len);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0x0000_u16.to_be_bytes());
+        exts.extend_from_slice(&((2 + sni_list_len) as u16).to_be_bytes());
+        exts.extend_from_slice(&(sni_list_len as u16).to_be_bytes());
+        exts.push(0);
+        exts.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        exts.extend_from_slice(name);
+        exts.extend_from_slice(&0x0015_u16.to_be_bytes());
+        exts.extend_from_slice(&(pad_after_len as u16).to_be_bytes());
+        exts.resize(exts.len() + pad_after_len, 0x33);
+        exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+        let mut body = Vec::with_capacity(2048);
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x22; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let hs_len = body.len() as u32;
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(0x01);
+        hs.extend_from_slice(&hs_len.to_be_bytes()[1..]);
+        hs.extend_from_slice(&body);
+        name_info_buf.extend_from_slice(&[0x16, 0x03, 0x01]);
+        name_info_buf.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        name_info_buf.extend_from_slice(&hs);
+    }
+    assert_eq!(name_info_buf.len(), hello.len());
+
+    // Build SYN with MSS = 300 option so pipeline slices the logically last
+    // segment into multiple chunks.
+    let syn_pkt = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let syn_pkt = {
+        let mut bytes = syn_pkt.bytes.as_ref().clone();
+        // Append TCP MSS option (kind=2, len=4, value=300) to the SYN packet.
+        let ip_len = ((bytes[0] & 0x0f) as usize) * 4;
+        bytes.extend_from_slice(&[2, 4, 0x01, 0x2c]);
+        let total = bytes.len() as u16;
+        bytes[2..4].copy_from_slice(&total.to_be_bytes());
+        bytes[ip_len + 12] = 0x60; // data offset = 6 (24 bytes)
+        adpi_packet::fix_ipv4_checksum(&mut bytes).expect("fix ipv4 checksum");
+        adpi_packet::fix_tcp_checksum(&mut bytes).expect("fix tcp checksum");
+        PacketRecord::new(bytes, syn_pkt.addr)
+    };
+    let segments = tls_segments_with_cuts(&name_info_buf, &[1400]);
+    // Verify last segment has PSH (0x18).
+    let last_view = PacketView::parse(&segments[1].bytes, &segments[1].addr).unwrap();
+    assert_ne!(last_view.tcp().unwrap().header.flags & TCP_FLAG_PSH, 0);
+
+    let mut packets = vec![syn_pkt];
+    packets.extend(segments);
+    let scenario = adpi_core::testing::ReplayScenario::new(packets);
+
+    let split = adpi_strategies::TlsRecordSplitProfile::with_positions(vec![
+        adpi_strategies::TlsSplitPosition::from_name("sniext+1").expect("sniext+1"),
+    ])
+    .expect("positions")
+    .with_desync(true, 681)
+    .expect("desync")
+    .with_seqovl_pattern(adpi_strategies::SeqOvlPattern::Google)
+    .expect("google pattern");
+    let strategy = Strategy::new(
+        StrategyId::new("tls_seqovl_681"),
+        adpi_strategies::StrategyProfile::TlsRecordSplit(split),
+    );
+
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(scenario.packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    while pipeline.run_next().expect("segment is processed") != PipelineStep::Shutdown {}
+
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
+    let sent = pipeline.sink().sent();
+    // Skip SYN packet at index 0.
+    let tls_pkts = &sent[1..];
+    assert!(
+        tls_pkts.len() > 2,
+        "logically last segment must be sliced into multiple MSS=300 chunks"
+    );
+
+    let mut psh_indices = Vec::new();
+    let mut max_end_seq = 0_u32;
+    let mut max_end_idx = 0_usize;
+    for (idx, pkt) in tls_pkts.iter().enumerate() {
+        assert_packet_checksums(pkt);
+        let view = PacketView::parse(&pkt.bytes, &pkt.addr).unwrap();
+        let tcp = view.tcp().unwrap();
+        let end_seq = tcp.header.seq.wrapping_add(tcp.payload.len() as u32);
+        if idx == 0
+            || (end_seq != max_end_seq && end_seq.wrapping_sub(max_end_seq) < 0x8000_0000)
+        {
+            max_end_seq = end_seq;
+            max_end_idx = idx;
+        }
+        if tcp.header.flags & TCP_FLAG_PSH != 0 {
+            psh_indices.push(idx);
+        }
+    }
+    assert_eq!(
+        psh_indices.len(),
+        1,
+        "exactly one chunk must carry TCP_FLAG_PSH, got {psh_indices:?}"
+    );
+    assert_eq!(
+        psh_indices[0], max_end_idx,
+        "TCP_FLAG_PSH must stay on the logically last chunk"
+    );
+}
+
 #[test]
 fn out_of_order_segmented_client_hello_is_flushed_in_capture_order() {
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
