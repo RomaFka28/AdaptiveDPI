@@ -292,7 +292,7 @@ fn allowlisted_sni_sends_fakes_then_the_original_once() {
     for fake in &sent[..3] {
         assert!(fake.addr.impostor, "fakes are impostor packets");
         let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
-        assert_eq!(view.ipv4().ttl, 4);
+        assert_eq!(view.ttl(), 4);
         let initial = parse_quic_initial(view.udp().expect("UDP").payload).expect("fake decrypts");
         assert_eq!(initial.sni.as_deref(), Some(DECOY_HOST));
     }
@@ -1612,7 +1612,7 @@ fn voice_branch_sends_fakes_then_the_original_once() {
     for fake in &sent[..6] {
         assert!(fake.addr.impostor, "fakes are impostor packets");
         let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
-        assert_eq!(view.ipv4().ttl, 3);
+        assert_eq!(view.ttl(), 3);
         let udp = view.udp().expect("fake is UDP");
         assert_eq!(udp.header.dst_port, 50_000);
         assert_eq!(udp.payload.len(), 1200);
@@ -1745,17 +1745,17 @@ fn a_media_payload_is_not_faked() {
 fn voice_fake_copies_the_captured_ttl_and_identification() {
     let packet = udp_packet(50_000, &voice_discovery());
     let view = PacketView::parse(&packet.bytes, &packet.addr).expect("packet parses");
-    assert_eq!(view.ipv4().identification, 0x1234);
-    assert_eq!(view.ipv4().ttl, 64);
+    assert_eq!(view.ipv4().expect("IPv4 header").identification, 0x1234);
+    assert_eq!(view.ttl(), 64);
 
     let profile = VoiceFakeProfile::new(0, 1).expect("ttl 0 is valid");
     let fakes = adpi_strategies::voice_fake::fake_datagrams(&view, profile);
     assert_eq!(fakes.len(), 1, "one fake datagram per repeat");
 
     let fake = PacketView::parse(&fakes[0].bytes, &fakes[0].address).expect("fake parses");
-    assert_eq!(fake.ipv4().ttl, 64, "ttl 0 keeps the captured TTL");
+    assert_eq!(fake.ttl(), 64, "ttl 0 keeps the captured TTL");
     assert_eq!(
-        fake.ipv4().identification,
+        fake.ipv4().expect("IPv4 header").identification,
         0x1234,
         "the decoy reuses the captured identification"
     );
@@ -1893,7 +1893,7 @@ fn raknet_handshake_on_port_49152_triggers_fakes_while_game_data_passes_direct()
     for fake in &sent[..6] {
         assert!(fake.addr.impostor, "fakes are impostor packets");
         let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
-        assert_eq!(view.ipv4().ttl, 3);
+        assert_eq!(view.ttl(), 3);
         let udp = view.udp().expect("fake is UDP");
         assert_eq!(udp.header.dst_port, 49_152);
         assert_eq!(udp.payload.len(), 1200);

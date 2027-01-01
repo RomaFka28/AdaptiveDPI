@@ -122,7 +122,7 @@ fn split_output(
         return None;
     }
     *remaining -= chunks;
-    let ip_header_len = usize::from(packet.ipv4().header_len);
+    let ip_header_len = packet.ip_header_len();
     for (index, chunk) in payload.chunks(mss).enumerate() {
         let offset = index.checked_mul(mss)?;
         let seq = tcp.header.seq.wrapping_add(u32::try_from(offset).ok()?);

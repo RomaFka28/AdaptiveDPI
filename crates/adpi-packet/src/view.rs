@@ -1,14 +1,12 @@
-//! Zero-copy view over one captured IPv4 packet.
+//! Zero-copy view over one captured IPv4 or IPv6 packet.
 //!
 //! A view borrows the captured bytes and copies the small capture metadata
 //! struct; parsing never allocates. A failure means the caller must forward the
 //! original packet.
 
-use std::net::IpAddr;
-
 use adpi_model::{FlowKey, PacketAddr, Protocol};
 
-use crate::ip::{parse_ipv4, Ipv4Header, IPPROTO_TCP, IPPROTO_UDP};
+use crate::ip::{parse_ip, IpHeader, Ipv4Header, Ipv6Header, IPPROTO_TCP, IPPROTO_UDP};
 use crate::tcp::{mss_option, parse_tcp, TcpSegment, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN};
 use crate::udp::{parse_udp, UdpDatagram};
 
@@ -31,7 +29,7 @@ impl core::fmt::Display for ParseError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let message = match self {
             Self::Truncated => "packet is shorter than its declared lengths",
-            Self::Unsupported => "packet is outside the IPv4 TCP/UDP scope",
+            Self::Unsupported => "packet is outside the IPv4/IPv6 TCP/UDP scope",
             Self::Malformed => "packet header fields contradict each other",
         };
         f.write_str(message)
@@ -49,9 +47,9 @@ pub enum TransportView<'a> {
     Udp(UdpDatagram<'a>),
 }
 
-/// Borrowed view over a captured IPv4 packet.
+/// Borrowed view over a captured IPv4 or IPv6 packet.
 ///
-/// The view exposes the IPv4 fields, the transport header and the payload
+/// The view exposes the IP fields, the transport header and the payload
 /// without copying packet bytes; only the small `PacketAddr` metadata struct is
 /// copied. `len` reports the declared IP length, which can be smaller than the
 /// captured slice when a capture adds padding.
@@ -59,19 +57,19 @@ pub enum TransportView<'a> {
 pub struct PacketView<'a> {
     bytes: &'a [u8],
     addr: PacketAddr,
-    ipv4: Ipv4Header,
+    ip: IpHeader,
     transport: TransportView<'a>,
 }
 
 impl<'a> PacketView<'a> {
     /// Parses `bytes` and attaches the capture metadata.
     ///
-    /// Only IPv4 TCP and IPv4 UDP packets that are not fragments are accepted;
-    /// IPv6 bytes or metadata, fragments, and other protocols are reported as
-    /// `ParseError::Unsupported`. Input that ends before a declared length is
-    /// `Truncated`, and header fields that contradict each other are
-    /// `Malformed`. In every case the caller keeps the original bytes and can
-    /// forward them unchanged.
+    /// Non-fragmented IPv4 and IPv6 TCP/UDP packets are accepted; fragments,
+    /// ESP/AH, contradictory address-family metadata, and other protocols are
+    /// reported as `ParseError::Unsupported`. Input that ends before a
+    /// declared length is `Truncated`, and header fields that contradict each
+    /// other are `Malformed`. In every case the caller keeps the original bytes
+    /// and can forward them unchanged.
     ///
     /// The view borrows `bytes` for as long as it lives. Drop the view before
     /// rewriting the same packet in place (for example with
@@ -79,12 +77,12 @@ impl<'a> PacketView<'a> {
     /// the ordering, and mutating behind a live view would invalidate the
     /// header and payload slices it exposes.
     pub fn parse(bytes: &'a [u8], addr: &PacketAddr) -> Result<Self, ParseError> {
-        if addr.ipv6 {
+        let (ip, segment) = parse_ip(bytes)?;
+        if addr.ipv6 != ip.is_ipv6() {
             return Err(ParseError::Unsupported);
         }
 
-        let (ipv4, segment) = parse_ipv4(bytes)?;
-        let transport = match ipv4.protocol {
+        let transport = match ip.protocol() {
             IPPROTO_TCP => TransportView::Tcp(parse_tcp(segment)?),
             IPPROTO_UDP => TransportView::Udp(parse_udp(segment)?),
             _ => return Err(ParseError::Unsupported),
@@ -93,7 +91,7 @@ impl<'a> PacketView<'a> {
         Ok(Self {
             bytes,
             addr: *addr,
-            ipv4,
+            ip,
             transport,
         })
     }
@@ -110,10 +108,40 @@ impl<'a> PacketView<'a> {
         &self.addr
     }
 
-    /// Returns the decoded IPv4 header.
+    /// Returns the decoded IP header (IPv4 or IPv6).
     #[must_use]
-    pub const fn ipv4(&self) -> &Ipv4Header {
-        &self.ipv4
+    pub const fn ip(&self) -> &IpHeader {
+        &self.ip
+    }
+
+    /// Returns the decoded IPv4 header, or `None` for IPv6 packets.
+    #[must_use]
+    pub const fn ipv4(&self) -> Option<&Ipv4Header> {
+        self.ip.ipv4()
+    }
+
+    /// Returns the decoded IPv6 header, or `None` for IPv4 packets.
+    #[must_use]
+    pub const fn ipv6(&self) -> Option<&Ipv6Header> {
+        self.ip.ipv6()
+    }
+
+    /// Returns true when the packet is IPv6.
+    #[must_use]
+    pub const fn is_ipv6(&self) -> bool {
+        self.ip.is_ipv6()
+    }
+
+    /// Returns the IP TTL (IPv4) or hop limit (IPv6).
+    #[must_use]
+    pub const fn ttl(&self) -> u8 {
+        self.ip.ttl()
+    }
+
+    /// Returns the IP header length in bytes (including IPv4 options or IPv6 extension headers).
+    #[must_use]
+    pub const fn ip_header_len(&self) -> usize {
+        self.ip.header_len()
     }
 
     /// Returns the decoded transport payload.
@@ -158,9 +186,11 @@ impl<'a> PacketView<'a> {
         if tcp.header.flags & TCP_FLAG_SYN == 0 {
             return None;
         }
-        let options_start = usize::from(self.ipv4.header_len).checked_add(TCP_MIN_HEADER_LEN)?;
-        let options_end =
-            usize::from(self.ipv4.header_len).checked_add(usize::from(tcp.header.header_len))?;
+        let options_start = self.ip.header_len().checked_add(TCP_MIN_HEADER_LEN)?;
+        let options_end = self
+            .ip
+            .header_len()
+            .checked_add(usize::from(tcp.header.header_len))?;
         mss_option(self.bytes.get(options_start..options_end)?)
     }
 
@@ -190,7 +220,7 @@ impl<'a> PacketView<'a> {
     #[allow(clippy::len_without_is_empty)]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.ipv4.total_len as usize
+        self.ip.total_len()
     }
 
     /// Returns the five-tuple identity of the packet.
@@ -209,23 +239,17 @@ impl<'a> PacketView<'a> {
             ),
         };
 
-        FlowKey::new(
-            IpAddr::V4(self.ipv4.src),
-            IpAddr::V4(self.ipv4.dst),
-            src_port,
-            dst_port,
-            protocol,
-        )
+        FlowKey::new(self.ip.src(), self.ip.dst(), src_port, dst_port, protocol)
     }
 }
 
-/// Extracts the TCP payload from a raw IPv4 packet.
+/// Extracts the TCP payload from a raw IPv4 or IPv6 packet.
 ///
 /// Returns `Unsupported` for UDP and other protocols so the caller can treat
 /// the packet as excluded instead of misreading it as TCP.
 pub fn extract_tcp_payload(bytes: &[u8]) -> Result<&[u8], ParseError> {
-    let (ipv4, segment) = parse_ipv4(bytes)?;
-    if ipv4.protocol != IPPROTO_TCP {
+    let (ip, segment) = parse_ip(bytes)?;
+    if ip.protocol() != IPPROTO_TCP {
         return Err(ParseError::Unsupported);
     }
     Ok(parse_tcp(segment)?.payload)

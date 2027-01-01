@@ -161,20 +161,32 @@ pub(super) fn rebuild_tcp_payload(
     keep_options: bool,
 ) -> Option<Vec<u8>> {
     let tcp = packet.tcp()?;
-    let ip_header_len = usize::from(packet.ipv4().header_len);
+    let is_ipv6 = packet.is_ipv6();
+    let ip_header_len = packet.ip_header_len();
     let full_header_len = usize::from(tcp.header.header_len);
     let tcp_header_len = if keep_options {
         full_header_len
     } else {
         TCP_MIN_HEADER_LEN
     };
-    let total_len = u16::try_from(ip_header_len + tcp_header_len + payload.len()).ok()?;
+    let total_len = ip_header_len
+        .checked_add(tcp_header_len)?
+        .checked_add(payload.len())?;
+    let ip_len_field = if is_ipv6 {
+        u16::try_from(total_len.checked_sub(adpi_packet::IPV6_HEADER_LEN)?).ok()?
+    } else {
+        u16::try_from(total_len).ok()?
+    };
     let tcp_start = ip_header_len;
     let tcp_end = tcp_start.checked_add(tcp_header_len)?;
 
-    let mut rebuilt = Vec::with_capacity(usize::from(total_len));
+    let mut rebuilt = Vec::with_capacity(total_len);
     rebuilt.extend_from_slice(packet.bytes().get(..ip_header_len)?);
-    rebuilt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    if is_ipv6 {
+        rebuilt[4..6].copy_from_slice(&ip_len_field.to_be_bytes());
+    } else {
+        rebuilt[2..4].copy_from_slice(&ip_len_field.to_be_bytes());
+    }
     rebuilt.extend_from_slice(packet.bytes().get(tcp_start..tcp_end)?);
     if !keep_options {
         rebuilt[tcp_start + 12] = (rebuilt[tcp_start + 12] & 0x0f) | (5 << 4);
@@ -184,7 +196,9 @@ pub(super) fn rebuild_tcp_payload(
     rebuilt[tcp_start + 16..tcp_start + 18].copy_from_slice(&[0, 0]);
     rebuilt.extend_from_slice(payload);
 
-    fix_ipv4_checksum(&mut rebuilt).ok()?;
+    if !is_ipv6 {
+        fix_ipv4_checksum(&mut rebuilt).ok()?;
+    }
     fix_tcp_checksum(&mut rebuilt).ok()?;
     Some(rebuilt)
 }

@@ -2254,7 +2254,7 @@ fn tcp_packet_with_options(
     assert_eq!(options.len() % 4, 0, "TCP options are 32-bit aligned");
     let original = generate::tcp_packet(port, seq, flags, payload);
     let view = PacketView::parse(&original.bytes, &original.addr).unwrap();
-    let ip_header_len = usize::from(view.ipv4().header_len);
+    let ip_header_len = view.ip_header_len();
     let tcp_header_len = usize::from(view.tcp().unwrap().header.header_len);
     let tcp_end = ip_header_len + tcp_header_len;
     let total_len = u16::try_from(tcp_end + options.len() + payload.len()).unwrap();
@@ -2303,7 +2303,7 @@ fn packet_tcp_payload(packet: &PacketRecord) -> &[u8] {
 
 fn assert_packet_checksums(packet: &PacketRecord) {
     let view = PacketView::parse(&packet.bytes, &packet.addr).expect("valid output packet");
-    let tcp_start = usize::from(view.ipv4().header_len);
+    let tcp_start = view.ip_header_len();
     assert_eq!(
         &packet.bytes[10..12],
         &ipv4_header_checksum(&packet.bytes)
@@ -3617,7 +3617,7 @@ fn fake_strategy_is_released_for_a_segmented_client_hello() {
 
 fn tcp_window(packet: &PacketRecord) -> u16 {
     let view = PacketView::parse(&packet.bytes, &packet.addr).unwrap();
-    let start = usize::from(view.ipv4().header_len);
+    let start = view.ip_header_len();
     u16::from_be_bytes([packet.bytes[start + 14], packet.bytes[start + 15]])
 }
 
@@ -3825,7 +3825,7 @@ fn decoy_failure_keeps_the_real_piece_and_drops_unsent_copies() {
 
 fn with_tcp_flags(mut packet: PacketRecord, flags: u8) -> PacketRecord {
     let view = PacketView::parse(&packet.bytes, &packet.addr).unwrap();
-    let start = usize::from(view.ipv4().header_len);
+    let start = view.ip_header_len();
     packet.bytes_mut()[start + 13] = flags;
     adpi_packet::fix_tcp_checksum(packet.bytes_mut()).unwrap();
     packet
@@ -3833,7 +3833,7 @@ fn with_tcp_flags(mut packet: PacketRecord, flags: u8) -> PacketRecord {
 
 fn tune_tcp(mut packet: PacketRecord, ack: u32, window: u16) -> PacketRecord {
     let view = PacketView::parse(&packet.bytes, &packet.addr).unwrap();
-    let start = usize::from(view.ipv4().header_len);
+    let start = view.ip_header_len();
     packet.bytes_mut()[start + 8..start + 12].copy_from_slice(&ack.to_be_bytes());
     packet.bytes_mut()[start + 14..start + 16].copy_from_slice(&window.to_be_bytes());
     adpi_packet::fix_ipv4_checksum(packet.bytes_mut()).unwrap();
@@ -3844,7 +3844,7 @@ fn tune_tcp(mut packet: PacketRecord, ack: u32, window: u16) -> PacketRecord {
 fn segment_fields(packet: &PacketRecord) -> (u32, usize, u8, u8, usize) {
     let view = PacketView::parse(&packet.bytes, &packet.addr).unwrap();
     let tcp = view.tcp().unwrap();
-    let start = usize::from(view.ipv4().header_len);
+    let start = view.ip_header_len();
     let window = u16::from_be_bytes([packet.bytes[start + 14], packet.bytes[start + 15]]);
     (
         tcp.header.ack,
@@ -3910,7 +3910,7 @@ fn released_pieces_copy_ack_window_flags_and_options_per_captured_segment() {
         };
         let (ack, window, flags, header_len, _source_start) = segment_fields(&segments[source]);
         assert_eq!(tcp.header.ack, ack, "ACK comes from piece {index} source");
-        let start = usize::from(view.ipv4().header_len);
+        let start = view.ip_header_len();
         assert_eq!(
             u16::from_be_bytes([packet.bytes[start + 14], packet.bytes[start + 15]]),
             window as u16,

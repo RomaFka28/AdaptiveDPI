@@ -1112,7 +1112,10 @@ pub fn transform_outbound_ipv4(
     let Ok(view) = PacketView::parse(effective, &addr) else {
         return (TransformPlan::direct(effective, &addr), ipv4_dst(effective));
     };
-    let dst = view.ipv4().dst;
+    let Some(ipv4) = view.ipv4() else {
+        return (TransformPlan::direct(effective, &addr), None);
+    };
+    let dst = ipv4.dst;
     let plan = if view.udp().is_some() && !matches!(strategy.profile, StrategyProfile::Direct) {
         transform_udp_outbound(&view)
     } else {

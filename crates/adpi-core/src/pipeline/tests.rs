@@ -680,7 +680,7 @@ fn mlkem_grease_ech_client_hello(sni: &str) -> Vec<u8> {
 
 fn assert_packet_checksums(bytes: &[u8], addr: &PacketAddr, expect_bad_tcp_checksum: bool) {
     let view = PacketView::parse(bytes, addr).expect("emitted packet parses");
-    let ipv4 = view.ipv4();
+    let ipv4 = view.ipv4().expect("IPv4 header");
     assert_eq!(
         usize::from(ipv4.total_len),
         bytes.len(),
@@ -939,7 +939,7 @@ fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
                     let fake_view =
                         PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
                     assert_eq!(
-                        fake_view.ipv4().ttl,
+                        fake_view.ttl(),
                         10,
                         "{name}: auto_ttl(12, delta=2) == 10 (distinct from base ttl=8)"
                     );
@@ -947,7 +947,7 @@ fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
                 if name == "tls_fake_md5" {
                     let fake_view =
                         PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
-                    let tcp_start = usize::from(fake_view.ipv4().header_len);
+                    let tcp_start = fake_view.ip_header_len();
                     let tcp_header_len =
                         usize::from(fake_view.tcp().expect("fake is TCP").header.header_len);
                     let tcp_options = &fake.bytes[tcp_start + 20..tcp_start + tcp_header_len];
@@ -2633,7 +2633,7 @@ fn syndata_applies_only_to_pure_syn_via_peek_strategy_and_fails_open_when_disabl
     assert_eq!(pipeline.sink().sent().len(), 1);
     let sent = &pipeline.sink().sent()[0];
     let out_view = PacketView::parse(sent.bytes(), &sent.addr).expect("parse rebuilt syn");
-    let ip_len = usize::from(out_view.ipv4().header_len);
+    let ip_len = out_view.ip_header_len();
     assert_eq!(
         u16::from_be_bytes([sent.bytes()[10], sent.bytes()[11]]),
         adpi_packet::ipv4_header_checksum(sent.bytes()).expect("ipv4 csum")
@@ -2870,7 +2870,7 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
             assert_eq!(fake.kind, OutPacketKind::Fake);
             assert_packet_checksums(&fake.bytes, &fake.address, false);
             let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
-            let ip_len = usize::from(fake_view.ipv4().header_len);
+            let ip_len = fake_view.ip_header_len();
             let tcp_len = usize::from(fake_view.tcp().expect("tcp").header.header_len);
             assert!(
                 has_tcp_md5_option(&fake.bytes[ip_len + 20..ip_len + tcp_len]),
@@ -2955,7 +2955,7 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
             assert_eq!(fake.kind, OutPacketKind::Fake);
             assert_packet_checksums(&fake.bytes, &fake.address, false);
             let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
-            let ip_len = usize::from(fake_view.ipv4().header_len);
+            let ip_len = fake_view.ip_header_len();
             let tcp_len = usize::from(fake_view.tcp().expect("tcp").header.header_len);
             let opts = &fake.bytes[ip_len + 20..ip_len + tcp_len];
             assert!(

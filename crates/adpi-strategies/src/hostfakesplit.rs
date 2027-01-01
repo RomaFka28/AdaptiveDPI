@@ -356,7 +356,7 @@ fn decoy_host_bytes(fake_host: &DomainName, len: usize) -> Vec<u8> {
 /// the 40-byte TCP option area.
 fn build_md5_options(packet: &PacketView<'_>, seq: u32) -> Option<Vec<u8>> {
     let tcp = packet.tcp()?;
-    let ip_header_len = usize::from(packet.ipv4().header_len);
+    let ip_header_len = packet.ip_header_len();
     let tcp_header_len = usize::from(tcp.header.header_len);
     let opt_start = ip_header_len.checked_add(TCP_MIN_HEADER_LEN)?;
     let opt_end = ip_header_len.checked_add(tcp_header_len)?;
