@@ -1232,6 +1232,8 @@ mod tests {
             (CliAction::Resume, "resume"),
             (CliAction::AutostartEnable, "autostart-enable"),
             (CliAction::AutostartDisable, "autostart-disable"),
+            (CliAction::VoiceEnable, "voice-enable"),
+            (CliAction::VoiceDisable, "voice-disable"),
             (CliAction::UpdateApply, "update"),
         ] {
             assert_eq!(action.elevated_verb(), Some(verb));
@@ -1257,6 +1259,7 @@ mod tests {
 
         assert_eq!(CliAction::from_elevated_verb("status"), None);
         assert_eq!(CliAction::from_elevated_verb("uninstall"), None);
+        assert_eq!(CliAction::from_elevated_verb("voice-enable-extra"), None);
         assert_eq!(parse_elevated_action_args(&[]), Ok(None));
         assert!(parse_elevated_action_args(&["--elevated-action".to_owned()]).is_err());
         assert!(parse_elevated_action_args(&[
@@ -3127,5 +3130,87 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn voice_toggle_action_and_elevated_verbs() {
+        let mut state = GuiState::new();
+        assert_eq!(state.voice_enabled(), None);
+        assert_eq!(state.voice_toggle_action(), CliAction::VoiceEnable);
+
+        state.snapshot.voice_game_state = Some("disabled".to_owned());
+        assert_eq!(state.voice_enabled(), Some(false));
+        assert_eq!(state.voice_toggle_action(), CliAction::VoiceEnable);
+
+        state.snapshot.voice_game_state = Some("enabled".to_owned());
+        assert_eq!(state.voice_enabled(), Some(true));
+        assert_eq!(state.voice_toggle_action(), CliAction::VoiceDisable);
+
+        assert_eq!(
+            CliAction::VoiceEnable.args(),
+            &["voice", "enable", "--json"]
+        );
+        assert_eq!(
+            CliAction::VoiceDisable.args(),
+            &["voice", "disable", "--json"]
+        );
+        assert_eq!(CliAction::VoiceEnable.elevated_verb(), Some("voice-enable"));
+        assert_eq!(
+            CliAction::VoiceDisable.elevated_verb(),
+            Some("voice-disable")
+        );
+        assert_eq!(
+            CliAction::from_elevated_verb("voice-enable"),
+            Some(CliAction::VoiceEnable)
+        );
+        assert_eq!(
+            CliAction::from_elevated_verb("voice-disable"),
+            Some(CliAction::VoiceDisable)
+        );
+        assert_eq!(CliAction::from_elevated_verb("voice-enable-bad"), None);
+    }
+
+    #[test]
+    fn settings_voice_toggle_renders_and_pill_symbols_are_non_empty() {
+        use crate::model::PillStatus;
+        use crate::views::pill_symbol;
+
+        let symbols = [
+            pill_symbol(PillStatus::Healthy),
+            pill_symbol(PillStatus::Warning),
+            pill_symbol(PillStatus::Offline),
+            pill_symbol(PillStatus::Unknown),
+        ];
+        assert!(symbols.iter().all(|s| !s.is_empty()));
+        assert_ne!(symbols[0], symbols[1]);
+        assert_ne!(symbols[0], symbols[2]);
+        assert_ne!(symbols[1], symbols[2]);
+
+        let mut state = GuiState::new();
+        state.snapshot.voice_game_state = Some("enabled".to_owned());
+        let ctx = eframe::egui::Context::default();
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(960.0_f32, 720.0_f32),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::views::render_settings_tab(ui, &mut state);
+            });
+        });
+        let rendered_text: String = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                eframe::egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(rendered_text.contains("[voice]"));
+        assert!(rendered_text.contains("Выключить [voice]"));
     }
 }

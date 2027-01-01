@@ -89,7 +89,7 @@ ID `B01–B16` приведены в точное соответствие с `r
    - *Шаг 1*: добавить поддержку нового ключа с `Option`/значением по умолчанию и валидацией в бинарнике, **не** записывая его в `config/*.toml`.
    - *Шаг 2*: включать ключ в поставляемые TOML только после того, как обновлённый бинарник гарантированно раскатан.
 2. **`PROTOCOL_VERSION = 2`.** Контракт IPC (`crates/adpi-ipc/src/proto.rs`) остаётся на версии `2`: допускаются только аддитивные совместимые поля и строгий allowlist `command_requires_admin`. Ломающие изменения протокола запрещены.
-3. **Целевой контракт `schema_version: 1` в диагностических JSON.** Поле `schema_version: 1` уже внедрено в `crates/adpi-cli/src/commands/diagnose.rs` (`DIAGNOSE_SCHEMA_VERSION = 1`) и `crates/adpi-cli/src/commands/doctor.rs`; в `crates/adpi-cli/src/commands/calibrate/` добавляется в Волне 2.
+3. **Целевой контракт `schema_version: 1` в диагностических JSON.** Поле `schema_version: 1` уже внедрено в `crates/adpi-cli/src/commands/diagnose.rs` (`DIAGNOSE_SCHEMA_VERSION = 1`), `crates/adpi-cli/src/commands/doctor.rs` и `crates/adpi-cli/src/commands/calibrate/` (`CALIBRATE_SCHEMA_VERSION = 1`, влито в Волне 2B, `1f94233`).
 4. **Единый `SanitizeMode::Public` allowlist.** Все 3 канала экспорта (`adpi-cli`, `adpi-gui`, `scripts/collect-diag.ps1`) проходят через общий редактор `crates/adpi-model/src/redact.rs` (`SanitizeMode::Public` / `sanitize_public_report`), исключающий утечку IP, частных доменов и локальных/UNC-путей.
 5. **Заметки по фактическим ограничениям Волны 2:**
    - **Диапазон `udplen_increment`:** фактический допустимый диапазон — `2..=64` (по константам `adpi_packet::UDP_PADDING_MIN..=UDP_PADDING_MAX` в `crates/adpi-packet/src/udp.rs:17-20`, используется в `crates/adpi-strategies/src/udplen.rs:46`).
@@ -114,9 +114,9 @@ ID `B01–B16` приведены в точное соответствие с `r
 | Поток | Ветка | Статус | Что вошло |
 | :--- | :--- | :--- | :--- |
 | **2A** | `feat/w2a-quic-udp` | Влита (`65d4156`) | `D04`: QUIC v2 (RFC 9369), per-domain `quic_action`, `udplen`/`ipfrag`, 2-шаговый rollout без правки `config/*.toml`. |
-| **2B** | `feat/w2b-diag-calibrate` | Влита (`1f94233`) | `B02` + `B06` + `B04` backend/CLI: детализация фаз TLS, локальный лимит чтения Stage-2, парное сравнение до/после калибровки. |
+| **2B** | `feat/w2b-diag-calibrate` | Влита (`1f94233`) | `B02` + `B06` + `B04` backend/CLI: детализация фаз TLS, локальный лимит чтения Stage-2, парное сравнение до/после калибровки, `CALIBRATE_SCHEMA_VERSION = 1`. |
 | **2C** | `feat/w2c-selector-tray` | Влита (`ca6f296`) | `B05` + `B07` backend + нативный Win32-трей в `crates/adpi-win/src/tray.rs` (без UB в `TrackPopupMenuEx`). |
-| **2D** | `feat/w2d-gui-wave2` | В работе | Потребитель `B02`/`B04`/`B05`/`B06`/`B07` в GUI + `U02` (свои домены и системный трей). |
+| **2D** | `feat/w2d-gui-wave2` | Влита (`9356091`) | Потребитель `B02`/`B04`/`B05`/`B06`/`B07` в GUI + `U02` (свои домены, системный трей, подтверждение закрытия по `Escape`). |
 
 ### Задачи Волны 2 (P1)
 
@@ -128,7 +128,18 @@ ID `B01–B16` приведены в точное соответствие с `r
 6. **`D04` (`adpi-core`, `adpi-strategies`, `adpi-config`)** — поддержка QUIC v2 (RFC 9369), per-domain `quic_action` и `UdpLen` / `IpFrag`. *Зависимость*: 1B (`768a135`).
 7. **`U02` (`adpi-gui`, `adpi-setup`)** — паритет GUI с `adpi-setup`: свои домены, секция `[voice]` и реальный системный трей. *Зависимость*: 1C (`4634db5`), `B07`.
 
-### Волна 3 (P2)
+### Статус Волны 3 (P2)
+
+| Поток | Ветка | Статус | Что входит |
+| :--- | :--- | :--- | :--- |
+| **3A** | `feat/w3a-ipv6-tcp` | В плане / в работе | `D03`: IPv6 TCP data-path (разбор, фильтрация, стратегии, тесты). |
+| **3B** | `feat/w3b-tls-ech` | В плане / в работе | `D05`: поддержка TLS ECH (`0xfe0d`). |
+| **3C** | `feat/w3c-b12-lite` | В плане / в работе | `B12-lite`: проброс `ClassificationEvidence::label()`. |
+| **3D** | `feat/w3d-b13-preview-diff` | В плане / в работе | `B13`: семантический diff профилей в `ConfigCommand::Preview` + `invalidates_learned_state`. |
+| **3E** | `feat/w3e-b14-benches-macos` | В плане / в работе | `B14` + `macOS sync`: локальные `[[bench]]` и синхронизация изменений с `adpi-macos-packet`. |
+| **3F** | `feat/w3f-voice-gui-a11y-docs` | В работе | `adpi-cli voice enable\|disable`, тумблер `[voice]` и базовый a11y/keyboard-проход в GUI, синхронизация `docs/roadmap-v1.3.md`. |
+
+### Задачи Волны 3 (P2)
 
 1. **`D03` (`adpi-core`, `adpi-win`, `adpi-strategies`)** — IPv6 TCP data-path (разбор, фильтрация, стратегии, тесты). *Зависимость*: `D04`.
 2. **`D05` (`adpi-core`, `adpi-strategies`, `tests/`)** — поддержка TLS ECH (`0xfe0d`). *Зависимость*: 1B (`768a135`).

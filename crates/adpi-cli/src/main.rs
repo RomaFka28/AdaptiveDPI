@@ -139,6 +139,7 @@ fn requires_ipc(cli: &Cli) -> bool {
                 | CliCommand::Diagnose(_)
                 | CliCommand::DiagnoseSuite
                 | CliCommand::Autostart(_)
+                | CliCommand::Voice { .. }
                 | CliCommand::Install
                 | CliCommand::Start
                 | CliCommand::Stop
