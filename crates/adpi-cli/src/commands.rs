@@ -1845,6 +1845,56 @@ fn render_log_tail(value: &Value, text: &mut String) {
     }
 }
 
+fn render_config_preview(value: &Value, text: &mut String) {
+    for key in [
+        "expected_version",
+        "changed",
+        "restart_required",
+        "invalidates_learned_state",
+    ] {
+        if let Some(field) = value.get(key) {
+            push_field(text, key, field);
+        }
+    }
+    if let Some(diff) = value.get("diff").and_then(Value::as_object) {
+        let mut any = false;
+        for key in [
+            "service_changes",
+            "strategies_added",
+            "strategies_removed",
+            "strategies_modified",
+            "domains_added",
+            "domains_removed",
+            "domains_modified",
+            "ip_rules_added",
+            "ip_rules_removed",
+            "ip_rules_modified",
+        ] {
+            if let Some(items) = diff.get(key).and_then(Value::as_array) {
+                if !items.is_empty() {
+                    any = true;
+                    let joined: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+                    text.push_str(&format!(
+                        "{key} ({}): {}\n",
+                        joined.len(),
+                        joined.join(", ")
+                    ));
+                }
+            }
+        }
+        if !any {
+            text.push_str("diff: no semantic changes\n");
+        }
+    }
+    if value
+        .get("invalidates_learned_state")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        text.push_str("note: applying this config invalidates learned state\n");
+    }
+}
+
 fn render_text(command: &CliCommand, value: &Value) -> String {
     let mut text = String::new();
     match command {
@@ -1862,6 +1912,7 @@ fn render_text(command: &CliCommand, value: &Value) -> String {
         }
         CliCommand::DomainsListSelection { .. } => render_selection_export(value, &mut text),
         CliCommand::LogTail(_) => render_log_tail(value, &mut text),
+        CliCommand::ConfigPreview(_) => render_config_preview(value, &mut text),
         CliCommand::Probe(_) => {
             for key in ["domain", "strategy", "reason"] {
                 if let Some(field) = value.get(key) {
@@ -2219,5 +2270,89 @@ mod render_tests {
         let mut text = String::new();
         render_status(&value, &mut text);
         assert!(!text.contains("dns_pin"), "{text}");
+    }
+
+    #[test]
+    fn config_preview_text_renders_empty_and_populated_diffs() {
+        use crate::commands::render_config_preview;
+        let empty = json!({
+            "expected_version": 2,
+            "changed": false,
+            "restart_required": false,
+            "invalidates_learned_state": false,
+            "diff": {
+                "service_changes": [],
+                "strategies_added": [],
+                "strategies_removed": [],
+                "strategies_modified": [],
+                "domains_added": [],
+                "domains_removed": [],
+                "domains_modified": [],
+                "ip_rules_added": [],
+                "ip_rules_removed": [],
+                "ip_rules_modified": [],
+            },
+        });
+        let mut empty_text = String::new();
+        render_config_preview(&empty, &mut empty_text);
+        assert!(empty_text.contains("expected_version: 2\n"), "{empty_text}");
+        assert!(empty_text.contains("changed: false\n"), "{empty_text}");
+        assert!(
+            empty_text.contains("invalidates_learned_state: false\n"),
+            "{empty_text}"
+        );
+        assert!(
+            empty_text.contains("diff: no semantic changes\n"),
+            "{empty_text}"
+        );
+        assert!(
+            !empty_text.contains("note: applying this config invalidates learned state"),
+            "{empty_text}"
+        );
+
+        let populated = json!({
+            "expected_version": 2,
+            "changed": true,
+            "restart_required": true,
+            "invalidates_learned_state": true,
+            "diff": {
+                "service_changes": ["filter.ipv6"],
+                "strategies_added": ["tls_multidisorder"],
+                "strategies_removed": [],
+                "strategies_modified": ["tls_split"],
+                "domains_added": ["youtube.com"],
+                "domains_removed": ["example.com"],
+                "domains_modified": [],
+                "ip_rules_added": ["198.51.100.0/24"],
+                "ip_rules_removed": ["192.0.2.0/24"],
+                "ip_rules_modified": [],
+            },
+        });
+        let mut populated_text = String::new();
+        render_config_preview(&populated, &mut populated_text);
+        assert!(
+            populated_text.contains("service_changes (1): filter.ipv6\n"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("strategies_added (1): tls_multidisorder\n"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("domains_added (1): youtube.com\n"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("ip_rules_removed (1): 192.0.2.0/24\n"),
+            "{populated_text}"
+        );
+        assert!(
+            !populated_text.contains("diff: no semantic changes"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("note: applying this config invalidates learned state\n"),
+            "{populated_text}"
+        );
     }
 }
