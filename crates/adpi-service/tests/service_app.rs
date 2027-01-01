@@ -1718,3 +1718,150 @@ strategy_candidates = ["tls_multidisorder"]
 
     app.service_stop().expect("service stops");
 }
+
+#[test]
+fn config_preview_emits_semantic_diff_and_invalidates_learned_state() {
+    use adpi_ipc::ConfigCommand;
+    const STRATEGIES_BASE: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni"]
+"#;
+
+    const DOMAINS_BASE: &str = r#"version = 1
+
+[[rules]]
+pattern = "example.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "192.0.2.0/24"
+action = "exclude"
+"#;
+
+    const STRATEGIES_CANDIDATE: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 25
+
+[strategies.parameters]
+split_positions = ["sni"]
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+"#;
+
+    const DOMAINS_CANDIDATE: &str = r#"version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder"]
+
+[[rules]]
+pattern = "198.51.100.0/24"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+
+    let dir = TestConfigDir::new("config-preview-semantic-diff");
+    let store = dir.open_store("active", DOMAINS_BASE, STRATEGIES_BASE);
+    let app = ServiceApp::new(None).with_config_store(store);
+
+    let same_dir = dir.write_sources("same", DOMAINS_BASE, STRATEGIES_BASE);
+    let same_preview = dispatch(
+        &app,
+        &request(
+            980,
+            Command::Config(ConfigCommand::Preview(
+                same_dir.to_string_lossy().into_owned(),
+            )),
+        ),
+    )
+    .result
+    .expect("preview for identical config succeeds");
+    assert_eq!(same_preview["expected_version"], serde_json::json!(1));
+    assert_eq!(same_preview["changed"], serde_json::json!(false));
+    assert_eq!(same_preview["restart_required"], serde_json::json!(false));
+    assert_eq!(
+        same_preview["invalidates_learned_state"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        same_preview["diff"]["service_changes"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        same_preview["diff"]["strategies_added"],
+        serde_json::json!([])
+    );
+    assert_eq!(same_preview["diff"]["domains_added"], serde_json::json!([]));
+    assert_eq!(
+        same_preview["diff"]["ip_rules_added"],
+        serde_json::json!([])
+    );
+
+    let cand_dir = dir.write_sources("candidate", DOMAINS_CANDIDATE, STRATEGIES_CANDIDATE);
+    let cand_preview = dispatch(
+        &app,
+        &request(
+            981,
+            Command::Config(ConfigCommand::Preview(
+                cand_dir.to_string_lossy().into_owned(),
+            )),
+        ),
+    )
+    .result
+    .expect("preview for modified config succeeds");
+    assert_eq!(cand_preview["expected_version"], serde_json::json!(1));
+    assert_eq!(cand_preview["changed"], serde_json::json!(true));
+    assert_eq!(
+        cand_preview["invalidates_learned_state"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        cand_preview["diff"]["strategies_added"],
+        serde_json::json!(["tls_multidisorder"])
+    );
+    assert_eq!(
+        cand_preview["diff"]["strategies_modified"],
+        serde_json::json!(["tls_split"])
+    );
+    assert_eq!(
+        cand_preview["diff"]["domains_added"],
+        serde_json::json!(["youtube.com"])
+    );
+    assert_eq!(
+        cand_preview["diff"]["domains_removed"],
+        serde_json::json!(["example.com"])
+    );
+    assert_eq!(
+        cand_preview["diff"]["ip_rules_added"],
+        serde_json::json!(["198.51.100.0/24"])
+    );
+    assert_eq!(
+        cand_preview["diff"]["ip_rules_removed"],
+        serde_json::json!(["192.0.2.0/24"])
+    );
+    assert_eq!(
+        cand_preview["diff"]["invalidates_learned_state"],
+        serde_json::json!(true)
+    );
+}

@@ -3046,11 +3046,18 @@ impl App for ServiceApp {
                 }) || lock(&self.started_dns_pin)
                     .as_ref()
                     .is_some_and(|started| *started != DnsPinSignature::of(&candidate));
+                let diff = adpi_config::diff_bundles(&store.current(), &candidate);
+                let invalidates_learned_state = match *lock(&self.cached_fingerprint) {
+                    Some(cached) => cached != crate::learned::fingerprint_for_directory(&directory),
+                    None => diff.invalidates_learned_state,
+                };
                 Ok(json!({
                     "expected_version": config_version(store.as_ref()),
                     "changed": *store.current() != candidate,
                     "restart_required": restart_required,
                     "warnings": warnings,
+                    "diff": diff,
+                    "invalidates_learned_state": invalidates_learned_state,
                 }))
             }
             ConfigCommand::Apply(_)

@@ -1845,6 +1845,56 @@ fn render_log_tail(value: &Value, text: &mut String) {
     }
 }
 
+fn render_config_preview(value: &Value, text: &mut String) {
+    for key in [
+        "expected_version",
+        "changed",
+        "restart_required",
+        "invalidates_learned_state",
+    ] {
+        if let Some(field) = value.get(key) {
+            push_field(text, key, field);
+        }
+    }
+    if let Some(diff) = value.get("diff").and_then(Value::as_object) {
+        let mut any = false;
+        for key in [
+            "service_changes",
+            "strategies_added",
+            "strategies_removed",
+            "strategies_modified",
+            "domains_added",
+            "domains_removed",
+            "domains_modified",
+            "ip_rules_added",
+            "ip_rules_removed",
+            "ip_rules_modified",
+        ] {
+            if let Some(items) = diff.get(key).and_then(Value::as_array) {
+                if !items.is_empty() {
+                    any = true;
+                    let joined: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+                    text.push_str(&format!(
+                        "{key} ({}): {}\n",
+                        joined.len(),
+                        joined.join(", ")
+                    ));
+                }
+            }
+        }
+        if !any {
+            text.push_str("diff: no semantic changes\n");
+        }
+    }
+    if value
+        .get("invalidates_learned_state")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        text.push_str("note: applying this config invalidates learned state\n");
+    }
+}
+
 fn render_text(command: &CliCommand, value: &Value) -> String {
     let mut text = String::new();
     match command {
@@ -1862,6 +1912,7 @@ fn render_text(command: &CliCommand, value: &Value) -> String {
         }
         CliCommand::DomainsListSelection { .. } => render_selection_export(value, &mut text),
         CliCommand::LogTail(_) => render_log_tail(value, &mut text),
+        CliCommand::ConfigPreview(_) => render_config_preview(value, &mut text),
         CliCommand::Probe(_) => {
             for key in ["domain", "strategy", "reason"] {
                 if let Some(field) = value.get(key) {

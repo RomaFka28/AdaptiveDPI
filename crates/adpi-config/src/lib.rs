@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use adpi_model::ConfigVersion;
 
 pub mod clash_verge;
+pub mod diff;
 pub mod migrate;
 pub mod schema;
 pub mod store;
@@ -31,6 +32,7 @@ pub use clash_verge::{
     CLASH_GROUP_BLOCK_END,
 };
 
+pub use diff::{diff_bundles, ConfigDiff};
 pub use migrate::migrate_service_toml;
 pub use schema::{
     canonical_domain_pattern, canonical_rule_pattern, load_domains_file, parse_domains_file,
