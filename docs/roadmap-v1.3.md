@@ -1,10 +1,10 @@
 # Мастер-план AdaptiveDPI v1.3
 
-Актуализировано по результатам аудита `research/competitive-analysis/`, сверенного с кодом `main` (`a35d002`) и уже влитыми изменениями Волны 1 (`36f556e`, `768a135`). Базовый релиз на момент старта — `v1.2.1` (см. [status.md](status.md) и [release-notes.md](release-notes.md)).
+Актуализировано по результатам аудита `research/competitive-analysis/`, сверенного с кодом `main` (`a35d002`) и влитыми изменениями Волны 1 (`36f556e`, `768a135`, `2b16387`, `4634db5`, `5faec58`, `5569b3e`) и Волны 2 (`65d4156`, `1f94233`, `ca6f296`). Базовый релиз на момент старта — `v1.2.1` (см. [status.md](status.md) и [release-notes.md](release-notes.md)).
 
 > **Примечание о локальных путях.** Каталог `research/competitive-analysis/` и скрипт `tools/adaptive-verification/check.py` пока являются локальными untracked-файлами в основном рабочем каталоге и не отслеживаются git-ветками.
 
-Документ фиксирует триаж задач, архитектурные инварианты, фактический статус Волны 1, план Волн 2–3 и релизные гейты.
+Документ фиксирует триаж задач, архитектурные инварианты, фактический статус Волны 1 и Волны 2, план Волны 3 и релизные гейты.
 
 ---
 
@@ -91,6 +91,9 @@ ID `B01–B16` приведены в точное соответствие с `r
 2. **`PROTOCOL_VERSION = 2`.** Контракт IPC (`crates/adpi-ipc/src/proto.rs`) остаётся на версии `2`: допускаются только аддитивные совместимые поля и строгий allowlist `command_requires_admin`. Ломающие изменения протокола запрещены.
 3. **Целевой контракт `schema_version: 1` в диагностических JSON.** Поле `schema_version: 1` уже внедрено в `crates/adpi-cli/src/commands/diagnose.rs` (`DIAGNOSE_SCHEMA_VERSION = 1`) и `crates/adpi-cli/src/commands/doctor.rs`; в `crates/adpi-cli/src/commands/calibrate/` добавляется в Волне 2.
 4. **Единый `SanitizeMode::Public` allowlist.** Все 3 канала экспорта (`adpi-cli`, `adpi-gui`, `scripts/collect-diag.ps1`) проходят через общий редактор `crates/adpi-model/src/redact.rs` (`SanitizeMode::Public` / `sanitize_public_report`), исключающий утечку IP, частных доменов и локальных/UNC-путей.
+5. **Заметки по фактическим ограничениям Волны 2:**
+   - **Диапазон `udplen_increment`:** фактический допустимый диапазон — `2..=64` (по константам `adpi_packet::UDP_PADDING_MIN..=UDP_PADDING_MAX` в `crates/adpi-packet/src/udp.rs:17-20`, используется в `crates/adpi-strategies/src/udplen.rs:46`).
+   - **Зависимости Win32-трея:** в `crates/adpi-win/Cargo.toml` включена feature `Win32_Graphics_Gdi` (0 новых крейтов).
 
 ---
 
@@ -100,21 +103,30 @@ ID `B01–B16` приведены в точное соответствие с `r
 | :--- | :--- | :--- | :--- |
 | **1A** | `feat/w1a-diag-privacy` | Влита (`36f556e`) | `B01` + `B03`: честная уверенность диагноза и фикс мёртвого `"blocked"` в GUI; общий редактор `crates/adpi-model/src/redact.rs` (`SanitizeMode::Public`), `schema_version: 1` в `diagnose.rs` и `doctor.rs` (`doctor --issue`), предпросмотр в `adpi-gui`, синхронизация `scripts/collect-diag.ps1` и тестов. |
 | **1B** | `feat/w1b-dpi-engine` | Влита (`768a135`) | `D01` + `D02`: ML-KEM held-релиз `HostFakeSplit` / `seqovl_pattern`, `FAKE_TLS_MAX_TTL = 8 -> 16` (отдельно от `QUIC_FAKE_MAX_TTL = 8`), профиль `BrowserTls13` (`tls13_browser`), сохранение `PSH` при `disorder` MSS split (`adpi-core`, `adpi-strategies`, `adpi-win`, `adpi-macos-packet`), `calibrate --extended`, расширение кандидатов `youtube` / `discord` / `x` в `config/domains.toml`. |
-| **1C** | `feat/w1c-ipc-gui-hygiene` | Выполнено (`4634db5`) | `U01`: allowlist `command_requires_admin`, `SingleInstanceGuard`, `TransportIpcClient` для тихого опроса GUI, минимальный ресайз `840x560`, `ActionSlot`, закрытие/отмена по `Escape`. |
+| **1C** | `feat/w1c-ipc-gui-hygiene` | Влита (`4634db5`) | `U01`: allowlist `command_requires_admin`, `SingleInstanceGuard`, `TransportIpcClient` для тихого опроса GUI, минимальный ресайз `840x560`, `ActionSlot`, закрытие/отмена по `Escape`. |
 
 ---
 
-## 5. План Волны 2 (P1) и Волны 3 (P2)
+## 5. Статус Волны 2 (P1) и план Волны 3 (P2)
 
-### Волна 2 (P1)
+### Статус Волны 2 (P1)
+
+| Поток | Ветка | Статус | Что вошло |
+| :--- | :--- | :--- | :--- |
+| **2A** | `feat/w2a-quic-udp` | Влита (`65d4156`) | `D04`: QUIC v2 (RFC 9369), per-domain `quic_action`, `udplen`/`ipfrag`, 2-шаговый rollout без правки `config/*.toml`. |
+| **2B** | `feat/w2b-diag-calibrate` | Влита (`1f94233`) | `B02` + `B06` + `B04` backend/CLI: детализация фаз TLS, локальный лимит чтения Stage-2, парное сравнение до/после калибровки. |
+| **2C** | `feat/w2c-selector-tray` | Влита (`ca6f296`) | `B05` + `B07` backend + нативный Win32-трей в `crates/adpi-win/src/tray.rs` (без UB в `TrackPopupMenuEx`). |
+| **2D** | `feat/w2d-gui-wave2` | В работе | Потребитель `B02`/`B04`/`B05`/`B06`/`B07` в GUI + `U02` (свои домены и системный трей). |
+
+### Задачи Волны 2 (P1)
 
 1. **`B02` (`adpi-cli`, `adpi-model`)** — детализация фаз TCP / HTTPS / результата сервиса (`doh::probe_tls_detailed`, Win32-коды ошибок, HTTP-статус, `endpoint_matched`). *Зависимость*: 1A (`36f556e`).
 2. **`B06` (`adpi-cli`)** — отделение локального лимита чтения Stage-2 (`STAGE2_MAX_BODY_BYTES = 24 * 1024`, `local_read_limit` в `crates/adpi-cli/src/commands/calibrate/probe.rs:25`) от сетевого сбоя без ослабления apply-gate + доведение `schema_version: 1` в `calibrate/`. *Зависимость*: 1A (`36f556e`), 1B (`768a135`).
 3. **`B04` (`adpi-cli`, `adpi-gui`)** — парное сравнение до/после калибровки (`current_configured vs winner`, 6 исходов включая регрессии, блок применения при регрессии/неполноте) + кнопка «Применить» в GUI (вызов через `adpi-cli`). *Зависимость*: `B06`.
-4. **`B05` (`adpi-core`, `adpi-service`, `adpi-gui`)** — объяснение последнего решения селектора и ожидания (`SwitchHoldReason`, карантин, остаток бюджета, `dwell`, раскрытие строки Verdict Board в «Эксперт»). *Зависимость*: 1C (`feat/w1c-ipc-gui-hygiene`).
-5. **`B07` (`adpi-service`, `adpi-ipc`, `adpi-gui`)** — единый контракт состояния службы и владельца паузы (`pause_origin`, `driver_handle`, `state_seq`, честная Hero-карточка в GUI). *Зависимость*: 1C (`feat/w1c-ipc-gui-hygiene`).
+4. **`B05` (`adpi-core`, `adpi-service`, `adpi-gui`)** — объяснение последнего решения селектора и ожидания (`SwitchHoldReason`, карантин, остаток бюджета, `dwell`, раскрытие строки Verdict Board в «Эксперт»). *Зависимость*: 1C (`4634db5`).
+5. **`B07` (`adpi-service`, `adpi-ipc`, `adpi-gui`)** — единый контракт состояния службы и владельца паузы (`pause_origin`, `driver_handle`, `state_seq`, честная Hero-карточка в GUI). *Зависимость*: 1C (`4634db5`).
 6. **`D04` (`adpi-core`, `adpi-strategies`, `adpi-config`)** — поддержка QUIC v2 (RFC 9369), per-domain `quic_action` и `UdpLen` / `IpFrag`. *Зависимость*: 1B (`768a135`).
-7. **`U02` (`adpi-gui`, `adpi-setup`)** — паритет GUI с `adpi-setup`: свои домены, секция `[voice]` и реальный системный трей. *Зависимость*: 1C, `B07`.
+7. **`U02` (`adpi-gui`, `adpi-setup`)** — паритет GUI с `adpi-setup`: свои домены, секция `[voice]` и реальный системный трей. *Зависимость*: 1C (`4634db5`), `B07`.
 
 ### Волна 3 (P2)
 
