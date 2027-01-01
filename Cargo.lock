@@ -64,6 +64,7 @@ version = "1.2.1"
 dependencies = [
  "adpi-ipc",
  "adpi-model",
+ "adpi-win",
  "eframe",
  "serde",
  "serde_json",

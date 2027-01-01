@@ -82,29 +82,41 @@ impl Authority {
 }
 
 /// Возвращает true для команд, меняющих состояние или конфигурацию.
+///
+/// Реализовано как строгий allowlist read-only команд с исчерпывающим `match`
+/// без wildcard-ветки: любая новая IPC-команда должна быть явно классифицирована.
 #[must_use]
 pub fn command_requires_admin(command: &Command) -> bool {
-    matches!(
-        command,
+    match command {
+        // Strict read-only allowlist.
+        Command::Status
+        | Command::Doctor
+        | Command::Config(ConfigCommand::Validate)
+        | Command::Domains(DomainCommand::List | DomainCommand::ListSelection { .. })
+        | Command::LogTail { .. }
+        | Command::Probe(_) => false,
+
+        // Everything else mutates state, configuration, or active sessions.
         Command::Config(
             ConfigCommand::Apply(_)
-                | ConfigCommand::ApplyChecked { .. }
-                | ConfigCommand::ApplyInCalibration { .. }
-                | ConfigCommand::Preview(_)
-        ) | Command::Domains(DomainCommand::Add(_) | DomainCommand::Remove(_))
-            | Command::Pause
-            | Command::Resume
-            | Command::AutoSwitch { .. }
-            | Command::SetTestOverride { .. }
-            | Command::ClearTestOverride
-            | Command::SetLeasedTestOverride { .. }
-            | Command::ClearLeasedTestOverride { .. }
-            | Command::BeginCalibration
-            | Command::CheckCalibration { .. }
-            | Command::EndCalibration { .. }
-            | Command::SetSessionTestOverride { .. }
-            | Command::Shutdown
-    )
+            | ConfigCommand::ApplyChecked { .. }
+            | ConfigCommand::ApplyInCalibration { .. }
+            | ConfigCommand::Preview(_),
+        )
+        | Command::Domains(DomainCommand::Add(_) | DomainCommand::Remove(_))
+        | Command::Pause
+        | Command::Resume
+        | Command::AutoSwitch { .. }
+        | Command::SetTestOverride { .. }
+        | Command::ClearTestOverride
+        | Command::SetLeasedTestOverride { .. }
+        | Command::ClearLeasedTestOverride { .. }
+        | Command::BeginCalibration
+        | Command::CheckCalibration { .. }
+        | Command::EndCalibration { .. }
+        | Command::SetSessionTestOverride { .. }
+        | Command::Shutdown => true,
+    }
 }
 
 /// Порт maintenance-переходов через SCM loop.

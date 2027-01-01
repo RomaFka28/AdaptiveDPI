@@ -12,13 +12,13 @@ use serde_json::Value;
 use crate::ipc_client::{
     cleanup_stale_downloaded_setups, launch_downloaded_setup, launch_installed_uninstaller,
     open_releases_page, open_settings_folder, pick_yaml_file_dialog, reveal_file_in_explorer,
-    CliAction, CliRunner, ProcessCliRunner,
+    CliAction, CliRunner, DirectIpcPoller, ProcessCliRunner,
 };
 use crate::model::{
     default_clash_profiles_dir, discover_clash_profiles, format_calibrate_summary,
     format_clash_action_summary, format_clash_status_summary, format_cli_error,
-    format_diagnose_summary, format_update_apply_summary, parse_setup_update_result, NavTab,
-    SetupUpdateResult,
+    format_diagnose_summary, format_update_apply_summary, parse_setup_update_result, ActionSlot,
+    NavTab, SetupUpdateResult,
 };
 use crate::redact::format_issue_report;
 use crate::state::GuiState;
@@ -46,43 +46,57 @@ struct SilentRefreshEvent {
     status: Result<Value, String>,
     selection: Option<Value>,
     autostart: Option<Value>,
+    from_direct_ipc: bool,
 }
 
 const AUTO_POLL_INTERVAL: Duration = Duration::from_secs(8);
 const TAB_REFRESH_DEBOUNCE: Duration = Duration::from_secs(3);
+const AUTOSTART_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 
 /// Top-level `eframe` application struct for AdaptiveDPI.
 pub struct AdaptiveDpiApp {
     state: GuiState,
     runner: Arc<dyn CliRunner + Sync>,
+    direct_poller: Option<Arc<dyn DirectIpcPoller>>,
     tray: Box<dyn TrayController>,
     rx: Option<Receiver<WorkerEvent>>,
     silent_rx: Option<Receiver<SilentRefreshEvent>>,
+    autostart_rx: Option<Receiver<Option<Value>>>,
     update_check_rx: Option<Receiver<Result<String, String>>>,
     cancel_flag: Option<Arc<AtomicBool>>,
     auto_poll_enabled: bool,
     last_refresh_at: Option<Instant>,
+    last_autostart_refresh_at: Option<Instant>,
     pending_close: bool,
 }
 
 impl AdaptiveDpiApp {
-    /// Creates the live GUI application using `ProcessCliRunner` and `NoopTrayController`.
+    /// Creates the live GUI application using `ProcessCliRunner`, direct named-pipe polling
+    /// on Windows, and `NoopTrayController`.
     /// Leaves `clash_profile_path` empty so `adpi-cli` auto-discovers the active `current:` profile.
     #[must_use]
     pub fn new_live() -> Self {
         cleanup_stale_downloaded_setups();
         let mut state = GuiState::new();
         state.detected_clash_profiles = discover_clash_profiles();
+        #[cfg(windows)]
+        let direct_poller: Option<Arc<dyn DirectIpcPoller>> =
+            Some(Arc::new(crate::ipc_client::WindowsDirectPipePoller));
+        #[cfg(not(windows))]
+        let direct_poller: Option<Arc<dyn DirectIpcPoller>> = None;
         let mut app = Self {
             state,
             runner: Arc::new(ProcessCliRunner::discover()),
+            direct_poller,
             tray: Box::new(NoopTrayController::new()),
             rx: None,
             silent_rx: None,
+            autostart_rx: None,
             update_check_rx: None,
             cancel_flag: None,
             auto_poll_enabled: true,
             last_refresh_at: None,
+            last_autostart_refresh_at: None,
             pending_close: false,
         };
         app.start_refresh();
@@ -96,15 +110,50 @@ impl AdaptiveDpiApp {
         Self {
             state: GuiState::new(),
             runner,
+            direct_poller: None,
             tray: Box::new(NoopTrayController::new()),
             rx: None,
             silent_rx: None,
+            autostart_rx: None,
             update_check_rx: None,
             cancel_flag: None,
             auto_poll_enabled: false,
             last_refresh_at: None,
+            last_autostart_refresh_at: None,
             pending_close: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_runner_and_poller(
+        runner: Arc<dyn CliRunner + Sync>,
+        poller: Arc<dyn DirectIpcPoller>,
+    ) -> Self {
+        Self {
+            state: GuiState::new(),
+            runner,
+            direct_poller: Some(poller),
+            tray: Box::new(NoopTrayController::new()),
+            rx: None,
+            silent_rx: None,
+            autostart_rx: None,
+            update_check_rx: None,
+            cancel_flag: None,
+            auto_poll_enabled: false,
+            last_refresh_at: None,
+            last_autostart_refresh_at: None,
+            pending_close: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_auto_poll_enabled(&mut self, enabled: bool) {
+        self.auto_poll_enabled = enabled;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_silent_refresh(&self) -> bool {
+        self.silent_rx.is_some()
     }
 
     /// Returns a read-only reference to the underlying `GuiState`.
@@ -285,15 +334,29 @@ impl AdaptiveDpiApp {
         }
     }
 
-    /// Starts a non-blocking background refresh (`Status`, `ListSelection`, `AutostartStatus`)
-    /// without setting `state.busy` or showing the busy banner.
+    /// Starts a non-blocking background refresh without setting `state.busy` or showing the busy banner.
+    ///
+    /// When a `DirectIpcPoller` is configured (live Windows builds), polls `Status` and
+    /// `ListSelection` directly over the named pipe without spawning `adpi-cli.exe`.
     pub fn start_silent_refresh(&mut self) {
         if self.state.busy || self.silent_rx.is_some() {
             return;
         }
-        let runner = Arc::clone(&self.runner);
         let (tx, rx) = mpsc::channel();
         self.silent_rx = Some(rx);
+        if let Some(poller) = self.direct_poller.clone() {
+            thread::spawn(move || {
+                let result = poller.poll();
+                let _ = tx.send(SilentRefreshEvent {
+                    status: result.status,
+                    selection: result.selection,
+                    autostart: None,
+                    from_direct_ipc: true,
+                });
+            });
+            return;
+        }
+        let runner = Arc::clone(&self.runner);
         thread::spawn(move || {
             let status = run_json(runner.as_ref(), CliAction::Status, None);
             let selection = if status.is_ok() {
@@ -306,7 +369,21 @@ impl AdaptiveDpiApp {
                 status,
                 selection,
                 autostart,
+                from_direct_ipc: false,
             });
+        });
+    }
+
+    fn start_autostart_refresh(&mut self) {
+        if self.state.busy || self.autostart_rx.is_some() {
+            return;
+        }
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        self.autostart_rx = Some(rx);
+        thread::spawn(move || {
+            let autostart = run_json(runner.as_ref(), CliAction::AutostartStatus, None).ok();
+            let _ = tx.send(autostart);
         });
     }
 
@@ -350,7 +427,8 @@ impl AdaptiveDpiApp {
                         }
                         if let Some(auto_val) = event.autostart {
                             self.state.apply_autostart_status_json(&auto_val);
-                        } else {
+                            self.last_autostart_refresh_at = Some(Instant::now());
+                        } else if !event.from_direct_ipc {
                             self.state.autostart_enabled = None;
                             self.state.autostart_start_mode = None;
                         }
@@ -362,6 +440,25 @@ impl AdaptiveDpiApp {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.last_refresh_at = Some(Instant::now());
+                }
+            }
+        }
+        if let Some(rx) = self.autostart_rx.take() {
+            match rx.try_recv() {
+                Ok(auto_val) => {
+                    self.last_autostart_refresh_at = Some(Instant::now());
+                    if let Some(val) = auto_val {
+                        self.state.apply_autostart_status_json(&val);
+                    } else {
+                        self.state.autostart_enabled = None;
+                        self.state.autostart_start_mode = None;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.autostart_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.last_autostart_refresh_at = Some(Instant::now());
                 }
             }
         }
@@ -411,6 +508,7 @@ impl AdaptiveDpiApp {
                     }
                     if let Some(auto_val) = autostart {
                         self.state.apply_autostart_status_json(&auto_val);
+                        self.last_autostart_refresh_at = Some(Instant::now());
                     } else {
                         self.state.autostart_enabled = None;
                         self.state.autostart_start_mode = None;
@@ -475,7 +573,8 @@ impl AdaptiveDpiApp {
                                             ))
                                         }
                                         Err(err) => {
-                                            self.state.apply_action_result(
+                                            self.state.apply_action_result_in_slot(
+                                                ActionSlot::Settings,
                                                 "Загрузка обновления (ошибка)",
                                                 err,
                                             );
@@ -497,15 +596,18 @@ impl AdaptiveDpiApp {
                                 }
                                 _ => None,
                             };
-                            self.state.apply_action_result_with_summary(
+                            self.state.apply_action_result_with_summary_in_slot(
+                                action_slot_for_cli(action),
                                 action.label(),
                                 summary,
                                 out,
                             );
                         }
-                        Err(err) => self
-                            .state
-                            .apply_action_result(format!("{} (ошибка)", action.label()), err),
+                        Err(err) => self.state.apply_action_result_in_slot(
+                            action_slot_for_cli(action),
+                            format!("{} (ошибка)", action.label()),
+                            err,
+                        ),
                     }
                     self.tray.update(&self.state.tray);
                     if action == CliAction::StartService && action_ok {
@@ -538,15 +640,18 @@ impl AdaptiveDpiApp {
                     match result {
                         Ok(out) => {
                             let summary = format_diagnose_summary(&out);
-                            self.state.apply_action_result_with_summary(
+                            self.state.apply_action_result_with_summary_in_slot(
+                                ActionSlot::Overview,
                                 "Проверка домена",
                                 summary,
                                 out,
                             );
                         }
-                        Err(err) => self
-                            .state
-                            .apply_action_result("Проверка домена (ошибка)", err),
+                        Err(err) => self.state.apply_action_result_in_slot(
+                            ActionSlot::Overview,
+                            "Проверка домена (ошибка)",
+                            err,
+                        ),
                     }
                     self.tray.update(&self.state.tray);
                 }
@@ -562,7 +667,8 @@ impl AdaptiveDpiApp {
                             self.state.clash = Default::default();
                             self.state.clash_services = Default::default();
                             self.state.clash_services_edited = false;
-                            self.state.apply_action_result_with_summary(
+                            self.state.apply_action_result_with_summary_in_slot(
+                                ActionSlot::Clash,
                                 "Профиль Clash Verge выбран",
                                 Some(format!(
                                     "Выбран файл: {path}\nНажмите «Добавить правила в файл», чтобы настроить группу AdaptiveDPI."
@@ -572,7 +678,11 @@ impl AdaptiveDpiApp {
                             self.start_refresh();
                         }
                         Ok(None) => {}
-                        Err(err) => self.state.apply_action_result("Выбор файла (ошибка)", err),
+                        Err(err) => self.state.apply_action_result_in_slot(
+                            ActionSlot::Clash,
+                            "Выбор файла (ошибка)",
+                            err,
+                        ),
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -618,14 +728,20 @@ impl AdaptiveDpiApp {
             }
             UiAction::OpenReleasesPage => {
                 if let Err(err) = open_releases_page() {
-                    self.state
-                        .apply_action_result("Страница релизов (ошибка)", err);
+                    self.state.apply_action_result_in_slot(
+                        ActionSlot::Settings,
+                        "Страница релизов (ошибка)",
+                        err,
+                    );
                 }
             }
             UiAction::OpenSettingsFolder => {
                 if let Err(err) = open_settings_folder() {
-                    self.state
-                        .apply_action_result("Папка настроек (ошибка)", err);
+                    self.state.apply_action_result_in_slot(
+                        ActionSlot::Settings,
+                        "Папка настроек (ошибка)",
+                        err,
+                    );
                 }
             }
             UiAction::UninstallApp => match launch_installed_uninstaller() {
@@ -635,8 +751,11 @@ impl AdaptiveDpiApp {
                 }
                 Err(err) => {
                     self.state.confirm_uninstall = false;
-                    self.state
-                        .apply_action_result("Удаление AdaptiveDPI (ошибка)", err);
+                    self.state.apply_action_result_in_slot(
+                        ActionSlot::Settings,
+                        "Удаление AdaptiveDPI (ошибка)",
+                        err,
+                    );
                 }
             },
             UiAction::Refresh => self.start_refresh(),
@@ -651,6 +770,14 @@ impl AdaptiveDpiApp {
                 {
                     self.start_silent_refresh();
                 }
+                if matches!(tab, NavTab::Overview | NavTab::Settings)
+                    && self.direct_poller.is_some()
+                    && self
+                        .last_autostart_refresh_at
+                        .is_none_or(|t| t.elapsed() >= AUTOSTART_REFRESH_INTERVAL)
+                {
+                    self.start_autostart_refresh();
+                }
             }
             UiAction::PickClashProfile => self.start_file_picker(),
             UiAction::RevealClashProfile => {
@@ -660,8 +787,11 @@ impl AdaptiveDpiApp {
                     .unwrap_or("")
                     .to_owned();
                 if let Err(err) = reveal_file_in_explorer(&target) {
-                    self.state
-                        .apply_action_result("Показать в папке (ошибка)", err);
+                    self.state.apply_action_result_in_slot(
+                        ActionSlot::Clash,
+                        "Показать в папке (ошибка)",
+                        err,
+                    );
                 }
             }
             UiAction::CancelAction => self.cancel_active_action(),
@@ -719,11 +849,23 @@ impl eframe::App for AdaptiveDpiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.state.issue_report_preview.is_some() {
+                self.state.issue_report_preview = None;
+            } else if self.state.confirm_uninstall {
+                self.state.confirm_uninstall = false;
+            }
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         if self.state.busy {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.silent_rx.is_some() || self.update_check_rx.is_some() {
+        } else if self.silent_rx.is_some()
+            || self.autostart_rx.is_some()
+            || self.update_check_rx.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(150));
-        } else if self.auto_poll_enabled
+        } else if !minimized
+            && self.auto_poll_enabled
             && matches!(self.state.active_tab, NavTab::Overview | NavTab::Expert)
         {
             let elapsed = self
@@ -851,6 +993,30 @@ impl eframe::App for AdaptiveDpiApp {
         if let Some(action) = pending {
             self.handle_action(ctx, action);
         }
+    }
+}
+
+fn action_slot_for_cli(action: CliAction) -> ActionSlot {
+    match action {
+        CliAction::ClashStatus
+        | CliAction::ClashSetup
+        | CliAction::ClashRestore
+        | CliAction::ClashRestoreFromBackup => ActionSlot::Clash,
+        CliAction::Calibrate => ActionSlot::Calibrate,
+        CliAction::DoctorIssue => ActionSlot::Expert,
+        CliAction::UpdateCheck | CliAction::UpdateApply | CliAction::UpdateSetup => {
+            ActionSlot::Settings
+        }
+        CliAction::Status
+        | CliAction::ListSelection
+        | CliAction::StartService
+        | CliAction::StopService
+        | CliAction::Pause
+        | CliAction::Resume
+        | CliAction::AutostartStatus
+        | CliAction::AutostartEnable
+        | CliAction::AutostartDisable
+        | CliAction::Diagnose => ActionSlot::Overview,
     }
 }
 

@@ -56,6 +56,21 @@ impl NavTab {
     }
 }
 
+/// Logical UI section owning an action feedback banner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionSlot {
+    /// Overview tab (service toggle, autostart, quick site check).
+    Overview,
+    /// Clash Verge setup tab.
+    Clash,
+    /// Strategy calibration tab.
+    Calibrate,
+    /// Expert telemetry tab.
+    Expert,
+    /// Settings tab (service control, updates, files, uninstall).
+    Settings,
+}
+
 /// Top-level presentation mode for the GUI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GuiMode {

@@ -17,6 +17,16 @@ fn request(id: u64, command: Command) -> Request {
 fn mutating() -> Vec<Command> {
     vec![
         Command::Config(ConfigCommand::Apply("C:\\cfg".to_owned())),
+        Command::Config(ConfigCommand::ApplyChecked {
+            path: "C:\\cfg".to_owned(),
+            expected_version: 1,
+        }),
+        Command::Config(ConfigCommand::ApplyInCalibration {
+            path: "C:\\cfg".to_owned(),
+            expected_version: 1,
+            session: "sess-1".to_owned(),
+        }),
+        Command::Config(ConfigCommand::Preview("C:\\cfg".to_owned())),
         Command::Domains(DomainCommand::Add("example.com".to_owned())),
         Command::Domains(DomainCommand::Remove("example.com".to_owned())),
         Command::Pause,
@@ -28,6 +38,27 @@ fn mutating() -> Vec<Command> {
             ttl_secs: 10,
         },
         Command::ClearTestOverride,
+        Command::SetLeasedTestOverride {
+            domain: "youtube.com".to_owned(),
+            strategy: "tls_split".to_owned(),
+            ttl_secs: 10,
+        },
+        Command::ClearLeasedTestOverride {
+            lease: "lease-1".to_owned(),
+        },
+        Command::BeginCalibration,
+        Command::CheckCalibration {
+            session: "sess-1".to_owned(),
+        },
+        Command::EndCalibration {
+            session: "sess-1".to_owned(),
+        },
+        Command::SetSessionTestOverride {
+            session: "sess-1".to_owned(),
+            domain: "youtube.com".to_owned(),
+            strategy: "tls_split".to_owned(),
+            ttl_secs: 10,
+        },
         Command::Shutdown,
     ]
 }

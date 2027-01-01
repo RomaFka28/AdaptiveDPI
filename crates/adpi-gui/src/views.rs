@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use crate::ipc_client::CalibrateTarget;
-use crate::model::{sanitize_ui_emoji, NavTab, PillStatus, StatusPill, VerdictKind};
+use crate::model::{sanitize_ui_emoji, ActionSlot, NavTab, PillStatus, StatusPill, VerdictKind};
 use crate::state::GuiState;
 use crate::theme::{
     self, accent_button, format_bytes_human, glass_card, glass_card_compact,
@@ -439,19 +439,21 @@ pub fn render_overview_tab(
             ui.colored_label(theme::ACCENT_RED, err);
         }
 
-        if matches!(
-            state.last_action_label.as_deref(),
-            Some(
-                "Запуск службы"
-                    | "Запуск службы (ошибка)"
-                    | "Остановка службы"
-                    | "Остановка службы (ошибка)"
-                    | "Пауза"
-                    | "Пауза (ошибка)"
-                    | "Возобновить"
-                    | "Возобновить (ошибка)"
+        if state.last_action_slot == Some(ActionSlot::Overview)
+            && matches!(
+                state.last_action_label.as_deref(),
+                Some(
+                    "Запуск службы"
+                        | "Запуск службы (ошибка)"
+                        | "Остановка службы"
+                        | "Остановка службы (ошибка)"
+                        | "Пауза"
+                        | "Пауза (ошибка)"
+                        | "Возобновить"
+                        | "Возобновить (ошибка)"
+                )
             )
-        ) {
+        {
             render_action_feedback(ui, state);
         }
     });
@@ -570,10 +572,12 @@ pub fn render_overview_tab(
             });
         });
 
-        if state.last_action_label.as_deref().is_some_and(|label| {
-            label.starts_with("Включение автозапуска")
-                || label.starts_with("Отключение автозапуска")
-        }) {
+        if state.last_action_slot == Some(ActionSlot::Overview)
+            && state.last_action_label.as_deref().is_some_and(|label| {
+                label.starts_with("Включение автозапуска")
+                    || label.starts_with("Отключение автозапуска")
+            })
+        {
             render_action_feedback(ui, state);
         }
     });
@@ -643,15 +647,17 @@ pub fn render_overview_tab(
             );
         }
 
-        if matches!(
-            state.last_action_label.as_deref(),
-            Some(
-                "Диагностика"
-                    | "Диагностика (ошибка)"
-                    | "Проверка домена"
-                    | "Проверка домена (ошибка)"
+        if state.last_action_slot == Some(ActionSlot::Overview)
+            && matches!(
+                state.last_action_label.as_deref(),
+                Some(
+                    "Диагностика"
+                        | "Диагностика (ошибка)"
+                        | "Проверка домена"
+                        | "Проверка домена (ошибка)"
+                )
             )
-        ) {
+        {
             render_action_feedback(ui, state);
         }
     });
@@ -1141,13 +1147,7 @@ pub fn render_clash_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> {
             );
         }
 
-        let is_clash_result = state.last_action_label.as_deref().is_some_and(|l| {
-            l.contains("Clash")
-                || l.starts_with("Профиль Clash")
-                || l.starts_with("Выбор файла")
-                || l.starts_with("Показать в папке")
-        });
-        if is_clash_result {
+        if state.last_action_slot == Some(ActionSlot::Clash) {
             render_action_feedback(ui, state);
         }
     });
@@ -1206,11 +1206,7 @@ pub fn render_calibrate_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiActio
             }
         });
 
-        let is_cal_result = state
-            .last_action_label
-            .as_deref()
-            .is_some_and(|l| l.starts_with("Калибровка"));
-        if is_cal_result {
+        if state.last_action_slot == Some(ActionSlot::Calibrate) {
             render_action_feedback(ui, state);
         }
     });
@@ -1410,12 +1406,14 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
             }
         });
 
-        if state.last_action_label.as_deref().is_some_and(|label| {
-            label.starts_with("Запуск службы")
-                || label.starts_with("Остановка службы")
-                || label.starts_with("Включение автозапуска")
-                || label.starts_with("Отключение автозапуска")
-        }) {
+        if state.last_action_slot == Some(ActionSlot::Overview)
+            && state.last_action_label.as_deref().is_some_and(|label| {
+                label.starts_with("Запуск службы")
+                    || label.starts_with("Остановка службы")
+                    || label.starts_with("Включение автозапуска")
+                    || label.starts_with("Отключение автозапуска")
+            })
+        {
             render_action_feedback(ui, state);
         }
     });
@@ -1538,12 +1536,14 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
             .wrap(),
         );
 
-        if state.last_action_label.as_deref().is_some_and(|label| {
-            label.starts_with("Проверка обновлений")
-                || label.starts_with("Обновление службы")
-                || label.starts_with("Загрузка обновления")
-                || label.starts_with("Страница релизов")
-        }) {
+        if state.last_action_slot == Some(ActionSlot::Settings)
+            && state.last_action_label.as_deref().is_some_and(|label| {
+                label.starts_with("Проверка обновлений")
+                    || label.starts_with("Обновление службы")
+                    || label.starts_with("Загрузка обновления")
+                    || label.starts_with("Страница релизов")
+            })
+        {
             render_action_feedback(ui, state);
         }
     });
@@ -1609,9 +1609,11 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
             });
         }
 
-        if state.last_action_label.as_deref().is_some_and(|label| {
-            label.starts_with("Папка настроек") || label.starts_with("Удаление AdaptiveDPI")
-        }) {
+        if state.last_action_slot == Some(ActionSlot::Settings)
+            && state.last_action_label.as_deref().is_some_and(|label| {
+                label.starts_with("Папка настроек") || label.starts_with("Удаление AdaptiveDPI")
+            })
+        {
             render_action_feedback(ui, state);
         }
     });
