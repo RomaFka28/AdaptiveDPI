@@ -1,26 +1,27 @@
-# Состояние проекта — v1.2.1 (2026-12-30)
+# Состояние проекта — подготовка v1.3 (2027-01-02)
 
-Актуальный выпуск — v1.2.1 (2026-12-30). В Windows-сборке установщик включает
-графическое приложение, компактный `AdaptiveDPI-Setup.exe`, обновление приложения
-в один клик и исправления стабильности. См. [первый запуск](../README.md#установка-и-первый-запуск)
-и [изменения 1.2.1](release-notes.md#121-2026-12-30).
+Последний тегированный выпуск в `Cargo.toml` — `v1.2.1` (2026-12-30). В `main`
+влиты Волны 1, 2 и 3 плана v1.3 (см. [roadmap-v1.3.md](roadmap-v1.3.md)):
+единый редактор приватности, честная диагностика, ML-KEM/`BrowserTls13`,
+QUIC v2, IPv6 TCP data-path, TLS ECH `0xfe0d`, семантический diff превью,
+локальные бенчмарки, `adpi-cli voice enable|disable` и обновлённый GUI с
+системным треем Win32, таблицей калибровки, своими доменами и `[voice]`.
+См. [первый запуск](../README.md#установка-и-первый-запуск) и
+[изменения 1.2.1](release-notes.md#121-2026-12-30).
 
-## Опубликованный выпуск
+## Подпись релизов и macOS
 
-Релиз v1.1.4 выпущен 2026-12-26 для Windows и macOS (единый тег `v1.1.4`).
-Отдельное живое WinDivert-окно для v1.1.4 не выполнялось; последние
-зафиксированные живые проверки Windows относятся к v1.1.3 и ранее. Изменения
-описаны в [заметках к релизу](release-notes.md#114-2026-12-26).
-
-Ассеты `v1.1.4`: Windows — `AdaptiveDPI-Setup.exe`, `checksums.txt`,
-`adpi-cli.exe`, `adpi-service.exe`, `domains.toml`, `service.toml`,
-`strategies.toml`, `verify-windivert-package.ps1`, `release.json`,
-`release-blocked.txt`; macOS — `AdaptiveDPI-macOS-arm64.zip`,
-`AdaptiveDPI-macOS-SHA256SUMS.txt`. Windows-файла `SHA256SUMS.txt` нет.
-`release-blocked.txt` перечисляет незакрытые гейты выпуска, включая
-placeholder-подпись `release.json`: встроенный updater может отклонить
-неподписанный манифест v1.1.4, поэтому установка выполняется через
-`AdaptiveDPI-Setup.exe`.
+- **Windows:** подпись манифеста `release.json` (ECDSA P-256) автоматизирована
+  в `.github/workflows/release.yml` через GitHub Repository Secret
+  `ADPI_RELEASE_SIGNING_KEY` (ручной запуск `scripts/release-sign.ps1` для
+  теговых релизов не требуется). Локальный тестовый установщик собирается
+  через `scripts/release.ps1 -PayloadOnly`.
+- **macOS (бесплатный режим без $99 Developer ID):** раннер `macos-15` в
+  `.github/workflows/macos-release.yml` и `release.yml` выполняет `swift test`
+  и собирает неподписанный `AdaptiveDPI-macOS-arm64.zip` (Уровень 0 PAC/прокси
+  и Уровень 1 `adpi-macos-packet`; запуск на Mac после
+  `xattr -dr com.apple.quarantine AdaptiveDPI.app`). Платный Developer ID нужен
+  только для `.systemextension` (`NetworkExtension`) и нотаризации.
 
 AdaptiveDPI выпускается как готовый продукт с установкой в один клик:
 пользователь скачивает `AdaptiveDPI-Setup.exe`, запускает его и подтверждает
@@ -83,9 +84,11 @@ AdaptiveDPI выпускается как готовый продукт с ус�
   игрового UDP Roblox, а YouTube относит к direct/passthrough. Live-результаты
   Tier 1 в [docs/macos/STATUS.md](macos/STATUS.md) — журнал прототипа, а не
   текущая матрица сервисов приложения.
-- В `v1.1.4` в ассетах остаётся `release-blocked.txt` (placeholder-подпись
-  `release.json`, ручная подпись `scripts/release-sign.ps1`, не закрыты
-  clean-machine admin/live driver и loopback/soak-гейты).
+- Подпись `release.json` для релизов по тегу автоматизирована в
+  `.github/workflows/release.yml` через `secrets.ADPI_RELEASE_SIGNING_KEY`;
+  ложный пункт про ручную подпись устарел. Незакрытыми остаются живые проверки
+  нового `AdaptiveDPI-Setup.exe` + `adpi-gui.exe` (и наблюдение
+  `passive_failover` в повседневном использовании).
 
 ## Новое в 1.1.4
 

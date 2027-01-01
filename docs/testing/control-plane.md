@@ -1,12 +1,6 @@
 # Control plane: команды, проверки и откат
 
-**Обновление 2026-12-05.** main = 1f5162a (PR #6). Окно live-20261201200724 (3c74a12) и живой прогон 2026-12-05 выполнены: пакет из 1f5162a переустановлен, служба `running/attached/applied=True`, браузер открывает YouTube, x.com и discord.com. «Не выполнялись» ниже относится к состоянию до окон. Открыты soak, аварийный stop/kill, cross-user ACL, формальный control-site A/B, release key и публикация.
-
-Дата фиксации: 2026-12-05. Статус: portable-пакет — **unsigned development
-build**; install/start/stop/uninstall и config apply реализованы и покрыты
-тестами; реальные SCM-действия и загрузка WinDivert выполнены в окнах
-live-20261201200724 (3c74a12) и 2026-12-05 (1f5162a). Формальный control-site
-A/B, soak и stop/kill — **NOT RUN / BLOCKED**.
+**Обновление 2027-01-02.** Основной интерфейс — `adpi-gui.exe` и установщик `AdaptiveDPI-Setup.exe`; `adpi-cli.exe` остаётся для диагностики, скриптов и preflight. Оба клиента работают со службой через именованный канал (`PROTOCOL_VERSION = 2`), подпись релизных манифестов P-256 автоматизирована в `.github/workflows/release.yml` через GitHub Secret `ADPI_RELEASE_SIGNING_KEY`.
 
 Документ описывает, какие команды управления сейчас существуют и что они
 реально делают. Production data path входит в службу: при наличии

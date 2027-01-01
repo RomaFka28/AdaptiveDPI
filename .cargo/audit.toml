@@ -1,13 +1,7 @@
 [advisories]
 ignore = [
-    "RUSTSEC-2026-0367",
-    "RUSTSEC-2026-0368",
-    "RUSTSEC-2026-0369",
-    "RUSTSEC-2026-0429",
-    "RUSTSEC-2026-0545",
-    "RUSTSEC-2026-0546",
-    "RUSTSEC-2026-0547",
-    "RUSTSEC-2026-0548",
+    # All 8 zip advisories (RUSTSEC-2026-0367/0368/0369/0429/0545/0546/0547/0548)
+    # are patched in zip >= 9.0.5; Cargo.lock pins zip 9.10.1.
 ]
 informational_warnings = ["unmaintained"]
 severity_threshold = "low"
