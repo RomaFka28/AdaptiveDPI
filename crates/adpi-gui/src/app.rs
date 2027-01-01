@@ -156,6 +156,57 @@ impl AdaptiveDpiApp {
         self.silent_rx.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_pending_autostart_refresh(&self) -> bool {
+        self.autostart_rx.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_autostart_rx(&mut self, rx: Receiver<Option<Value>>) {
+        self.autostart_rx = Some(rx);
+    }
+
+    /// Closes the active confirmation modal or Issue report preview when `Escape` is pressed.
+    pub(crate) fn handle_escape_key(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.state.issue_report_preview.is_some() {
+                self.state.issue_report_preview = None;
+            } else if self.state.confirm_uninstall {
+                self.state.confirm_uninstall = false;
+            }
+        }
+    }
+
+    /// Runs silent auto-polling when due and returns the requested repaint interval, if any.
+    /// Pauses polling while the window viewport is minimized.
+    pub(crate) fn poll_if_due(&mut self, ctx: &egui::Context) -> Option<Duration> {
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        if self.state.busy {
+            Some(Duration::from_millis(100))
+        } else if self.silent_rx.is_some()
+            || self.autostart_rx.is_some()
+            || self.update_check_rx.is_some()
+        {
+            Some(Duration::from_millis(150))
+        } else if !minimized
+            && self.auto_poll_enabled
+            && matches!(self.state.active_tab, NavTab::Overview | NavTab::Expert)
+        {
+            let elapsed = self
+                .last_refresh_at
+                .map_or(AUTO_POLL_INTERVAL, |t| t.elapsed());
+            if elapsed >= AUTO_POLL_INTERVAL {
+                self.start_silent_refresh();
+                Some(Duration::from_millis(200))
+            } else {
+                let remaining = AUTO_POLL_INTERVAL.saturating_sub(elapsed);
+                Some(remaining.min(Duration::from_secs(2)))
+            }
+        } else {
+            None
+        }
+    }
+
     /// Returns a read-only reference to the underlying `GuiState`.
     #[must_use]
     pub fn state(&self) -> &GuiState {
@@ -177,6 +228,7 @@ impl AdaptiveDpiApp {
         self.state.action_started_at = Some(Instant::now());
         self.cancel_flag = None;
         self.silent_rx = None;
+        self.autostart_rx = None;
         let runner = Arc::clone(&self.runner);
         let profile = optional_profile(&self.state.clash_profile_path);
         let (tx, rx) = mpsc::channel();
@@ -218,6 +270,7 @@ impl AdaptiveDpiApp {
         self.state.action_started_at = Some(Instant::now());
         self.cancel_flag = Some(Arc::clone(&cancel));
         self.silent_rx = None;
+        self.autostart_rx = None;
         let runner = Arc::clone(&self.runner);
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -256,6 +309,7 @@ impl AdaptiveDpiApp {
         self.state.action_started_at = Some(Instant::now());
         self.cancel_flag = Some(Arc::clone(&cancel));
         self.silent_rx = None;
+        self.autostart_rx = None;
         if matches!(
             action,
             CliAction::UpdateCheck | CliAction::UpdateApply | CliAction::UpdateSetup
@@ -446,12 +500,14 @@ impl AdaptiveDpiApp {
         if let Some(rx) = self.autostart_rx.take() {
             match rx.try_recv() {
                 Ok(auto_val) => {
-                    self.last_autostart_refresh_at = Some(Instant::now());
-                    if let Some(val) = auto_val {
-                        self.state.apply_autostart_status_json(&val);
-                    } else {
-                        self.state.autostart_enabled = None;
-                        self.state.autostart_start_mode = None;
+                    if !self.state.busy {
+                        self.last_autostart_refresh_at = Some(Instant::now());
+                        if let Some(val) = auto_val {
+                            self.state.apply_autostart_status_json(&val);
+                        } else {
+                            self.state.autostart_enabled = None;
+                            self.state.autostart_start_mode = None;
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -849,35 +905,9 @@ impl eframe::App for AdaptiveDpiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.state.issue_report_preview.is_some() {
-                self.state.issue_report_preview = None;
-            } else if self.state.confirm_uninstall {
-                self.state.confirm_uninstall = false;
-            }
-        }
-        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        if self.state.busy {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.silent_rx.is_some()
-            || self.autostart_rx.is_some()
-            || self.update_check_rx.is_some()
-        {
-            ctx.request_repaint_after(Duration::from_millis(150));
-        } else if !minimized
-            && self.auto_poll_enabled
-            && matches!(self.state.active_tab, NavTab::Overview | NavTab::Expert)
-        {
-            let elapsed = self
-                .last_refresh_at
-                .map_or(AUTO_POLL_INTERVAL, |t| t.elapsed());
-            if elapsed >= AUTO_POLL_INTERVAL {
-                self.start_silent_refresh();
-                ctx.request_repaint_after(Duration::from_millis(200));
-            } else {
-                let remaining = AUTO_POLL_INTERVAL.saturating_sub(elapsed);
-                ctx.request_repaint_after(remaining.min(Duration::from_secs(2)));
-            }
+        self.handle_escape_key(ctx);
+        if let Some(delay) = self.poll_if_due(ctx) {
+            ctx.request_repaint_after(delay);
         }
 
         let outer_radius = 18.0_f32;

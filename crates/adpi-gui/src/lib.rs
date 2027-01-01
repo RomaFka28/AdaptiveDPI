@@ -2376,7 +2376,7 @@ mod tests {
     fn action_slot_routes_feedback_and_escape_closes_modals() {
         use crate::app::AdaptiveDpiApp;
         use crate::ipc_client::{CliOutput, CliRunner};
-        use crate::model::ActionSlot;
+        use crate::model::{ActionSlot, NavTab};
         use eframe::egui;
         use std::sync::Arc;
 
@@ -2391,19 +2391,60 @@ mod tests {
             }
         }
 
-        let mut app = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
-        app.state_mut().apply_action_result_in_slot(
-            ActionSlot::Calibrate,
-            "Custom label without prefix",
-            "result text",
-        );
-        assert_eq!(app.state().last_action_slot, Some(ActionSlot::Calibrate));
-
         let ctx = egui::Context::default();
+        crate::theme::apply_macos_theme(&ctx);
+
+        // MINOR #5: Feedback tagged with ActionSlot::Calibrate must render in Calibrate,
+        // NOT in Overview or ClashVerge, even when the label has no "Калибровка" prefix.
+        let needle = "UNIQUE_CALIBRATE_SLOT_BANNER_42";
+        let render_tab_text = |tab: NavTab| -> String {
+            let mut state = GuiState::new();
+            state.set_tab(tab);
+            state.apply_action_result_in_slot(
+                ActionSlot::Calibrate,
+                "Custom label without prefix",
+                needle,
+            );
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1040.0, 680.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = match tab {
+                        NavTab::Overview => crate::views::render_overview_tab(
+                            ui,
+                            &mut state,
+                            crate::theme::BackdropMood::Offline,
+                        ),
+                        NavTab::ClashVerge => crate::views::render_clash_tab(ui, &mut state),
+                        NavTab::Calibrate => crate::views::render_calibrate_tab(ui, &mut state),
+                        NavTab::Expert => crate::views::render_expert_tab(ui, &mut state),
+                        NavTab::Settings => crate::views::render_settings_tab(ui, &mut state),
+                    };
+                });
+            });
+            let mut collected = String::new();
+            for clipped in output.shapes {
+                if let egui::Shape::Text(text_shape) = clipped.shape {
+                    collected.push_str(&text_shape.galley.job.text);
+                    collected.push('\n');
+                }
+            }
+            collected
+        };
+        assert!(render_tab_text(NavTab::Calibrate).contains(needle));
+        assert!(!render_tab_text(NavTab::Overview).contains(needle));
+        assert!(!render_tab_text(NavTab::ClashVerge).contains(needle));
+
+        // Call production `handle_escape_key` directly.
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
         app.state_mut().issue_report_preview = Some("preview".to_owned());
         app.state_mut().confirm_uninstall = true;
 
-        // First Escape closes issue_report_preview (keeping confirm_uninstall open).
         let esc_input = || egui::RawInput {
             events: vec![egui::Event::Key {
                 key: egui::Key::Escape,
@@ -2414,30 +2455,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            unreachable!();
-        }
         let _ = ctx.run(esc_input(), |ctx| {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if app.state().issue_report_preview.is_some() {
-                    app.state_mut().issue_report_preview = None;
-                } else if app.state().confirm_uninstall {
-                    app.state_mut().confirm_uninstall = false;
-                }
-            }
+            app.handle_escape_key(ctx);
         });
         assert!(app.state().issue_report_preview.is_none());
         assert!(app.state().confirm_uninstall);
 
-        // Second Escape closes confirm_uninstall.
         let _ = ctx.run(esc_input(), |ctx| {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if app.state().issue_report_preview.is_some() {
-                    app.state_mut().issue_report_preview = None;
-                } else if app.state().confirm_uninstall {
-                    app.state_mut().confirm_uninstall = false;
-                }
-            }
+            app.handle_escape_key(ctx);
         });
         assert!(!app.state().confirm_uninstall);
     }
@@ -2467,27 +2492,78 @@ mod tests {
         app.set_auto_poll_enabled(true);
 
         let ctx = egui::Context::default();
-        let mut viewports = egui::ViewportIdMap::default();
-        viewports.insert(
-            egui::ViewportId::ROOT,
-            egui::ViewportInfo {
-                minimized: Some(true),
+        let make_input = |minimized: bool| {
+            let mut viewports = egui::ViewportIdMap::default();
+            viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    minimized: Some(minimized),
+                    ..Default::default()
+                },
+            );
+            egui::RawInput {
+                viewports,
                 ..Default::default()
-            },
-        );
-        let input = egui::RawInput {
-            viewports,
-            ..Default::default()
-        };
-        let _ = ctx.run(input, |ctx| {
-            // Replicate the minimized guard from `AdaptiveDpiApp::update`.
-            let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-            if !minimized && matches!(app.state().active_tab, crate::model::NavTab::Overview) {
-                app.start_silent_refresh();
             }
+        };
+
+        // Call production `poll_if_due` directly while minimized.
+        let mut minimized_delay = None;
+        let _ = ctx.run(make_input(true), |ctx| {
+            minimized_delay = app.poll_if_due(ctx);
         });
+        assert!(minimized_delay.is_none());
         assert!(!app.has_pending_silent_refresh());
         assert_eq!(runner.0.load(Ordering::Relaxed), 0);
+
+        // When restored (not minimized), `poll_if_due` starts a silent refresh.
+        let mut active_delay = None;
+        let _ = ctx.run(make_input(false), |ctx| {
+            active_delay = app.poll_if_due(ctx);
+        });
+        assert!(active_delay.is_some());
+        assert!(app.has_pending_silent_refresh());
+    }
+
+    #[test]
+    fn autostart_rx_ignored_when_busy_and_cleared_on_new_action() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use std::sync::{mpsc, Arc};
+
+        struct StubRunner;
+        impl CliRunner for StubRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        // 1. Late autostart result arriving while `busy` must be ignored.
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
+        app.state_mut().autostart_enabled = Some(false);
+        app.state_mut().busy = true;
+        let (tx, rx) = mpsc::channel();
+        app.inject_autostart_rx(rx);
+        tx.send(Some(json!({
+            "enabled": true,
+            "start_mode": "delayed_auto"
+        })))
+        .expect("send stale autostart");
+        app.drain_events();
+        assert_eq!(app.state().autostart_enabled, Some(false));
+        assert!(!app.has_pending_autostart_refresh());
+
+        // 2. Starting a new refresh must clear any pending `autostart_rx`.
+        let mut app2 = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
+        let (_tx2, rx2) = mpsc::channel();
+        app2.inject_autostart_rx(rx2);
+        assert!(app2.has_pending_autostart_refresh());
+        app2.start_refresh();
+        assert!(!app2.has_pending_autostart_refresh());
     }
 
     #[test]
