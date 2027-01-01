@@ -1,7 +1,7 @@
 //! Native desktop GUI crate for AdaptiveDPI built on `egui`/`eframe` and `adpi-ipc`.
 //!
 //! All domain models, IPC protocol mapping, Verdict Board classification,
-//! strategy Ladder sorting, tray state abstraction, and secret redaction live in
+//! strategy Ladder sorting, and secret redaction live in
 //! pure headless modules so they can be verified without a window or GPU.
 
 pub mod app;
@@ -11,7 +11,6 @@ pub mod model;
 pub mod redact;
 pub mod state;
 pub mod theme;
-pub mod tray;
 pub mod views;
 
 pub use app::AdaptiveDpiApp;
@@ -21,7 +20,6 @@ pub use model::{
 };
 pub use redact::{format_issue_report, redact_secrets};
 pub use state::GuiState;
-pub use tray::{NoopTrayController, TrayController, TrayMenuAction, TrayState, TrayStatusKind};
 
 #[cfg(test)]
 mod tests {
@@ -37,7 +35,6 @@ mod tests {
     use crate::model::{classify_verdict, GuiMode, PillStatus, SelectionEntry, VerdictKind};
     use crate::redact::{format_issue_report, redact_secrets};
     use crate::state::GuiState;
-    use crate::tray::{NoopTrayController, TrayController, TrayStatusKind};
 
     fn response_frame(request_id: u64, ok: bool, data: Option<serde_json::Value>) -> Vec<u8> {
         let resp = if ok {
@@ -130,7 +127,6 @@ mod tests {
         assert!(state.service_available);
         assert_eq!(state.primary_button_label(), "Приостановить защиту");
         assert_eq!(state.primary_action(), CliAction::Pause);
-        assert_eq!(state.tray.status, TrayStatusKind::Active);
 
         let pills = state.status_pills();
         assert_eq!(pills[0].label, "Pipeline");
@@ -266,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn handles_unavailable_service_and_tray_sync() {
+    fn handles_unavailable_service() {
         let (client_transport, mut server_transport) = MemoryTransport::pair();
         server_transport.close();
 
@@ -283,12 +279,6 @@ mod tests {
         assert_eq!(state.primary_button_label(), "Включить службу");
         assert_eq!(state.primary_action(), CliAction::StartService);
         assert_eq!(state.status_pills()[0].status, PillStatus::Offline);
-        assert_eq!(state.tray.status, TrayStatusKind::Offline);
-
-        let mut tray = NoopTrayController::new();
-        tray.update(&state.tray);
-        assert_eq!(tray.last_state(), Some(&state.tray));
-        assert_eq!(tray.poll_action(), None);
     }
 
     #[test]
@@ -2702,7 +2692,6 @@ mod tests {
         assert_eq!(state.snapshot.vpn_detected, Some(true));
         assert!(state.is_vpn_auto_paused());
         assert_eq!(state.service_status_headline(), "Автопауза (обнаружен VPN)");
-        assert!(state.tray.tooltip.contains("VPN"));
 
         // WinDivert leaked/failed state.
         state.apply_status_json(&json!({
@@ -2762,7 +2751,6 @@ mod tests {
         let ctx = egui::Context::default();
         let output = ctx.run(input, |ctx| {
             app.handle_escape_key(ctx);
-            app.poll_tray_actions_for_test(ctx);
         });
         let has_cancel_close = output
             .viewport_output
@@ -2999,59 +2987,6 @@ mod tests {
             "calibrate-apply-evil".to_owned(),
         ])
         .is_err());
-    }
-
-    #[test]
-    fn u02_tray_actions_dispatch_via_mock_controller() {
-        use crate::app::AdaptiveDpiApp;
-        use crate::ipc_client::{CliOutput, CliRunner};
-        use crate::tray::{TrayController, TrayMenuAction, TrayState};
-        use std::collections::VecDeque;
-        use std::sync::{Arc, Mutex};
-
-        struct MockTray {
-            queue: VecDeque<TrayMenuAction>,
-            updates: Arc<Mutex<Vec<TrayState>>>,
-        }
-        impl TrayController for MockTray {
-            fn update(&mut self, state: &TrayState) {
-                self.updates.lock().expect("lock").push(state.clone());
-            }
-            fn poll_action(&mut self) -> Option<TrayMenuAction> {
-                self.queue.pop_front()
-            }
-        }
-        struct OkRunner;
-        impl CliRunner for OkRunner {
-            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
-                Ok(CliOutput {
-                    success: true,
-                    stdout: "{}".to_owned(),
-                    stderr: String::new(),
-                })
-            }
-        }
-
-        let updates = Arc::new(Mutex::new(Vec::new()));
-        let mock = MockTray {
-            queue: VecDeque::from([TrayMenuAction::OpenExpert, TrayMenuAction::CopyIssueReport]),
-            updates,
-        };
-        let mut app = AdaptiveDpiApp::with_runner(Arc::new(OkRunner));
-        app.set_tray(Box::new(mock));
-        let ctx = eframe::egui::Context::default();
-        let input = eframe::egui::RawInput {
-            screen_rect: Some(eframe::egui::Rect::from_min_size(
-                eframe::egui::Pos2::ZERO,
-                eframe::egui::vec2(1040.0, 680.0),
-            )),
-            ..Default::default()
-        };
-        let _ = ctx.run(input, |ctx| {
-            app.poll_tray_actions_for_test(ctx);
-        });
-        assert_eq!(app.state().active_tab, crate::model::NavTab::Expert);
-        assert!(app.state().issue_report_preview.is_some());
     }
 
     #[test]

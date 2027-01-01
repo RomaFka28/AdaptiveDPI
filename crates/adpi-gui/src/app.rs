@@ -22,7 +22,6 @@ use crate::model::{
 };
 use crate::redact::format_issue_report;
 use crate::state::GuiState;
-use crate::tray::{default_tray_controller, NoopTrayController, TrayController, TrayMenuAction};
 use crate::views::{self, UiAction};
 
 enum WorkerEvent {
@@ -58,7 +57,6 @@ pub struct AdaptiveDpiApp {
     state: GuiState,
     runner: Arc<dyn CliRunner + Sync>,
     direct_poller: Option<Arc<dyn DirectIpcPoller>>,
-    tray: Box<dyn TrayController>,
     rx: Option<Receiver<WorkerEvent>>,
     silent_rx: Option<Receiver<SilentRefreshEvent>>,
     autostart_rx: Option<Receiver<Option<Value>>>,
@@ -71,8 +69,8 @@ pub struct AdaptiveDpiApp {
 }
 
 impl AdaptiveDpiApp {
-    /// Creates the live GUI application using `ProcessCliRunner`, direct named-pipe polling
-    /// on Windows, and `NoopTrayController`.
+    /// Creates the live GUI application using `ProcessCliRunner` and direct named-pipe polling
+    /// on Windows.
     /// Leaves `clash_profile_path` empty so `adpi-cli` auto-discovers the active `current:` profile.
     #[must_use]
     pub fn new_live() -> Self {
@@ -88,7 +86,6 @@ impl AdaptiveDpiApp {
             state,
             runner: Arc::new(ProcessCliRunner::discover()),
             direct_poller,
-            tray: default_tray_controller(),
             rx: None,
             silent_rx: None,
             autostart_rx: None,
@@ -111,7 +108,6 @@ impl AdaptiveDpiApp {
             state: GuiState::new(),
             runner,
             direct_poller: None,
-            tray: Box::new(NoopTrayController::new()),
             rx: None,
             silent_rx: None,
             autostart_rx: None,
@@ -133,7 +129,6 @@ impl AdaptiveDpiApp {
             state: GuiState::new(),
             runner,
             direct_poller: Some(poller),
-            tray: Box::new(NoopTrayController::new()),
             rx: None,
             silent_rx: None,
             autostart_rx: None,
@@ -144,16 +139,6 @@ impl AdaptiveDpiApp {
             last_autostart_refresh_at: None,
             pending_close: false,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_tray(&mut self, tray: Box<dyn TrayController>) {
-        self.tray = tray;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn poll_tray_actions_for_test(&mut self, ctx: &egui::Context) {
-        self.poll_tray_actions(ctx);
     }
 
     #[cfg(test)]
@@ -402,35 +387,6 @@ impl AdaptiveDpiApp {
         });
     }
 
-    fn poll_tray_actions(&mut self, ctx: &egui::Context) {
-        while let Some(tray_action) = self.tray.poll_action() {
-            match tray_action {
-                TrayMenuAction::ShowWindow => {
-                    self.state.tray.window_visible = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayMenuAction::TogglePause => {
-                    self.handle_action(ctx, UiAction::PrimaryToggle);
-                }
-                TrayMenuAction::OpenExpert => {
-                    self.state.set_tab(NavTab::Expert);
-                    self.state.tray.window_visible = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayMenuAction::CopyIssueReport => {
-                    self.handle_action(ctx, UiAction::CopyIssueReport);
-                }
-                TrayMenuAction::Quit => {
-                    self.pending_close = true;
-                }
-            }
-        }
-    }
-
     fn start_file_picker(&mut self) {
         if self.state.busy {
             return;
@@ -560,7 +516,6 @@ impl AdaptiveDpiApp {
                             self.state.autostart_enabled = None;
                             self.state.autostart_start_mode = None;
                         }
-                        self.tray.update(&self.state.tray);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -643,7 +598,6 @@ impl AdaptiveDpiApp {
                         self.state.autostart_enabled = None;
                         self.state.autostart_start_mode = None;
                     }
-                    self.tray.update(&self.state.tray);
                 }
                 Ok(WorkerEvent::ActionDone { action, result }) => {
                     self.state.busy = false;
@@ -708,7 +662,6 @@ impl AdaptiveDpiApp {
                                                 "Загрузка обновления (ошибка)",
                                                 err,
                                             );
-                                            self.tray.update(&self.state.tray);
                                             return;
                                         }
                                     },
@@ -771,7 +724,6 @@ impl AdaptiveDpiApp {
                             );
                         }
                     }
-                    self.tray.update(&self.state.tray);
                     if action == CliAction::StartService && action_ok {
                         self.start_refresh_with_status_retries(6);
                     } else if matches!(
@@ -818,7 +770,6 @@ impl AdaptiveDpiApp {
                             err,
                         ),
                     }
-                    self.tray.update(&self.state.tray);
                 }
                 Ok(WorkerEvent::FilePicked(result)) => {
                     self.state.busy = false;
@@ -1070,7 +1021,6 @@ impl eframe::App for AdaptiveDpiApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
-        self.poll_tray_actions(ctx);
         if self.pending_close {
             self.pending_close = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
