@@ -182,9 +182,9 @@ impl FakeTlsProfile {
     ///
     /// Подделка лежит ниже текущего сегмента, поэтому поток она не портит при
     /// любом TTL. Но каждый экземпляр, дошедший до сервера, — старый дубль, и
-    /// сервер отвечает на него ACK. Восьми хопов достаточно, чтобы подделку
-    /// увидело промежуточное оборудование, и при этом она обычно не доходит
-    /// до сервера.
+    /// сервер отвечает на него ACK. Шестнадцати хопов достаточно для длинных
+    /// маршрутов, где промежуточное оборудование стоит дальше 8 хопов, при этом
+    /// потолок ограничивает вероятность доставки подделки до целевого сервера.
     pub const MAX_TTL: u8 = 16;
 
     /// Максимальный допустимый TTL при использовании `auto_ttl`.
@@ -1280,6 +1280,24 @@ mod tests {
             FakeTlsProfile::new(domain, 17),
             Err(ProfileError::TtlTooLarge)
         );
+    }
+
+    #[test]
+    fn browser_tls13_client_hello_rejects_empty_and_handles_long_sni() {
+        assert!(build_browser_tls13_client_hello("").is_none());
+
+        // Valid DNS name > 240 bytes (4 labels of 60 chars + ".com" = 247 bytes).
+        let label = "a".repeat(60);
+        let long_sni = format!("{label}.{label}.{label}.{label}.com");
+        assert!(long_sni.len() > 240);
+        let bytes =
+            build_browser_tls13_client_hello(&long_sni).expect("long valid SNI must build");
+        let info = client_hello_info(&bytes).expect("adpi_packet parses long-SNI ClientHello");
+        let parsed = std::str::from_utf8(
+            &bytes[info.host_name_offset..info.host_name_offset + info.host_name_len],
+        )
+        .expect("utf8 sni");
+        assert_eq!(parsed, long_sni);
     }
 
     #[test]

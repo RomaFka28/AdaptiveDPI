@@ -5496,13 +5496,14 @@ mod t2_auto_ttl_and_wssize_tests {
             StrategyId::new("tls_split_pat"),
             StrategyProfile::TlsRecordSplit(pattern_split.clone()),
         );
-        // Non-Real seqovl_pattern on a multi-segment held ClientHello now builds a
-        // synthetic release plan when the boundary supports the overlap (or fails open
-        // if seqovl exceeds the boundary, never panicking).
-        let flat_plan = pipeline.held_release_plan(&flow, &flat, 1460);
-        if let Some((plan, _)) = flat_plan {
-            assert!(!plan.outputs.is_empty());
-        }
+        // Проверка `boundaries[0] < seqovl` выполняется только для
+        // `SeqOvlPattern::Real`; профили с decoy-паттерном (`Google`) строят
+        // план выпуска через `held_synthetic_plan`.
+        let (flat_plan, flat_tail) = pipeline
+            .held_release_plan(&flow, &flat, 1460)
+            .expect("flat TlsRecordSplit with non-Real seqovl_pattern builds held release plan");
+        assert_eq!(flat_tail, 0);
+        assert!(flat_plan.outputs.len() >= 2);
 
         let composite = Strategy::new(
             StrategyId::new("comp_pat"),
@@ -5510,10 +5511,11 @@ mod t2_auto_ttl_and_wssize_tests {
                 CompositeProfile::new(None, Some(pattern_split)).expect("valid composite"),
             ),
         );
-        let composite_plan = pipeline.held_release_plan(&flow, &composite, 1460);
-        if let Some((plan, _)) = composite_plan {
-            assert!(!plan.outputs.is_empty());
-        }
+        let (composite_plan, composite_tail) = pipeline
+            .held_release_plan(&flow, &composite, 1460)
+            .expect("Composite with non-Real seqovl_pattern builds held release plan");
+        assert_eq!(composite_tail, 0);
+        assert!(composite_plan.outputs.len() >= 2);
     }
 }
 

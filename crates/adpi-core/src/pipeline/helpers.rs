@@ -345,13 +345,52 @@ pub(super) fn held_synthetic_plan(
     let mut outputs = plan.outputs;
     let tail_bytes = append_held_tail(held, origin, expected_len, &mut outputs)?;
     let original = first.packet.clone();
+    // Режем каждый выход по `mss` отдельно: при `disorder = true` логически
+    // последний сегмент с `TCP_FLAG_PSH` оказывается в `outputs[0]`, а общий
+    // `limit_plan` сохранял бы `PSH` только на последнем элементе вектора.
+    let mut limited_outputs = Vec::with_capacity(outputs.len());
+    let mut total_pieces = 0_usize;
+    for output in outputs {
+        let single = adpi_strategies::mss::limit_plan(
+            TransformPlan {
+                original: original.clone(),
+                outputs: vec![output],
+                fake_packets: Vec::new(),
+                seq_delta: 0,
+            },
+            mss,
+        )?;
+        total_pieces = total_pieces.checked_add(single.outputs.len())?;
+        if total_pieces > adpi_strategies::mss::MAX_PLAN_OUTPUTS {
+            return None;
+        }
+        limited_outputs.extend(single.outputs);
+    }
+    let limited_fakes = if plan.fake_packets.is_empty() {
+        Vec::new()
+    } else {
+        let fakes = adpi_strategies::mss::limit_plan(
+            TransformPlan {
+                original: original.clone(),
+                outputs: Vec::new(),
+                fake_packets: plan.fake_packets,
+                seq_delta: 0,
+            },
+            mss,
+        )?
+        .fake_packets;
+        total_pieces = total_pieces.checked_add(fakes.len())?;
+        if total_pieces > adpi_strategies::mss::MAX_PLAN_OUTPUTS {
+            return None;
+        }
+        fakes
+    };
     let plan = TransformPlan {
         original,
-        outputs,
-        fake_packets: plan.fake_packets,
+        outputs: limited_outputs,
+        fake_packets: limited_fakes,
         seq_delta: plan.seq_delta,
     };
-    let plan = adpi_strategies::mss::limit_plan(plan, mss)?;
     Some((plan, tail_bytes))
 }
 
