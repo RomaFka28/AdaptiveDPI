@@ -974,13 +974,14 @@ fn probe_to_json(
     tls_latency_ms: Option<u64>,
     verdict: &DiagnosisVerdict,
     ipv6_bypass_leak: bool,
+    control_ok: bool,
 ) -> Value {
     let tls_phase = if matches!(tls_status, TlsProbeStatus::Skipped) {
         "skipped"
     } else {
         "https_headers"
     };
-    let certainty = certainty_for_verdict(verdict.code, true);
+    let certainty = certainty_for_verdict(verdict.code, control_ok);
     json!({
         "schema_version": DIAGNOSE_SCHEMA_VERSION,
         "domain": domain,
@@ -1054,13 +1055,10 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
                     entry.probe.tls_latency_ms,
                     &entry.probe.verdict,
                     entry.probe.ipv6_bypass_leak,
+                    report.summary.control_ok,
                 );
                 item["role"] = json!(entry.role.as_str());
                 item["strategy"] = json!(entry.strategy);
-                item["certainty"] = json!(certainty_for_verdict(
-                    entry.probe.verdict.code,
-                    report.summary.control_ok,
-                ));
                 item
             })
             .collect();
@@ -1131,9 +1129,10 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
 
     out.push('\n');
     out.push_str(&format!(
-        "Итого: всего {} | доступно {} | заблокировано {} | неопределено {}\n",
+        "Итого: всего {} | доступно {} | сбоев {} | заблокировано {} | неопределено {}\n",
         report.summary.total,
         report.summary.ok,
+        report.summary.failed,
         report.summary.blocked,
         report.summary.inconclusive
     ));
@@ -1200,6 +1199,7 @@ fn render_output(
             tls_latency_ms,
             verdict,
             ipv6_bypass_leak,
+            false,
         )
         .to_string();
     }
@@ -1380,7 +1380,7 @@ mod tests {
         assert_eq!(parsed["domain"], "example.com");
         assert_eq!(parsed["verdict"], "tls_failed");
         assert_eq!(parsed["outcome_class"], "tls_failed");
-        assert_eq!(parsed["certainty"], "likely_dpi");
+        assert_eq!(parsed["certainty"], "observed_failure");
         assert_eq!(parsed["tcp"]["status"], "ok");
         assert_eq!(parsed["tls"]["status"], "blocked_or_failed");
         assert_eq!(parsed["tls"]["phase"], "https_headers");
@@ -1552,7 +1552,7 @@ mod tests {
         assert!(text_res.stdout.contains("tcp_timeout"));
         assert!(text_res
             .stdout
-            .contains("Итого: всего 5 | доступно 1 | заблокировано 2 | неопределено 1"));
+            .contains("Итого: всего 5 | доступно 1 | сбоев 3 | заблокировано 2 | неопределено 1"));
         assert!(!text_res.stdout.contains("direct"));
 
         let json_res = run_suite_with_probes(OutputFormat::Json, service, make_probe);

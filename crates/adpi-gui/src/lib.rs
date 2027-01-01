@@ -2321,5 +2321,11 @@ mod tests {
         assert!(GuiState::validate_diagnose_domain("bad domain.com").is_err());
         assert!(GuiState::validate_diagnose_domain("https://example.com").is_err());
         assert!(GuiState::validate_diagnose_domain("localhost").is_err());
+        assert!(GuiState::validate_diagnose_domain("--foo.bar").is_err());
+        assert!(GuiState::validate_diagnose_domain("-h.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("--config=evil.toml").is_err());
+        assert!(GuiState::validate_diagnose_domain("user:pass@example.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("a-.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("1.1.1.1").is_err());
     }
 }

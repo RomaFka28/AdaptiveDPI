@@ -1165,7 +1165,16 @@ impl CliRunner for ProcessCliRunner {
         if cancel.load(Ordering::Relaxed) {
             return Err("Операция отменена пользователем".to_owned());
         }
-        let args = vec!["diagnose".to_owned(), domain.to_owned(), "--json".to_owned()];
+        if domain.starts_with('-') || domain.parse::<std::net::IpAddr>().is_ok() {
+            return Err("недопустимый аргумент домена".to_owned());
+        }
+        let parsed = adpi_model::DomainName::parse(domain)
+            .map_err(|_| "недопустимый домен".to_owned())?;
+        let clean = parsed.as_str();
+        if !clean.contains('.') {
+            return Err("недопустимый домен".to_owned());
+        }
+        let args = vec!["diagnose".to_owned(), clean.to_owned(), "--json".to_owned()];
         self.run_raw_args(CliAction::Diagnose, &args, cancel)
     }
 }

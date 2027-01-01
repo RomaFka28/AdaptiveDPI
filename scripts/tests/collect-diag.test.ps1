@@ -264,6 +264,18 @@ Basic information should stay intact
         Assert-Equal '<DOMAIN-1>' $document.sections.diagnose_suite.document.entries[1].domain 'repeated domain across status and diagnose must keep alias <DOMAIN-1>'
         Assert-Equal '<DOMAIN-2>' $document.sections.diagnose_suite.document.entries[2].domain 'second domain must become <DOMAIN-2>'
 
+        $emptyOut = Protect-DiagnosticDomainsInJson -JsonText '{"entries":[],"domains":[]}' -SectionName 'diagnose_suite'
+        $emptyDoc = ConvertFrom-Json -InputObject $emptyOut
+        Assert-True ($emptyDoc.entries -is [System.Array] -and $emptyDoc.entries.Count -eq 0) 'empty entries must remain JSON array'
+        Assert-True ($emptyDoc.domains -is [System.Array] -and $emptyDoc.domains.Count -eq 0) 'empty domains must remain JSON array'
+
+        $singleOut = Protect-DiagnosticDomainsInJson -JsonText '{"entries":[{"domain":"xn--e1afmkfd.xn--p1ai","verdict":"ok"}],"domains":["youtube.com"]}' -SectionName 'diagnose_suite'
+        Assert-True (-not $singleOut.Contains('xn--e1afmkfd.xn--p1ai')) 'punycode domain must be pseudonymized'
+        Assert-True (-not $singleOut.Contains('youtube.com')) 'single domain array element must be pseudonymized'
+        $singleDoc = ConvertFrom-Json -InputObject $singleOut
+        Assert-True ($singleDoc.entries -is [System.Array] -and $singleDoc.entries.Count -eq 1) 'single-element entries must remain JSON array'
+        Assert-True ($singleDoc.domains -is [System.Array] -and $singleDoc.domains.Count -eq 1) 'single-element domains must remain JSON array'
+
         $global:collectDiagFail = $true
         $failFile = Join-Path $root 'diag-fail.txt'
         $writtenFail = Invoke-CollectDiagBundle -InstallRoot $root -DataRoot $root -LogLines 200 -OutFile $failFile -Json:$false

@@ -321,22 +321,37 @@ impl GuiState {
 
     /// Validates a user-entered domain name for single-domain `adpi-cli diagnose <domain> --json`.
     ///
-    /// Rejects empty strings, whitespace, URL schemes (`://`), paths/queries, and missing dots.
+    /// Uses `adpi_model::DomainName::parse`, rejects leading `-`, IP literals, and single-label hosts.
     pub fn validate_diagnose_domain(raw: &str) -> Result<String, &'static str> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("Введите домен (например, youtube.com)");
         }
+        if trimmed.starts_with('-') {
+            return Err("Домен не может начинаться с '-'");
+        }
         if trimmed.contains(char::is_whitespace) {
             return Err("Домен не должен содержать пробелы");
         }
-        if trimmed.contains("://") || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') {
-            return Err("Укажите только домен без схемы http:// и пути");
+        if trimmed.contains("://")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.contains('@')
+        {
+            return Err("Укажите только домен без схемы http://, учётных данных и пути");
         }
-        if !trimmed.contains('.') || trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
+        if trimmed.parse::<std::net::IpAddr>().is_ok() {
+            return Err("Укажите доменное имя, а не IP-адрес");
+        }
+        let parsed = adpi_model::DomainName::parse(trimmed)
+            .map_err(|_| "Некорректный формат домена")?;
+        let domain = parsed.as_str();
+        if !domain.contains('.') {
             return Err("Некорректный формат домена");
         }
-        Ok(trimmed.to_lowercase())
+        Ok(domain.to_owned())
     }
 
     /// Recomputes Verdict Board, Ladder, and TrayState from current snapshot and selection.

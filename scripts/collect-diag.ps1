@@ -81,7 +81,9 @@ function Test-DomainLikeValue {
     $parts = $Value.TrimEnd('.').Split('.')
     if ($parts.Count -lt 2) { return $false }
     $tld = $parts[$parts.Count - 1]
-    if ($tld.Length -lt 2 -or $tld -notmatch '^\p{L}+$') { return $false }
+    $isAlphaTld = ($tld.Length -ge 2 -and $tld -match '^\p{L}+$')
+    $isPunycodeTld = ($tld.ToLowerInvariant() -match '^xn--[a-z0-9-]+$' -and -not $tld.EndsWith('-'))
+    if (-not ($isAlphaTld -or $isPunycodeTld)) { return $false }
     $nonDomain = @('log','toml','yaml','yml','json','txt','exe','dll','ps1','md','rs','sys','bak','cfg','ini','conf','xml','csv','tmp','lock')
     if ($nonDomain -contains $tld.ToLowerInvariant()) { return $false }
     return $true
@@ -113,7 +115,7 @@ function Protect-DiagnosticDomainNode {
         foreach ($el in $Node) {
             $items.Add((Protect-DiagnosticDomainNode -Node $el -ParentKey $ParentKey))
         }
-        return $items.ToArray()
+        return ,($items.ToArray())
     }
     return $Node
 }

@@ -181,9 +181,12 @@ impl Sanitizer {
             let prev = line[..i].chars().next_back();
             let ch = rest.chars().next().unwrap_or('\0');
 
-            // Fast path: IPv4/IPv6 candidate starts at an ASCII hex digit or ':' with a valid boundary.
-            let is_cand_start = (ch.is_ascii_hexdigit() || ch == ':')
-                && !prev.is_some_and(|p| p.is_ascii_hexdigit() || p == '.' || p == ':');
+            // Fast path: IPv4/IPv6 candidate starts at an ASCII hex digit or `::` (never a lone `:`).
+            // Block when preceded by an alphanumeric/underscore/`'.'` char so keys like `id:203.0.113.10`
+            // and `v6:2001:db8::1` never get swallowed into the IP token, while a single `:` is allowed.
+            let starts_double_colon = rest.starts_with("::");
+            let prev_blocks = prev.is_some_and(|p| p.is_ascii_alphanumeric() || matches!(p, '_' | '.'));
+            let is_cand_start = (ch.is_ascii_hexdigit() || starts_double_colon) && !prev_blocks;
 
             if is_cand_start {
                 let end_rel = rest
@@ -218,8 +221,9 @@ impl Sanitizer {
                         }
                     }
                 }
-                out.push_str(raw_tok);
-                i += end_rel;
+                // Candidate did not parse as an IP; advance by one char so an IP after `:` still matches.
+                out.push(ch);
+                i += ch.len_utf8();
                 continue;
             }
 
@@ -296,14 +300,14 @@ impl Sanitizer {
                 let raw_tok = &line[start..i];
                 let prev = line[..start].chars().next_back();
                 let next = line[i..].chars().next();
-                // Skip tokens inside placeholders like <DOMAIN-1> or [REDACTED] or paths after `\`.
-                let in_placeholder = prev == Some('<') || next == Some('>');
-                let after_backslash = prev == Some('\\');
+                // Skip only known placeholder markers like `<DOMAIN-1>`, `<IP-1>`, `<user>`, `<host>`, `<share>`.
+                let in_known_placeholder =
+                    prev == Some('<') && next == Some('>') && is_known_placeholder(raw_tok);
                 let trimmed = raw_tok.trim_matches('.');
                 let leading_dots = raw_tok.find(|c| c != '.').unwrap_or(raw_tok.len());
                 let trailing_dots = raw_tok.len() - raw_tok.trim_end_matches('.').len();
 
-                if !in_placeholder && !after_backslash && !trimmed.is_empty() && is_domain_like(trimmed) {
+                if !in_known_placeholder && !trimmed.is_empty() && is_domain_like(trimmed) {
                     let normalized = trimmed.to_lowercase();
                     if self.allowlist_domains.contains(&normalized) {
                         out.push_str(raw_tok);
@@ -360,6 +364,29 @@ fn is_domain_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '.' | '-')
 }
 
+fn is_known_placeholder(tok: &str) -> bool {
+    matches!(tok, "user" | "host" | "share")
+        || tok
+            .strip_prefix("DOMAIN-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        || tok
+            .strip_prefix("IP-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_valid_tld(tld: &str) -> bool {
+    if tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic) {
+        return true;
+    }
+    let lower = tld.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("xn--") {
+        return !rest.is_empty()
+            && !rest.ends_with('-')
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    }
+    false
+}
+
 fn is_domain_like(token: &str) -> bool {
     if !token.contains('.') || token.contains("..") {
         return false;
@@ -374,8 +401,8 @@ fn is_domain_like(token: &str) -> bool {
         }
     }
     let tld = labels[labels.len() - 1];
-    // TLD must be at least 2 alphabetic characters (rejects numeric versions like 1.2.1).
-    if tld.chars().count() < 2 || !tld.chars().all(char::is_alphabetic) {
+    // TLD must be at least 2 alphabetic characters or a valid punycode A-label (`xn--...`).
+    if !is_valid_tld(tld) {
         return false;
     }
     let tld_lower = tld.to_lowercase();
@@ -615,20 +642,29 @@ fn redact_unc_paths(line: &str) -> String {
                 let run_len = bytes[i..].iter().take_while(|&&b| b == b'\\').count();
                 if run_len == 2 || run_len == 4 {
                     let after_prefix = &line[i + run_len..];
-                    // Skip Windows extended-length device paths like \\?\C:\... or \\.\pipe\...
-                    if after_prefix.starts_with("?\\") || after_prefix.starts_with(".\\") {
+                    // Handle extended-length UNC paths: \\?\UNC\server\share\file (and JSON-escaped form).
+                    let (unc_prefix_len, unc_body) = if let Some(rest) = after_prefix.strip_prefix("?\\UNC\\") {
+                        (run_len + "?\\UNC\\".len(), rest)
+                    } else if let Some(rest) = after_prefix.strip_prefix("?\\unc\\") {
+                        (run_len + "?\\unc\\".len(), rest)
+                    } else if let Some(rest) = after_prefix.strip_prefix("?\\\\UNC\\\\") {
+                        (run_len + "?\\\\UNC\\\\".len(), rest)
+                    } else if after_prefix.starts_with("?\\") || after_prefix.starts_with(".\\") {
+                        // Skip non-UNC Windows extended-length device paths like \\?\C:\... or \\.\pipe\...
                         out.push_str(&line[i..i + run_len]);
                         i += run_len;
                         continue;
-                    }
-                    let host_end = after_prefix
+                    } else {
+                        (run_len, after_prefix)
+                    };
+                    let host_end = unc_body
                         .find(|c: char| {
                             matches!(c, '\\' | ' ' | '\t' | '"' | '\'' | '<' | '>' | '|' | ':' | ';')
                         })
-                        .unwrap_or(after_prefix.len());
-                    let host = &after_prefix[..host_end];
+                        .unwrap_or(unc_body.len());
+                    let host = &unc_body[..host_end];
                     if !host.is_empty() && host != "<host>" {
-                        let rest_after_host = &after_prefix[host_end..];
+                        let rest_after_host = &unc_body[host_end..];
                         let sep_len = rest_after_host
                             .as_bytes()
                             .iter()
@@ -646,11 +682,11 @@ fn redact_unc_paths(line: &str) -> String {
                                 .unwrap_or(after_sep.len());
                             let share = &after_sep[..share_end];
                             if !share.is_empty() {
-                                out.push_str(&line[i..i + run_len]);
+                                out.push_str(&line[i..i + unc_prefix_len]);
                                 out.push_str(HOST_MARKER);
                                 out.push_str(&rest_after_host[..sep_len]);
                                 out.push_str(SHARE_MARKER);
-                                i += run_len + host_end + sep_len + share_end;
+                                i += unc_prefix_len + host_end + sep_len + share_end;
                                 continue;
                             }
                         }
@@ -695,7 +731,7 @@ fn redact_user_segments(line: &str, folder: &str) -> String {
                         .find(|c: char| {
                             matches!(
                                 c,
-                                '\\' | '/' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | '|' | ':' | ';' | ','
+                                '\\' | '/' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | '|' | ':' | ';' | ',' | ')' | '}' | ']'
                             )
                         })
                         .unwrap_or(after_sep2.len());
@@ -849,5 +885,45 @@ domains=youtube.com youtube.com discord.com пример.рф example.com\n";
         assert_eq!(s.sanitize_domain("youtube.com"), "<DOMAIN-1>");
         assert_eq!(s.sanitize_domain("YOUTUBE.COM"), "<DOMAIN-1>");
         assert_eq!(s.sanitize_domain("пример.рф"), "<DOMAIN-2>");
+    }
+
+    #[test]
+    fn masks_ips_immediately_after_colon_without_breaking_timestamps() {
+        let input = "ip:203.0.113.10 id:203.0.113.10 peer:198.51.100.7:443 v6:2001:db8::1 peer:2001:db8::1 clock=12:34:56";
+        let out = sanitize_public_report(input);
+        assert!(!out.contains("203.0.113.10"), "{out}");
+        assert!(!out.contains("198.51.100.7"), "{out}");
+        assert!(!out.contains("2001:db8"), "{out}");
+        assert!(out.contains("ip:<IP-1>"), "{out}");
+        assert!(out.contains("id:<IP-1>"), "{out}");
+        assert!(out.contains("peer:<IP-2>:443"), "{out}");
+        assert!(out.contains("v6:<IP-3>"), "{out}");
+        assert!(out.contains("peer:<IP-3>"), "{out}");
+        assert!(out.contains("clock=12:34:56"), "{out}");
+    }
+
+    #[test]
+    fn masks_domains_in_angle_brackets_after_backslash_and_punycode() {
+        let input = concat!(
+            "<youtube.com> <https://youtube.com> host=youtube.com> ",
+            r"C:\Users\<user>\AppData\Local\secret.company.com\log.txt ",
+            "xn--e1afmkfd.xn--p1ai ",
+            r"\\?\UNC\fileserver\teamshare\file.txt ",
+            "(path=/home/bob)"
+        );
+        let out = sanitize_public_report(input);
+        for leak in [
+            "youtube.com",
+            "secret.company.com",
+            "xn--e1afmkfd.xn--p1ai",
+            "fileserver",
+            "teamshare",
+            "bob",
+        ] {
+            assert!(!out.contains(leak), "leaked `{leak}` in:\n{out}");
+        }
+        assert!(out.contains("<DOMAIN-1>"), "{out}");
+        assert!(out.contains(r"\\?\UNC\<host>\<share>\file.txt"), "{out}");
+        assert!(out.contains("(path=/home/<user>)"), "{out}");
     }
 }
