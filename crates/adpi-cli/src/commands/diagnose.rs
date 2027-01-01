@@ -259,6 +259,9 @@ pub(crate) struct SuiteEntry {
     pub(crate) strategy: Option<String>,
 }
 
+/// Версия схемы JSON-вывода `diagnose` / `diagnose --suite`.
+pub const DIAGNOSE_SCHEMA_VERSION: u32 = 1;
+
 /// Агрегированная сводка по набору целей.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SuiteSummary {
@@ -266,7 +269,11 @@ pub(crate) struct SuiteSummary {
     pub(crate) total: usize,
     /// Число целей с вердиктом `ok`.
     pub(crate) ok: usize,
-    /// Число целей с обнаруженной блокировкой (`dns_blocked`, `ip_blocked`, `sni_blocked`).
+    /// Число целей с любым не-`ok` и не-`inconclusive` сбоем (`failed`).
+    pub(crate) failed: usize,
+    /// Число целей с вероятной DPI-блокировкой (`certainty == "likely_dpi"`; строго `0`, если `!control_ok`).
+    pub(crate) likely_blocked: usize,
+    /// Аддитивный алиас `likely_blocked` для обратной совместимости скриптов.
     pub(crate) blocked: usize,
     /// Число неопределённых проверок или `nxdomain`.
     pub(crate) inconclusive: usize,
@@ -367,13 +374,28 @@ pub(crate) fn classify_diagnosis(
         };
     }
     match tcp_status {
-        TcpProbeStatus::Timeout
-        | TcpProbeStatus::Refused
-        | TcpProbeStatus::Reset
-        | TcpProbeStatus::Unreachable => {
+        TcpProbeStatus::Refused => {
             return DiagnosisVerdict {
-                code: "ip_blocked",
-                hint: "TCP port 443 is unreachable; likely an IP/routing block (DPI splitting alone cannot bypass IP blocks)",
+                code: "tcp_refused",
+                hint: "TCP port 443 actively refused the connection (not proof of DPI or IP blocking)",
+            };
+        }
+        TcpProbeStatus::Reset => {
+            return DiagnosisVerdict {
+                code: "tcp_reset",
+                hint: "TCP port 443 connection was reset during handshake",
+            };
+        }
+        TcpProbeStatus::Timeout => {
+            return DiagnosisVerdict {
+                code: "tcp_timeout",
+                hint: "TCP port 443 connection timed out",
+            };
+        }
+        TcpProbeStatus::Unreachable => {
+            return DiagnosisVerdict {
+                code: "tcp_unreachable",
+                hint: "TCP port 443 is unreachable (routing or local network error)",
             };
         }
         TcpProbeStatus::Skipped => {
@@ -391,13 +413,30 @@ pub(crate) fn classify_diagnosis(
             hint: "no DPI block detected on DNS, TCP/443, or TLS/SNI",
         },
         TlsProbeStatus::BlockedOrFailed => DiagnosisVerdict {
-            code: "sni_blocked",
-            hint: "TCP/443 connects but TLS/SNI fails; classic DPI SNI block — add domain to domains.toml",
+            code: "tls_failed",
+            hint: "TCP/443 connects but TLS/SNI failed; check domain rules or local network conditions",
         },
         TlsProbeStatus::Skipped => DiagnosisVerdict {
             code: "inconclusive",
             hint: "TLS probe was skipped",
         },
+    }
+}
+
+/// Classifies the certainty of a diagnosis verdict given control-site reachability.
+#[must_use]
+pub(crate) fn certainty_for_verdict(code: &str, control_ok: bool) -> &'static str {
+    match code {
+        "ok" => "confirmed_ok",
+        "dns_blocked" | "tls_failed" => {
+            if control_ok {
+                "likely_dpi"
+            } else {
+                "observed_failure"
+            }
+        }
+        "tcp_refused" | "tcp_timeout" | "tcp_reset" | "tcp_unreachable" => "observed_failure",
+        _ => "inconclusive",
     }
 }
 
@@ -831,7 +870,7 @@ pub(crate) fn build_suite_report(
 ) -> SuiteReport {
     let mut entries = Vec::with_capacity(probes.len());
     let mut ok = 0_usize;
-    let mut blocked = 0_usize;
+    let mut failed = 0_usize;
     let mut inconclusive = 0_usize;
     let mut any_control = false;
     let mut control_ok = true;
@@ -845,7 +884,8 @@ pub(crate) fn build_suite_report(
         }
         match probe.verdict.code {
             "ok" => ok += 1,
-            "dns_blocked" | "ip_blocked" | "sni_blocked" => blocked += 1,
+            "dns_blocked" | "tls_failed" | "tcp_refused" | "tcp_timeout" | "tcp_reset"
+            | "tcp_unreachable" => failed += 1,
             _ => inconclusive += 1,
         }
         let strategy = service
@@ -862,26 +902,39 @@ pub(crate) fn build_suite_report(
     if !any_control {
         control_ok = false;
     }
+    let likely_blocked = if control_ok {
+        entries
+            .iter()
+            .filter(|entry| certainty_for_verdict(entry.probe.verdict.code, control_ok) == "likely_dpi")
+            .count()
+    } else {
+        0
+    };
+    let blocked = likely_blocked;
     let total = entries.len();
     let headline_ru = if !control_ok {
         "контрольный сайт недоступен — возможна общая проблема с сетью или DNS".to_owned()
-    } else if blocked == 0 && inconclusive == 0 {
+    } else if failed == 0 && inconclusive == 0 {
         "все проверенные сервисы доступны без признаков блокировки".to_owned()
-    } else if blocked > 0 {
+    } else if likely_blocked > 0 {
         match service.state {
             SuiteServiceState::Running => format!(
-                "контрольный сайт доступен; обнаружены блокировки: {blocked} из {total} (проверьте правила/стратегии)"
+                "контрольный сайт доступен; вероятные блокировки: {likely_blocked} из {total} (сбоев: {failed}, проверьте правила/стратегии)"
             ),
             SuiteServiceState::Paused => format!(
-                "контрольный сайт доступен; обнаружены блокировки: {blocked} из {total} (служба на паузе)"
+                "контрольный сайт доступен; вероятные блокировки: {likely_blocked} из {total} (сбоев: {failed}, служба на паузе)"
             ),
             SuiteServiceState::Stopped | SuiteServiceState::NotInstalled => format!(
-                "контрольный сайт доступен; обнаружены блокировки: {blocked} из {total} (служба не запущена)"
+                "контрольный сайт доступен; вероятные блокировки: {likely_blocked} из {total} (сбоев: {failed}, служба не запущена)"
             ),
             SuiteServiceState::Unknown => {
-                format!("контрольный сайт доступен; обнаружены блокировки: {blocked} из {total}")
+                format!("контрольный сайт доступен; вероятные блокировки: {likely_blocked} из {total} (сбоев: {failed})")
             }
         }
+    } else if failed > 0 {
+        format!(
+            "контрольный сайт доступен; явных DPI-блокировок не подтверждено, сбоев соединения: {failed} из {total}"
+        )
     } else {
         format!(
             "контрольный сайт доступен; явных блокировок не найдено, неопределённых проверок: {inconclusive}"
@@ -894,6 +947,8 @@ pub(crate) fn build_suite_report(
         summary: SuiteSummary {
             total,
             ok,
+            failed,
+            likely_blocked,
             blocked,
             inconclusive,
             control_ok,
@@ -919,8 +974,16 @@ fn probe_to_json(
     tls_latency_ms: Option<u64>,
     verdict: &DiagnosisVerdict,
     ipv6_bypass_leak: bool,
+    control_ok: bool,
 ) -> Value {
+    let tls_phase = if matches!(tls_status, TlsProbeStatus::Skipped) {
+        "skipped"
+    } else {
+        "https_headers"
+    };
+    let certainty = certainty_for_verdict(verdict.code, control_ok);
     json!({
+        "schema_version": DIAGNOSE_SCHEMA_VERSION,
         "domain": domain,
         "dns": {
             "verdict": dns_status,
@@ -939,9 +1002,16 @@ fn probe_to_json(
         "tls": {
             "status": tls_status.as_str(),
             "latency_ms": tls_latency_ms,
+            "phase": tls_phase,
+            "http_status": Value::Null,
+            "error_kind": Value::Null,
+            "os_error": Value::Null,
+            "endpoint_matched": "unknown",
         },
         "application_status": "not_checked",
         "verdict": verdict.code,
+        "outcome_class": verdict.code,
+        "certainty": certainty,
         "hint": verdict.hint,
         "ipv6_bypass_leak": ipv6_bypass_leak,
     })
@@ -985,6 +1055,7 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
                     entry.probe.tls_latency_ms,
                     &entry.probe.verdict,
                     entry.probe.ipv6_bypass_leak,
+                    report.summary.control_ok,
                 );
                 item["role"] = json!(entry.role.as_str());
                 item["strategy"] = json!(entry.strategy);
@@ -992,6 +1063,7 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
             })
             .collect();
         return json!({
+            "schema_version": DIAGNOSE_SCHEMA_VERSION,
             "service": {
                 "state": report.service.state.as_str(),
                 "pipeline": report.service.pipeline,
@@ -1002,6 +1074,8 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
             "summary": {
                 "total": report.summary.total,
                 "ok": report.summary.ok,
+                "failed": report.summary.failed,
+                "likely_blocked": report.summary.likely_blocked,
                 "blocked": report.summary.blocked,
                 "inconclusive": report.summary.inconclusive,
                 "control_ok": report.summary.control_ok,
@@ -1055,9 +1129,10 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
 
     out.push('\n');
     out.push_str(&format!(
-        "Итого: всего {} | доступно {} | заблокировано {} | неопределено {}\n",
+        "Итого: всего {} | доступно {} | сбоев {} | заблокировано {} | неопределено {}\n",
         report.summary.total,
         report.summary.ok,
+        report.summary.failed,
         report.summary.blocked,
         report.summary.inconclusive
     ));
@@ -1124,6 +1199,7 @@ fn render_output(
             tls_latency_ms,
             verdict,
             ipv6_bypass_leak,
+            false,
         )
         .to_string();
     }
@@ -1198,15 +1274,44 @@ mod tests {
     }
 
     #[test]
-    fn classifies_ip_block_when_tcp_fails() {
-        for status in [
-            TcpProbeStatus::Timeout,
-            TcpProbeStatus::Refused,
-            TcpProbeStatus::Reset,
-            TcpProbeStatus::Unreachable,
-        ] {
+    fn classifies_tcp_failures_granularly() {
+        let cases = [
+            (TcpProbeStatus::Timeout, "tcp_timeout"),
+            (TcpProbeStatus::Refused, "tcp_refused"),
+            (TcpProbeStatus::Reset, "tcp_reset"),
+            (TcpProbeStatus::Unreachable, "tcp_unreachable"),
+        ];
+        for (status, expected) in cases {
             let verdict = classify_diagnosis("match", &status, &TlsProbeStatus::Skipped);
-            assert_eq!(verdict.code, "ip_blocked");
+            assert_eq!(verdict.code, expected);
+            assert_eq!(
+                certainty_for_verdict(verdict.code, true),
+                "observed_failure"
+            );
+            assert_eq!(
+                certainty_for_verdict(verdict.code, false),
+                "observed_failure"
+            );
+        }
+    }
+
+    #[test]
+    fn certainty_matrix_across_control_ok_and_probe_outcomes() {
+        let matrix = [
+            ("ok", "match", TcpProbeStatus::Ok, TlsProbeStatus::Ok, "confirmed_ok", "confirmed_ok"),
+            ("dns_blocked", "dns_blocked", TcpProbeStatus::Skipped, TlsProbeStatus::Skipped, "likely_dpi", "observed_failure"),
+            ("tls_failed", "match", TcpProbeStatus::Ok, TlsProbeStatus::BlockedOrFailed, "likely_dpi", "observed_failure"),
+            ("tcp_refused", "match", TcpProbeStatus::Refused, TlsProbeStatus::Skipped, "observed_failure", "observed_failure"),
+            ("tcp_timeout", "match", TcpProbeStatus::Timeout, TlsProbeStatus::Skipped, "observed_failure", "observed_failure"),
+            ("tcp_reset", "match", TcpProbeStatus::Reset, TlsProbeStatus::Skipped, "observed_failure", "observed_failure"),
+            ("tcp_unreachable", "match", TcpProbeStatus::Unreachable, TlsProbeStatus::Skipped, "observed_failure", "observed_failure"),
+            ("inconclusive", "match", TcpProbeStatus::Skipped, TlsProbeStatus::Skipped, "inconclusive", "inconclusive"),
+        ];
+        for (expected_code, dns, tcp, tls, cert_ctrl_ok, cert_ctrl_fail) in matrix {
+            let verdict = classify_diagnosis(dns, &tcp, &tls);
+            assert_eq!(verdict.code, expected_code);
+            assert_eq!(certainty_for_verdict(verdict.code, true), cert_ctrl_ok);
+            assert_eq!(certainty_for_verdict(verdict.code, false), cert_ctrl_fail);
         }
     }
 
@@ -1217,7 +1322,7 @@ mod tests {
             &TcpProbeStatus::Ok,
             &TlsProbeStatus::BlockedOrFailed,
         );
-        assert_eq!(verdict.code, "sni_blocked");
+        assert_eq!(verdict.code, "tls_failed");
     }
 
     #[test]
@@ -1249,7 +1354,7 @@ mod tests {
         assert!(text.contains("domain: example.com"));
         assert!(text.contains("tcp: ok (93.184.216.34:443, 25 ms)"));
         assert!(text.contains("tls: blocked_or_failed (400 ms)"));
-        assert!(text.contains("verdict: sni_blocked"));
+        assert!(text.contains("verdict: tls_failed"));
         assert!(text.contains("application: not_checked"));
 
         let json_text = render_output(
@@ -1271,10 +1376,18 @@ mod tests {
             true,
         );
         let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
+        assert_eq!(parsed["schema_version"], DIAGNOSE_SCHEMA_VERSION);
         assert_eq!(parsed["domain"], "example.com");
-        assert_eq!(parsed["verdict"], "sni_blocked");
+        assert_eq!(parsed["verdict"], "tls_failed");
+        assert_eq!(parsed["outcome_class"], "tls_failed");
+        assert_eq!(parsed["certainty"], "observed_failure");
         assert_eq!(parsed["tcp"]["status"], "ok");
         assert_eq!(parsed["tls"]["status"], "blocked_or_failed");
+        assert_eq!(parsed["tls"]["phase"], "https_headers");
+        assert!(parsed["tls"]["http_status"].is_null());
+        assert!(parsed["tls"]["error_kind"].is_null());
+        assert!(parsed["tls"]["os_error"].is_null());
+        assert_eq!(parsed["tls"]["endpoint_matched"], "unknown");
         assert_eq!(parsed["application_status"], "not_checked");
     }
 
@@ -1434,33 +1547,39 @@ mod tests {
         assert!(text_res.stdout.contains("youtube.com"));
         assert!(text_res.stdout.contains("tls_multidisorder"));
         assert!(text_res.stdout.contains("tls_fake_sni"));
-        assert!(text_res.stdout.contains("sni_blocked"));
+        assert!(text_res.stdout.contains("tls_failed"));
         assert!(text_res.stdout.contains("dns_blocked"));
-        assert!(text_res.stdout.contains("ip_blocked"));
+        assert!(text_res.stdout.contains("tcp_timeout"));
         assert!(text_res
             .stdout
-            .contains("Итого: всего 5 | доступно 1 | заблокировано 3 | неопределено 1"));
+            .contains("Итого: всего 5 | доступно 1 | сбоев 3 | заблокировано 2 | неопределено 1"));
         assert!(!text_res.stdout.contains("direct"));
 
         let json_res = run_suite_with_probes(OutputFormat::Json, service, make_probe);
         assert_eq!(json_res.code, ExitCode::Ok);
         let parsed: Value = serde_json::from_str(&json_res.stdout).expect("valid suite json");
+        assert_eq!(parsed["schema_version"], DIAGNOSE_SCHEMA_VERSION);
         assert_eq!(parsed["service"]["state"], "running");
         assert_eq!(parsed["service"]["pipeline"], "attached");
         assert_eq!(parsed["service"]["ipc_reachable"], true);
         assert_eq!(parsed["summary"]["total"], 5);
         assert_eq!(parsed["summary"]["ok"], 1);
-        assert_eq!(parsed["summary"]["blocked"], 3);
+        assert_eq!(parsed["summary"]["failed"], 3);
+        assert_eq!(parsed["summary"]["likely_blocked"], 2);
+        assert_eq!(parsed["summary"]["blocked"], 2);
         assert_eq!(parsed["summary"]["inconclusive"], 1);
         assert_eq!(parsed["summary"]["control_ok"], true);
         let entries = parsed["entries"].as_array().expect("entries array");
         assert_eq!(entries.len(), 5);
         assert_eq!(entries[0]["domain"], "example.com");
         assert_eq!(entries[0]["role"], "control");
+        assert_eq!(entries[0]["certainty"], "confirmed_ok");
         assert!(entries[0]["strategy"].is_null());
         assert_eq!(entries[1]["domain"], "youtube.com");
         assert_eq!(entries[1]["role"], "service");
-        assert_eq!(entries[1]["verdict"], "sni_blocked");
+        assert_eq!(entries[1]["verdict"], "tls_failed");
+        assert_eq!(entries[1]["outcome_class"], "tls_failed");
+        assert_eq!(entries[1]["certainty"], "likely_dpi");
         assert_eq!(entries[1]["strategy"], "tls_multidisorder");
     }
 

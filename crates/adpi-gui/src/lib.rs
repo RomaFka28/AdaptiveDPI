@@ -930,7 +930,7 @@ mod tests {
                                     crate::model::NavTab::Overview => {
                                         crate::views::render_overview_tab(
                                             ui,
-                                            &st,
+                                            &mut st,
                                             crate::theme::BackdropMood::Active,
                                         )
                                     }
@@ -1056,7 +1056,7 @@ mod tests {
                         let _ = match tab {
                             crate::model::NavTab::Overview => crate::views::render_overview_tab(
                                 &mut c_ui,
-                                &st,
+                                &mut st,
                                 crate::theme::BackdropMood::Active,
                             ),
                             crate::model::NavTab::ClashVerge => {
@@ -1460,7 +1460,7 @@ mod tests {
                 eframe::egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = crate::views::render_overview_tab(
                         ui,
-                        app.state(),
+                        app.state_mut(),
                         crate::theme::BackdropMood::Offline,
                     );
                 });
@@ -1495,7 +1495,7 @@ mod tests {
                 eframe::egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = crate::views::render_overview_tab(
                         ui,
-                        app.state(),
+                        app.state_mut(),
                         crate::theme::BackdropMood::Offline,
                     );
                 });
@@ -1517,7 +1517,7 @@ mod tests {
                 eframe::egui::CentralPanel::default().show(ctx, |ui| {
                     triggered = crate::views::render_overview_tab(
                         ui,
-                        app.state(),
+                        app.state_mut(),
                         crate::theme::BackdropMood::Offline,
                     );
                 });
@@ -2220,5 +2220,112 @@ mod tests {
             "UpdateSetup timeout must cover sequential manifest and download requests: {setup_timeout:?}"
         );
         assert_eq!(setup_timeout, Duration::from_secs(360));
+    }
+
+    #[test]
+    fn format_diagnose_summary_supports_legacy_new_codes_and_ipv6_leak() {
+        let suite = serde_json::json!({
+            "schema_version": 1,
+            "summary": {
+                "headline": "контрольный сайт доступен",
+                "ok": 1,
+                "total": 4,
+                "failed": 3,
+                "likely_blocked": 1,
+                "blocked": 1
+            },
+            "entries": [
+                { "domain": "example.com", "verdict": "ok", "ipv6_bypass_leak": false },
+                { "domain": "a.example.org", "verdict": "tcp_refused", "ipv6_bypass_leak": true },
+                { "domain": "b.example.org", "verdict": "tls_failed", "ipv6_bypass_leak": false },
+                { "domain": "c.example.org", "verdict": "sni_blocked", "ipv6_bypass_leak": false }
+            ]
+        })
+        .to_string();
+        let out = crate::model::format_diagnose_summary(&suite).expect("summary");
+        assert!(out.contains("сбоев: 3"), "{out}");
+        assert!(out.contains("вероятных блокировок: 1"), "{out}");
+        assert!(out.contains("TCP ОТКЛОНЁН (443)"), "{out}");
+        assert!(out.contains("СБОЙ TLS/SNI"), "{out}");
+        assert!(out.contains("БЛОКИРОВКА SNI"), "{out}");
+        assert!(out.contains("Утечка IPv6"), "{out}");
+
+        // Legacy single-domain JSON with ip_blocked / dns_blocked.
+        let single = r#"{"domain":"foo.test","verdict":"ip_blocked","tcp":{"latency_ms":120}}"#;
+        let single_out = crate::model::format_diagnose_summary(single).expect("single");
+        assert!(single_out.contains("БЛОКИРОВКА IP"), "{single_out}");
+    }
+
+    #[test]
+    fn issue_report_strict_public_redaction_and_preview_cancel_flow() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use crate::views::UiAction;
+        use std::sync::Arc;
+
+        struct StubRunner;
+        impl CliRunner for StubRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let ctx = eframe::egui::Context::default();
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
+        app.state_mut().mark_unavailable(
+            r"connect C:\Users\Имя\err token=topsecret999 host=youtube.com ip=203.0.113.10",
+        );
+        app.state_mut().apply_action_result(
+            "Диагностика",
+            "peer=198.51.100.7 domain=discord.com ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        );
+
+        let report = format_issue_report(app.state());
+        for leak in [
+            "Имя",
+            "topsecret999",
+            "youtube.com",
+            "203.0.113.10",
+            "198.51.100.7",
+            "discord.com",
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        ] {
+            assert!(!report.contains(leak), "leaked `{leak}` in:\n{report}");
+        }
+        assert!(report.contains("<DOMAIN-"), "{report}");
+        assert!(report.contains("<IP-"), "{report}");
+        assert!(report.contains("[REDACTED]"), "{report}");
+
+        // Opening preview must NOT mark copied or touch clipboard.
+        app.trigger_ui_action(&ctx, UiAction::CopyIssueReport);
+        assert_eq!(app.state().issue_report_preview.as_deref(), Some(report.as_str()));
+        assert!(!app.state().issue_report_copied);
+
+        // Cancelling preview must keep copied=false and clear preview.
+        app.trigger_ui_action(&ctx, UiAction::CancelIssueReportPreview);
+        assert!(app.state().issue_report_preview.is_none());
+        assert!(!app.state().issue_report_copied);
+    }
+
+    #[test]
+    fn single_domain_validation_and_action() {
+        assert_eq!(
+            GuiState::validate_diagnose_domain("  Example.COM  "),
+            Ok("example.com".to_owned())
+        );
+        assert!(GuiState::validate_diagnose_domain("").is_err());
+        assert!(GuiState::validate_diagnose_domain("bad domain.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("https://example.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("localhost").is_err());
+        assert!(GuiState::validate_diagnose_domain("--foo.bar").is_err());
+        assert!(GuiState::validate_diagnose_domain("-h.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("--config=evil.toml").is_err());
+        assert!(GuiState::validate_diagnose_domain("user:pass@example.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("a-.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("1.1.1.1").is_err());
     }
 }

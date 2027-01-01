@@ -63,6 +63,7 @@ name = "adpi-gui"
 version = "1.2.1"
 dependencies = [
  "adpi-ipc",
+ "adpi-model",
  "eframe",
  "serde",
  "serde_json",

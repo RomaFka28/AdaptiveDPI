@@ -55,10 +55,16 @@ pub enum UiAction {
     RestoreClashVerge,
     /// Run read-only site check (`diagnose --suite --json`).
     Diagnose,
+    /// Run read-only single-domain check (`diagnose <domain> --json`).
+    DiagnoseSingleDomain,
     /// Run strategy calibration (`calibrate --service <target> --json`).
     Calibrate,
-    /// Copy redacted issue report to clipboard.
+    /// Open redacted issue report preview modal before copying.
     CopyIssueReport,
+    /// Confirm copying the previewed issue report to clipboard.
+    ConfirmCopyIssueReport,
+    /// Close the issue report preview modal without touching the clipboard.
+    CancelIssueReportPreview,
 }
 
 fn pill_color(status: PillStatus) -> Color32 {
@@ -325,7 +331,11 @@ pub fn render_busy_banner(ui: &mut Ui, state: &GuiState, can_cancel: bool) -> Op
 }
 
 /// Renders Tab 1: Simple user Overview dashboard in Liquid Glass style.
-pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) -> Option<UiAction> {
+pub fn render_overview_tab(
+    ui: &mut Ui,
+    state: &mut GuiState,
+    mood: BackdropMood,
+) -> Option<UiAction> {
     let mut action = None;
 
     // Hero Liquid Glass card with luminous protection orb.
@@ -608,13 +618,103 @@ pub fn render_overview_tab(ui: &mut Ui, state: &GuiState, mood: BackdropMood) ->
             });
         });
 
-        if state.last_action_label.as_deref() == Some("Диагностика")
-            || state.last_action_label.as_deref() == Some("Диагностика (ошибка)")
-        {
+        ui.add_space(8.0_f32);
+        ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 170.0_f32).max(160.0_f32);
+            let resp = ui.add_sized(
+                vec2(input_w, 30.0_f32),
+                egui::TextEdit::singleline(&mut state.diagnose_domain_input)
+                    .hint_text("Проверка одного домена (например, youtube.com)"),
+            );
+            let enter_pressed =
+                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter_pressed && !state.busy {
+                action = Some(UiAction::DiagnoseSingleDomain);
+            }
+            if secondary_button(ui, !state.busy, "Проверить домен").clicked() {
+                action = Some(UiAction::DiagnoseSingleDomain);
+            }
+        });
+        if let Some(err) = &state.diagnose_domain_error {
+            ui.label(
+                RichText::new(err)
+                    .size(11.5_f32)
+                    .color(theme::ACCENT_RED),
+            );
+        }
+
+        if matches!(
+            state.last_action_label.as_deref(),
+            Some(
+                "Диагностика"
+                    | "Диагностика (ошибка)"
+                    | "Проверка домена"
+                    | "Проверка домена (ошибка)"
+            )
+        ) {
             render_action_feedback(ui, state);
         }
     });
 
+    action
+}
+
+/// Renders the Issue report preview modal showing the exact sanitized text before copying.
+pub fn render_issue_report_preview(ctx: &egui::Context, state: &GuiState) -> Option<UiAction> {
+    let preview = state.issue_report_preview.as_deref()?;
+    let mut action = None;
+    let mut open = true;
+
+    egui::Window::new("Предпросмотр отчёта для Issue")
+        .collapsible(false)
+        .resizable(true)
+        .default_width(620.0_f32)
+        .default_height(400.0_f32)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0_f32, 0.0_f32))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(
+                    "Ниже показан точный текст, который попадёт в буфер обмена. Секреты, пути, IP и домены уже скрыты.",
+                )
+                .size(12.0_f32)
+                .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(6.0_f32);
+            egui::ScrollArea::vertical()
+                .id_salt("issue_report_preview_scroll")
+                .max_height(280.0_f32)
+                .show(ui, |ui| {
+                    let mut text = preview.to_owned();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .interactive(false),
+                    );
+                });
+            ui.add_space(8.0_f32);
+            ui.horizontal(|ui| {
+                if accent_button(
+                    ui,
+                    true,
+                    "Скопировать в буфер",
+                    theme::ACCENT_BLUE,
+                    vec2(170.0_f32, 32.0_f32),
+                )
+                .clicked()
+                {
+                    action = Some(UiAction::ConfirmCopyIssueReport);
+                }
+                if secondary_button(ui, true, "Отмена").clicked() {
+                    action = Some(UiAction::CancelIssueReportPreview);
+                }
+            });
+        });
+
+    if !open && action.is_none() {
+        action = Some(UiAction::CancelIssueReportPreview);
+    }
     action
 }
 

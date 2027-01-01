@@ -1068,30 +1068,13 @@ pub fn discover_clash_profiles_in(dirs: &[std::path::PathBuf]) -> Vec<String> {
     found
 }
 
-/// Formats `adpi-cli diagnose --suite --json` into a readable Russian summary for users.
+/// Formats `adpi-cli diagnose --suite --json` or `adpi-cli diagnose <domain> --json`
+/// into a readable Russian summary for users.
 #[must_use]
 pub fn format_diagnose_summary(raw: &str) -> Option<String> {
     let value: Value = serde_json::from_str(raw.trim()).ok()?;
-    let entries = value.get("entries")?.as_array()?;
 
-    let mut lines = Vec::new();
-    if let Some(summary) = value.get("summary") {
-        let headline = summary
-            .get("headline")
-            .and_then(Value::as_str)
-            .unwrap_or("Проверка завершена");
-        let ok = summary.get("ok").and_then(Value::as_u64).unwrap_or(0);
-        let total = summary
-            .get("total")
-            .and_then(Value::as_u64)
-            .unwrap_or(entries.len() as u64);
-        let blocked = summary.get("blocked").and_then(Value::as_u64).unwrap_or(0);
-        lines.push(format!(
-            "Итог: {headline} ({ok}/{total} OK, заблокировано: {blocked})"
-        ));
-    }
-
-    for entry in entries {
+    let format_entry = |entry: &Value| -> (String, bool) {
         let domain = entry.get("domain").and_then(Value::as_str).unwrap_or("?");
         let verdict = entry.get("verdict").and_then(Value::as_str).unwrap_or("?");
         let strategy = entry
@@ -1113,16 +1096,99 @@ pub fn format_diagnose_summary(raw: &str) -> Option<String> {
             (None, Some(tls)) => format!(" (TLS {tls} ms)"),
             (None, None) => String::new(),
         };
-        let status_label = match verdict {
-            "ok" => "OK",
-            "blocked" => "БЛОКИРОВКА",
-            "inconclusive" => "НЕОПРЕДЕЛЕНО",
-            other => other,
+        let status_label = diagnose_verdict_label_ru(verdict);
+        let has_ipv6_leak = entry
+            .get("ipv6_bypass_leak")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let leak_note = if has_ipv6_leak {
+            " [!] Утечка IPv6"
+        } else {
+            ""
         };
-        lines.push(format!("• {domain} — {status_label}{strategy}{latency}"));
+        (
+            format!("• {domain} — {status_label}{strategy}{latency}{leak_note}"),
+            has_ipv6_leak,
+        )
+    };
+
+    // Single-domain `diagnose <domain> --json` output.
+    let Some(entries) = value.get("entries").and_then(Value::as_array) else {
+        if value.get("domain").is_some() && value.get("verdict").is_some() {
+            let (line, has_leak) = format_entry(&value);
+            let mut lines = vec![line];
+            if has_leak {
+                lines.push(
+                    "Внимание: обнаружена утечка IPv6 (домен в allowlist, filter.ipv6=false, есть глобальный AAAA)."
+                        .to_owned(),
+                );
+            }
+            return Some(lines.join("\n"));
+        }
+        return None;
+    };
+
+    let mut lines = Vec::new();
+    if let Some(summary) = value.get("summary") {
+        let headline = summary
+            .get("headline")
+            .and_then(Value::as_str)
+            .unwrap_or("Проверка завершена");
+        let ok = summary.get("ok").and_then(Value::as_u64).unwrap_or(0);
+        let total = summary
+            .get("total")
+            .and_then(Value::as_u64)
+            .unwrap_or(entries.len() as u64);
+        let likely_blocked = summary
+            .get("likely_blocked")
+            .or_else(|| summary.get("blocked"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let failed = summary.get("failed").and_then(Value::as_u64);
+        if let Some(failed_count) = failed {
+            lines.push(format!(
+                "Итог: {headline} ({ok}/{total} OK, сбоев: {failed_count}, вероятных блокировок: {likely_blocked})"
+            ));
+        } else {
+            lines.push(format!(
+                "Итог: {headline} ({ok}/{total} OK, заблокировано: {likely_blocked})"
+            ));
+        }
+    }
+
+    let mut any_ipv6_leak = false;
+    for entry in entries {
+        let (line, has_leak) = format_entry(entry);
+        any_ipv6_leak |= has_leak;
+        lines.push(line);
+    }
+
+    if any_ipv6_leak {
+        lines.push(
+            "Внимание: обнаружена утечка IPv6 у одного или нескольких доменов (filter.ipv6=false, локальный DNS вернул глобальный AAAA)."
+                .to_owned(),
+        );
     }
 
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn diagnose_verdict_label_ru(verdict: &str) -> &str {
+    match verdict {
+        "ok" => "OK",
+        "dns_blocked" => "БЛОКИРОВКА DNS",
+        "tls_failed" => "СБОЙ TLS/SNI",
+        "sni_blocked" => "БЛОКИРОВКА SNI",
+        "ip_blocked" => "БЛОКИРОВКА IP",
+        "tcp_refused" => "TCP ОТКЛОНЁН (443)",
+        "tcp_timeout" => "ТАЙМАУТ TCP (443)",
+        "tcp_reset" => "СБРОС TCP (443)",
+        "tcp_unreachable" => "TCP НЕДОСТУПЕН (443)",
+        "nxdomain" => "ДОМЕН НЕ НАЙДЕН",
+        "blocked" => "БЛОКИРОВКА",
+        "inconclusive" => "НЕОПРЕДЕЛЕНО",
+        other => other,
+    }
 }
 
 /// Formats `adpi-cli calibrate --service all --json` into a readable Russian summary for users.

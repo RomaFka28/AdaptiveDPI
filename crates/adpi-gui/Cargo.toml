@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 adpi-ipc = { path = "../adpi-ipc" }
+adpi-model = { path = "../adpi-model" }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 serde.workspace = true
 serde_json.workspace = true

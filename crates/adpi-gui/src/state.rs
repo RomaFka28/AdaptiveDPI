@@ -68,6 +68,12 @@ pub struct GuiState {
     pub action_started_at: Option<Instant>,
     /// True after "Скопировать отчёт для Issue" writes to clipboard.
     pub issue_report_copied: bool,
+    /// When `Some`, shows the Issue report preview modal with the exact text to copy.
+    pub issue_report_preview: Option<String>,
+    /// User-entered domain for quick single-domain diagnostics on the Overview tab.
+    pub diagnose_domain_input: String,
+    /// Validation error message for `diagnose_domain_input`.
+    pub diagnose_domain_error: Option<String>,
     /// True while a background command is in flight.
     pub busy: bool,
     /// Synchronized tray state snapshot.
@@ -102,6 +108,9 @@ impl Default for GuiState {
             calibrate_target: CalibrateTarget::YouTube,
             action_started_at: None,
             issue_report_copied: false,
+            issue_report_preview: None,
+            diagnose_domain_input: String::new(),
+            diagnose_domain_error: None,
             busy: false,
             tray: TrayState::default(),
         };
@@ -308,6 +317,41 @@ impl GuiState {
         } else {
             self.clash.profile_path.as_deref()
         }
+    }
+
+    /// Validates a user-entered domain name for single-domain `adpi-cli diagnose <domain> --json`.
+    ///
+    /// Uses `adpi_model::DomainName::parse`, rejects leading `-`, IP literals, and single-label hosts.
+    pub fn validate_diagnose_domain(raw: &str) -> Result<String, &'static str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Введите домен (например, youtube.com)");
+        }
+        if trimmed.starts_with('-') {
+            return Err("Домен не может начинаться с '-'");
+        }
+        if trimmed.contains(char::is_whitespace) {
+            return Err("Домен не должен содержать пробелы");
+        }
+        if trimmed.contains("://")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.contains('@')
+        {
+            return Err("Укажите только домен без схемы http://, учётных данных и пути");
+        }
+        if trimmed.parse::<std::net::IpAddr>().is_ok() {
+            return Err("Укажите доменное имя, а не IP-адрес");
+        }
+        let parsed = adpi_model::DomainName::parse(trimmed)
+            .map_err(|_| "Некорректный формат домена")?;
+        let domain = parsed.as_str();
+        if !domain.contains('.') {
+            return Err("Некорректный формат домена");
+        }
+        Ok(domain.to_owned())
     }
 
     /// Recomputes Verdict Board, Ladder, and TrayState from current snapshot and selection.

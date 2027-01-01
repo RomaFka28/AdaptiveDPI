@@ -1067,6 +1067,14 @@ pub trait CliRunner: Send {
     ) -> Result<CliOutput, String> {
         self.run_cancellable(action, profile_path, calibrate_target, cancel)
     }
+
+    /// Runs `adpi-cli diagnose <domain> --json` with cooperative cancellation.
+    fn run_diagnose_domain(&self, _domain: &str, cancel: &AtomicBool) -> Result<CliOutput, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Операция отменена пользователем".to_owned());
+        }
+        Err("проверка одного домена не поддерживается данным исполнителем".to_owned())
+    }
 }
 
 /// Production `CliRunner` that invokes `adpi-cli` directly via `std::process::Command`.
@@ -1150,8 +1158,36 @@ impl CliRunner for ProcessCliRunner {
             return Err("Операция отменена пользователем".to_owned());
         }
         let args = action.args_with_clash_services(profile_path, calibrate_target, clash_services);
+        self.run_raw_args(action, &args, cancel)
+    }
+
+    fn run_diagnose_domain(&self, domain: &str, cancel: &AtomicBool) -> Result<CliOutput, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Операция отменена пользователем".to_owned());
+        }
+        if domain.starts_with('-') || domain.parse::<std::net::IpAddr>().is_ok() {
+            return Err("недопустимый аргумент домена".to_owned());
+        }
+        let parsed = adpi_model::DomainName::parse(domain)
+            .map_err(|_| "недопустимый домен".to_owned())?;
+        let clean = parsed.as_str();
+        if !clean.contains('.') {
+            return Err("недопустимый домен".to_owned());
+        }
+        let args = vec!["diagnose".to_owned(), clean.to_owned(), "--json".to_owned()];
+        self.run_raw_args(CliAction::Diagnose, &args, cancel)
+    }
+}
+
+impl ProcessCliRunner {
+    fn run_raw_args(
+        &self,
+        action: CliAction,
+        args: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<CliOutput, String> {
         let mut cmd = ProcessCommand::new(&self.executable);
-        cmd.args(&args)
+        cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd.env_remove("ADPI_INSTALL_ROOT");

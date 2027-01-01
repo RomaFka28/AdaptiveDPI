@@ -254,7 +254,7 @@ pub fn render_issue_report(report: &DoctorReport) -> String {
         ));
     }
     md.push_str("```\n");
-    redact_user_paths(&md)
+    adpi_model::redact::sanitize_public_report(&redact_user_paths(&md))
 }
 
 /// Renders an IPC doctor report as a redacted GitHub Issue Markdown block.
@@ -282,6 +282,7 @@ pub fn run_issue(probes: &dyn DoctorProbes) -> (ExitCode, String) {
 pub fn render_json(report: &DoctorReport) -> Result<String, serde_json::Error> {
     let mut value = serde_json::to_value(report)?;
     if let Value::Object(map) = &mut value {
+        map.insert("schema_version".to_owned(), Value::from(1_u32));
         map.insert(
             "verdict".to_owned(),
             Value::String(report.verdict().label().to_owned()),
@@ -419,5 +420,45 @@ mod tests {
         let text = render_text(&report);
         assert!(text.contains("verdict: healthy"), "{text}");
         assert!(text.contains("event-log: ok ("), "{text}");
+    }
+
+    #[test]
+    fn issue_report_redacts_secrets_paths_and_domains_and_json_has_schema_version() {
+        use adpi_win::doctor::EnvironmentCheck;
+
+        let report = DoctorReport {
+            dns_fallback: None,
+            service: ServiceCheck::Running,
+            service_start_mode: None,
+            driver: DriverCheck::Ready { major: 2, minor: 2 },
+            config: ConfigCheck::Valid,
+            conflicts: ConflictReport::checked(),
+            bfe: Some(ServiceCheck::Running),
+            fail_open: FailOpenCheck::Ready {
+                queue_capacity: 1024,
+            },
+            selection: None,
+            environment: Some(EnvironmentCheck {
+                motw_files: vec![
+                    r"C:\Users\Имя\Downloads\secret_token=abc123 youtube.com 203.0.113.10".to_owned(),
+                ],
+                path_issues: Vec::new(),
+            }),
+            event_log: None,
+            tcp_timestamps: None,
+            primary_cause: None,
+        };
+
+        let issue = render_issue_report(&report);
+        for leak in ["Имя", "abc123", "youtube.com", "203.0.113.10"] {
+            assert!(!issue.contains(leak), "leaked `{leak}` in:\n{issue}");
+        }
+        assert!(issue.contains("<DOMAIN-1>"), "{issue}");
+        assert!(issue.contains("<IP-1>"), "{issue}");
+        assert!(issue.contains("[REDACTED]"), "{issue}");
+
+        let json_str = render_json(&report).expect("render json");
+        let parsed: Value = serde_json::from_str(&json_str).expect("valid json");
+        assert_eq!(parsed["schema_version"], 1);
     }
 }
