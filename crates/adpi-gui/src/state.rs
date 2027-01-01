@@ -13,7 +13,6 @@ use crate::model::{
     SelectionEntry, ServiceSnapshot, StatusPill, UpdateCheckSnapshot, VerdictEntry, GUI_VERSION,
 };
 use crate::redact::redact_secrets;
-use crate::tray::{TrayState, TrayStatusKind};
 
 /// All mutable view state for the AdaptiveDPI desktop GUI.
 #[derive(Clone, Debug)]
@@ -90,8 +89,6 @@ pub struct GuiState {
     pub diagnose_domain_error: Option<String>,
     /// True while a background command is in flight.
     pub busy: bool,
-    /// Synchronized tray state snapshot.
-    pub tray: TrayState,
 }
 
 impl Default for GuiState {
@@ -133,7 +130,6 @@ impl Default for GuiState {
             diagnose_domain_input: String::new(),
             diagnose_domain_error: None,
             busy: false,
-            tray: TrayState::default(),
         };
         state.refresh_derived();
         state
@@ -497,47 +493,9 @@ impl GuiState {
         Ok(domain.to_owned())
     }
 
-    /// Recomputes Verdict Board, Ladder, and TrayState from current snapshot and selection.
+    /// Recomputes Verdict Board and Ladder from current snapshot and selection.
     pub fn refresh_derived(&mut self) {
         self.verdicts = build_verdict_board(&self.snapshot, &self.selection);
         self.ladder = build_ladder(&self.verdicts);
-
-        let (status, tooltip) = if !self.service_available {
-            (
-                TrayStatusKind::Offline,
-                if self.is_service_not_installed() {
-                    "AdaptiveDPI: не установлена".to_owned()
-                } else {
-                    "AdaptiveDPI: служба не запущена".to_owned()
-                },
-            )
-        } else if self.is_windivert_failed() {
-            (
-                TrayStatusKind::Offline,
-                "AdaptiveDPI: отказ WinDivert".to_owned(),
-            )
-        } else if self.is_vpn_auto_paused() {
-            (
-                TrayStatusKind::Paused,
-                "AdaptiveDPI: автопауза (обнаружен VPN)".to_owned(),
-            )
-        } else if self.snapshot.paused {
-            (
-                TrayStatusKind::Paused,
-                "AdaptiveDPI: пауза вручную".to_owned(),
-            )
-        } else {
-            (
-                TrayStatusKind::Active,
-                "AdaptiveDPI: защита активна".to_owned(),
-            )
-        };
-
-        self.tray = TrayState {
-            status,
-            tooltip,
-            is_paused: self.snapshot.paused,
-            window_visible: self.tray.window_visible,
-        };
     }
 }
