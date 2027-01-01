@@ -72,7 +72,7 @@ fn tls_client_hello_payload(host: &str) -> Vec<u8> {
     extensions.extend_from_slice(&name_len.to_be_bytes());
     extensions.extend_from_slice(name);
 
-    let mut body = Vec::with_capacity(42 + extensions.len());
+    let mut body = Vec::with_capacity(43 + extensions.len());
     body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy_version
     body.extend_from_slice(&[0x11; 32]); // random
     body.push(0); // session_id length
