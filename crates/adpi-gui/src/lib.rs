@@ -3138,13 +3138,28 @@ mod tests {
         assert_eq!(state.voice_enabled(), None);
         assert_eq!(state.voice_toggle_action(), CliAction::VoiceEnable);
 
-        state.snapshot.voice_game_state = Some("disabled".to_owned());
+        state.apply_status_json(&serde_json::json!({
+            "service": "AdaptiveDPI",
+            "voice_game": "healthy",
+            "voice_enabled": false,
+        }));
         assert_eq!(state.voice_enabled(), Some(false));
         assert_eq!(state.voice_toggle_action(), CliAction::VoiceEnable);
 
-        state.snapshot.voice_game_state = Some("enabled".to_owned());
+        state.apply_status_json(&serde_json::json!({
+            "service": "AdaptiveDPI",
+            "voice_enabled": true,
+        }));
         assert_eq!(state.voice_enabled(), Some(true));
         assert_eq!(state.voice_toggle_action(), CliAction::VoiceDisable);
+
+        state.apply_status_json(&serde_json::json!({
+            "service": "AdaptiveDPI",
+            "voice_game": "healthy",
+            "voice_enabled": null,
+        }));
+        assert_eq!(state.voice_enabled(), None);
+        assert_eq!(state.voice_toggle_action(), CliAction::VoiceEnable);
 
         assert_eq!(
             CliAction::VoiceEnable.args(),
@@ -3187,7 +3202,7 @@ mod tests {
         assert_ne!(symbols[1], symbols[2]);
 
         let mut state = GuiState::new();
-        state.snapshot.voice_game_state = Some("enabled".to_owned());
+        state.snapshot.voice_enabled = Some(true);
         let ctx = eframe::egui::Context::default();
         let input = eframe::egui::RawInput {
             screen_rect: Some(eframe::egui::Rect::from_min_size(

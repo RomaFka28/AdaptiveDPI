@@ -133,11 +133,11 @@ ID `B01–B16` приведены в точное соответствие с `r
 | Поток | Ветка | Статус | Что входит |
 | :--- | :--- | :--- | :--- |
 | **3A** | `feat/w3a-ipv6-tcp` | В плане / в работе | `D03`: IPv6 TCP data-path (разбор, фильтрация, стратегии, тесты). |
-| **3B** | `feat/w3b-tls-ech` | В плане / в работе | `D05`: поддержка TLS ECH (`0xfe0d`). |
-| **3C** | `feat/w3c-b12-lite` | В плане / в работе | `B12-lite`: проброс `ClassificationEvidence::label()`. |
-| **3D** | `feat/w3d-b13-preview-diff` | В плане / в работе | `B13`: семантический diff профилей в `ConfigCommand::Preview` + `invalidates_learned_state`. |
-| **3E** | `feat/w3e-b14-benches-macos` | В плане / в работе | `B14` + `macOS sync`: локальные `[[bench]]` и синхронизация изменений с `adpi-macos-packet`. |
-| **3F** | `feat/w3f-voice-gui-a11y-docs` | В работе | `adpi-cli voice enable\|disable`, тумблер `[voice]` и базовый a11y/keyboard-проход в GUI, синхронизация `docs/roadmap-v1.3.md`. |
+| **3B** | `feat/w3b-ech-evidence` | В плане / в работе | `D05` + `B12-lite`: поддержка TLS ECH (`0xfe0d`) и проброс `ClassificationEvidence::label()`. |
+| **3C** | `feat/w3c-config-preview-diff` | В плане / в работе | `B13`: семантический diff профилей в `ConfigCommand::Preview` + `invalidates_learned_state`. |
+| **3D** | `feat/w3d-benches` | В плане / в работе | `B14`: локальные/предрелизные `[[bench]]`. |
+| **3E** | `feat/w3e-macos-sync` | В плане / в работе | `macOS sync`: синхронизация изменений с `adpi-macos-packet`. |
+| **3F** | `feat/w3f-voice-gui-a11y-docs` | В работе | `voice CLI+GUI`, `a11y`, `roadmap`: `adpi-cli voice enable\|disable`, тумблер `[voice]` и базовый a11y/keyboard-проход в GUI, синхронизация `docs/roadmap-v1.3.md`. |
 
 ### Задачи Волны 3 (P2)
 

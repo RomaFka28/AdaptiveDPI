@@ -236,13 +236,66 @@ fn detect_line_ending(raw: &str) -> &'static str {
     }
 }
 
-fn is_table_header(trimmed: &str) -> Option<&str> {
-    let rest = trimmed.strip_prefix('[')?;
-    if rest.starts_with('[') {
+enum TableHeader<'a> {
+    Standard(&'a str),
+    Array,
+}
+
+fn split_inline_comment(s: &str) -> (&str, &str) {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => {
+                let code = s[..idx].trim_end();
+                return (code, &s[code.len()..]);
+            }
+            _ => {}
+        }
+    }
+    (s.trim_end(), "")
+}
+
+fn parse_table_header(trimmed: &str) -> Option<TableHeader<'_>> {
+    let (code, _) = split_inline_comment(trimmed);
+    if let Some(rest) = code.strip_prefix("[[") {
+        if rest.ends_with("]]") {
+            return Some(TableHeader::Array);
+        }
         return None;
     }
+    let rest = code.strip_prefix('[')?;
     let name = rest.strip_suffix(']')?.trim();
-    Some(name)
+    if name.is_empty() {
+        return None;
+    }
+    Some(TableHeader::Standard(name))
+}
+
+fn is_table_header(trimmed: &str) -> Option<&str> {
+    match parse_table_header(trimmed) {
+        Some(TableHeader::Standard(name)) => Some(name),
+        Some(TableHeader::Array) | None => None,
+    }
 }
 
 fn set_key_in_section(lines: &mut Vec<String>, section: &str, key: &str, value: &str) -> bool {
@@ -251,20 +304,24 @@ fn set_key_in_section(lines: &mut Vec<String>, section: &str, key: &str, value: 
 
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if let Some(header) = is_table_header(trimmed) {
+        if let Some(header) = parse_table_header(trimmed) {
             if in_section {
                 section_end = Some(idx);
                 break;
             }
-            if header == section {
+            if matches!(header, TableHeader::Standard(name) if name == section) {
                 in_section = true;
             }
             continue;
         }
-        if in_section {
-            if let Some((lhs, _)) = trimmed.split_once('=') {
-                if lhs.trim() == key && !trimmed.starts_with('#') {
-                    lines[idx] = format!("{key} = {value}");
+        if in_section && !trimmed.starts_with('#') {
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                if lhs.trim() == key {
+                    let (raw_value, trailing_comment) = split_inline_comment(rhs);
+                    if raw_value.trim() != value {
+                        let indent = &line[..line.len() - line.trim_start().len()];
+                        lines[idx] = format!("{indent}{key} = {value}{trailing_comment}");
+                    }
                     return true;
                 }
             }
@@ -319,12 +376,12 @@ fn patch_service_toml_voice(
             let mut insert_at = lines.len();
             let mut in_voice = false;
             for (idx, line) in lines.iter().enumerate() {
-                if let Some(header) = is_table_header(line.trim()) {
+                if let Some(header) = parse_table_header(line.trim()) {
                     if in_voice {
                         insert_at = idx;
                         break;
                     }
-                    if header == "voice" {
+                    if matches!(header, TableHeader::Standard("voice")) {
                         in_voice = true;
                     }
                 }
@@ -383,7 +440,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)
+        adpi_win::vpn::replace_file_atomic(&temp, path)
     })();
     if outcome.is_err() {
         let _ = fs::remove_file(&temp);
@@ -507,5 +564,71 @@ mod tests {
         assert!(!disabled.voice_enabled);
         assert!(!disabled.filter_udp);
         assert!(!disabled.service_toml.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn preserves_inline_comments_and_is_idempotent() {
+        let svc = base_service_toml(
+            false,
+            false,
+            true,
+            false,
+            "\n[voice]\nenabled = false  # voice note\n\n[voice.fake]\nttl = 0\nrepeats = 6\n",
+        )
+        .replace("[filter]", "[filter] # note")
+        .replace("udp = false", "udp = false  # udp note");
+
+        let enabled = toggle_voice_in_bundle(&svc, DOMAINS_TOML, STRATEGIES_TOML, None, true)
+            .expect("enable");
+        assert!(enabled.service_toml.contains("[filter] # note"));
+        assert!(enabled.service_toml.contains("udp = true  # udp note"));
+        assert!(enabled
+            .service_toml
+            .contains("enabled = true  # voice note"));
+        assert_ne!(enabled.service_toml, svc);
+
+        let enabled_again = toggle_voice_in_bundle(
+            &enabled.service_toml,
+            DOMAINS_TOML,
+            STRATEGIES_TOML,
+            None,
+            true,
+        )
+        .expect("idempotent enable");
+        assert_eq!(
+            enabled_again.service_toml, enabled.service_toml,
+            "idempotent enable must not alter file bytes (no spurious restart_required)"
+        );
+    }
+
+    #[test]
+    fn table_header_strips_comment_and_terminates_on_array_table() {
+        assert_eq!(is_table_header("[filter] # note"), Some("filter"));
+        assert_eq!(is_table_header("[[items]] # arr"), None);
+
+        let mut lines = vec![
+            "[filter] # note".to_owned(),
+            "udp = false".to_owned(),
+            "[[items]]".to_owned(),
+            "udp = true".to_owned(),
+        ];
+        assert!(set_key_in_section(&mut lines, "filter", "udp", "true"));
+        assert_eq!(lines[1], "udp = true");
+        assert_eq!(lines[3], "udp = true");
+
+        let mut lines_missing = vec![
+            "[filter] # note".to_owned(),
+            "[[items]] # arr".to_owned(),
+            "udp = false".to_owned(),
+        ];
+        assert!(set_key_in_section(
+            &mut lines_missing,
+            "filter",
+            "udp",
+            "true"
+        ));
+        assert_eq!(lines_missing[1], "udp = true");
+        assert_eq!(lines_missing[2], "[[items]] # arr");
+        assert_eq!(lines_missing[3], "udp = false");
     }
 }

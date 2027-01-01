@@ -275,12 +275,7 @@ impl GuiState {
     /// Returns whether the `[voice]` UDP contour is reported enabled, disabled, or unknown.
     #[must_use]
     pub fn voice_enabled(&self) -> Option<bool> {
-        let raw = self.snapshot.voice_game_state.as_deref()?;
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "enabled" | "active" | "on" | "healthy" => Some(true),
-            "disabled" | "off" | "inactive" => Some(false),
-            _ => None,
-        }
+        self.snapshot.voice_enabled
     }
 
     /// Returns the `CliAction` triggered by toggling `[voice]` in `service.toml`.
