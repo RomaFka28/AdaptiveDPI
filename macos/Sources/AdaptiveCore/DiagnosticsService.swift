@@ -176,4 +176,531 @@ public enum DiagnosticsService {
             )
         ]
     }
+
+    // MARK: - B01 Granular Diagnosis Schema
+
+    /// Schema version matching `crates/adpi-cli/src/commands/diagnose.rs` (`DIAGNOSE_SCHEMA_VERSION`).
+    public static let diagnosisSchemaVersion: Int = 1
+
+    /// Classifies certainty for a verdict code given control-site reachability.
+    /// `likelyDPI` is strictly gated on `controlOK == true`.
+    public static func certainty(for code: DiagnosisCode, controlOK: Bool) -> DiagnosisCertainty {
+        switch code {
+        case .ok:
+            return .confirmedOK
+        case .dnsBlocked, .tlsFailed:
+            return controlOK ? .likelyDPI : .observedFailure
+        case .tcpRefused, .tcpTimeout, .tcpReset, .tcpUnreachable:
+            return .observedFailure
+        case .nxdomain, .inconclusive:
+            return .inconclusive
+        }
+    }
+
+    /// Builds a structured verdict matching the shared JSON schema (`schema_version: 1`).
+    public static func makeVerdict(
+        code: DiagnosisCode,
+        controlOK: Bool,
+        hint: String
+    ) -> DiagnosisVerdict {
+        DiagnosisVerdict(
+            schemaVersion: diagnosisSchemaVersion,
+            verdict: code,
+            outcomeClass: code,
+            certainty: certainty(for: code, controlOK: controlOK),
+            hint: hint
+        )
+    }
+
+    // MARK: - B03 Public Report Redaction
+
+    /// Default allowlisted control domains kept readable in public diagnostic reports.
+    public static let defaultAllowlistDomains: Set<String> = ["example.com"]
+
+    /// Sanitizes free-form diagnostic text for safe public sharing (GitHub Issues).
+    public static func sanitizePublicReport(
+        _ input: String,
+        allowlistDomains: Set<String> = defaultAllowlistDomains
+    ) -> String {
+        var sanitizer = PublicReportSanitizer(allowlistDomains: allowlistDomains)
+        return sanitizer.sanitize(input)
+    }
+
+    /// Encodes a public-safe diagnostics JSON report with `"schema_version": 1`.
+    public static func exportPublicDiagnosticsJSON(
+        verdicts: [DiagnosisVerdict],
+        logs: [RedactedLogEntry] = [],
+        allowlistDomains: Set<String> = defaultAllowlistDomains
+    ) -> String {
+        var sanitizer = PublicReportSanitizer(allowlistDomains: allowlistDomains)
+        let sanitizedVerdicts = verdicts.map { entry in
+            DiagnosisVerdict(
+                schemaVersion: diagnosisSchemaVersion,
+                verdict: entry.verdict,
+                outcomeClass: entry.outcomeClass,
+                certainty: entry.certainty,
+                hint: sanitizer.sanitize(entry.hint)
+            )
+        }
+        let sanitizedLogs = logs.map { entry in
+            PublicLogEntry(
+                category: sanitizer.sanitize(entry.category),
+                message: sanitizer.sanitize(entry.message)
+            )
+        }
+        let report = PublicDiagnosticsReport(
+            schemaVersion: diagnosisSchemaVersion,
+            verdicts: sanitizedVerdicts,
+            logs: sanitizedLogs
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(report),
+              let json = String(data: data, encoding: .utf8) else {
+            return "{\"schema_version\":\(diagnosisSchemaVersion),\"verdicts\":[],\"logs\":[]}"
+        }
+        return json
+    }
+}
+
+/// Granular diagnosis verdict codes synced with `crates/adpi-cli/src/commands/diagnose.rs`.
+public enum DiagnosisCode: String, Sendable, Codable, Equatable {
+    case ok = "ok"
+    case nxdomain = "nxdomain"
+    case dnsBlocked = "dns_blocked"
+    case tcpRefused = "tcp_refused"
+    case tcpReset = "tcp_reset"
+    case tcpTimeout = "tcp_timeout"
+    case tcpUnreachable = "tcp_unreachable"
+    case tlsFailed = "tls_failed"
+    case inconclusive = "inconclusive"
+}
+
+/// Certainty classification synced with `certainty_for_verdict` in `diagnose.rs`.
+public enum DiagnosisCertainty: String, Sendable, Codable, Equatable {
+    case confirmedOK = "confirmed_ok"
+    case likelyDPI = "likely_dpi"
+    case observedFailure = "observed_failure"
+    case inconclusive = "inconclusive"
+}
+
+/// Structured diagnosis verdict payload matching the CLI JSON contract (`schema_version: 1`).
+public struct DiagnosisVerdict: Sendable, Codable, Equatable {
+    public let schemaVersion: Int
+    public let verdict: DiagnosisCode
+    public let outcomeClass: DiagnosisCode
+    public let certainty: DiagnosisCertainty
+    public let hint: String
+
+    public init(
+        schemaVersion: Int = DiagnosticsService.diagnosisSchemaVersion,
+        verdict: DiagnosisCode,
+        outcomeClass: DiagnosisCode,
+        certainty: DiagnosisCertainty,
+        hint: String
+    ) {
+        self.schemaVersion = schemaVersion
+        self.verdict = verdict
+        self.outcomeClass = outcomeClass
+        self.certainty = certainty
+        self.hint = hint
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case verdict
+        case outcomeClass = "outcome_class"
+        case certainty
+        case hint
+    }
+}
+
+private struct PublicLogEntry: Sendable, Codable, Equatable {
+    let category: String
+    let message: String
+}
+
+private struct PublicDiagnosticsReport: Sendable, Codable, Equatable {
+    let schemaVersion: Int
+    let verdicts: [DiagnosisVerdict]
+    let logs: [PublicLogEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case verdicts
+        case logs
+    }
+}
+
+/// Stateful public-report sanitizer synced with `crates/adpi-model/src/redact.rs` (`SanitizeMode::Public`).
+///
+/// Preserves deterministic `<IP-N>` and `<DOMAIN-N>` aliases within a single report,
+/// masks secrets/tokens/credentials, and redacts `/Users/<user>` and `/home/<user>` home paths.
+public struct PublicReportSanitizer: Sendable {
+    public static let redactedMarker = "[REDACTED]"
+    public static let userMarker = "<user>"
+
+    private static let secretKeys: Set<String> = [
+        "token", "secret", "password", "passwd", "passphrase", "pwd",
+        "api_key", "api-key", "apikey", "x-api-key",
+        "access_token", "refresh_token", "id_token", "client_secret",
+        "authorization", "proxy-authorization", "proxy_authorization", "proxyauthorization",
+        "credential", "private_key", "private-key",
+        "cookie", "set-cookie", "session"
+    ]
+
+    private static let nonDomainTLDs: Set<String> = [
+        "log", "toml", "yaml", "yml", "json", "txt", "exe", "dll", "ps1", "psm1", "md", "rs",
+        "swift", "sys", "bak", "cfg", "ini", "conf", "xml", "csv", "tmp", "lock", "cat", "inf",
+        "pdb", "zip", "tar", "gz", "7z", "png", "jpg", "jpeg", "svg", "ico", "html", "css",
+        "js", "ts", "tsx", "jsx", "map", "ipv4", "ipv6", "status", "verdict", "error", "ok",
+        "ms", "enabled", "state", "mode", "code", "hint", "name", "label", "summary", "path",
+        "file", "dir", "key", "val", "value", "len", "raw", "count", "total", "bytes"
+    ]
+
+    private static let githubTokenPrefixes = [
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"
+    ]
+
+    private var ipMap: [String: String] = [:]
+    private var ipCounter: Int = 0
+    private var domainMap: [String: String] = [:]
+    private var domainCounter: Int = 0
+    private var allowlistDomains: Set<String>
+
+    public init(allowlistDomains: Set<String> = DiagnosticsService.defaultAllowlistDomains) {
+        self.allowlistDomains = Set(allowlistDomains.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                .lowercased()
+        }.filter { !$0.isEmpty })
+    }
+
+    public mutating func allowDomain(_ domain: String) {
+        let normalized = domain
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+        if !normalized.isEmpty {
+            allowlistDomains.insert(normalized)
+        }
+    }
+
+    public mutating func sanitize(_ input: String) -> String {
+        let lines = input.split(separator: "\n", omittingEmptySubsequences: false)
+        return lines.map { rawLine in
+            var s = String(rawLine)
+            s = Self.redactProxyURLs(s)
+            s = Self.redactBearerAndBasicTokens(s)
+            s = Self.redactKeyValues(s)
+            s = Self.redactGitHubTokens(s)
+            s = Self.redactUserPaths(s)
+            s = pseudonymizeIPs(s)
+            s = pseudonymizeDomains(s)
+            return s
+        }.joined(separator: "\n")
+    }
+
+    public mutating func sanitizeDomain(_ domain: String) -> String {
+        let trimmed = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let normalized = trimmed
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+        if allowlistDomains.contains(normalized) {
+            return trimmed
+        }
+        return domainPseudonym(for: normalized)
+    }
+
+    private mutating func ipPseudonym(for key: String) -> String {
+        if let existing = ipMap[key] {
+            return existing
+        }
+        ipCounter += 1
+        let alias = "<IP-\(ipCounter)>"
+        ipMap[key] = alias
+        return alias
+    }
+
+    private mutating func domainPseudonym(for key: String) -> String {
+        if let existing = domainMap[key] {
+            return existing
+        }
+        domainCounter += 1
+        let alias = "<DOMAIN-\(domainCounter)>"
+        domainMap[key] = alias
+        return alias
+    }
+
+    private static func isPreservedIPv4(_ octets: [UInt8]) -> Bool {
+        guard octets.count == 4 else { return false }
+        let a = octets[0]
+        let b = octets[1]
+        if a == 127 { return true } // loopback
+        if octets == [0, 0, 0, 0] { return true } // unspecified
+        if octets == [255, 255, 255, 255] { return true } // broadcast
+        if a >= 224 && a <= 239 { return true } // multicast
+        if a == 169 && b == 254 { return true } // link-local
+        return false
+    }
+
+    private static func parseIPv4Octets(_ token: String) -> [UInt8]? {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var octets: [UInt8] = []
+        octets.reserveCapacity(4)
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3,
+                  part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let value = UInt8(part) else {
+                return nil
+            }
+            if part.count > 1 && part.first == "0" {
+                return nil
+            }
+            octets.append(value)
+        }
+        return octets
+    }
+
+    private static func isPreservedIPv6(_ token: String) -> Bool {
+        let lower = token.lowercased()
+        if lower == "::1" || lower == "::" { return true }
+        if lower.hasPrefix("ff") { return true }
+        if lower.hasPrefix("fe8") || lower.hasPrefix("fe9") || lower.hasPrefix("fea") || lower.hasPrefix("feb") {
+            return true
+        }
+        if lower.hasPrefix("fec") || lower.hasPrefix("fed") || lower.hasPrefix("fee") || lower.hasPrefix("fef") {
+            return true
+        }
+        return false
+    }
+
+    private static func isLikelyIPv6(_ token: String) -> Bool {
+        guard token.contains(":") else { return false }
+        let allowed = CharacterSet(charactersIn: "0123456789abcdefABCDEF:")
+        guard token.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
+        let parts = token.split(separator: ":", omittingEmptySubsequences: false)
+        return parts.count >= 3 && parts.count <= 9
+    }
+
+    private mutating func pseudonymizeIPs(_ line: String) -> String {
+        let pattern = #"(?<![A-Za-z0-9_.])(?:\d{1,3}(?:\.\d{1,3}){3}|(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?![A-Za-z0-9_])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
+        let ns = line as NSString
+        let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return line }
+
+        var result = ""
+        var lastEnd = 0
+        for match in matches {
+            let range = match.range
+            if range.location > lastEnd {
+                result += ns.substring(with: NSRange(location: lastEnd, length: range.location - lastEnd))
+            }
+            let token = ns.substring(with: range)
+            if let octets = Self.parseIPv4Octets(token) {
+                if Self.isPreservedIPv4(octets) {
+                    result += token
+                } else {
+                    result += ipPseudonym(for: token)
+                }
+            } else if Self.isLikelyIPv6(token) {
+                if Self.isPreservedIPv6(token) {
+                    result += token
+                } else {
+                    result += ipPseudonym(for: token.lowercased())
+                }
+            } else {
+                result += token
+            }
+            lastEnd = range.location + range.length
+        }
+        if lastEnd < ns.length {
+            result += ns.substring(with: NSRange(location: lastEnd, length: ns.length - lastEnd))
+        }
+        return result
+    }
+
+    private static func isKnownPlaceholder(_ token: String) -> Bool {
+        if token == "user" || token == "host" || token == "share" { return true }
+        if token.hasPrefix("DOMAIN-") {
+            let suffix = token.dropFirst("DOMAIN-".count)
+            return !suffix.isEmpty && suffix.allSatisfy({ $0.isASCII && $0.isNumber })
+        }
+        if token.hasPrefix("IP-") {
+            let suffix = token.dropFirst("IP-".count)
+            return !suffix.isEmpty && suffix.allSatisfy({ $0.isASCII && $0.isNumber })
+        }
+        return false
+    }
+
+    private static func isDomainLike(_ token: String) -> Bool {
+        let trimmed = token.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard trimmed.contains(".") else { return false }
+        let labels = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63 else { return false }
+            guard label.first != "-", label.last != "-" else { return false }
+            guard label.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else { return false }
+        }
+        let tld = String(labels.last!).lowercased()
+        guard tld.count >= 2, tld.count <= 24, tld.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+            return false
+        }
+        if nonDomainTLDs.contains(tld) { return false }
+        return true
+    }
+
+    private mutating func pseudonymizeDomains(_ line: String) -> String {
+        let pattern = #"<(?:user|host|share|DOMAIN-\d+|IP-\d+)>|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
+        let ns = line as NSString
+        let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return line }
+
+        var result = ""
+        var lastEnd = 0
+        for match in matches {
+            let range = match.range
+            if range.location > lastEnd {
+                result += ns.substring(with: NSRange(location: lastEnd, length: range.location - lastEnd))
+            }
+            let token = ns.substring(with: range)
+            if token.hasPrefix("<"), token.hasSuffix(">") {
+                let inner = String(token.dropFirst().dropLast())
+                if Self.isKnownPlaceholder(inner) {
+                    result += token
+                } else {
+                    result += token
+                }
+            } else if Self.isDomainLike(token) {
+                let normalized = token.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                if allowlistDomains.contains(normalized) {
+                    result += token
+                } else {
+                    result += domainPseudonym(for: normalized)
+                }
+            } else {
+                result += token
+            }
+            lastEnd = range.location + range.length
+        }
+        if lastEnd < ns.length {
+            result += ns.substring(with: NSRange(location: lastEnd, length: ns.length - lastEnd))
+        }
+        return result
+    }
+
+    private static func redactProxyURLs(_ line: String) -> String {
+        let pattern = #"(?i)([a-z][a-z0-9+.-]*://)([^/\s@]+)@"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
+        return regex.stringByReplacingMatches(
+            in: line,
+            range: NSRange(location: 0, length: (line as NSString).length),
+            withTemplate: "$1\(redactedMarker)@"
+        )
+    }
+
+    private static func redactBearerAndBasicTokens(_ line: String) -> String {
+        let pattern = #"(?i)(?<![A-Za-z0-9_])(bearer|basic|token)\s+([^\s"',;)}]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
+        let ns = line as NSString
+        let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return line }
+
+        var result = ""
+        var lastEnd = 0
+        for match in matches {
+            let range = match.range
+            if range.location > lastEnd {
+                result += ns.substring(with: NSRange(location: lastEnd, length: range.location - lastEnd))
+            }
+            let scheme = ns.substring(with: match.range(at: 1))
+            let token = ns.substring(with: match.range(at: 2))
+            let lowerScheme = scheme.lowercased()
+            let shouldRedact: Bool
+            if lowerScheme == "bearer" {
+                shouldRedact = !token.isEmpty
+            } else {
+                let hasTokenChar = token.contains(where: { ch in
+                    ch.isASCII && (ch.isNumber || "._-+/=".contains(ch))
+                })
+                shouldRedact = token.count >= 8 && hasTokenChar
+            }
+            if shouldRedact {
+                result += "\(scheme) \(redactedMarker)"
+            } else {
+                result += ns.substring(with: range)
+            }
+            lastEnd = range.location + range.length
+        }
+        if lastEnd < ns.length {
+            result += ns.substring(with: NSRange(location: lastEnd, length: ns.length - lastEnd))
+        }
+        return result
+    }
+
+    private static func redactGitHubTokens(_ line: String) -> String {
+        let prefixAlt = githubTokenPrefixes.joined(separator: "|")
+        let pattern = "(?<![A-Za-z0-9_])(?:\(prefixAlt))[A-Za-z0-9_]{16,}"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
+        return regex.stringByReplacingMatches(
+            in: line,
+            range: NSRange(location: 0, length: (line as NSString).length),
+            withTemplate: redactedMarker
+        )
+    }
+
+    private static func redactKeyValues(_ line: String) -> String {
+        let pattern = #"(?i)(?<![A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_-]*)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;)}]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
+        let ns = line as NSString
+        let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return line }
+
+        var result = ""
+        var lastEnd = 0
+        for match in matches {
+            let range = match.range
+            if range.location > lastEnd {
+                result += ns.substring(with: NSRange(location: lastEnd, length: range.location - lastEnd))
+            }
+            let key = ns.substring(with: match.range(at: 1))
+            let sep = ns.substring(with: match.range(at: 2))
+            if secretKeys.contains(key.lowercased()) {
+                result += "\(key)\(sep)\(redactedMarker)"
+            } else {
+                result += ns.substring(with: range)
+            }
+            lastEnd = range.location + range.length
+        }
+        if lastEnd < ns.length {
+            result += ns.substring(with: NSRange(location: lastEnd, length: ns.length - lastEnd))
+        }
+        return result
+    }
+
+    private static func redactUserPaths(_ line: String) -> String {
+        var s = line
+        let posixPattern = #"(/(?:Users|home)/)[^/\s"'\\,:;]+"#
+        if let regex = try? NSRegularExpression(pattern: posixPattern) {
+            s = regex.stringByReplacingMatches(
+                in: s,
+                range: NSRange(location: 0, length: (s as NSString).length),
+                withTemplate: "$1\(userMarker)"
+            )
+        }
+        let winPattern = #"(?i)(\\(?:Users|home)\\)[^\\\s"'/:;]+"#
+        if let regex = try? NSRegularExpression(pattern: winPattern) {
+            s = regex.stringByReplacingMatches(
+                in: s,
+                range: NSRange(location: 0, length: (s as NSString).length),
+                withTemplate: "$1\(userMarker)"
+            )
+        }
+        return s
+    }
 }

@@ -733,4 +733,59 @@ final class AdaptiveCoreTests: XCTestCase {
             ["128.116.123.3", "142.250.185.78"]
         )
     }
+
+    func testDiagnosisCodesCertaintyAndSchemaVersion() throws {
+        XCTAssertEqual(DiagnosticsService.diagnosisSchemaVersion, 1)
+        XCTAssertEqual(DiagnosticsService.certainty(for: .ok, controlOK: true), .confirmedOK)
+        XCTAssertEqual(DiagnosticsService.certainty(for: .ok, controlOK: false), .confirmedOK)
+        XCTAssertEqual(DiagnosticsService.certainty(for: .dnsBlocked, controlOK: true), .likelyDPI)
+        XCTAssertEqual(DiagnosticsService.certainty(for: .dnsBlocked, controlOK: false), .observedFailure)
+        XCTAssertEqual(DiagnosticsService.certainty(for: .tlsFailed, controlOK: true), .likelyDPI)
+        XCTAssertEqual(DiagnosticsService.certainty(for: .tlsFailed, controlOK: false), .observedFailure)
+        for code in [DiagnosisCode.tcpRefused, .tcpReset, .tcpTimeout, .tcpUnreachable] {
+            XCTAssertEqual(DiagnosticsService.certainty(for: code, controlOK: true), .observedFailure)
+            XCTAssertEqual(DiagnosticsService.certainty(for: code, controlOK: false), .observedFailure)
+        }
+
+        let verdict = DiagnosticsService.makeVerdict(
+            code: .tcpRefused,
+            controlOK: true,
+            hint: "TCP port 443 refused"
+        )
+        let data = try JSONEncoder().encode(verdict)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(obj["schema_version"] as? Int, 1)
+        XCTAssertEqual(obj["verdict"] as? String, "tcp_refused")
+        XCTAssertEqual(obj["outcome_class"] as? String, "tcp_refused")
+        XCTAssertEqual(obj["certainty"] as? String, "observed_failure")
+    }
+
+    func testPublicReportSanitizerRedactsAndPseudonymizes() {
+        var sanitizer = PublicReportSanitizer()
+        let raw = """
+        user path: /Users/roman/Desktop/secret.txt
+        proxy: http://alice:superpass@203.0.113.10:7890
+        repeat ip: 203.0.113.10 and other 198.51.100.7 and loopback 127.0.0.1
+        token=abcdef1234567890
+        ghp_1234567890abcdef123456
+        Basic information stays readable
+        control example.com private youtube.com again youtube.com
+        """
+        let out = sanitizer.sanitize(raw)
+        XCTAssertTrue(out.contains("/Users/<user>/Desktop/secret.txt"))
+        XCTAssertFalse(out.contains("roman"))
+        XCTAssertFalse(out.contains("superpass"))
+        XCTAssertFalse(out.contains("203.0.113.10"))
+        XCTAssertFalse(out.contains("198.51.100.7"))
+        XCTAssertTrue(out.contains("127.0.0.1"))
+        XCTAssertTrue(out.contains("<IP-1>:7890"))
+        XCTAssertEqual(out.components(separatedBy: "<IP-1>").count - 1, 2)
+        XCTAssertTrue(out.contains("<IP-2>"))
+        XCTAssertTrue(out.contains("token=[REDACTED]"))
+        XCTAssertFalse(out.contains("ghp_1234567890abcdef123456"))
+        XCTAssertTrue(out.contains("Basic information stays readable"))
+        XCTAssertTrue(out.contains("example.com"))
+        XCTAssertFalse(out.contains("youtube.com"))
+        XCTAssertEqual(out.components(separatedBy: "<DOMAIN-1>").count - 1, 2)
+    }
 }
