@@ -40,7 +40,7 @@ ID `B01–B16` приведены в точное соответствие с `r
 | `D02` | P0 | 1B | `calibrate --extended`, расширение кандидатов `youtube` / `discord` / `x` в `config/domains.toml` | `adpi-cli`, `config/domains.toml` |
 | `U01` | P0 | 1C | Allowlist `command_requires_admin`, `SingleInstanceGuard`, `TransportIpcClient` для тихого опроса GUI, ресайз `840x560`, `ActionSlot`, `Escape` | `adpi-ipc`, `adpi-service`, `adpi-gui` |
 | `B02` | P1 | 2 | Детализация фаз TCP / HTTPS / результата сервиса (`doh::probe_tls_detailed`, Win32-коды ошибок, HTTP-статус, `endpoint_matched`) | `adpi-cli`, `adpi-model` |
-| `B04` | P1 | 2 | Парное сравнение до/после калибровки (`current_configured vs winner`, 6 исходов включая регрессии, блок применения при регрессии/неполноте) + кнопка «Применить» в GUI (`adpi-cli`) | `adpi-cli`, `adpi-gui` |
+| `B04` | P1 | 2 | Парное сравнение до/после калибровки (`current_configured vs winner`, 6 исходов включая регрессии, блок применения при регрессии/неполноте) + кнопка «Применить» в GUI (вызов через `adpi-cli`) | `adpi-cli`, `adpi-gui` |
 | `B05` | P1 | 2 | Объяснение последнего решения селектора и ожидания (`SwitchHoldReason`, карантин, остаток бюджета, `dwell`, раскрытие строки Verdict Board в «Эксперт») | `adpi-core`, `adpi-service`, `adpi-gui` |
 | `B06` | P1 | 2 | Отделение локального лимита чтения Stage-2 (`STAGE2_MAX_BODY_BYTES = 24 * 1024`, `local_read_limit` в `crates/adpi-cli/src/commands/calibrate/probe.rs:25`) от сетевого сбоя без ослабления apply-gate | `adpi-cli` |
 | `B07` | P1 | 2 | Единый контракт состояния службы и владельца паузы (`pause_origin`, `driver_handle`, `state_seq`, честная Hero-карточка в GUI) | `adpi-service`, `adpi-ipc`, `adpi-gui` |
@@ -100,7 +100,7 @@ ID `B01–B16` приведены в точное соответствие с `r
 | :--- | :--- | :--- | :--- |
 | **1A** | `feat/w1a-diag-privacy` | Влита (`36f556e`) | `B01` + `B03`: честная уверенность диагноза и фикс мёртвого `"blocked"` в GUI; общий редактор `crates/adpi-model/src/redact.rs` (`SanitizeMode::Public`), `schema_version: 1` в `diagnose.rs` и `doctor.rs` (`doctor --issue`), предпросмотр в `adpi-gui`, синхронизация `scripts/collect-diag.ps1` и тестов. |
 | **1B** | `feat/w1b-dpi-engine` | Влита (`768a135`) | `D01` + `D02`: ML-KEM held-релиз `HostFakeSplit` / `seqovl_pattern`, `FAKE_TLS_MAX_TTL = 8 -> 16` (отдельно от `QUIC_FAKE_MAX_TTL = 8`), профиль `BrowserTls13` (`tls13_browser`), сохранение `PSH` при `disorder` MSS split (`adpi-core`, `adpi-strategies`, `adpi-win`, `adpi-macos-packet`), `calibrate --extended`, расширение кандидатов `youtube` / `discord` / `x` в `config/domains.toml`. |
-| **1C** | `feat/w1c-ipc-gui-hygiene` | В работе | `U01`: allowlist `command_requires_admin`, `SingleInstanceGuard`, `TransportIpcClient` для тихого опроса GUI, минимальный ресайз `840x560`, `ActionSlot`, закрытие/отмена по `Escape`. |
+| **1C** | `feat/w1c-ipc-gui-hygiene` | Выполнено (`4634db5`) | `U01`: allowlist `command_requires_admin`, `SingleInstanceGuard`, `TransportIpcClient` для тихого опроса GUI, минимальный ресайз `840x560`, `ActionSlot`, закрытие/отмена по `Escape`. |
 
 ---
 
@@ -110,7 +110,7 @@ ID `B01–B16` приведены в точное соответствие с `r
 
 1. **`B02` (`adpi-cli`, `adpi-model`)** — детализация фаз TCP / HTTPS / результата сервиса (`doh::probe_tls_detailed`, Win32-коды ошибок, HTTP-статус, `endpoint_matched`). *Зависимость*: 1A (`36f556e`).
 2. **`B06` (`adpi-cli`)** — отделение локального лимита чтения Stage-2 (`STAGE2_MAX_BODY_BYTES = 24 * 1024`, `local_read_limit` в `crates/adpi-cli/src/commands/calibrate/probe.rs:25`) от сетевого сбоя без ослабления apply-gate + доведение `schema_version: 1` в `calibrate/`. *Зависимость*: 1A (`36f556e`), 1B (`768a135`).
-3. **`B04` (`adpi-cli`, `adpi-gui`)** — парное сравнение до/после калибровки (`current_configured vs winner`, 6 исходов включая регрессии, блок применения при регрессии/неполноте) + кнопка «Применить» в GUI (`adpi-cli`). *Зависимость*: `B06`.
+3. **`B04` (`adpi-cli`, `adpi-gui`)** — парное сравнение до/после калибровки (`current_configured vs winner`, 6 исходов включая регрессии, блок применения при регрессии/неполноте) + кнопка «Применить» в GUI (вызов через `adpi-cli`). *Зависимость*: `B06`.
 4. **`B05` (`adpi-core`, `adpi-service`, `adpi-gui`)** — объяснение последнего решения селектора и ожидания (`SwitchHoldReason`, карантин, остаток бюджета, `dwell`, раскрытие строки Verdict Board в «Эксперт»). *Зависимость*: 1C (`feat/w1c-ipc-gui-hygiene`).
 5. **`B07` (`adpi-service`, `adpi-ipc`, `adpi-gui`)** — единый контракт состояния службы и владельца паузы (`pause_origin`, `driver_handle`, `state_seq`, честная Hero-карточка в GUI). *Зависимость*: 1C (`feat/w1c-ipc-gui-hygiene`).
 6. **`D04` (`adpi-core`, `adpi-strategies`, `adpi-config`)** — поддержка QUIC v2 (RFC 9369), per-domain `quic_action` и `UdpLen` / `IpFrag`. *Зависимость*: 1B (`768a135`).

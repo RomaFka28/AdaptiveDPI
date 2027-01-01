@@ -2798,9 +2798,7 @@ fn replay_seqovl_disorder_preserves_psh_on_logically_last_chunk_when_split_by_ms
         let view = PacketView::parse(&pkt.bytes, &pkt.addr).unwrap();
         let tcp = view.tcp().unwrap();
         let end_seq = tcp.header.seq.wrapping_add(tcp.payload.len() as u32);
-        if idx == 0
-            || (end_seq != max_end_seq && end_seq.wrapping_sub(max_end_seq) < 0x8000_0000)
-        {
+        if idx == 0 || (end_seq != max_end_seq && end_seq.wrapping_sub(max_end_seq) < 0x8000_0000) {
             max_end_seq = end_seq;
             max_end_idx = idx;
         }

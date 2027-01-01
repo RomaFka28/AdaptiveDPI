@@ -28,8 +28,8 @@ use self::apply::{
 use self::probe::order_candidate_strategies;
 use self::probe::{
     calibrate_one_domain_with_cache, check_control_domain,
-    order_candidate_strategies_with_extended, CalibrateProber, CalibrationCompleteness, SystemProber,
-    YouTubeCdnCache, CONTROL_DOMAIN,
+    order_candidate_strategies_with_extended, CalibrateProber, CalibrationCompleteness,
+    SystemProber, YouTubeCdnCache, CONTROL_DOMAIN,
 };
 use self::report::{append_apply_summary, render_report, CalibrationReport};
 use super::diagnose::OutputFormat;
@@ -724,7 +724,8 @@ fn run_with_session(
             return RunResult::failed(failure.code, failure.render(format == OutputFormat::Json))
         }
     };
-    let candidate_strategies = order_candidate_strategies_with_extended(&enabled_strategies, extended);
+    let candidate_strategies =
+        order_candidate_strategies_with_extended(&enabled_strategies, extended);
 
     let control = check_control_domain(prober);
     if !control.ok {

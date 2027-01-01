@@ -630,8 +630,7 @@ pub fn render_overview_tab(
                 egui::TextEdit::singleline(&mut state.diagnose_domain_input)
                     .hint_text("Проверка одного домена (например, youtube.com)"),
             );
-            let enter_pressed =
-                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if enter_pressed && !state.busy {
                 action = Some(UiAction::DiagnoseSingleDomain);
             }
@@ -640,11 +639,7 @@ pub fn render_overview_tab(
             }
         });
         if let Some(err) = &state.diagnose_domain_error {
-            ui.label(
-                RichText::new(err)
-                    .size(11.5_f32)
-                    .color(theme::ACCENT_RED),
-            );
+            ui.label(RichText::new(err).size(11.5_f32).color(theme::ACCENT_RED));
         }
 
         if state.last_action_slot == Some(ActionSlot::Overview)

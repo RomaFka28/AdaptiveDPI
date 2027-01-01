@@ -374,8 +374,8 @@ impl GuiState {
         if trimmed.parse::<std::net::IpAddr>().is_ok() {
             return Err("Укажите доменное имя, а не IP-адрес");
         }
-        let parsed = adpi_model::DomainName::parse(trimmed)
-            .map_err(|_| "Некорректный формат домена")?;
+        let parsed =
+            adpi_model::DomainName::parse(trimmed).map_err(|_| "Некорректный формат домена")?;
         let domain = parsed.as_str();
         if !domain.contains('.') {
             return Err("Некорректный формат домена");

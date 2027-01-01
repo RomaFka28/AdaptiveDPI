@@ -79,8 +79,8 @@ mod tests {
         let first = SingleInstanceGuard::try_acquire(&name)
             .expect("first acquire must succeed")
             .expect("first acquire must own mutex");
-        let second = SingleInstanceGuard::try_acquire(&name)
-            .expect("second acquire must not return error");
+        let second =
+            SingleInstanceGuard::try_acquire(&name).expect("second acquire must not return error");
         assert!(second.is_none(), "second acquire must report already held");
 
         drop(first);

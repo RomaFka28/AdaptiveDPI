@@ -185,7 +185,8 @@ impl Sanitizer {
             // Block when preceded by an alphanumeric/underscore/`'.'` char so keys like `id:203.0.113.10`
             // and `v6:2001:db8::1` never get swallowed into the IP token, while a single `:` is allowed.
             let starts_double_colon = rest.starts_with("::");
-            let prev_blocks = prev.is_some_and(|p| p.is_ascii_alphanumeric() || matches!(p, '_' | '.'));
+            let prev_blocks =
+                prev.is_some_and(|p| p.is_ascii_alphanumeric() || matches!(p, '_' | '.'));
             let is_cand_start = (ch.is_ascii_hexdigit() || starts_double_colon) && !prev_blocks;
 
             if is_cand_start {
@@ -473,9 +474,9 @@ fn redact_bearer_and_basic_tokens(line: &str) -> String {
                 !token.is_empty()
             } else {
                 token.len() >= 8
-                    && token
-                        .bytes()
-                        .any(|b| b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'='))
+                    && token.bytes().any(|b| {
+                        b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'=')
+                    })
             };
             rebuilt.push_str(&rest[..prefix_end]);
             if should_redact {
@@ -643,7 +644,9 @@ fn redact_unc_paths(line: &str) -> String {
                 if run_len == 2 || run_len == 4 {
                     let after_prefix = &line[i + run_len..];
                     // Handle extended-length UNC paths: \\?\UNC\server\share\file (and JSON-escaped form).
-                    let (unc_prefix_len, unc_body) = if let Some(rest) = after_prefix.strip_prefix("?\\UNC\\") {
+                    let (unc_prefix_len, unc_body) = if let Some(rest) =
+                        after_prefix.strip_prefix("?\\UNC\\")
+                    {
                         (run_len + "?\\UNC\\".len(), rest)
                     } else if let Some(rest) = after_prefix.strip_prefix("?\\unc\\") {
                         (run_len + "?\\unc\\".len(), rest)
@@ -659,7 +662,10 @@ fn redact_unc_paths(line: &str) -> String {
                     };
                     let host_end = unc_body
                         .find(|c: char| {
-                            matches!(c, '\\' | ' ' | '\t' | '"' | '\'' | '<' | '>' | '|' | ':' | ';')
+                            matches!(
+                                c,
+                                '\\' | ' ' | '\t' | '"' | '\'' | '<' | '>' | '|' | ':' | ';'
+                            )
                         })
                         .unwrap_or(unc_body.len());
                     let host = &unc_body[..host_end];
@@ -676,7 +682,15 @@ fn redact_unc_paths(line: &str) -> String {
                                 .find(|c: char| {
                                     matches!(
                                         c,
-                                        '\\' | ' ' | '\t' | '"' | '\'' | '<' | '>' | '|' | ':' | ';'
+                                        '\\' | ' '
+                                            | '\t'
+                                            | '"'
+                                            | '\''
+                                            | '<'
+                                            | '>'
+                                            | '|'
+                                            | ':'
+                                            | ';'
                                     )
                                 })
                                 .unwrap_or(after_sep.len());
@@ -731,7 +745,20 @@ fn redact_user_segments(line: &str, folder: &str) -> String {
                         .find(|c: char| {
                             matches!(
                                 c,
-                                '\\' | '/' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | '|' | ':' | ';' | ',' | ')' | '}' | ']'
+                                '\\' | '/'
+                                    | ' '
+                                    | '\t'
+                                    | '\r'
+                                    | '\n'
+                                    | '"'
+                                    | '\''
+                                    | '|'
+                                    | ':'
+                                    | ';'
+                                    | ','
+                                    | ')'
+                                    | '}'
+                                    | ']'
                             )
                         })
                         .unwrap_or(after_sep2.len());
@@ -810,10 +837,22 @@ domains=youtube.com youtube.com discord.com пример.рф example.com\n";
                 "leaked path token `{path_leak}` in:\n{out}"
             );
         }
-        assert!(out.contains(r"C:\Users\<user>\AppData\Local\AdaptiveDPI\adaptivedpi.log"), "{out}");
-        assert!(out.contains("/Users/<user>/Library/Application Support/AdaptiveDPI"), "{out}");
-        assert!(out.contains("/home/<user>/.config/adaptivedpi/settings.toml"), "{out}");
-        assert!(out.contains(r"\\<host>\<share>\Users\<user>\AppData"), "{out}");
+        assert!(
+            out.contains(r"C:\Users\<user>\AppData\Local\AdaptiveDPI\adaptivedpi.log"),
+            "{out}"
+        );
+        assert!(
+            out.contains("/Users/<user>/Library/Application Support/AdaptiveDPI"),
+            "{out}"
+        );
+        assert!(
+            out.contains("/home/<user>/.config/adaptivedpi/settings.toml"),
+            "{out}"
+        );
+        assert!(
+            out.contains(r"\\<host>\<share>\Users\<user>\AppData"),
+            "{out}"
+        );
 
         // Public IPs pseudonymized deterministically; special IPs, versions and timestamps preserved.
         assert!(!out.contains("203.0.113.10"), "{out}");
@@ -823,7 +862,10 @@ domains=youtube.com youtube.com discord.com пример.рф example.com\n";
         assert_eq!(out.matches("<IP-1>").count(), 2, "{out}");
         assert!(out.contains("<IP-2>"), "{out}");
         assert_eq!(out.matches("<IP-3>").count(), 2, "{out}");
-        assert!(out.contains("127.0.0.1 [::1]:10808 0.0.0.0 :: 169.254.10.20 fe80::1%12"), "{out}");
+        assert!(
+            out.contains("127.0.0.1 [::1]:10808 0.0.0.0 :: 169.254.10.20 fe80::1%12"),
+            "{out}"
+        );
         assert!(out.contains("version 1.2.1"), "{out}");
         assert!(out.contains("time 12:34:56"), "{out}");
         assert!(out.contains("iso 2026-12-28T12:34:56Z"), "{out}");
@@ -843,7 +885,8 @@ domains=youtube.com youtube.com discord.com пример.рф example.com\n";
 
     #[test]
     fn detailed_mode_masks_secrets_and_paths_but_keeps_ips_and_domains() {
-        let input = "token=secret123 path=C:\\Users\\Alice\\file.log host=youtube.com ip=203.0.113.10";
+        let input =
+            "token=secret123 path=C:\\Users\\Alice\\file.log host=youtube.com ip=203.0.113.10";
         let out = sanitize_text(input, SanitizeMode::Detailed);
         assert!(!out.contains("secret123"), "{out}");
         assert!(!out.contains("Alice"), "{out}");
@@ -853,7 +896,8 @@ domains=youtube.com youtube.com discord.com пример.рф example.com\n";
 
     #[test]
     fn json_escaped_user_and_unc_paths_stay_valid_json() {
-        let input = r#"{"path":"C:\\Users\\Alice\\AppData","unc":"\\\\fileserver\\teamshare\\doc.txt"}"#;
+        let input =
+            r#"{"path":"C:\\Users\\Alice\\AppData","unc":"\\\\fileserver\\teamshare\\doc.txt"}"#;
         let out = sanitize_public_report(input);
         assert!(!out.contains("Alice"), "{out}");
         assert!(!out.contains("fileserver"), "{out}");
