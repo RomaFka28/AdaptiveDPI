@@ -21,6 +21,11 @@ fn summary_json_reports_omitted_details_instead_of_truncation() {
             quarantined: Vec::new(),
             last_probe_outcome: "none".to_owned(),
             would_switch: None,
+            switch_hold_reason: None,
+            switch_budget_remaining: 0,
+            dwell_remaining_secs: 0,
+            success_guard_active: false,
+            sweep_backoff_remaining_secs: 0,
             strategies: Vec::new(),
             strategies_truncated: false,
             traffic: None,
@@ -59,6 +64,14 @@ fn selection_json_includes_per_strategy_counters() {
                 budget_remaining: 5,
                 age_seconds: 7,
             }),
+            switch_hold_reason: Some(super::SwitchHoldReasonView {
+                reason: "dwell_active".to_owned(),
+                remaining_secs: Some(15),
+            }),
+            switch_budget_remaining: 5,
+            dwell_remaining_secs: 15,
+            success_guard_active: true,
+            sweep_backoff_remaining_secs: 30,
             strategies: vec![super::StrategySelectionView {
                 strategy: "tls_split".to_owned(),
                 attempts: 4,
@@ -810,4 +823,198 @@ fn concurrent_config_apply_and_pause_do_not_deadlock() {
     }
     apply_handle.join().expect("apply thread panicked");
     pause_handle.join().expect("pause thread panicked");
+}
+
+#[test]
+fn status_json_reports_pause_origin_driver_handle_and_monotonic_state_seq() {
+    struct MockStatus {
+        open: AtomicBool,
+        paused: AtomicBool,
+        outcome: Mutex<Option<CloseOutcome>>,
+    }
+
+    impl DataPathStatus for MockStatus {
+        fn is_failed(&self) -> bool {
+            self.outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some_and(|o| o.is_failed())
+        }
+        fn is_open(&self) -> bool {
+            self.open.load(Ordering::SeqCst)
+        }
+        fn is_paused(&self) -> bool {
+            self.paused.load(Ordering::SeqCst)
+        }
+        fn is_closing(&self) -> bool {
+            false
+        }
+        fn is_self_closed(&self) -> bool {
+            false
+        }
+        fn close_outcome(&self) -> Option<CloseOutcome> {
+            *self
+                .outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        fn close(&self) -> CloseOutcome {
+            self.open.store(false, Ordering::SeqCst);
+            *self
+                .outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CloseOutcome::Closed);
+            CloseOutcome::Closed
+        }
+        fn pause(&self) -> Result<(), String> {
+            self.paused.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn resume(&self) -> Result<(), String> {
+            self.paused.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct MockOwner {
+        status: Arc<MockStatus>,
+        fail_close: bool,
+    }
+
+    impl DataPathOwner for MockOwner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            let status: Arc<MockStatus> = Arc::clone(&self.status);
+            status
+        }
+        fn stop(&mut self) {
+            self.status.open.store(false, Ordering::SeqCst);
+            *self
+                .status
+                .outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(if self.fail_close {
+                CloseOutcome::Failed
+            } else {
+                CloseOutcome::Closed
+            });
+        }
+    }
+
+    let app = ServiceApp::new(None);
+    let initial = app.status_json();
+    assert_eq!(initial["pause_origin"], json!("none"));
+    assert_eq!(initial["driver_handle"], json!("not_loaded"));
+    let seq0 = initial["state_seq"].as_u64().expect("state_seq u64");
+
+    let status_ok = Arc::new(MockStatus {
+        open: AtomicBool::new(true),
+        paused: AtomicBool::new(false),
+        outcome: Mutex::new(None),
+    });
+    app.attach_owned_data_path(Box::new(MockOwner {
+        status: Arc::clone(&status_ok),
+        fail_close: false,
+    }))
+    .expect("attach");
+    let seq1 = app.status_json()["state_seq"].as_u64().unwrap();
+    assert!(seq1 > seq0);
+
+    app.service_start().expect("start");
+    let running = app.status_json();
+    assert_eq!(running["pause_origin"], json!("none"));
+    assert_eq!(running["driver_handle"], json!("open_active"));
+    let seq2 = running["state_seq"].as_u64().unwrap();
+    assert!(seq2 > seq1);
+
+    // Manual pause keeps handle open_paused_direct and increments state_seq.
+    app.service_pause().expect("manual pause");
+    let paused = app.status_json();
+    assert_eq!(paused["pause_origin"], json!("manual"));
+    assert_eq!(paused["driver_handle"], json!("open_paused_direct"));
+    let seq3 = paused["state_seq"].as_u64().unwrap();
+    assert!(seq3 > seq2);
+
+    // VPN probe clear must NOT override manual pause.
+    let vpn_clear = adpi_win::vpn::VpnProbeReport {
+        checked: true,
+        ..adpi_win::vpn::VpnProbeReport::default()
+    };
+    app.apply_vpn_probe(&vpn_clear);
+    let still_manual = app.status_json();
+    assert_eq!(still_manual["pause_origin"], json!("manual"));
+    assert_eq!(still_manual["paused"], json!(true));
+    assert_eq!(still_manual["state_seq"].as_u64().unwrap(), seq3);
+
+    // Resume clears manual pause.
+    app.service_resume().expect("resume");
+    let resumed = app.status_json();
+    assert_eq!(resumed["pause_origin"], json!("none"));
+    assert_eq!(resumed["driver_handle"], json!("open_active"));
+    let seq4 = resumed["state_seq"].as_u64().unwrap();
+    assert!(seq4 > seq3);
+
+    // Clean stop releases driver handle.
+    app.service_stop().expect("stop");
+    let stopped = app.status_json();
+    assert_eq!(stopped["driver_handle"], json!("released"));
+    let seq5 = stopped["state_seq"].as_u64().unwrap();
+    assert!(seq5 > seq4);
+
+    // Failed close reports failed_leaked.
+    let leak_app = ServiceApp::new(None);
+    let status_fail = Arc::new(MockStatus {
+        open: AtomicBool::new(true),
+        paused: AtomicBool::new(false),
+        outcome: Mutex::new(None),
+    });
+    leak_app
+        .attach_owned_data_path(Box::new(MockOwner {
+            status: status_fail,
+            fail_close: true,
+        }))
+        .expect("attach leak");
+    leak_app.service_start().expect("start leak");
+    assert!(leak_app.service_stop().is_err());
+    assert_eq!(
+        leak_app.status_json()["driver_handle"],
+        json!("failed_leaked")
+    );
+}
+
+#[test]
+fn vpn_auto_pause_sets_origin_and_auto_resumes_when_cleared() {
+    let temp = TestConfigDir::new("vpn-pause-origin");
+    let sources = temp.sources("store", TEST_DOMAINS);
+    fs::write(
+        sources.join("service.toml"),
+        "version = 1\n\n[limits]\nstart_mode = \"demand\"\nauto_switch = false\npassive_failover = true\nvpn_auto_pause = true\nmax_switches_per_domain_per_hour = 6\nmin_dwell_seconds = 60\nhandshake_budget_micros = 5000\n\n[limits.updates]\nmode = \"automatic\"\nsource = \"github_releases\"\n",
+    )
+    .expect("write vpn_auto_pause service config");
+
+    let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+    app.service_start().expect("start");
+    let seq_start = app.status_json()["state_seq"].as_u64().unwrap();
+
+    let vpn_active = adpi_win::vpn::VpnProbeReport {
+        checked: true,
+        vpn_adapters: vec!["tun0".to_owned()],
+        best_route_via_vpn: true,
+        ..adpi_win::vpn::VpnProbeReport::default()
+    };
+    app.apply_vpn_probe(&vpn_active);
+    let auto_paused = app.status_json();
+    assert_eq!(auto_paused["pause_origin"], json!("vpn_auto"));
+    assert_eq!(auto_paused["paused"], json!(true));
+    let seq_paused = auto_paused["state_seq"].as_u64().unwrap();
+    assert!(seq_paused > seq_start);
+
+    let vpn_clear = adpi_win::vpn::VpnProbeReport {
+        checked: true,
+        ..adpi_win::vpn::VpnProbeReport::default()
+    };
+    app.apply_vpn_probe(&vpn_clear);
+    let auto_resumed = app.status_json();
+    assert_eq!(auto_resumed["pause_origin"], json!("none"));
+    assert_eq!(auto_resumed["paused"], json!(false));
+    assert!(auto_resumed["state_seq"].as_u64().unwrap() > seq_paused);
 }

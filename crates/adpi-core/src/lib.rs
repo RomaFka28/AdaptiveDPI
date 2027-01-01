@@ -39,7 +39,7 @@ pub use decision::{
     DEFAULT_HANDSHAKE_CAPACITY, MAX_DATA_PACKETS, MAX_FLOW_CAPACITY, MAX_HANDSHAKE_CAPACITY,
     MIN_FLOW_TTL,
 };
-pub use domain_state::{DomainState, WouldSwitch, WouldSwitchReason};
+pub use domain_state::{DomainState, SwitchHoldReason, WouldSwitch, WouldSwitchReason};
 pub use flow_table::{
     FlowEntry, FlowTable, FlowTableConfig, FlowUpdate, DEFAULT_FLOW_CAPACITY, DEFAULT_FLOW_TTL,
 };
