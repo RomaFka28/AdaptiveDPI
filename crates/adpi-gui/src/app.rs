@@ -180,11 +180,33 @@ impl AdaptiveDpiApp {
         self.autostart_rx = Some(rx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn close_confirmed(&self) -> bool {
+        self.close_confirmed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_close(&self) -> bool {
+        self.pending_close
+    }
+
+    /// Handles window close requests so closing via the titlebar X asks for confirmation
+    /// while the background service keeps running.
+    pub(crate) fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.state.close_notice =
+                Some("Служба продолжает работать в фоне. Закрыть окно интерфейса?".to_owned());
+        }
+    }
+
     /// Closes the active confirmation modal or Issue report preview when `Escape` is pressed.
     pub(crate) fn handle_escape_key(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.state.issue_report_preview.is_some() {
                 self.state.issue_report_preview = None;
+            } else if self.state.close_notice.is_some() {
+                self.state.close_notice = None;
             } else if self.state.confirm_uninstall {
                 self.state.confirm_uninstall = false;
             }
@@ -697,6 +719,7 @@ impl AdaptiveDpiApp {
                                         setup_path,
                                     }) => match launch_downloaded_setup(&setup_path) {
                                         Ok(()) => {
+                                            self.close_confirmed = true;
                                             self.pending_close = true;
                                             Some(format!(
                                                 "Запущен установщик v{version}. Окно закроется, чтобы обновить все файлы и сохранить настройки."
@@ -1041,6 +1064,7 @@ impl AdaptiveDpiApp {
             }
             UiAction::ConfirmCloseWindow => {
                 self.close_confirmed = true;
+                self.pending_close = true;
                 self.state.close_notice = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -1080,11 +1104,7 @@ impl eframe::App for AdaptiveDpiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.poll_tray_actions(ctx);
-        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.state.close_notice =
-                Some("Служба продолжает работать в фоне. Закрыть окно интерфейса?".to_owned());
-        }
+        self.handle_close_request(ctx);
         if self.pending_close {
             self.pending_close = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

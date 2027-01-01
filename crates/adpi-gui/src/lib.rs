@@ -2730,6 +2730,7 @@ mod tests {
         use crate::app::AdaptiveDpiApp;
         use crate::ipc_client::{CliOutput, CliRunner};
         use crate::views::UiAction;
+        use eframe::egui::{self, ViewportCommand, ViewportEvent, ViewportId};
         use std::sync::Arc;
 
         struct OkRunner;
@@ -2743,29 +2744,57 @@ mod tests {
             }
         }
 
-        let mut app = AdaptiveDpiApp::with_runner(Arc::new(OkRunner));
-        let ctx = eframe::egui::Context::default();
-        app.state_mut().close_notice =
-            Some("Служба продолжает работать в фоне. Закрыть окно интерфейса?".to_owned());
-
-        let input = eframe::egui::RawInput {
-            screen_rect: Some(eframe::egui::Rect::from_min_size(
-                eframe::egui::Pos2::ZERO,
-                eframe::egui::vec2(1040.0, 680.0),
-            )),
-            ..Default::default()
+        let make_close_input = || {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1040.0, 680.0),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(ViewportEvent::Close);
+            input
         };
-        let _ = ctx.run(input, |ctx| {
+        let has_cancel_close = |output: &egui::FullOutput| {
+            output
+                .viewport_output
+                .get(&ViewportId::ROOT)
+                .is_some_and(|vp| vp.commands.contains(&ViewportCommand::CancelClose))
+        };
+
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(OkRunner));
+        let ctx = egui::Context::default();
+
+        // 1. Unconfirmed close request must emit CancelClose and show close_notice.
+        let out_first = ctx.run(make_close_input(), |ctx| {
+            app.handle_close_request(ctx);
             let _ = crate::views::render_close_confirm_modal(ctx, app.state());
         });
+        assert!(has_cancel_close(&out_first));
+        assert!(app.state().close_notice.is_some());
+        assert!(!app.close_confirmed());
 
+        // 2. Canceling keeps close_confirmed false and clears the notice.
         app.trigger_ui_action(&ctx, UiAction::CancelCloseWindow);
         assert!(app.state().close_notice.is_none());
+        assert!(!app.close_confirmed());
 
-        app.state_mut().close_notice =
-            Some("Служба продолжает работать в фоне. Закрыть окно интерфейса?".to_owned());
+        // 3. Confirming marks close_confirmed and pending_close true.
         app.trigger_ui_action(&ctx, UiAction::ConfirmCloseWindow);
         assert!(app.state().close_notice.is_none());
+        assert!(app.close_confirmed());
+        assert!(app.pending_close());
+
+        // 4. Subsequent close request after confirmation must NOT emit CancelClose.
+        let out_confirmed = ctx.run(make_close_input(), |ctx| {
+            app.handle_close_request(ctx);
+        });
+        assert!(!has_cancel_close(&out_confirmed));
     }
 
     #[test]
