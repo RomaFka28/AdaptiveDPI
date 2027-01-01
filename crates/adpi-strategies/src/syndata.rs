@@ -114,7 +114,8 @@ impl SynDataProfile {
         if decoy.is_empty() || decoy.len() > Self::MAX_PAYLOAD_LEN {
             return TransformPlan::direct_view(packet);
         }
-        let total_len = usize::from(packet.ipv4().header_len)
+        let total_len = packet
+            .ip_header_len()
             .saturating_add(usize::from(tcp.header.header_len))
             .saturating_add(decoy.len());
         if total_len > self.max_mtu || total_len > usize::from(u16::MAX) {
@@ -146,11 +147,20 @@ impl SynDataProfile {
 
 /// Deterministic 32-byte TLS random derived from packet flow fields.
 fn deterministic_random(packet: &PacketView<'_>) -> [u8; 32] {
-    let ipv4 = packet.ipv4();
     let mut state = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in ipv4.src.octets().iter().chain(ipv4.dst.octets().iter()) {
-        state ^= u64::from(*byte);
-        state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    match packet.ip() {
+        adpi_packet::IpHeader::V4(ipv4) => {
+            for byte in ipv4.src.octets().iter().chain(ipv4.dst.octets().iter()) {
+                state ^= u64::from(*byte);
+                state = state.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        adpi_packet::IpHeader::V6(ipv6) => {
+            for byte in ipv6.src.octets().iter().chain(ipv6.dst.octets().iter()) {
+                state ^= u64::from(*byte);
+                state = state.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
     }
     if let Some(tcp) = packet.tcp() {
         for byte in tcp
@@ -256,7 +266,7 @@ mod tests {
         let out = &plan.outputs[0];
         assert!(!out.address.impostor);
         let out_view = PacketView::parse(&out.bytes, &out.address).expect("parse rebuilt");
-        let ip_len = usize::from(out_view.ipv4().header_len);
+        let ip_len = out_view.ip_header_len();
         assert_eq!(
             u16::from_be_bytes([out.bytes[10], out.bytes[11]]),
             ipv4_header_checksum(&out.bytes).expect("ipv4 csum")
@@ -265,7 +275,7 @@ mod tests {
             u16::from_be_bytes([out.bytes[ip_len + 16], out.bytes[ip_len + 17]]),
             tcp_checksum(&out.bytes).expect("tcp csum")
         );
-        assert_eq!(out_view.ipv4().ttl, 64);
+        assert_eq!(out_view.ttl(), 64);
         let tcp = out_view.tcp().expect("tcp");
         assert_eq!(tcp.header.seq, 1_000);
         assert_eq!(tcp.header.flags, TCP_FLAG_SYN);
@@ -288,7 +298,7 @@ mod tests {
         assert!(!plan.is_fail_open());
         let out = &plan.outputs[0];
         let out_view = PacketView::parse(&out.bytes, &out.address).expect("parse out");
-        let ip_len = usize::from(out_view.ipv4().header_len);
+        let ip_len = out_view.ip_header_len();
         assert_eq!(
             u16::from_be_bytes([out.bytes[10], out.bytes[11]]),
             ipv4_header_checksum(&out.bytes).expect("ipv4 csum")

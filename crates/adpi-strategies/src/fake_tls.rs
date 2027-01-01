@@ -1027,7 +1027,7 @@ fn fake_tcp_options(
             FakeTcpOptions::Unchanged
         };
     };
-    let tcp_start = usize::from(packet.ipv4().header_len);
+    let tcp_start = packet.ip_header_len();
     let Some(options_start) = tcp_start.checked_add(TCP_MIN_HEADER_LEN) else {
         return if profile.tcp_md5() || profile.tcp_ts_offset() != 0 {
             FakeTcpOptions::Unrepresentable

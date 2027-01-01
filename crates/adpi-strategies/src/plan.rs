@@ -7,8 +7,8 @@
 
 use adpi_model::{PacketAddr, PacketRecord};
 use adpi_packet::{
-    fix_ipv4_checksum, fix_tcp_checksum, PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
-    TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
+    fix_ipv4_checksum, fix_tcp_checksum, PacketView, IPV6_HEADER_LEN, TCP_FLAG_FIN, TCP_FLAG_PSH,
+    TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
 };
 
 /// Роль выходного пакета в плане.
@@ -309,7 +309,8 @@ pub(crate) fn rebuild_tcp_with(
     overrides: TcpOverrides<'_>,
 ) -> Option<Vec<u8>> {
     let tcp = packet.tcp()?;
-    let ip_header_len = usize::from(packet.ipv4().header_len);
+    let is_ipv6 = packet.is_ipv6();
+    let ip_header_len = packet.ip_header_len();
     let tcp_header_len = match overrides.options {
         Some(options) => {
             if options.len() > 40 || !options.len().is_multiple_of(4) {
@@ -319,19 +320,30 @@ pub(crate) fn rebuild_tcp_with(
         }
         None => usize::from(tcp.header.header_len),
     };
-    let total_len = u16::try_from(ip_header_len + tcp_header_len + payload.len()).ok()?;
+    let total_len = ip_header_len
+        .checked_add(tcp_header_len)?
+        .checked_add(payload.len())?;
     let bytes = packet.bytes();
     let tcp_start = ip_header_len;
     let tcp_end = tcp_start.checked_add(usize::from(tcp.header.header_len))?;
 
-    let mut rebuilt = Vec::with_capacity(usize::from(total_len));
+    let mut rebuilt = Vec::with_capacity(total_len);
     rebuilt.extend_from_slice(bytes.get(..ip_header_len)?);
-    rebuilt[2..4].copy_from_slice(&total_len.to_be_bytes());
-    if let Some(ttl) = overrides.ttl {
-        rebuilt[8] = ttl;
-    }
-    if overrides.ip_id_zero {
-        rebuilt[4..6].copy_from_slice(&[0, 0]);
+    if is_ipv6 {
+        let ipv6_payload_len = u16::try_from(total_len.checked_sub(IPV6_HEADER_LEN)?).ok()?;
+        rebuilt[4..6].copy_from_slice(&ipv6_payload_len.to_be_bytes());
+        if let Some(ttl) = overrides.ttl {
+            rebuilt[7] = ttl;
+        }
+    } else {
+        let ipv4_total_len = u16::try_from(total_len).ok()?;
+        rebuilt[2..4].copy_from_slice(&ipv4_total_len.to_be_bytes());
+        if let Some(ttl) = overrides.ttl {
+            rebuilt[8] = ttl;
+        }
+        if overrides.ip_id_zero {
+            rebuilt[4..6].copy_from_slice(&[0, 0]);
+        }
     }
     rebuilt.extend_from_slice(bytes.get(tcp_start..tcp_end)?);
     if let Some(options) = overrides.options {
@@ -348,7 +360,9 @@ pub(crate) fn rebuild_tcp_with(
     rebuilt[tcp_start + 16..tcp_start + 18].copy_from_slice(&[0, 0]);
     rebuilt.extend_from_slice(payload);
 
-    fix_ipv4_checksum(&mut rebuilt).ok()?;
+    if !is_ipv6 {
+        fix_ipv4_checksum(&mut rebuilt).ok()?;
+    }
     fix_tcp_checksum(&mut rebuilt).ok()?;
     if overrides.badsum {
         corrupt_tcp_checksum(&mut rebuilt, ip_header_len)?;

@@ -127,7 +127,7 @@ fn assert_valid_checksums(packet: &[u8]) {
     let view = PacketView::parse(packet, &outbound_addr()).expect("output parses");
     if view.is_tcp() {
         let expected_tcp = tcp_checksum(packet).expect("tcp");
-        let offset = usize::from(view.ipv4().header_len) + 16;
+        let offset = view.ip_header_len() + 16;
         assert_eq!(&packet[offset..offset + 2], &expected_tcp.to_be_bytes());
     }
 }

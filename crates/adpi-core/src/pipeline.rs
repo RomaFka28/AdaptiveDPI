@@ -2672,7 +2672,7 @@ where
             }
             let evidence = inbound_evidence(&view);
             let mss = view.tcp_mss();
-            let ttl = view.ipv4().ttl;
+            let ttl = view.ttl();
             let server_hello_total =
                 looks_like_server_hello(payload).then(|| server_hello_record_total(payload));
             let alert = is_tls_alert(payload);
@@ -3050,14 +3050,17 @@ where
             && payload.is_empty()
         {
             let cached_domain = self.clock_wall_ms().and_then(|now_ms| {
-                classify_by_ip_at(&self.resolver, IpAddr::V4(view.ipv4().dst), now_ms)
+                classify_by_ip_at(&self.resolver, view.ip().dst(), now_ms)
                     .domain()
                     .cloned()
             });
-            let peeked = catch_unwind(AssertUnwindSafe(|| {
-                self.controller
-                    .peek_strategy(cached_domain.as_ref(), view.ipv4().dst, started)
-            }));
+            let peeked = match view.ipv4() {
+                Some(ipv4) => catch_unwind(AssertUnwindSafe(|| {
+                    self.controller
+                        .peek_strategy(cached_domain.as_ref(), ipv4.dst, started)
+                })),
+                None => Ok(None),
+            };
             if let Ok(Some(strategy_id)) = peeked {
                 if let Some(strategy) = self.config.strategy(&strategy_id).cloned() {
                     if matches!(strategy.profile, StrategyProfile::SynData(_)) {
@@ -3208,7 +3211,7 @@ where
             // пакет уходит direct. 0 вместо времени означал бы «очень старая
             // запись» и мог бы привести к чужому домену.
             if let Some(now_ms) = self.clock_wall_ms() {
-                let cached = classify_by_ip_at(&self.resolver, IpAddr::V4(view.ipv4().dst), now_ms);
+                let cached = classify_by_ip_at(&self.resolver, view.ip().dst(), now_ms);
                 if cached.is_known() {
                     domain = cached.domain().cloned();
                     update = self.flows.update(key, started, cached);
@@ -3223,25 +3226,34 @@ where
         // the CIDR index; the pipeline only passes the destination address and
         // never holds a copy of the rule list.
         let mut ip_decision = None;
+        let dst_ipv4 = view.ipv4().map(|header| header.dst);
         if domain.is_none()
             && resolver_eligible
             && !payload.is_empty()
             && !incomplete
             && !non_domain
         {
-            self.note_ip_verdicts(view.ipv4().dst, started);
-            match catch_unwind(AssertUnwindSafe(|| {
-                self.controller.decide_ip(&key, view.ipv4().dst, started)
-            })) {
-                Ok(decision) => ip_decision = decision,
-                Err(_) => {
-                    // Same contract as the domain decide_at panic: release the
-                    // pin, drop the pending handshake, forward the original and
-                    // record the policy_panic decision. The key is known from
-                    // the destination even though the decision never returned.
-                    let rule_key = RuleKey::ipv4(view.ipv4().dst);
-                    let domain = rule_key.display_domain();
-                    return self.fail_open_direct(&key, &domain, None, REASON_POLICY_PANIC, packet);
+            if let Some(dst) = dst_ipv4 {
+                self.note_ip_verdicts(dst, started);
+                match catch_unwind(AssertUnwindSafe(|| {
+                    self.controller.decide_ip(&key, dst, started)
+                })) {
+                    Ok(decision) => ip_decision = decision,
+                    Err(_) => {
+                        // Same contract as the domain decide_at panic: release the
+                        // pin, drop the pending handshake, forward the original and
+                        // record the policy_panic decision. The key is known from
+                        // the destination even though the decision never returned.
+                        let rule_key = RuleKey::ipv4(dst);
+                        let domain = rule_key.display_domain();
+                        return self.fail_open_direct(
+                            &key,
+                            &domain,
+                            None,
+                            REASON_POLICY_PANIC,
+                            packet,
+                        );
+                    }
                 }
             }
         }
@@ -3255,7 +3267,17 @@ where
                 // but a custom controller can still name a different address.
                 // Never trust the returned key for state or audit: a mismatch
                 // is a policy contract violation and must fail open.
-                let destination = RuleKey::ipv4(view.ipv4().dst);
+                let Some(dst) = dst_ipv4 else {
+                    let domain = ip_decision.key().display_domain();
+                    return self.fail_open_direct(
+                        &key,
+                        &domain,
+                        None,
+                        REASON_POLICY_KEY_MISMATCH,
+                        packet,
+                    );
+                };
+                let destination = RuleKey::ipv4(dst);
                 if ip_decision.key() != &destination {
                     let domain = destination.display_domain();
                     return self.fail_open_direct(
@@ -5364,7 +5386,7 @@ mod t2_auto_ttl_and_wssize_tests {
             PacketView::parse(&plan.fake_packets[0].bytes, &plan.fake_packets[0].address)
                 .expect("fake parses");
         assert_eq!(
-            fake_view.ipv4().ttl,
+            fake_view.ttl(),
             8,
             "auto_ttl with 10 server_hops and delta=2 must emit TTL=8 instead of fallback 3"
         );
@@ -5445,7 +5467,7 @@ mod t2_auto_ttl_and_wssize_tests {
                         let fake_view = PacketView::parse(&fakes[0].bytes, &fakes[0].address)
                             .expect("fake parses");
                         assert_eq!(
-                            fake_view.ipv4().ttl,
+                            fake_view.ttl(),
                             8,
                             "cold flow must use SYN-ACK hint hops before TcpObservation::Hello"
                         );

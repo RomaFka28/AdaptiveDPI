@@ -203,7 +203,7 @@ fn minimal_tcp_syn_is_parsed() {
     assert!(view.udp().is_none());
     assert!(matches!(view.transport(), TransportView::Tcp(_)));
 
-    let ipv4 = view.ipv4();
+    let ipv4 = view.ipv4().expect("IPv4 header");
     assert_eq!(ipv4.header_len, 20);
     assert_eq!(ipv4.total_len, 40);
     assert_eq!(ipv4.ttl, 64);
@@ -282,7 +282,7 @@ fn tcp_syn_flags_are_reported() {
 fn header_offsets_respect_ip_and_tcp_options() {
     let view = parse(&TCP_OPTIONS).expect("packet with options parses");
 
-    assert_eq!(view.ipv4().header_len, 24);
+    assert_eq!(view.ipv4().expect("IPv4 header").header_len, 24);
     let tcp = view.tcp().expect("packet carries a TCP segment");
     assert_eq!(tcp.header.header_len, 24);
     assert_eq!(tcp.header.dst_port, 443);
@@ -338,8 +338,8 @@ fn trailing_bytes_after_total_length_are_ignored() {
 }
 
 #[test]
-fn ipv6_is_unsupported() {
-    assert_eq!(parse_error(&IPV6_TCP), Some(ParseError::Unsupported));
+fn truncated_ipv6_tcp_is_rejected() {
+    assert_eq!(parse_error(&IPV6_TCP), Some(ParseError::Truncated));
 }
 
 #[test]
@@ -621,7 +621,7 @@ fn malformed_packets_are_rejected_without_touching_the_record() {
             ParseError::Truncated,
         ),
         ("short tcp header", tcp_short, ParseError::Truncated),
-        ("ipv6", IPV6_TCP.to_vec(), ParseError::Unsupported),
+        ("ipv6 truncated", IPV6_TCP.to_vec(), ParseError::Truncated),
         ("icmp", ICMP_ECHO.to_vec(), ParseError::Unsupported),
         ("fragment", TCP_FRAGMENT.to_vec(), ParseError::Unsupported),
         (

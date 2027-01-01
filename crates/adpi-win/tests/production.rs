@@ -1700,7 +1700,7 @@ fn quic_runtime_policy_reaches_the_pipeline_udp_branch() {
     for fake in &sent[..2] {
         assert!(fake.addr.impostor, "fakes must be impostor packets");
         let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
-        assert_eq!(view.ipv4().ttl, 4);
+        assert_eq!(view.ttl(), 4);
         let initial =
             parse_quic_initial(view.udp().expect("fake is UDP").payload).expect("fake decrypts");
         assert_eq!(initial.sni.as_deref(), Some("decoy.example.org"));
