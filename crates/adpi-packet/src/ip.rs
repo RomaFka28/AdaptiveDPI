@@ -272,6 +272,9 @@ pub(crate) fn parse_ipv6(bytes: &[u8]) -> Result<(Ipv6Header, &[u8]), ParseError
         if offset.checked_add(8).is_none_or(|end| end > total_len) {
             return Err(ParseError::Malformed);
         }
+        if next_header == IPPROTO_ROUTING && bytes[offset + 3] != 0 {
+            return Err(ParseError::Unsupported);
+        }
         let ext_next = bytes[offset];
         let ext_len = (usize::from(bytes[offset + 1]) + 1) * 8;
         let next_offset = offset.checked_add(ext_len).ok_or(ParseError::Malformed)?;

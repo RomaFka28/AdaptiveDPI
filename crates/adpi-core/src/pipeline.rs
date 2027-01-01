@@ -1407,6 +1407,14 @@ where
         &mut self.traffic
     }
 
+    /// Debug builds only: returns active UDP silence tracking entries for tests.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn udp_silence_flow_count(&self) -> usize {
+        self.udp_silence_flows.len()
+    }
+
     /// Возвращает controller для обновления кандидатов и диагностики.
     #[must_use]
     pub fn controller_mut(&mut self) -> &mut Policy {
@@ -2566,6 +2574,9 @@ where
         // packets and the original is delivered exactly once after them, unless
         // `fragment_bytes` replaces it with two IPv4 fragments.
         if let Some(datagram) = view.udp() {
+            if view.is_ipv6() {
+                return self.forward(packet);
+            }
             if packet.addr.direction == PacketDirection::Outbound {
                 let flow_key = view.flow_key();
                 let proto_class = classify_udp_payload(datagram.header.dst_port, datagram.payload);

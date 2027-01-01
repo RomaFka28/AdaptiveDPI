@@ -180,6 +180,19 @@ fn rejects_truncated_and_malformed_extension_headers() {
 }
 
 #[test]
+fn rejects_routing_header_with_nonzero_segments_left() {
+    let addr = PacketAddr::outbound().with_ipv6(true);
+    let tcp = build_tcp_segment(40000, 443, 9, 0x18, b"ext!");
+    let mut routing = vec![0u8; 16];
+    routing[3] = 1; // segments_left != 0 (RFC 8200 §8.1)
+    let packet = build_ipv6_packet(IPPROTO_TCP, 55, &[(IPPROTO_ROUTING, routing)], &tcp);
+    assert_eq!(
+        PacketView::parse(&packet, &addr).err(),
+        Some(ParseError::Unsupported)
+    );
+}
+
+#[test]
 fn ipv6_tcp_and_udp_checksums_and_badsum_contract() {
     let tcp = build_tcp_segment(50000, 443, 42, 0x18, b"payload-123");
     let mut packet = build_ipv6_packet(IPPROTO_TCP, 64, &[], &tcp);

@@ -1,17 +1,27 @@
 //! IPv6 TCP `ReplayScenario` integration tests for `adpi-core`.
 
+use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
+use std::time::Duration;
 
-use adpi_core::pipeline::{Pipeline, PipelineConfig, PipelineStep, METRIC_FAIL_OPEN_REASSEMBLED};
+use adpi_core::decision::UdpSilenceConfig;
+use adpi_core::pipeline::{
+    Pipeline, PipelineConfig, PipelineStep, METRIC_FAIL_OPEN_REASSEMBLED,
+    METRIC_UDP_SILENCE_ICMP_SENT,
+};
 use adpi_core::resolver::InMemoryResolver;
+use adpi_core::rules::RuleCandidates;
 use adpi_core::testing::{
     FakeClock, FakeMetrics, FakePacketSink, FakePacketSource, ReplayScenario,
 };
 use adpi_core::traits::Controller;
+use adpi_core::{QuicAction, QuicPipelineConfig};
 use adpi_model::{Decision, DomainName, FlowKey, PacketAddr, PacketRecord, StrategyId};
 use adpi_packet::{
-    extract_sni, fix_tcp_checksum, tcp_checksum, PacketView, IPPROTO_TCP, IPV6_HEADER_LEN,
+    extract_sni, fix_tcp_checksum, ipv6_udp_checksum, tcp_checksum, PacketView, IPPROTO_TCP,
+    IPPROTO_UDP, IPV6_HEADER_LEN,
 };
+use adpi_strategies::quic_fake::{fake_initial, QuicFakeProfile};
 use adpi_strategies::{Strategy, StrategyProfile, TlsRecordSplitProfile};
 
 struct ApplyController {
@@ -192,4 +202,100 @@ fn replay_ipv6_degrades_safely_when_no_sni_for_ipv4_cidr_path() {
         "original SYN and data forwarded without panic"
     );
     assert_eq!(sent[1].bytes(), data.bytes());
+}
+
+fn ipv6_udp_quic_initial_record(sni: &str) -> PacketRecord {
+    // Build a valid IPv4 placeholder UDP:443 packet solely to reuse `fake_initial`
+    // for generating a well-formed QUIC Initial payload carrying `sni`.
+    let mut ipv4 = vec![0u8; 20 + 8 + 1200];
+    ipv4[0] = 0x45;
+    let ipv4_len = u16::try_from(ipv4.len()).expect("ipv4 len");
+    ipv4[2..4].copy_from_slice(&ipv4_len.to_be_bytes());
+    ipv4[8] = 64;
+    ipv4[9] = IPPROTO_UDP;
+    ipv4[12..16].copy_from_slice(&[192, 0, 2, 1]);
+    ipv4[16..20].copy_from_slice(&[198, 51, 100, 1]);
+    ipv4[20..22].copy_from_slice(&51515u16.to_be_bytes());
+    ipv4[22..24].copy_from_slice(&HTTPS_PORT.to_be_bytes());
+    let udp_len = u16::try_from(8 + 1200).expect("udp len");
+    ipv4[24..26].copy_from_slice(&udp_len.to_be_bytes());
+    let v4_addr = PacketAddr::outbound();
+    let v4_view = PacketView::parse(&ipv4, &v4_addr).expect("placeholder ipv4 udp");
+    let profile = QuicFakeProfile::new(DomainName::parse(sni).expect("domain"), 3, 1)
+        .expect("valid quic fake profile");
+    let fakes = fake_initial(&v4_view, &profile);
+    assert_eq!(fakes.len(), 1);
+    let quic_payload = PacketView::parse(&fakes[0].bytes, &v4_addr)
+        .expect("fake quic initial parses")
+        .payload()
+        .to_vec();
+
+    let mut udp = vec![0u8; 8 + quic_payload.len()];
+    udp[0..2].copy_from_slice(&51515u16.to_be_bytes());
+    udp[2..4].copy_from_slice(&HTTPS_PORT.to_be_bytes());
+    let v6_udp_len = u16::try_from(udp.len()).expect("v6 udp len");
+    udp[4..6].copy_from_slice(&v6_udp_len.to_be_bytes());
+    udp[8..].copy_from_slice(&quic_payload);
+    let checksum = ipv6_udp_checksum(SRC_V6, DST_V6, &udp).expect("ipv6 udp checksum");
+    udp[6..8].copy_from_slice(&checksum.to_be_bytes());
+
+    let mut bytes = Vec::with_capacity(IPV6_HEADER_LEN + udp.len());
+    bytes.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+    bytes.extend_from_slice(&v6_udp_len.to_be_bytes());
+    bytes.push(IPPROTO_UDP);
+    bytes.push(64);
+    bytes.extend_from_slice(&SRC_V6.octets());
+    bytes.extend_from_slice(&DST_V6.octets());
+    bytes.extend_from_slice(&udp);
+
+    PacketRecord::new(bytes, PacketAddr::outbound().with_ipv6(true))
+}
+
+#[test]
+fn replay_ipv6_udp_443_forwards_fail_open_under_icmp_unreachable_and_drop() {
+    for action in [QuicAction::IcmpUnreachable, QuicAction::Drop] {
+        let mut exact = BTreeMap::new();
+        exact.insert(
+            DomainName::parse("youtube.com").expect("domain"),
+            vec![StrategyId::new("direct")],
+        );
+        let pkt = ipv6_udp_quic_initial_record("youtube.com");
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig {
+                quic: Some(QuicPipelineConfig {
+                    action,
+                    fake: None,
+                    allowlist: RuleCandidates::from_exact(exact),
+                    fragment_bytes: 0,
+                    voice: None,
+                    udplen_increment: None,
+                }),
+                ..PipelineConfig::default()
+            },
+            FakePacketSource::new(vec![pkt.clone()]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_udp_silence(UdpSilenceConfig {
+            threshold: Duration::ZERO,
+            min_outbound_packets: 1,
+            cooldown: Duration::from_secs(5),
+            max_icmp_per_flow: 1,
+        });
+
+        let step = pipeline.run_next().expect("ipv6 udp step ok");
+        assert_eq!(
+            step,
+            PipelineStep::Forwarded(pkt.clone()),
+            "IPv6 UDP:443 must forward fail-open under {action:?}"
+        );
+        assert_eq!(pipeline.udp_silence_flow_count(), 0);
+        assert_eq!(metrics.counter(METRIC_UDP_SILENCE_ICMP_SENT), 0);
+        let sent = pipeline.sink().sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].bytes(), pkt.bytes());
+    }
 }
