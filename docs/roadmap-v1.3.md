@@ -1,10 +1,10 @@
 # Мастер-план AdaptiveDPI v1.3
 
-Актуализировано по результатам аудита `research/competitive-analysis/`, сверенного с кодом `main` (`a35d002`) и влитыми изменениями Волны 1 (`36f556e`, `768a135`, `2b16387`, `4634db5`, `5faec58`, `5569b3e`) и Волны 2 (`65d4156`, `1f94233`, `ca6f296`). Базовый релиз на момент старта — `v1.2.1` (см. [status.md](status.md) и [release-notes.md](release-notes.md)).
+Актуализировано по результатам аудита `research/competitive-analysis/`, сверенного с кодом `main` (`a35d002`) и влитыми изменениями Волны 1 (`36f556e`, `768a135`, `2b16387`, `4634db5`, `5faec58`, `5569b3e`), Волны 2 (`65d4156`, `1f94233`, `ca6f296`, `b74fc90`, `9356091`) и Волны 3 (`e927228`, `2b8beda`, `c0f3b80`, `2c42892`, `d76eceb`, `fa72005`). Базовый релиз на момент старта — `v1.2.1` (см. [status.md](status.md) и [release-notes.md](release-notes.md)).
 
 > **Примечание о локальных путях.** Каталог `research/competitive-analysis/` и скрипт `tools/adaptive-verification/check.py` пока являются локальными untracked-файлами в основном рабочем каталоге и не отслеживаются git-ветками.
 
-Документ фиксирует триаж задач, архитектурные инварианты, фактический статус Волны 1 и Волны 2, план Волны 3 и релизные гейты.
+Документ фиксирует триаж задач, архитектурные инварианты, фактический статус Волны 1, Волны 2 и Волны 3 и релизные гейты.
 
 ---
 
@@ -132,12 +132,12 @@ ID `B01–B16` приведены в точное соответствие с `r
 
 | Поток | Ветка | Статус | Что входит |
 | :--- | :--- | :--- | :--- |
-| **3A** | `feat/w3a-ipv6-tcp` | В плане / в работе | `D03`: IPv6 TCP data-path (разбор, фильтрация, стратегии, тесты). |
-| **3B** | `feat/w3b-ech-evidence` | В плане / в работе | `D05` + `B12-lite`: поддержка TLS ECH (`0xfe0d`) и проброс `ClassificationEvidence::label()`. |
-| **3C** | `feat/w3c-config-preview-diff` | В плане / в работе | `B13`: семантический diff профилей в `ConfigCommand::Preview` + `invalidates_learned_state`. |
-| **3D** | `feat/w3d-benches` | В плане / в работе | `B14`: локальные/предрелизные `[[bench]]`. |
-| **3E** | `feat/w3e-macos-sync` | В плане / в работе | `macOS sync`: синхронизация изменений с `adpi-macos-packet`. |
-| **3F** | `feat/w3f-voice-gui-a11y-docs` | В работе | `voice CLI+GUI`, `a11y`, `roadmap`: `adpi-cli voice enable\|disable`, тумблер `[voice]` и базовый a11y/keyboard-проход в GUI, синхронизация `docs/roadmap-v1.3.md`. |
+| **3A** | `feat/w3a-ipv6-tcp` | Влита (`2c42892`) | `D03`: IPv6 TCP data-path (`adpi-packet`, `adpi-strategies`, `adpi-core`). |
+| **3B** | `feat/w3b-ech-evidence` | Влита (`c0f3b80`) | `D05` + `B12-lite`: TLS ECH (`0xfe0d`), `CounterId::TlsEchSeen`, `name_source`. |
+| **3C** | `feat/w3c-config-preview-diff` | Влита (`d76eceb`) | `B13`: семантический diff `ConfigCommand::Preview` + `invalidates_learned_state`. |
+| **3D** | `feat/w3d-benches` | Влита (`2b8beda`) | `B14`: локальные `harness = false` бенчмарки (`pipeline_bench`, `win_bench`). |
+| **3E** | `feat/w3e-macos-sync` | Влита (`e927228`) | синхронизация `B01`/`B03` в `macos/Sources/AdaptiveCore/DiagnosticsService.swift` и `AdaptiveCoreTests.swift` (`swift test` проверяется на `macos-15` в GitHub Actions). |
+| **3F** | `feat/w3f-voice-gui-a11y-docs` | Влита (`fa72005`) | `adpi-cli voice enable\|disable`, аддитивный `voice_enabled` в IPC `status`, `[voice]` и базовый a11y в GUI (без `accesskit`). |
 
 ### Задачи Волны 3 (P2)
 
@@ -163,8 +163,7 @@ ID `B01–B16` приведены в точное соответствие с `r
 
 ### Открытые блокеры владельца
 
-1. **Живое maintenance-window на основной машине (без VM)** — требуется явное подтверждение владельца, свежий preflight против текущего `HEAD`, сохранённый журнал и план отката (см. `docs/testing/maintenance-window.md`).
-2. **P-256 подпись `release.json` и снятие `release-blocked.txt`** — сейчас в релизных ассетах остаётся placeholder-подпись, из-за чего встроенный updater может отклонять манифест.
-3. **Аудит и снятие устаревших исключений `zip` в `deny.toml`** — в `crates/adpi-setup/Cargo.toml:17` и `Cargo.lock:2975-2976` уже используется **`zip = "9.10.1"`**, однако в комментарии `deny.toml:14` осталась устаревшая ссылка на `zip 7.3.0` вместе с 8 исключениями `RUSTSEC-2026-*` (`0367`, `0368`, `0369`, `0429`, `0545`, `0546`, `0547`, `0548`). Требуется аудит и удаление устаревших исключений под `zip 9.10.1`.
-4. **24-часовой soak `passive_failover`** — длительная проверка устойчивости на основной машине.
-5. **Решение по Apple Developer Program** — определяет возможность официальной подписи и нотаризации macOS-артефактов.
+1. **Живое maintenance-window на основной машине (без VM)** — требуется явное подтверждение владельца, свежий preflight против текущего `HEAD`, сохранённый журнал и план отката (см. `docs/testing/maintenance-window.md`). Наблюдение `passive_failover` soak допустимо в режиме естественного повседневного использования владельцем.
+2. **P-256 подпись `release.json` и снятие `release-blocked.txt`** — подпись `release.json` автоматизирована в `.github/workflows/release.yml` через GitHub Secret `ADPI_RELEASE_SIGNING_KEY` (при релизе по тегу `v*.*.*` или `workflow_dispatch` ручная локальная подпись не требуется); `release-blocked.txt` снимается после закрытия релизных гейтов.
+3. **Исключения `zip` в `deny.toml` — закрыто** — все 8 устаревших `RUSTSEC-2026-*` (`0367`, `0368`, `0369`, `0429`, `0545`, `0546`, `0547`, `0548`) удалены из `deny.toml`; в `crates/adpi-setup/Cargo.toml:17` и `Cargo.lock` используется `zip = "9.10.1"`, закрывающий все 8 уязвимостей (исправлено в `zip >= 9.0.5`).
+4. **macOS без Apple Developer Program ($99)** — бесплатный режим поддерживается через `.github/workflows/macos-release.yml` и `.github/workflows/release.yml` (раннер `macos-15` гоняет `swift test` и собирает неподписанный `AdaptiveDPI-macOS-arm64.zip` для Уровня 0 PAC/прокси и Уровня 1 `adpi-macos-packet`; запуск на Mac после `xattr -dr com.apple.quarantine AdaptiveDPI.app`). Платный Developer ID нужен только для `.systemextension` (`NetworkExtension`) и нотариализации.
