@@ -70,7 +70,9 @@ use crate::traits::{
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
 };
-use crate::domain_state::{DomainState, ProbeOwnership, RankPrior, WouldSwitch, WouldSwitchReason};
+use crate::domain_state::{
+    DomainState, ProbeOwnership, RankPrior, SwitchHoldReason, WouldSwitch, WouldSwitchReason,
+};
 use crate::learned::{
     LearnedApplyReport, LearnedSeed, RankObservation, RankSnapshot, LEARNED_CLOCK_SKEW,
 };
@@ -219,6 +221,16 @@ pub struct DomainSelection {
     ///
     /// Shadow-измерение: решение по пакетам остаётся прежним.
     pub would_switch: Option<WouldSwitch>,
+    /// Причина удержания текущей стратегии, рассчитанная при публикации снимка.
+    pub switch_hold_reason: Option<SwitchHoldReason>,
+    /// Остаток часового бюджета переключений домена на момент снимка.
+    pub switch_budget_remaining: u32,
+    /// Остаток minimum dwell time в целых секундах на момент снимка.
+    pub dwell_remaining_secs: u64,
+    /// Активна ли защита свежего успеха (`success_guard`).
+    pub success_guard_active: bool,
+    /// Остаток экспоненциального backoff свипа в целых секундах.
+    pub sweep_backoff_remaining_secs: u64,
     /// Накопленные счётчики по кандидатам, отсортированные по strategy id.
     pub strategies: Vec<StrategySelection>,
     /// True, когда список strategies ограничен для status.
@@ -1181,6 +1193,15 @@ impl Selector {
                 .map(|(key, state)| {
                     let (strategies, strategies_truncated) =
                         state.strategy_metrics(SELECTION_STATUS_MAX_STRATEGIES);
+                    let last_ip = state.last_ip();
+                    let ip_blocked = last_ip.is_some_and(|ip| self.ip_blocked(ip, now));
+                    let switch_hold_reason = state.switch_hold_reason(
+                        state.candidates(),
+                        &self.policy,
+                        last_ip,
+                        ip_blocked,
+                        now,
+                    );
                     DomainSelection {
                         domain: key.display_domain(),
                         ipv4: key.as_ipv4(),
@@ -1192,6 +1213,13 @@ impl Selector {
                         quarantined: state.quarantined(now),
                         last_probe_outcome: state.last_probe_outcome(),
                         would_switch: state.would_switch.clone(),
+                        switch_hold_reason,
+                        switch_budget_remaining: state.switch_budget().remaining(now),
+                        dwell_remaining_secs: state.dwell_remaining_secs(&self.policy, now),
+                        success_guard_active: state.success_guard_active(now),
+                        sweep_backoff_remaining_secs: state
+                            .sweep_backoff_remaining(now)
+                            .map_or(0, |d| d.as_secs()),
                         strategies,
                         strategies_truncated,
                         traffic: DomainTraffic::default(),

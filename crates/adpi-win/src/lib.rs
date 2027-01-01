@@ -79,6 +79,9 @@ pub mod service_manager_windows;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod single_instance;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod tray;
 pub mod update_lock;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -157,6 +160,8 @@ pub use service_manager::{
 };
 #[cfg(windows)]
 pub use single_instance::SingleInstanceGuard;
+#[cfg(windows)]
+pub use tray::{NativeTray, NativeTrayError, NativeTrayEvent, NativeTrayStatus, TrayState};
 #[cfg(windows)]
 pub use update_support::{
     https_get, verify_p256_sha256_hex, HttpsResponse, UpdateSupportError, HTTPS_TOTAL_DEADLINE,

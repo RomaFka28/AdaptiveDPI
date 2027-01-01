@@ -174,6 +174,58 @@ impl WouldSwitchReason {
     }
 }
 
+/// Причина удержания текущей стратегии без shadow-переключения.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchHoldReason {
+    /// Shadow-режим отключён в политике.
+    ShadowDisabled,
+    /// IP-адрес заблокирован общим вердиктом.
+    IpBlocked,
+    /// Текущая стратегия не забанена вердиктом и её breaker не открыт.
+    CurrentHealthy,
+    /// Пассивная смена уже израсходована в текущем окне эпизода.
+    PassiveEpisodeSpent,
+    /// Нет доступных альтернативных кандидатов без бана/открытого breaker'а.
+    AllAlternativesBlocked,
+    /// Действует minimum dwell time после последней смены.
+    DwellActive {
+        /// Оставшееся время dwell в целых секундах.
+        remaining_secs: u64,
+    },
+    /// Исчерпан часовой бюджет переключений.
+    SwitchBudgetExhausted,
+}
+
+impl SwitchHoldReason {
+    /// Возвращает машинное имя причины для status/JSON.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ShadowDisabled => "shadow_disabled",
+            Self::IpBlocked => "ip_blocked",
+            Self::CurrentHealthy => "current_healthy",
+            Self::PassiveEpisodeSpent => "passive_episode_spent",
+            Self::AllAlternativesBlocked => "all_alternatives_blocked",
+            Self::DwellActive { .. } => "dwell_active",
+            Self::SwitchBudgetExhausted => "switch_budget_exhausted",
+        }
+    }
+
+    /// Возвращает остаток времени в секундах, когда причина ограничена таймером.
+    #[must_use]
+    pub const fn remaining_secs(self) -> Option<u64> {
+        match self {
+            Self::DwellActive { remaining_secs } => Some(remaining_secs),
+            Self::ShadowDisabled
+            | Self::IpBlocked
+            | Self::CurrentHealthy
+            | Self::PassiveEpisodeSpent
+            | Self::AllAlternativesBlocked
+            | Self::SwitchBudgetExhausted => None,
+        }
+    }
+}
+
 /// Что произошло бы при реальной смене стратегии.
 ///
 /// Это только измерение: бюджет не расходуется, текущая стратегия не
@@ -379,6 +431,15 @@ impl DomainState {
     #[must_use]
     pub const fn switch_budget(&self) -> &SwitchBudget {
         &self.budget
+    }
+
+    /// Возвращает остаток minimum dwell time в целых секундах.
+    #[must_use]
+    pub fn dwell_remaining_secs(&self, policy: &SelectionPolicy, now: Duration) -> u64 {
+        policy
+            .min_dwell
+            .saturating_sub(now.saturating_sub(self.last_switch))
+            .as_secs()
     }
 
     /// Возвращает бюджет проб домена.
@@ -885,13 +946,47 @@ impl DomainState {
         ip_blocked: bool,
         now: Duration,
     ) -> Option<WouldSwitch> {
-        if !policy.shadow || ip_blocked {
+        self.evaluate_switch(candidates, policy, ip, ip_blocked, now)
+            .0
+    }
+
+    /// Возвращает причину удержания текущей стратегии по той же логике, что и
+    /// [`DomainState::would_switch`].
+    ///
+    /// Метод read-only: не меняет текущую стратегию, бюджет и счётчики.
+    #[must_use]
+    pub fn switch_hold_reason(
+        &self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        ip: Option<Ipv4Addr>,
+        ip_blocked: bool,
+        now: Duration,
+    ) -> Option<SwitchHoldReason> {
+        self.evaluate_switch(candidates, policy, ip, ip_blocked, now)
+            .1
+    }
+
+    fn evaluate_switch(
+        &self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        ip: Option<Ipv4Addr>,
+        ip_blocked: bool,
+        now: Duration,
+    ) -> (Option<WouldSwitch>, Option<SwitchHoldReason>) {
+        if !policy.shadow {
+            return (None, Some(SwitchHoldReason::ShadowDisabled));
+        }
+        if ip_blocked {
             // IP-вердикт (TcpFailing/Intercepted) глушит смену на всём адресе:
             // shadow не должен обещать failover там, где TCP мёртв или где
             // перехватывают сертификат.
-            return None;
+            return (None, Some(SwitchHoldReason::IpBlocked));
         }
-        let current = self.current.as_ref()?;
+        let Some(current) = self.current.as_ref() else {
+            return (None, None);
+        };
         let verdict_block = ip
             .and_then(|ip| self.verdict_bans.get(&ip))
             .and_then(|bans| bans.get(current))
@@ -901,15 +996,15 @@ impl DomainState {
             .get(current)
             .is_some_and(|breaker| breaker.state().blocks(now));
         if verdict_block.is_none() && !breaker_blocked {
-            return None;
+            return (None, Some(SwitchHoldReason::CurrentHealthy));
         }
         // Пассивная смена уже была в этом эпизоде: реальный путь её не
         // выполнит (неважно, из-за вердикта или breaker'а), поэтому shadow не
         // должен её обещать.
         if self.passive_episode_spent(now) {
-            return None;
+            return (None, Some(SwitchHoldReason::PassiveEpisodeSpent));
         }
-        let candidate = candidates.iter().find(|candidate| {
+        let Some(candidate) = candidates.iter().find(|candidate| {
             let candidate: &StrategyId = candidate;
             candidate != current
                 && !self.verdict_banned(ip, candidate, now)
@@ -917,21 +1012,34 @@ impl DomainState {
                     .breakers
                     .get(candidate)
                     .is_none_or(|breaker| !breaker.state().blocks(now))
-        })?;
-        if !self.dwell_elapsed(policy, now) || !self.budget.allows(now) {
-            return None;
+        }) else {
+            return (None, Some(SwitchHoldReason::AllAlternativesBlocked));
+        };
+        if !self.dwell_elapsed(policy, now) {
+            return (
+                None,
+                Some(SwitchHoldReason::DwellActive {
+                    remaining_secs: self.dwell_remaining_secs(policy, now),
+                }),
+            );
         }
-        Some(WouldSwitch {
-            candidate: candidate.clone(),
-            reason: if verdict_block.is_some() {
-                WouldSwitchReason::Verdict
-            } else {
-                WouldSwitchReason::Breaker
-            },
-            evidence: verdict_block.map_or("breaker", |(_, kind)| *kind),
-            budget_remaining: self.budget.remaining(now),
-            at: now,
-        })
+        if !self.budget.allows(now) {
+            return (None, Some(SwitchHoldReason::SwitchBudgetExhausted));
+        }
+        (
+            Some(WouldSwitch {
+                candidate: candidate.clone(),
+                reason: if verdict_block.is_some() {
+                    WouldSwitchReason::Verdict
+                } else {
+                    WouldSwitchReason::Breaker
+                },
+                evidence: verdict_block.map_or("breaker", |(_, kind)| *kind),
+                budget_remaining: self.budget.remaining(now),
+                at: now,
+            }),
+            None,
+        )
     }
 
     /// Добавляет новых кандидатов и чинит текущую стратегию после смены правил.
@@ -2762,5 +2870,119 @@ mod tests {
         assert!(state.success_guard_active(secs(5) + super::SUCCESS_GUARD - secs(1)));
         assert!(!state.success_guard_active(secs(5) + super::SUCCESS_GUARD));
         assert!(state.sweep_allows_probe(secs(5)));
+    }
+
+    #[test]
+    fn switch_hold_reason_covers_all_seven_variants_with_fake_clock() {
+        use super::SwitchHoldReason;
+        use crate::testing::FakeClock;
+        use crate::traits::Clock;
+
+        let clock = FakeClock::new();
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = vec![a.clone(), b.clone()];
+        let ip = shadow_ip();
+
+        let base_policy = SelectionPolicy {
+            shadow: true,
+            min_dwell: Duration::from_secs(30),
+            max_switches_per_domain_per_hour: 1,
+            ..SelectionPolicy::default()
+        };
+
+        // 1. ShadowDisabled
+        let no_shadow = SelectionPolicy {
+            shadow: false,
+            ..base_policy
+        };
+        let state = shadow_state(&candidates, no_shadow);
+        assert_eq!(
+            state.switch_hold_reason(&candidates, &no_shadow, Some(ip), false, clock.now()),
+            Some(SwitchHoldReason::ShadowDisabled)
+        );
+        assert_eq!(SwitchHoldReason::ShadowDisabled.label(), "shadow_disabled");
+
+        // 2. IpBlocked
+        let state = shadow_state(&candidates, base_policy);
+        assert_eq!(
+            state.switch_hold_reason(&candidates, &base_policy, Some(ip), true, clock.now()),
+            Some(SwitchHoldReason::IpBlocked)
+        );
+        assert_eq!(SwitchHoldReason::IpBlocked.label(), "ip_blocked");
+
+        // 3. CurrentHealthy
+        assert_eq!(
+            state.switch_hold_reason(&candidates, &base_policy, Some(ip), false, clock.now()),
+            Some(SwitchHoldReason::CurrentHealthy)
+        );
+        assert_eq!(SwitchHoldReason::CurrentHealthy.label(), "current_healthy");
+
+        // 4. PassiveEpisodeSpent
+        let mut spent = shadow_state(&candidates, base_policy);
+        spent.note_verdict_ban(ip, &a, "tls_failing", Duration::from_secs(120), clock.now());
+        spent.passive_switch_at = Some(clock.now());
+        assert_eq!(
+            spent.switch_hold_reason(&candidates, &base_policy, Some(ip), false, clock.now()),
+            Some(SwitchHoldReason::PassiveEpisodeSpent)
+        );
+        assert_eq!(
+            SwitchHoldReason::PassiveEpisodeSpent.label(),
+            "passive_episode_spent"
+        );
+
+        // 5. AllAlternativesBlocked
+        let mut all_blocked = shadow_state(&candidates, base_policy);
+        all_blocked.note_verdict_ban(ip, &a, "tls_failing", Duration::from_secs(120), clock.now());
+        all_blocked.note_verdict_ban(ip, &b, "tls_failing", Duration::from_secs(120), clock.now());
+        assert_eq!(
+            all_blocked.switch_hold_reason(&candidates, &base_policy, Some(ip), false, clock.now()),
+            Some(SwitchHoldReason::AllAlternativesBlocked)
+        );
+        assert_eq!(
+            SwitchHoldReason::AllAlternativesBlocked.label(),
+            "all_alternatives_blocked"
+        );
+
+        // 6. DwellActive { remaining_secs }
+        let mut dwell = shadow_state(&candidates, base_policy);
+        dwell.note_verdict_ban(ip, &a, "tls_failing", Duration::from_secs(120), clock.now());
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(
+            dwell.switch_hold_reason(&candidates, &base_policy, Some(ip), false, clock.now()),
+            Some(SwitchHoldReason::DwellActive { remaining_secs: 20 })
+        );
+        assert_eq!(
+            SwitchHoldReason::DwellActive { remaining_secs: 20 }.label(),
+            "dwell_active"
+        );
+        assert_eq!(
+            SwitchHoldReason::DwellActive { remaining_secs: 20 }.remaining_secs(),
+            Some(20)
+        );
+
+        // 7. SwitchBudgetExhausted (after dwell expires)
+        clock.advance(Duration::from_secs(20));
+        assert!(dwell.budget.record(clock.now()));
+        assert_eq!(dwell.budget.remaining(clock.now()), 0);
+        assert_eq!(
+            dwell.switch_hold_reason(&candidates, &base_policy, Some(ip), false, clock.now()),
+            Some(SwitchHoldReason::SwitchBudgetExhausted)
+        );
+        assert_eq!(
+            SwitchHoldReason::SwitchBudgetExhausted.label(),
+            "switch_budget_exhausted"
+        );
+
+        // And when budget is available and dwell elapsed, hold reason is None and would_switch is Some.
+        let mut ready = shadow_state(&candidates, base_policy);
+        ready.note_verdict_ban(ip, &a, "tls_failing", Duration::from_secs(120), clock.now());
+        assert_eq!(
+            ready.switch_hold_reason(&candidates, &base_policy, Some(ip), false, clock.now()),
+            None
+        );
+        assert!(ready
+            .would_switch(&candidates, &base_policy, Some(ip), false, clock.now())
+            .is_some());
     }
 }
