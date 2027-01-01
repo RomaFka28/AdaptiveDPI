@@ -24,8 +24,8 @@ use serde_json::Value;
 #[cfg(test)]
 use self::apply::apply_calibration_results;
 use self::apply::{
-    apply_calibration_results_with_control, has_applicable_winners, sweep_completeness,
-    ApplySummary,
+    apply_calibration_results_with_control, check_apply_blocked_reason, has_applicable_winners,
+    sweep_completeness, ApplySummary,
 };
 #[cfg(test)]
 use self::probe::order_candidate_strategies;
@@ -814,20 +814,33 @@ fn run_with_session(
                 super::error_output(false, "interactive_io_failed", &error.to_string()),
             );
         }
-        let is_partial_blocked = sweep_completeness(&preview_report.targets)
-            == CalibrationCompleteness::Partial
-            && !allow_partial;
-        if is_partial_blocked {
-            let msg = if has_applicable_winners(&preview_report.targets) {
-                format!(
-                    "Частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы).\n",
-                    self::report::describe_tally(&preview_report.targets)
-                )
+        if let Some(blocked_reason) = check_apply_blocked_reason(
+            preview_report.control.ok,
+            &preview_report.targets,
+            allow_partial,
+        ) {
+            let is_only_partial = sweep_completeness(&preview_report.targets)
+                == CalibrationCompleteness::Partial
+                && !allow_partial
+                && preview_report.control.ok
+                && !preview_report.targets.iter().any(|item| {
+                    self::probe::classify_paired_outcome(item)
+                        == self::probe::PairedOutcome::Regressed
+                });
+            let msg = if is_only_partial {
+                if has_applicable_winners(&preview_report.targets) {
+                    format!(
+                        "Частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы).\n",
+                        self::report::describe_tally(&preview_report.targets)
+                    )
+                } else {
+                    format!(
+                        "Частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён.\n",
+                        self::report::describe_tally(&preview_report.targets)
+                    )
+                }
             } else {
-                format!(
-                    "Частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён.\n",
-                    self::report::describe_tally(&preview_report.targets)
-                )
+                format!("{blocked_reason} — domains.toml не изменён.\n")
             };
             if let Err(error) = write_and_flush(writer, &msg) {
                 return RunResult::failed(
@@ -989,29 +1002,47 @@ fn ensure_service_ready_for_calibration(status_json: &Value) -> Result<(), CliFa
 }
 
 /// Находит первую настроенную стратегию из `domains.toml` для `domain`.
+///
+/// Учитывает `exclude`-правила и выбирает наиболее специфичное `allow`-правило
+/// (точное совпадение > самый длинный wildcard-суффикс).
 fn lookup_current_configured_strategy(bundle: &ConfigBundle, domain: &str) -> Option<String> {
     let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-    let exact = bundle
+    let matches_pattern = |pattern: &str| -> Option<usize> {
+        let pat_lower = pattern.to_ascii_lowercase();
+        if pat_lower == lower {
+            return Some(usize::MAX);
+        }
+        pat_lower.strip_prefix("*.").and_then(|suffix| {
+            lower
+                .ends_with(&format!(".{suffix}"))
+                .then_some(suffix.len())
+        })
+    };
+    let excluded = bundle
         .domains
         .iter()
-        .find(|rule| rule.action == RuleAction::Allow && rule.pattern.eq_ignore_ascii_case(&lower));
-    let matched = exact.or_else(|| {
-        bundle.domains.iter().find(|rule| {
-            rule.action == RuleAction::Allow
-                && rule.pattern.strip_prefix("*.").is_some_and(|suffix| {
-                    let suffix_lower = suffix.to_ascii_lowercase();
-                    lower.ends_with(&format!(".{suffix_lower}"))
-                })
-                && !rule.exclusions.iter().any(|excl| {
-                    let excl_lower = excl.to_ascii_lowercase();
-                    if let Some(suffix) = excl_lower.strip_prefix("*.") {
-                        lower.ends_with(&format!(".{suffix}"))
-                    } else {
-                        lower == excl_lower
-                    }
-                })
+        .any(|rule| rule.action == RuleAction::Exclude && matches_pattern(&rule.pattern).is_some());
+    if excluded {
+        return None;
+    }
+    let matched = bundle
+        .domains
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Allow)
+        .filter_map(|rule| {
+            let specificity = matches_pattern(&rule.pattern)?;
+            let is_excluded_by_rule = rule.exclusions.iter().any(|excl| {
+                let excl_lower = excl.to_ascii_lowercase();
+                if let Some(suffix) = excl_lower.strip_prefix("*.") {
+                    lower.ends_with(&format!(".{suffix}"))
+                } else {
+                    lower == excl_lower
+                }
+            });
+            (!is_excluded_by_rule).then_some((specificity, rule))
         })
-    })?;
+        .max_by_key(|(specificity, _)| *specificity)
+        .map(|(_, rule)| rule)?;
     matched
         .strategy_candidates
         .first()

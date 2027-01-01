@@ -750,15 +750,22 @@ pub(crate) fn classify_paired_outcome(target: &TargetCalibration) -> PairedOutco
     let Some(baseline) = target.strategy_trials.iter().find(|t| t.baseline_trial) else {
         return PairedOutcome::Skipped;
     };
+    // Если базовая стратегия прошла первичный Stage 1, но не попала в топ-2 перепроверки
+    // и не дошла до Stage 2, её нельзя честно считать ни провалившейся, ни прошедшей.
+    if baseline.recheck_attempts == 0
+        && baseline.stage2_verdict.is_none()
+        && baseline.initial_successes > 0
+    {
+        return PairedOutcome::Skipped;
+    }
     let baseline_ok = trial_passed_for_comparison(baseline);
+    // Сравниваем baseline и winner на одном уровне проверки (recheck + Stage 2);
+    // неполнота глубоких проверок (Partial) ограничивается отдельно через --allow-partial.
     let winner_ok = target
         .winner
         .as_deref()
         .and_then(|winner| target.strategy_trials.iter().find(|t| t.strategy == winner))
-        .is_some_and(|trial| {
-            trial_passed_for_comparison(trial)
-                && target.completeness == CalibrationCompleteness::Full
-        });
+        .is_some_and(trial_passed_for_comparison);
     match (baseline_ok, winner_ok) {
         (false, true) => PairedOutcome::Improved,
         (true, true) => PairedOutcome::KeptOk,

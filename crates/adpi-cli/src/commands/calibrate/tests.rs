@@ -4165,3 +4165,78 @@ fn b04_paired_outcomes_json_schema_and_regression_apply_block() {
     assert!(blocked_control.apply_blocked_reason.is_some());
     assert_eq!(ipc.apply_calls, 0);
 }
+
+#[test]
+fn b04_baseline_outside_top_recheck_is_skipped_not_failed() {
+    use super::probe::{classify_paired_outcome, PairedOutcome};
+
+    let mut target = sample_winning_target("youtube.com", "tls_fake_sni");
+    target.current_configured = Some("tls_split".to_owned());
+    target.strategy_trials = vec![
+        StrategyTrial {
+            strategy: "tls_fake_sni".to_owned(),
+            order_index: 0,
+            initial_successes: 2,
+            initial_attempts: 2,
+            recheck_successes: 2,
+            recheck_attempts: 2,
+            latencies_ms: vec![30],
+            errors: vec![],
+            stage2_verdict: Some(Stage2Verdict::Pass {
+                bytes_read: 4096,
+                content_length: Some(4096),
+            }),
+            deep_probes: Vec::new(),
+            baseline_trial: false,
+        },
+        StrategyTrial {
+            strategy: "tls_multidisorder".to_owned(),
+            order_index: 1,
+            initial_successes: 2,
+            initial_attempts: 2,
+            recheck_successes: 2,
+            recheck_attempts: 2,
+            latencies_ms: vec![40],
+            errors: vec![],
+            stage2_verdict: Some(Stage2Verdict::Pass {
+                bytes_read: 4096,
+                content_length: Some(4096),
+            }),
+            deep_probes: Vec::new(),
+            baseline_trial: false,
+        },
+        // Baseline passed initial Stage 1 but did not make TOP_RECHECK_COUNT=2.
+        StrategyTrial {
+            strategy: "tls_split".to_owned(),
+            order_index: 2,
+            initial_successes: 2,
+            initial_attempts: 2,
+            recheck_successes: 0,
+            recheck_attempts: 0,
+            latencies_ms: vec![90],
+            errors: vec![],
+            stage2_verdict: None,
+            deep_probes: Vec::new(),
+            baseline_trial: true,
+        },
+    ];
+    assert_eq!(classify_paired_outcome(&target), PairedOutcome::Skipped);
+}
+
+#[test]
+fn b04_partial_completeness_on_stage2_pass_is_kept_ok_not_regressed() {
+    use super::probe::{classify_paired_outcome, PairedOutcome};
+
+    let mut partial_target = sample_winning_target("youtube.com", "tls_multidisorder");
+    partial_target.current_configured = Some("tls_multidisorder".to_owned());
+    partial_target.strategy_trials[0].baseline_trial = true;
+    partial_target.completeness = CalibrationCompleteness::Partial;
+
+    assert_eq!(
+        classify_paired_outcome(&partial_target),
+        PairedOutcome::KeptOk
+    );
+    // With allow_partial=true, a Partial target whose winner still passed Stage 2
+    // must NOT be treated as a regression blocking other Full targets.
+    assert!(super::apply::check_apply_blocked_reason(true, &[partial_target], true).is_none());
+}
