@@ -3363,7 +3363,13 @@ fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
             .collect();
         assert_eq!(
             candidates.as_slice(),
-            ["tls_multidisorder", "tls_fake_sni"],
+            [
+                "tls_multidisorder",
+                "tls_fake_sni",
+                "tls_fake_autottl",
+                "tls_fake_badsum",
+                "tls_fake_md5",
+            ],
             "config/domains.toml: {pattern} must start with tls_multidisorder, got {candidates:?}"
         );
     }
@@ -3381,7 +3387,13 @@ fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
             .collect();
         assert_eq!(
             candidates.as_slice(),
-            ["tls_fake_sni", "tls_multidisorder"],
+            [
+                "tls_fake_sni",
+                "tls_multidisorder",
+                "tls_fake_autottl",
+                "tls_fake_badsum",
+                "tls_fake_md5",
+            ],
             "config/domains.toml: {pattern} must start with tls_fake_sni, got {candidates:?}"
         );
     }
@@ -3439,7 +3451,13 @@ fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
         .collect();
     assert_eq!(
         candidates.as_slice(),
-        ["tls_split", "tls_multidisorder"],
+        [
+            "tls_split",
+            "tls_multidisorder",
+            "tls_fake_autottl",
+            "tls_fake_badsum",
+            "tls_fake_md5",
+        ],
         "config/domains.toml: {pattern} must try the ordered split first"
     );
 
