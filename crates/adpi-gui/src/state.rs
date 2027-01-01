@@ -8,9 +8,9 @@ use serde_json::Value;
 use crate::ipc_client::{CalibrateTarget, CliAction};
 use crate::model::{
     build_ladder, build_pills, build_verdict_board, parse_autostart_status, parse_clash_status,
-    parse_selection_entries, parse_status_snapshot, parse_update_check, ClashServiceSelection,
-    ClashSnapshot, GuiMode, LadderEntry, NavTab, SelectionEntry, ServiceSnapshot, StatusPill,
-    UpdateCheckSnapshot, VerdictEntry, GUI_VERSION,
+    parse_selection_entries, parse_status_snapshot, parse_update_check, ActionSlot,
+    ClashServiceSelection, ClashSnapshot, GuiMode, LadderEntry, NavTab, SelectionEntry,
+    ServiceSnapshot, StatusPill, UpdateCheckSnapshot, VerdictEntry, GUI_VERSION,
 };
 use crate::redact::redact_secrets;
 use crate::tray::{TrayState, TrayStatusKind};
@@ -46,6 +46,8 @@ pub struct GuiState {
     pub verdicts: Vec<VerdictEntry>,
     /// Derived strategy Ladder rows for Expert mode.
     pub ladder: Vec<LadderEntry>,
+    /// Logical UI section that owns the latest action feedback banner.
+    pub last_action_slot: Option<ActionSlot>,
     /// Human-readable label of the most recent user action.
     pub last_action_label: Option<String>,
     /// Short user-friendly summary of the most recent action output (redacted).
@@ -97,6 +99,7 @@ impl Default for GuiState {
             selection: Vec::new(),
             verdicts: Vec::new(),
             ladder: Vec::new(),
+            last_action_slot: None,
             last_action_label: None,
             last_action_summary: None,
             last_action_output: None,
@@ -295,6 +298,16 @@ impl GuiState {
         self.apply_action_result_with_summary(label, None, output);
     }
 
+    /// Records the redacted result of a user-initiated action tagged with its target [`ActionSlot`].
+    pub fn apply_action_result_in_slot(
+        &mut self,
+        slot: ActionSlot,
+        label: impl Into<String>,
+        output: impl Into<String>,
+    ) {
+        self.apply_action_result_with_summary_in_slot(slot, label, None, output);
+    }
+
     /// Records the redacted result and optional user-friendly summary of a user-initiated action.
     pub fn apply_action_result_with_summary(
         &mut self,
@@ -302,6 +315,22 @@ impl GuiState {
         summary: Option<String>,
         output: impl Into<String>,
     ) {
+        self.last_action_slot = None;
+        self.last_action_label = Some(label.into());
+        self.last_action_summary = summary.map(|s| redact_secrets(&s));
+        self.last_action_output = Some(redact_secrets(&output.into()));
+        self.issue_report_copied = false;
+    }
+
+    /// Records the redacted result, optional summary, and owning [`ActionSlot`].
+    pub fn apply_action_result_with_summary_in_slot(
+        &mut self,
+        slot: ActionSlot,
+        label: impl Into<String>,
+        summary: Option<String>,
+        output: impl Into<String>,
+    ) {
+        self.last_action_slot = Some(slot);
         self.last_action_label = Some(label.into());
         self.last_action_summary = summary.map(|s| redact_secrets(&s));
         self.last_action_output = Some(redact_secrets(&output.into()));

@@ -18,12 +18,24 @@ fn main() -> eframe::Result<()> {
         Err(_) => std::process::exit(2),
     }
 
+    #[cfg(windows)]
+    let _single_instance_guard =
+        match adpi_win::SingleInstanceGuard::try_acquire(r"Local\AdaptiveDPI.Gui.SingleInstance") {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                eprintln!("warning: single-instance guard unavailable: {err}");
+                None
+            }
+        };
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AdaptiveDPI")
         .with_decorations(false)
         .with_transparent(true)
-        .with_resizable(false)
-        .with_maximize_button(false)
+        .with_resizable(true)
+        .with_min_inner_size([840.0, 560.0])
+        .with_maximize_button(true)
         .with_inner_size([1040.0, 680.0]);
     if let Some(icon) = adpi_gui::icon::load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));

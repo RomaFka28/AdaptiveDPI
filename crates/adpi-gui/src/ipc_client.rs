@@ -186,6 +186,160 @@ pub fn send_doctor(client: &mut dyn IpcClient) -> Result<Response, IpcClientErro
     client.request(Command::Doctor)
 }
 
+/// Result of a single silent background poll over direct IPC (no `adpi-cli` spawn).
+#[derive(Debug)]
+pub struct DirectPollResult {
+    /// Parsed JSON payload from `Command::Status`.
+    pub status: Result<serde_json::Value, String>,
+    /// Optional parsed JSON payload from `DomainCommand::ListSelection`.
+    pub selection: Option<serde_json::Value>,
+}
+
+/// Fetches `Status` and (when healthy) the first page of `ListSelection` over an `IpcClient`.
+pub fn poll_status_and_selection(client: &mut dyn IpcClient) -> DirectPollResult {
+    let status = match fetch_status(client) {
+        Ok(response) => response
+            .result
+            .map_err(|err| format!("service error [{}]: {}", err.code, err.message)),
+        Err(err) => Err(err.to_string()),
+    };
+    let selection = if status.is_ok() {
+        fetch_selection(client, 0, adpi_ipc::proto::MAX_SELECTION_PAGE)
+            .ok()
+            .and_then(|response| response.result.ok())
+    } else {
+        None
+    };
+    DirectPollResult { status, selection }
+}
+
+/// Source for silent background `Status` + `ListSelection` polling.
+pub trait DirectIpcPoller: Send + Sync {
+    /// Runs one blocking IPC poll on a worker thread.
+    fn poll(&self) -> DirectPollResult;
+}
+
+/// Windows named-pipe transport backed by `adpi_win::WindowsPipeClient`.
+///
+/// Uses lazy connection and pins the server process to the SCM-recorded image
+/// path in session 0 (same security check as `adpi-cli`).
+#[cfg(windows)]
+pub struct WindowsDirectPipeTransport {
+    client: Option<adpi_win::WindowsPipeClient>,
+    closed: bool,
+}
+
+#[cfg(windows)]
+impl Default for WindowsDirectPipeTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+impl WindowsDirectPipeTransport {
+    /// Creates an unconnected direct pipe transport.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            client: None,
+            closed: false,
+        }
+    }
+
+    fn client(&mut self) -> Result<&mut adpi_win::WindowsPipeClient, ProtocolError> {
+        if self.closed {
+            return Err(ProtocolError::Closed);
+        }
+        if self.client.is_none() {
+            let sid = adpi_win::ipc_server::current_user_sid().map_err(|err| {
+                ProtocolError::Transport {
+                    class: "owner",
+                    message: err.to_string(),
+                }
+            })?;
+            let client = adpi_win::WindowsPipeClient::connect(&sid).map_err(|err| {
+                if err.is_missing_pipe() {
+                    ProtocolError::Closed
+                } else {
+                    ProtocolError::Transport {
+                        class: "win32",
+                        message: err.to_string(),
+                    }
+                }
+            })?;
+            let image = adpi_win::service_manager_windows::service_image_path().map_err(|err| {
+                ProtocolError::Transport {
+                    class: "server",
+                    message: format!("cannot read the service image path: {err}"),
+                }
+            })?;
+            client
+                .verify_server_process(&image, true)
+                .map_err(|err| ProtocolError::Transport {
+                    class: "server",
+                    message: err.to_string(),
+                })?;
+            self.client = Some(client);
+        }
+        self.client.as_mut().ok_or(ProtocolError::Closed)
+    }
+}
+
+#[cfg(windows)]
+impl IpcTransport for WindowsDirectPipeTransport {
+    fn send_frame(&mut self, frame: &[u8]) -> Result<(), ProtocolError> {
+        self.client()?
+            .send_frame(frame)
+            .map_err(|err| ProtocolError::Transport {
+                class: "win32",
+                message: err.to_string(),
+            })
+    }
+
+    fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError> {
+        self.client()?
+            .recv_frame()
+            .map_err(|err| ProtocolError::Transport {
+                class: "win32",
+                message: err.to_string(),
+            })
+    }
+
+    fn recv_frame_until(&mut self, deadline: Instant) -> Result<RecvFrame, ProtocolError> {
+        let client = self.client()?;
+        match client.recv_frame_until(deadline) {
+            Ok(frame) => Ok(frame),
+            Err(adpi_win::IpcServerError::Timeout { .. }) => Ok(RecvFrame::WouldBlock),
+            Err(err) => Err(ProtocolError::Transport {
+                class: "win32",
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        if let Some(mut client) = self.client.take() {
+            client.close();
+        }
+    }
+}
+
+/// Production direct-IPC poller connecting straight to the service named pipe.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsDirectPipePoller;
+
+#[cfg(windows)]
+impl DirectIpcPoller for WindowsDirectPipePoller {
+    fn poll(&self) -> DirectPollResult {
+        let mut client = TransportIpcClient::new(WindowsDirectPipeTransport::new())
+            .with_timeout(Duration::from_secs(2));
+        poll_status_and_selection(&mut client)
+    }
+}
+
 /// Target service selector for `adpi-cli calibrate --service <target>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CalibrateTarget {

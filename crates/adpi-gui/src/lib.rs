@@ -870,6 +870,7 @@ mod tests {
             is_active: true,
         });
 
+        base_state.last_action_slot = Some(crate::model::ActionSlot::Clash);
         base_state.last_action_label = Some("Статус Clash Verge".to_owned());
         base_state.last_action_summary = Some(
             "Профиль уже настроен: добавлено 36 DIRECT-правил, резервная копия есть.".to_owned(),
@@ -2327,5 +2328,327 @@ mod tests {
         assert!(GuiState::validate_diagnose_domain("user:pass@example.com").is_err());
         assert!(GuiState::validate_diagnose_domain("a-.com").is_err());
         assert!(GuiState::validate_diagnose_domain("1.1.1.1").is_err());
+    }
+
+    #[test]
+    fn layout_renders_all_tabs_at_840x560_and_1040x680() {
+        use crate::model::{ActionSlot, NavTab};
+        use eframe::egui;
+
+        for (w, h) in [(840.0_f32, 560.0_f32), (1040.0_f32, 680.0_f32)] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_macos_theme(&ctx);
+            for tab in NavTab::ALL {
+                let mut state = GuiState::new();
+                state.set_tab(tab);
+                state.apply_action_result_in_slot(
+                    ActionSlot::Calibrate,
+                    "Произвольный заголовок",
+                    "готово",
+                );
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = match tab {
+                            NavTab::Overview => crate::views::render_overview_tab(
+                                ui,
+                                &mut state,
+                                crate::theme::BackdropMood::Offline,
+                            ),
+                            NavTab::ClashVerge => crate::views::render_clash_tab(ui, &mut state),
+                            NavTab::Calibrate => crate::views::render_calibrate_tab(ui, &mut state),
+                            NavTab::Expert => crate::views::render_expert_tab(ui, &mut state),
+                            NavTab::Settings => crate::views::render_settings_tab(ui, &mut state),
+                        };
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn action_slot_routes_feedback_and_escape_closes_modals() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use crate::model::{ActionSlot, NavTab};
+        use eframe::egui;
+        use std::sync::Arc;
+
+        struct StubRunner;
+        impl CliRunner for StubRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let ctx = egui::Context::default();
+        crate::theme::apply_macos_theme(&ctx);
+
+        // MINOR #5: Feedback tagged with ActionSlot::Calibrate must render in Calibrate,
+        // NOT in Overview or ClashVerge, even when the label has no "Калибровка" prefix.
+        let needle = "UNIQUE_CALIBRATE_SLOT_BANNER_42";
+        let render_tab_text = |tab: NavTab| -> String {
+            let mut state = GuiState::new();
+            state.set_tab(tab);
+            state.apply_action_result_in_slot(
+                ActionSlot::Calibrate,
+                "Custom label without prefix",
+                needle,
+            );
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1040.0, 680.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = match tab {
+                        NavTab::Overview => crate::views::render_overview_tab(
+                            ui,
+                            &mut state,
+                            crate::theme::BackdropMood::Offline,
+                        ),
+                        NavTab::ClashVerge => crate::views::render_clash_tab(ui, &mut state),
+                        NavTab::Calibrate => crate::views::render_calibrate_tab(ui, &mut state),
+                        NavTab::Expert => crate::views::render_expert_tab(ui, &mut state),
+                        NavTab::Settings => crate::views::render_settings_tab(ui, &mut state),
+                    };
+                });
+            });
+            let mut collected = String::new();
+            for clipped in output.shapes {
+                if let egui::Shape::Text(text_shape) = clipped.shape {
+                    collected.push_str(&text_shape.galley.job.text);
+                    collected.push('\n');
+                }
+            }
+            collected
+        };
+        assert!(render_tab_text(NavTab::Calibrate).contains(needle));
+        assert!(!render_tab_text(NavTab::Overview).contains(needle));
+        assert!(!render_tab_text(NavTab::ClashVerge).contains(needle));
+
+        // Call production `handle_escape_key` directly.
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
+        app.state_mut().issue_report_preview = Some("preview".to_owned());
+        app.state_mut().confirm_uninstall = true;
+
+        let esc_input = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc_input(), |ctx| {
+            app.handle_escape_key(ctx);
+        });
+        assert!(app.state().issue_report_preview.is_none());
+        assert!(app.state().confirm_uninstall);
+
+        let _ = ctx.run(esc_input(), |ctx| {
+            app.handle_escape_key(ctx);
+        });
+        assert!(!app.state().confirm_uninstall);
+    }
+
+    #[test]
+    fn auto_poll_pauses_when_viewport_is_minimized() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use eframe::egui;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingRunner(AtomicUsize);
+        impl CliRunner for CountingRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(CliOutput {
+                    success: true,
+                    stdout: r#"{"state":"running","paused":false}"#.to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let runner = Arc::new(CountingRunner(AtomicUsize::new(0)));
+        let mut app = AdaptiveDpiApp::with_runner(runner.clone());
+        app.set_auto_poll_enabled(true);
+
+        let ctx = egui::Context::default();
+        let make_input = |minimized: bool| {
+            let mut viewports = egui::ViewportIdMap::default();
+            viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    minimized: Some(minimized),
+                    ..Default::default()
+                },
+            );
+            egui::RawInput {
+                viewports,
+                ..Default::default()
+            }
+        };
+
+        // Call production `poll_if_due` directly while minimized.
+        let mut minimized_delay = None;
+        let _ = ctx.run(make_input(true), |ctx| {
+            minimized_delay = app.poll_if_due(ctx);
+        });
+        assert!(minimized_delay.is_none());
+        assert!(!app.has_pending_silent_refresh());
+        assert_eq!(runner.0.load(Ordering::Relaxed), 0);
+
+        // When restored (not minimized), `poll_if_due` starts a silent refresh.
+        let mut active_delay = None;
+        let _ = ctx.run(make_input(false), |ctx| {
+            active_delay = app.poll_if_due(ctx);
+        });
+        assert!(active_delay.is_some());
+        assert!(app.has_pending_silent_refresh());
+    }
+
+    #[test]
+    fn autostart_rx_ignored_when_busy_and_cleared_on_new_action() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use std::sync::{mpsc, Arc};
+
+        struct StubRunner;
+        impl CliRunner for StubRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        // 1. Late autostart result arriving while `busy` must be ignored.
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
+        app.state_mut().autostart_enabled = Some(false);
+        app.state_mut().busy = true;
+        let (tx, rx) = mpsc::channel();
+        app.inject_autostart_rx(rx);
+        tx.send(Some(json!({
+            "enabled": true,
+            "start_mode": "delayed_auto"
+        })))
+        .expect("send stale autostart");
+        app.drain_events();
+        assert_eq!(app.state().autostart_enabled, Some(false));
+        assert!(!app.has_pending_autostart_refresh());
+
+        // 2. Starting a new refresh must clear any pending `autostart_rx`.
+        let mut app2 = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
+        let (_tx2, rx2) = mpsc::channel();
+        app2.inject_autostart_rx(rx2);
+        assert!(app2.has_pending_autostart_refresh());
+        app2.start_refresh();
+        assert!(!app2.has_pending_autostart_refresh());
+    }
+
+    #[test]
+    fn direct_ipc_poller_updates_state_and_handles_offline_without_spawning_cli() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{
+            poll_status_and_selection, CliOutput, CliRunner, DirectIpcPoller, DirectPollResult,
+        };
+        use adpi_ipc::{IpcTransport, MemoryTransport};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1. Test TransportIpcClient happy path via poll_status_and_selection.
+        let (ct, st) = MemoryTransport::pair();
+        let handle = std::thread::spawn(move || {
+            let mut st = st;
+            let _ = st.recv_frame_until(std::time::Instant::now() + Duration::from_secs(1));
+            let _ = st.send_frame(&response_frame(
+                1,
+                true,
+                Some(json!({
+                    "service": "running",
+                    "paused": false,
+                    "version": "1.2.3"
+                })),
+            ));
+            let _ = st.recv_frame_until(std::time::Instant::now() + Duration::from_secs(1));
+            let _ = st.send_frame(&response_frame(
+                2,
+                true,
+                Some(json!({
+                    "entries": []
+                })),
+            ));
+        });
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(300));
+        let ok_res = poll_status_and_selection(&mut client);
+        handle.join().expect("server thread finishes");
+        assert!(ok_res.status.is_ok());
+        assert!(ok_res.selection.is_some());
+
+        // 2. Test TransportIpcClient offline fallback (server closes immediately).
+        let (ct_closed, mut st_closed) = MemoryTransport::pair();
+        st_closed.close();
+        let mut offline_client =
+            TransportIpcClient::new(ct_closed).with_timeout(Duration::from_millis(100));
+        let err_res = poll_status_and_selection(&mut offline_client);
+        assert!(err_res.status.is_err());
+        assert!(err_res.selection.is_none());
+
+        // 3. Verify AdaptiveDpiApp uses direct poller without calling CliRunner.
+        struct FailIfCalledRunner(AtomicUsize);
+        impl CliRunner for FailIfCalledRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err("CliRunner must not be invoked during direct IPC silent poll".to_owned())
+            }
+        }
+        struct StaticPoller(AtomicUsize);
+        impl DirectIpcPoller for StaticPoller {
+            fn poll(&self) -> DirectPollResult {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                DirectPollResult {
+                    status: Ok(json!({
+                        "service": "running",
+                        "paused": true,
+                        "version": "9.9.9"
+                    })),
+                    selection: Some(json!({ "entries": [] })),
+                }
+            }
+        }
+
+        let runner = Arc::new(FailIfCalledRunner(AtomicUsize::new(0)));
+        let poller = Arc::new(StaticPoller(AtomicUsize::new(0)));
+        let mut app = AdaptiveDpiApp::with_runner_and_poller(runner.clone(), poller.clone());
+        app.start_silent_refresh();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while app.has_pending_silent_refresh() && std::time::Instant::now() < deadline {
+            app.drain_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(poller.0.load(Ordering::Relaxed), 1);
+        assert_eq!(runner.0.load(Ordering::Relaxed), 0);
+        assert!(app.state().service_available);
+        assert!(app.state().snapshot.paused);
     }
 }
