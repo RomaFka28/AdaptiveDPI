@@ -67,5 +67,9 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 name = "site_matrix"
 path = "../../tests/live/site_matrix.rs"
 
+[[bench]]
+name = "win_bench"
+harness = false
+
 [lints]
 workspace = true
