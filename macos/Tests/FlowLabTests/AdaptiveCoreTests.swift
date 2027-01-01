@@ -796,6 +796,7 @@ final class AdaptiveCoreTests: XCTestCase {
         ipv6_short=2001:db8::1 ipv6_full=2001:db8:0:0:0:0:0:1
         ipv6_loopback=0:0:0:0:0:0:0:1 ipv6_unspec=:: ipv6_ll=fe80::1%12
         ipv6_not_ll=fe8::1 ipv6_not_mc=ff::1
+        ipv6_mapped=::ffff:203.0.113.10 ipv6_embedded=2001:db8::192.0.2.1
         json={"token": "secret123", "api_key": "sk_123", "password": "hunter2"}
         compound auth_token=tok123 proxy_password=pw123 session_id=sid123 user_secret=sec123
         Authorization: CustomScheme rawsecret, next=ok
@@ -821,6 +822,12 @@ final class AdaptiveCoreTests: XCTestCase {
         XCTAssertFalse(out.contains("ff::1"))
         XCTAssertTrue(out.contains("ipv6_not_ll=<IP-2>"))
         XCTAssertTrue(out.contains("ipv6_not_mc=<IP-3>"))
+        XCTAssertFalse(out.contains("::ffff:203.0.113.10"))
+        XCTAssertFalse(out.contains(".0.113.10"))
+        XCTAssertTrue(out.contains("ipv6_mapped=<IP-4>"))
+        XCTAssertFalse(out.contains("2001:db8::192.0.2.1"))
+        XCTAssertFalse(out.contains(".0.2.1"))
+        XCTAssertTrue(out.contains("ipv6_embedded=<IP-5>"))
 
         // JSON-quoted and compound secret keys.
         XCTAssertFalse(out.contains("secret123"))
@@ -843,7 +850,7 @@ final class AdaptiveCoreTests: XCTestCase {
 
         // Proxy URL authority bounded and redacted up to last '@'.
         XCTAssertFalse(out.contains("alice:p@ss"))
-        XCTAssertTrue(out.contains("proxy=http://[REDACTED]@<IP-4>:7890/path?x=a@b"))
+        XCTAssertTrue(out.contains("proxy=http://[REDACTED]@<IP-6>:7890/path?x=a@b"))
 
         // User paths: case-insensitive POSIX, delimiter preservation, JSON-escaped Windows.
         XCTAssertTrue(out.contains("/users/<user>/docs"))

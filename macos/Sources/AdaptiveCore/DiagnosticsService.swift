@@ -363,7 +363,7 @@ public struct PublicReportSanitizer: Sendable {
     ]
 
     private static let ipRegex = try! NSRegularExpression(
-        pattern: #"(?<![A-Za-z0-9_.])(?:\d{1,3}(?:\.\d{1,3}){3}|(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[A-Za-z0-9._-]+)?)(?![A-Za-z0-9_])"#
+        pattern: #"(?<![A-Za-z0-9_.])(?:\d{1,3}(?:\.\d{1,3}){3}|(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?:%[A-Za-z0-9._-]+)?)(?![A-Za-z0-9_])"#
     )
     private static let domainRegex = try! NSRegularExpression(
         pattern: #"<(?:user|host|share|DOMAIN-\d+|IP-\d+)>|[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?(?:\.[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?)+"#
@@ -379,10 +379,10 @@ public struct PublicReportSanitizer: Sendable {
         return try! NSRegularExpression(pattern: "(?<![A-Za-z0-9_])(?:\(prefixAlt))[A-Za-z0-9_]{16,}")
     }()
     private static let keyValueKeyRegex = try! NSRegularExpression(
-        pattern: #"(?i)(?<![A-Za-z0-9_.-])(["']?)([A-Za-z][A-Za-z0-9_-]*)\1(\s*[:=]\s*)"#
+        pattern: #"(?i)(?<![A-Za-z0-9_-])(["']?)([A-Za-z][A-Za-z0-9_-]*)\1(\s*[:=]\s*)"#
     )
     private static let posixUserPathRegex = try! NSRegularExpression(
-        pattern: #"(?i)(/{1,2}(?:Users|home)/{1,2})[^/\s"'\\,:;)}\],|]+"#
+        pattern: #"(?i)(/{1,2}(?:Users|home)/{1,2})[^/\s"'\\:;)}\],|]+"#
     )
     private static let winUserPathRegex = try! NSRegularExpression(
         pattern: #"(?i)(\\{1,2}(?:Users|home)\\{1,2})[^\\\s"'/:;)}\],|]+"#
@@ -490,12 +490,18 @@ public struct PublicReportSanitizer: Sendable {
         return octets
     }
 
-    private static func parseIPv6Hextets(_ part: Substring) -> [UInt16]? {
+    private static func parseIPv6Hextets(_ part: Substring, allowIPv4Tail: Bool = false) -> [UInt16]? {
         guard !part.isEmpty else { return [] }
         let groups = part.split(separator: ":", omittingEmptySubsequences: false)
         var hextets: [UInt16] = []
-        hextets.reserveCapacity(groups.count)
-        for group in groups {
+        hextets.reserveCapacity(groups.count + 1)
+        for (idx, group) in groups.enumerated() {
+            if allowIPv4Tail && idx == groups.count - 1 && group.contains(".") {
+                guard let octets = parseIPv4Octets(String(group)) else { return nil }
+                hextets.append((UInt16(octets[0]) << 8) | UInt16(octets[1]))
+                hextets.append((UInt16(octets[2]) << 8) | UInt16(octets[3]))
+                continue
+            }
             guard !group.isEmpty, group.count <= 4,
                   group.allSatisfy({ $0.isASCII && $0.isHexDigit }),
                   let value = UInt16(group, radix: 16) else {
@@ -519,14 +525,14 @@ public struct PublicReportSanitizer: Sendable {
 
         let hextets: [UInt16]
         if doubleColonParts.count == 2 {
-            guard let left = parseIPv6Hextets(Substring(doubleColonParts[0])),
-                  let right = parseIPv6Hextets(Substring(doubleColonParts[1])),
+            guard let left = parseIPv6Hextets(Substring(doubleColonParts[0]), allowIPv4Tail: false),
+                  let right = parseIPv6Hextets(Substring(doubleColonParts[1]), allowIPv4Tail: true),
                   left.count + right.count < 8 else {
                 return nil
             }
             hextets = left + Array(repeating: 0, count: 8 - left.count - right.count) + right
         } else {
-            guard let full = parseIPv6Hextets(Substring(doubleColonParts[0])),
+            guard let full = parseIPv6Hextets(Substring(doubleColonParts[0]), allowIPv4Tail: true),
                   full.count == 8 else {
                 return nil
             }
@@ -746,7 +752,7 @@ public struct PublicReportSanitizer: Sendable {
             return (ns.length, first, false)
         }
 
-        let stopChars = CharacterSet(charactersIn: isAuthHeader ? ",;)}&" : " \t\r\n,;)}&\"'")
+        let stopChars = CharacterSet(charactersIn: isAuthHeader ? ",;)}]&" : " \t\r\n,;)}]&\"'")
         var i = start
         while i < ns.length {
             let code = ns.character(at: i)
