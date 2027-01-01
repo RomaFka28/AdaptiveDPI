@@ -30,6 +30,9 @@ pub struct DomainSelectionView {
     pub active_strategy: Option<String>,
     /// Machine label of the last adaptive switch reason.
     pub last_switch_reason: Option<String>,
+    /// Source of the domain name classification (e.g. `"tls_sni"`), omitted
+    /// from JSON when absent.
+    pub name_source: Option<String>,
     /// Number of real adaptive switches for this domain state.
     pub switches: u64,
     /// Probes charged against the rolling budget in the current window.
@@ -174,7 +177,7 @@ pub struct StrategySelectionView {
 impl DomainSelectionView {
     /// Renders this row as the stable status/export JSON shape.
     pub(super) fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "domain": self.domain,
             "ipv4": self.ipv4,
             "active_strategy": self.active_strategy,
@@ -231,7 +234,11 @@ impl DomainSelectionView {
                 .iter()
                 .map(|loss| json!({ "reason": loss.reason, "count": loss.count }))
                 .collect::<Vec<_>>(),
-        })
+        });
+        if let Some(name_source) = &self.name_source {
+            value["name_source"] = json!(name_source);
+        }
+        value
     }
 }
 
@@ -273,6 +280,7 @@ impl SelectionView {
                 + domain.ipv4.as_deref().map_or(0, str::len)
                 + domain.active_strategy.as_deref().map_or(0, str::len)
                 + domain.last_switch_reason.as_deref().map_or(0, str::len)
+                + domain.name_source.as_deref().map_or(0, |s| s.len() + 20)
                 + domain.last_probe_outcome.len()
                 + domain
                     .quarantined

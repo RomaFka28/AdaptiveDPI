@@ -70,6 +70,7 @@ use crate::traits::{
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
 };
+use crate::classify::ClassificationEvidence;
 use crate::domain_state::{
     DomainState, ProbeOwnership, RankPrior, SwitchHoldReason, WouldSwitch, WouldSwitchReason,
 };
@@ -207,6 +208,8 @@ pub struct DomainSelection {
     pub active_strategy: Option<StrategyId>,
     /// Причина последней настоящей смены стратегии.
     pub last_switch_reason: Option<SwitchReason>,
+    /// Источник классификации имени домена (`ClassificationEvidence::label()`).
+    pub name_source: Option<&'static str>,
     /// Число настоящих смен стратегии за всё время жизни состояния.
     pub switches: u64,
     /// Число проб, израсходованных в текущем rolling-окне.
@@ -1207,6 +1210,7 @@ impl Selector {
                         ipv4: key.as_ipv4(),
                         active_strategy: state.current().cloned(),
                         last_switch_reason: state.last_switch_reason(),
+                        name_source: state.last_evidence().map(ClassificationEvidence::label),
                         switches: state.switches(),
                         probe_attempts: state.probe_attempts(now),
                         probe_budget_remaining: state.probe_budget_remaining(now),
@@ -1477,6 +1481,21 @@ impl Selector {
         self.domains
             .get_mut(&key)
             .expect("domain state exists after ensure_key")
+    }
+
+    /// Records the classification evidence observed for an existing rule key.
+    ///
+    /// Returns `true` when the stored evidence changed and bumps the status
+    /// generation so the published snapshot refreshes.
+    pub fn note_evidence(&mut self, key: &RuleKey, evidence: ClassificationEvidence) -> bool {
+        let Some(state) = self.domains.get_mut(key) else {
+            return false;
+        };
+        if state.note_evidence(evidence) {
+            self.bump_status_generation();
+            return true;
+        }
+        false
     }
 
     /// Принимает решение по пакету потока.
@@ -2924,6 +2943,27 @@ impl Controller for SelectorController {
 
     fn observe(&self, _event: &AuditEvent) {}
 
+    fn note_domain_evidence(&mut self, domain: &DomainName, evidence: ClassificationEvidence) {
+        let key = {
+            let table = self
+                .candidates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if table.candidates_for(domain).is_none() {
+                return;
+            }
+            table.rule_key_for(domain)
+        };
+        let changed = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_evidence(&key, evidence);
+        if changed {
+            self.publish_selection_status(false);
+        }
+    }
+
     fn network_changed(&mut self) {
         self.selector
             .lock()
@@ -4320,5 +4360,29 @@ mod tests {
 
         selector.network_changed();
         assert!(!selector.is_plan_wide_penalized(&strategy));
+    }
+
+    #[test]
+    fn selection_status_exposes_name_source_from_evidence() {
+        let policy = SelectionPolicy::default();
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        let strategy = StrategyId::new("split_test");
+        let now = Duration::from_secs(10);
+
+        selector.ensure_domain(&domain, &[strategy], now);
+        let initial = selector.selection_status(false);
+        assert_eq!(initial.domains.len(), 1);
+        assert_eq!(initial.domains[0].name_source, None);
+
+        assert!(selector.note_evidence(&key, crate::ClassificationEvidence::TlsSni));
+        assert!(!selector.note_evidence(&key, crate::ClassificationEvidence::TlsSni));
+        let after_sni = selector.selection_status(false);
+        assert_eq!(after_sni.domains[0].name_source, Some("tls_sni"));
+
+        assert!(selector.note_evidence(&key, crate::ClassificationEvidence::HttpHost));
+        let after_http = selector.selection_status(false);
+        assert_eq!(after_http.domains[0].name_source, Some("http_host"));
     }
 }

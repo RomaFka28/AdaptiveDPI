@@ -1131,6 +1131,7 @@ mod tests {
             ipv4,
             active_strategy: Some(StrategyId::new("split")),
             last_switch_reason: None,
+            name_source: None,
             switches: 3,
             probe_attempts: 1,
             probe_budget_remaining: 5,

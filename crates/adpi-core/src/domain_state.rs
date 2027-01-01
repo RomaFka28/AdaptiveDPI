@@ -21,6 +21,7 @@ use std::time::Duration;
 use adpi_model::{Decision, DomainName, StrategyId};
 
 use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, ProbeBudget, SwitchBudget};
+use crate::classify::ClassificationEvidence;
 use crate::learned::RankObservation;
 
 /// Максимум записей банов на один домен (адрес × стратегия).
@@ -291,6 +292,8 @@ pub struct DomainState {
     last_success_at: Option<Duration>,
     /// Состояние свипа и экспоненциального backoff.
     sweep: SweepState,
+    /// Последнее доказательство классификации домена.
+    last_evidence: Option<ClassificationEvidence>,
     last_seen: Duration,
     switches: u64,
 }
@@ -345,6 +348,7 @@ impl DomainState {
             last_upgrade_at: None,
             last_success_at: None,
             sweep: SweepState::default(),
+            last_evidence: None,
             last_seen: now,
             switches: 0,
         }
@@ -534,6 +538,23 @@ impl DomainState {
     #[must_use]
     pub const fn last_switch_reason(&self) -> Option<SwitchReason> {
         self.last_switch_reason
+    }
+
+    /// Возвращает последнее доказательство классификации домена.
+    #[must_use]
+    pub const fn last_evidence(&self) -> Option<ClassificationEvidence> {
+        self.last_evidence
+    }
+
+    /// Запоминает доказательство классификации домена.
+    ///
+    /// Возвращает `true`, если значение изменилось.
+    pub fn note_evidence(&mut self, evidence: ClassificationEvidence) -> bool {
+        if self.last_evidence == Some(evidence) {
+            return false;
+        }
+        self.last_evidence = Some(evidence);
+        true
     }
 
     /// Возвращает true, когда breaker запрещает указанную стратегию.

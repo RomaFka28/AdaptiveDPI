@@ -386,6 +386,7 @@ fn domain_selection_view(
         last_switch_reason: domain
             .last_switch_reason
             .map(|reason| reason.label().to_owned()),
+        name_source: domain.name_source.map(str::to_owned),
         switches: domain.switches,
         probe_attempts: domain.probe_attempts,
         probe_budget_remaining: domain.probe_budget_remaining,

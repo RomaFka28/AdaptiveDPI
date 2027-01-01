@@ -57,10 +57,10 @@ use crate::pipeline::{
     METRIC_FAST_DIRECT, METRIC_FLOW_OVERFLOW, METRIC_INJECTED, METRIC_PACKETS, METRIC_PARSE_ERRORS,
     METRIC_REASSEMBLY_ABANDONED, METRIC_REASSEMBLY_FLUSHED, METRIC_REASSEMBLY_HELD,
     METRIC_REASSEMBLY_RELEASED, METRIC_REASSEMBLY_TAIL_BYTES, METRIC_SINK_ERRORS,
-    METRIC_SINK_PANICS, METRIC_SOURCE_ERRORS, METRIC_STICKY_DIRECT, METRIC_UDP_CAPTURED,
-    METRIC_UDP_FAIL_OPEN, METRIC_UDP_FAKE_EMPTY, METRIC_UDP_FAKE_SENT, METRIC_UDP_FRAGMENTED,
-    METRIC_UDP_INITIAL, METRIC_UDP_NOT_ALLOWED, METRIC_UDP_NO_SNI, METRIC_UDP_REASSEMBLED,
-    METRIC_UDP_TRANSFORMED,
+    METRIC_SINK_PANICS, METRIC_SOURCE_ERRORS, METRIC_STICKY_DIRECT, METRIC_TLS_ECH_SEEN,
+    METRIC_UDP_CAPTURED, METRIC_UDP_FAIL_OPEN, METRIC_UDP_FAKE_EMPTY, METRIC_UDP_FAKE_SENT,
+    METRIC_UDP_FRAGMENTED, METRIC_UDP_INITIAL, METRIC_UDP_NOT_ALLOWED, METRIC_UDP_NO_SNI,
+    METRIC_UDP_REASSEMBLED, METRIC_UDP_TRANSFORMED,
 };
 
 /// Identifier of a counter that sits on the packet hot path.
@@ -147,11 +147,13 @@ pub enum CounterId {
     UdpNotAllowed,
     /// Allowlisted Initials without a fake datagram.
     UdpFakeEmpty,
+    /// TLS ClientHello messages carrying the Encrypted Client Hello (`0xfe0d`) extension.
+    TlsEchSeen,
 }
 
 impl CounterId {
     /// Every variant in discriminant order.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Packets,
         Self::Direct,
         Self::Injected,
@@ -185,6 +187,7 @@ impl CounterId {
         Self::UdpNoSni,
         Self::UdpNotAllowed,
         Self::UdpFakeEmpty,
+        Self::TlsEchSeen,
     ];
 
     /// Number of counters covered by the enum.
@@ -227,6 +230,7 @@ impl CounterId {
             Self::UdpNoSni => METRIC_UDP_NO_SNI,
             Self::UdpNotAllowed => METRIC_UDP_NOT_ALLOWED,
             Self::UdpFakeEmpty => METRIC_UDP_FAKE_EMPTY,
+            Self::TlsEchSeen => METRIC_TLS_ECH_SEEN,
         }
     }
 
@@ -273,5 +277,14 @@ mod tests {
         let unique = names.len();
         names.dedup();
         assert_eq!(names.len(), unique);
+    }
+
+    #[test]
+    fn tls_ech_seen_has_the_agreed_wire_name() {
+        assert_eq!(CounterId::TlsEchSeen.name(), "tls_ech_seen");
+        assert_eq!(
+            CounterId::from_name("tls_ech_seen"),
+            Some(CounterId::TlsEchSeen)
+        );
     }
 }

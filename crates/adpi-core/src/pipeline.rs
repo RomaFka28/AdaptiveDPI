@@ -58,7 +58,8 @@ use adpi_packet::{
         QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1, QUIC_VERSION_2,
     },
     tls::{
-        client_hello_record_len, extract_sni_from_partial_handshake, TLS_CONTENT_TYPE_HANDSHAKE,
+        client_hello_info, client_hello_record_len, extract_sni_from_partial_handshake,
+        TLS_CONTENT_TYPE_HANDSHAKE,
     },
     PacketView, DEFAULT_IPV4_MTU, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
     TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
@@ -619,6 +620,8 @@ pub const METRIC_UDP_NO_SNI: &str = "pipeline.udp.no_sni";
 pub const METRIC_UDP_NOT_ALLOWED: &str = "pipeline.udp.not_allowed";
 /// Allowlisted Initials for which no fake datagram could be built.
 pub const METRIC_UDP_FAKE_EMPTY: &str = "pipeline.udp.fake_empty";
+/// TLS ClientHello messages carrying the Encrypted Client Hello (`0xfe0d`) extension.
+pub const METRIC_TLS_ECH_SEEN: &str = "tls_ech_seen";
 /// Initials whose SNI was assembled from several CRYPTO datagrams.
 pub const METRIC_UDP_REASSEMBLED: &str = "pipeline.udp.reassembled";
 /// Initials replaced on the wire by two IPv4 fragments; a split that cannot be
@@ -3163,14 +3166,34 @@ where
 
         let mut update = FlowUpdate::Unchanged;
         if held_complete {
+            if key.dst_port == TLS_PORT
+                && !classified
+                && self
+                    .segmented_client_hellos
+                    .get(&key)
+                    .and_then(|state| state.held.as_ref())
+                    .and_then(|held| client_hello_info(&held.payload).ok())
+                    .is_some_and(|info| info.has_ech)
+            {
+                self.increment_id(CounterId::TlsEchSeen, 1);
+            }
             let segments = self.held_segments(&key);
             if let Some(entry) = self.flows.entry_mut(&key, started) {
                 for (segment_seq, segment_payload) in segments {
                     update = entry.observe_segment(segment_seq, &segment_payload);
                 }
             }
-        } else if let Some(entry) = self.flows.entry_mut(&key, started) {
-            update = entry.observe_segment(seq, payload);
+        } else {
+            if key.dst_port == TLS_PORT && !classified && !payload.is_empty() {
+                if let Ok(info) = client_hello_info(payload) {
+                    if info.has_ech {
+                        self.increment_id(CounterId::TlsEchSeen, 1);
+                    }
+                }
+            }
+            if let Some(entry) = self.flows.entry_mut(&key, started) {
+                update = entry.observe_segment(seq, payload);
+            }
         }
 
         if !held_complete {
@@ -3355,6 +3378,7 @@ where
         if let IpAddr::V4(ip) = key.dst_ip {
             self.note_ip_verdicts(ip, started);
         }
+        let is_ip_decision = ip_decision.is_some();
         let decision = match ip_decision {
             Some(decision) => decision,
             None => match catch_unwind(AssertUnwindSafe(|| {
@@ -3366,6 +3390,16 @@ where
                 }
             },
         };
+        if !is_ip_decision {
+            if let Some(evidence) = self
+                .flows
+                .lookup(&key, started)
+                .and_then(FlowEntry::classification)
+                .map(|classification| classification.evidence)
+            {
+                self.controller.note_domain_evidence(&domain, evidence);
+            }
+        }
         let is_probe = matches!(decision, Decision::Probe(_));
         let strategy_id = match decision {
             Decision::Direct | Decision::Quarantine(_) => {
@@ -5939,5 +5973,195 @@ mod test_override_pipeline_tests {
             pipeline.controller().pinned_strategy(&normal_flow),
             Some(primary_id)
         );
+    }
+
+    #[test]
+    fn pipeline_counts_tls_ech_seen_without_bypassing_strategy_and_records_name_source() {
+        let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+        let primary_id = StrategyId::new("split_primary");
+        let primary = Strategy::tls_record_split(primary_id.clone(), 24).expect("primary profile");
+
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain.clone(), vec![primary_id.clone()]);
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        runtime.set_auto_switch(true);
+        let controller =
+            SelectorController::with_runtime(SelectionPolicy::default(), candidates, runtime);
+        let clock = FakeClock::new();
+        let metrics = FakeMetrics::new();
+        let config = PipelineConfig {
+            strategies: vec![primary].into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            clock,
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(controller);
+
+        let port = 42_301_u16;
+        let syn = with_source_port(generate::tcp_packet(TLS_PORT, 100, TCP_FLAG_SYN, b""), port);
+        let synack = inbound_tcp_with_ttl(port, 1, TCP_FLAG_SYN | TCP_FLAG_ACK, 54);
+
+        // Build a valid TLS ClientHello with SNI followed by ECH (0xfe0d).
+        let name = generate::ALLOWED_HOST.as_bytes();
+        let list_len = 1 + 2 + name.len();
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0_u16.to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(2 + list_len).expect("fits").to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(list_len).expect("fits").to_be_bytes());
+        extensions.push(0);
+        extensions.extend_from_slice(&u16::try_from(name.len()).expect("fits").to_be_bytes());
+        extensions.extend_from_slice(name);
+        extensions.extend_from_slice(&[0xfe, 0x0d, 0x00, 0x04, 0x00, 0x01, 0x02, 0x03]);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x5a; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        body.extend_from_slice(&u16::try_from(extensions.len()).expect("fits").to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let hs_len = u32::try_from(body.len()).expect("fits");
+        let mut tls_payload = vec![adpi_packet::tls::TLS_CONTENT_TYPE_HANDSHAKE, 3, 1];
+        tls_payload.extend_from_slice(&u16::try_from(4 + body.len()).expect("fits").to_be_bytes());
+        tls_payload.push(1);
+        tls_payload.extend_from_slice(&hs_len.to_be_bytes()[1..]);
+        tls_payload.extend_from_slice(&body);
+
+        let hello = with_source_port(
+            generate::tcp_packet(
+                TLS_PORT,
+                101,
+                adpi_packet::TCP_FLAG_PSH | TCP_FLAG_ACK,
+                &tls_payload,
+            ),
+            port,
+        );
+
+        assert!(matches!(
+            pipeline.process(syn).expect("SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(synack).expect("SYN-ACK"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(hello).expect("ECH ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+        assert_eq!(metrics.counter(crate::CounterId::TlsEchSeen.name()), 1);
+        let status = pipeline.controller().selection_status();
+        assert_eq!(status.domains.len(), 1);
+        assert_eq!(status.domains[0].active_strategy, Some(primary_id));
+        assert_eq!(status.domains[0].name_source, Some("tls_sni"));
+    }
+
+    #[test]
+    fn pipeline_counts_tls_ech_seen_for_reassembled_client_hello() {
+        let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+        let primary_id = StrategyId::new("split_primary");
+        let primary = Strategy::tls_record_split(primary_id.clone(), 24).expect("primary profile");
+
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain.clone(), vec![primary_id.clone()]);
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        runtime.set_auto_switch(true);
+        let controller =
+            SelectorController::with_runtime(SelectionPolicy::default(), candidates, runtime);
+        let clock = FakeClock::new();
+        let metrics = FakeMetrics::new();
+        let config = PipelineConfig {
+            strategies: vec![primary].into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            clock,
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(controller);
+
+        let port = 42_302_u16;
+        let syn = with_source_port(generate::tcp_packet(TLS_PORT, 100, TCP_FLAG_SYN, b""), port);
+        let synack = inbound_tcp_with_ttl(port, 1, TCP_FLAG_SYN | TCP_FLAG_ACK, 54);
+
+        // Build a valid TLS ClientHello with SNI followed by ECH (0xfe0d).
+        let name = generate::ALLOWED_HOST.as_bytes();
+        let list_len = 1 + 2 + name.len();
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0_u16.to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(2 + list_len).expect("fits").to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(list_len).expect("fits").to_be_bytes());
+        extensions.push(0);
+        extensions.extend_from_slice(&u16::try_from(name.len()).expect("fits").to_be_bytes());
+        extensions.extend_from_slice(name);
+        extensions.extend_from_slice(&[0xfe, 0x0d, 0x00, 0x04, 0x00, 0x01, 0x02, 0x03]);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x5a; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        body.extend_from_slice(&u16::try_from(extensions.len()).expect("fits").to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let hs_len = u32::try_from(body.len()).expect("fits");
+        let mut tls_payload = vec![adpi_packet::tls::TLS_CONTENT_TYPE_HANDSHAKE, 3, 1];
+        tls_payload.extend_from_slice(&u16::try_from(4 + body.len()).expect("fits").to_be_bytes());
+        tls_payload.push(1);
+        tls_payload.extend_from_slice(&hs_len.to_be_bytes()[1..]);
+        tls_payload.extend_from_slice(&body);
+
+        let cut = tls_payload.len() / 2;
+        let cut_u32 = u32::try_from(cut).expect("cut fits in u32");
+        let seg1 = with_source_port(
+            generate::tcp_packet(TLS_PORT, 101, 0x10, &tls_payload[..cut]),
+            port,
+        );
+        let seg2 = with_source_port(
+            generate::tcp_packet(
+                TLS_PORT,
+                101 + cut_u32,
+                adpi_packet::TCP_FLAG_PSH | TCP_FLAG_ACK,
+                &tls_payload[cut..],
+            ),
+            port,
+        );
+
+        assert!(matches!(
+            pipeline.process(syn).expect("SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(synack).expect("SYN-ACK"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(seg1).expect("ECH ClientHello segment 1"),
+            PipelineStep::Held
+        ));
+        assert!(matches!(
+            pipeline.process(seg2).expect("ECH ClientHello segment 2"),
+            PipelineStep::Held
+        ));
+        assert_eq!(metrics.counter(crate::CounterId::TlsEchSeen.name()), 1);
+        let status = pipeline.controller().selection_status();
+        assert_eq!(status.domains.len(), 1);
+        assert_eq!(status.domains[0].active_strategy, Some(primary_id));
+        assert_eq!(status.domains[0].name_source, Some("tls_sni_reassembled"));
     }
 }
