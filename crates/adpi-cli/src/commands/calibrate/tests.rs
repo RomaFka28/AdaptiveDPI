@@ -4240,3 +4240,16 @@ fn b04_partial_completeness_on_stage2_pass_is_kept_ok_not_regressed() {
     // must NOT be treated as a regression blocking other Full targets.
     assert!(super::apply::check_apply_blocked_reason(true, &[partial_target], true).is_none());
 }
+
+#[test]
+fn ask_setup_blocked_apply_emits_apply_blocked_reason_in_json() {
+    let blocked_apply = ApplySummary {
+        apply_blocked_reason: Some("regression_detected".to_owned()),
+        ..Default::default()
+    };
+    let result = super::interactive_success(&blocked_apply, ApplyMode::AskSetup);
+    assert_eq!(result.code, ExitCode::Ok);
+    let parsed: serde_json::Value = serde_json::from_str(&result.stdout).expect("ask setup json");
+    assert_eq!(parsed["saved"], false);
+    assert_eq!(parsed["apply_blocked_reason"], "regression_detected");
+}

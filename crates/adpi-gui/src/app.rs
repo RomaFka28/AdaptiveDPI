@@ -17,12 +17,12 @@ use crate::ipc_client::{
 use crate::model::{
     default_clash_profiles_dir, discover_clash_profiles, format_calibrate_summary,
     format_clash_action_summary, format_clash_status_summary, format_cli_error,
-    format_diagnose_summary, format_update_apply_summary, parse_setup_update_result, ActionSlot,
-    NavTab, SetupUpdateResult,
+    format_diagnose_summary, format_update_apply_summary, parse_calibrate_comparison,
+    parse_setup_update_result, ActionSlot, NavTab, SetupUpdateResult,
 };
 use crate::redact::format_issue_report;
 use crate::state::GuiState;
-use crate::tray::{NoopTrayController, TrayController};
+use crate::tray::{default_tray_controller, NoopTrayController, TrayController, TrayMenuAction};
 use crate::views::{self, UiAction};
 
 enum WorkerEvent {
@@ -68,6 +68,7 @@ pub struct AdaptiveDpiApp {
     last_refresh_at: Option<Instant>,
     last_autostart_refresh_at: Option<Instant>,
     pending_close: bool,
+    close_confirmed: bool,
 }
 
 impl AdaptiveDpiApp {
@@ -88,7 +89,7 @@ impl AdaptiveDpiApp {
             state,
             runner: Arc::new(ProcessCliRunner::discover()),
             direct_poller,
-            tray: Box::new(NoopTrayController::new()),
+            tray: default_tray_controller(),
             rx: None,
             silent_rx: None,
             autostart_rx: None,
@@ -98,6 +99,7 @@ impl AdaptiveDpiApp {
             last_refresh_at: None,
             last_autostart_refresh_at: None,
             pending_close: false,
+            close_confirmed: false,
         };
         app.start_refresh();
         app.start_background_update_check();
@@ -121,6 +123,7 @@ impl AdaptiveDpiApp {
             last_refresh_at: None,
             last_autostart_refresh_at: None,
             pending_close: false,
+            close_confirmed: false,
         }
     }
 
@@ -143,7 +146,18 @@ impl AdaptiveDpiApp {
             last_refresh_at: None,
             last_autostart_refresh_at: None,
             pending_close: false,
+            close_confirmed: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tray(&mut self, tray: Box<dyn TrayController>) {
+        self.tray = tray;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_tray_actions_for_test(&mut self, ctx: &egui::Context) {
+        self.poll_tray_actions(ctx);
     }
 
     #[cfg(test)]
@@ -166,11 +180,33 @@ impl AdaptiveDpiApp {
         self.autostart_rx = Some(rx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn close_confirmed(&self) -> bool {
+        self.close_confirmed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_close(&self) -> bool {
+        self.pending_close
+    }
+
+    /// Handles window close requests so closing via the titlebar X asks for confirmation
+    /// while the background service keeps running.
+    pub(crate) fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.state.close_notice =
+                Some("Служба продолжает работать в фоне. Закрыть окно интерфейса?".to_owned());
+        }
+    }
+
     /// Closes the active confirmation modal or Issue report preview when `Escape` is pressed.
     pub(crate) fn handle_escape_key(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.state.issue_report_preview.is_some() {
                 self.state.issue_report_preview = None;
+            } else if self.state.close_notice.is_some() {
+                self.state.close_notice = None;
             } else if self.state.confirm_uninstall {
                 self.state.confirm_uninstall = false;
             }
@@ -355,6 +391,66 @@ impl AdaptiveDpiApp {
             };
             let _ = tx.send(WorkerEvent::ActionDone { action, result });
         });
+    }
+
+    fn start_user_domain_action(&mut self, action: CliAction, domain: String) {
+        if self.state.busy {
+            return;
+        }
+        self.state.busy = true;
+        self.state.active_action = Some(action.label().to_owned());
+        self.state.action_started_at = Some(Instant::now());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let result = match runner.run_user_domain(action, &domain, &cancel) {
+                Ok(output) if output.success => Ok(output.stdout),
+                Ok(output) => {
+                    let msg = if output.stderr.trim().is_empty() {
+                        output.stdout
+                    } else {
+                        output.stderr
+                    };
+                    Err(format_cli_error(&msg))
+                }
+                Err(err) => Err(format_cli_error(&err)),
+            };
+            let _ = tx.send(WorkerEvent::ActionDone { action, result });
+        });
+    }
+
+    fn poll_tray_actions(&mut self, ctx: &egui::Context) {
+        while let Some(tray_action) = self.tray.poll_action() {
+            match tray_action {
+                TrayMenuAction::ShowWindow => {
+                    self.state.tray.window_visible = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayMenuAction::TogglePause => {
+                    self.handle_action(ctx, UiAction::PrimaryToggle);
+                }
+                TrayMenuAction::OpenExpert => {
+                    self.state.set_tab(NavTab::Expert);
+                    self.state.tray.window_visible = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayMenuAction::CopyIssueReport => {
+                    self.handle_action(ctx, UiAction::CopyIssueReport);
+                }
+                TrayMenuAction::Quit => {
+                    self.close_confirmed = true;
+                    self.pending_close = true;
+                }
+            }
+        }
     }
 
     fn start_file_picker(&mut self) {
@@ -623,6 +719,7 @@ impl AdaptiveDpiApp {
                                         setup_path,
                                     }) => match launch_downloaded_setup(&setup_path) {
                                         Ok(()) => {
+                                            self.close_confirmed = true;
                                             self.pending_close = true;
                                             Some(format!(
                                                 "Запущен установщик v{version}. Окно закроется, чтобы обновить все файлы и сохранить настройки."
@@ -644,7 +741,26 @@ impl AdaptiveDpiApp {
                                     None => None,
                                 },
                                 CliAction::Diagnose => format_diagnose_summary(&out),
-                                CliAction::Calibrate => format_calibrate_summary(&out),
+                                CliAction::Calibrate => {
+                                    self.state.last_calibrate_comparison =
+                                        parse_calibrate_comparison(&out);
+                                    self.state.last_calibrate_target =
+                                        Some(self.state.calibrate_target);
+                                    format_calibrate_summary(&out)
+                                }
+                                CliAction::CalibrateApply => {
+                                    self.state.last_calibrate_comparison =
+                                        parse_calibrate_comparison(&out);
+                                    format_calibrate_summary(&out)
+                                }
+                                CliAction::DomainsAdd => {
+                                    self.state.user_domain_input.clear();
+                                    Some("Пользовательский домен добавлен.".to_owned())
+                                }
+                                CliAction::DomainsRemove => {
+                                    self.state.user_domain_input.clear();
+                                    Some("Пользовательский домен удалён.".to_owned())
+                                }
                                 CliAction::ClashStatus => format_clash_status_summary(&out),
                                 CliAction::ClashSetup => format_clash_action_summary(false, &out),
                                 CliAction::ClashRestore | CliAction::ClashRestoreFromBackup => {
@@ -659,11 +775,24 @@ impl AdaptiveDpiApp {
                                 out,
                             );
                         }
-                        Err(err) => self.state.apply_action_result_in_slot(
-                            action_slot_for_cli(action),
-                            format!("{} (ошибка)", action.label()),
-                            err,
-                        ),
+                        Err(err) => {
+                            let message = if matches!(
+                                action,
+                                CliAction::DomainsAdd | CliAction::DomainsRemove
+                            ) && is_admin_required_error(&err)
+                            {
+                                format!(
+                                    "Для добавления или удаления своих доменов нужны права администратора (или меню adpi-setup [S]).\n{err}"
+                                )
+                            } else {
+                                err
+                            };
+                            self.state.apply_action_result_in_slot(
+                                action_slot_for_cli(action),
+                                format!("{} (ошибка)", action.label()),
+                                message,
+                            );
+                        }
                     }
                     self.tray.update(&self.state.tray);
                     if action == CliAction::StartService && action_ok {
@@ -677,6 +806,9 @@ impl AdaptiveDpiApp {
                             | CliAction::AutostartEnable
                             | CliAction::AutostartDisable
                             | CliAction::UpdateApply
+                            | CliAction::CalibrateApply
+                            | CliAction::DomainsAdd
+                            | CliAction::DomainsRemove
                             | CliAction::ClashSetup
                             | CliAction::ClashRestore
                             | CliAction::ClashRestoreFromBackup
@@ -803,6 +935,7 @@ impl AdaptiveDpiApp {
             UiAction::UninstallApp => match launch_installed_uninstaller() {
                 Ok(()) => {
                     self.state.confirm_uninstall = false;
+                    self.close_confirmed = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Err(err) => {
@@ -875,7 +1008,47 @@ impl AdaptiveDpiApp {
                     }
                 }
             }
-            UiAction::Calibrate => self.start_action(CliAction::Calibrate),
+            UiAction::Calibrate => {
+                self.state.last_calibrate_comparison = None;
+                self.start_action(CliAction::Calibrate);
+            }
+            UiAction::CalibrateApply => {
+                if let Some(comp) = &self.state.last_calibrate_comparison {
+                    if !comp.can_apply() {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+                if let Some(target) = self.state.last_calibrate_target {
+                    self.state.calibrate_target = target;
+                }
+                self.start_action(CliAction::CalibrateApply);
+            }
+            UiAction::AddUserDomain => {
+                match GuiState::validate_user_domain(&self.state.user_domain_input) {
+                    Ok(domain) => {
+                        self.state.user_domain_error = None;
+                        self.state.user_domain_input.clone_from(&domain);
+                        self.start_user_domain_action(CliAction::DomainsAdd, domain);
+                    }
+                    Err(msg) => {
+                        self.state.user_domain_error = Some(msg.to_owned());
+                    }
+                }
+            }
+            UiAction::RemoveUserDomain => {
+                match GuiState::validate_user_domain(&self.state.user_domain_input) {
+                    Ok(domain) => {
+                        self.state.user_domain_error = None;
+                        self.state.user_domain_input.clone_from(&domain);
+                        self.start_user_domain_action(CliAction::DomainsRemove, domain);
+                    }
+                    Err(msg) => {
+                        self.state.user_domain_error = Some(msg.to_owned());
+                    }
+                }
+            }
             UiAction::CopyIssueReport => {
                 let report = format_issue_report(&self.state);
                 self.state.issue_report_preview = Some(report);
@@ -889,8 +1062,38 @@ impl AdaptiveDpiApp {
             UiAction::CancelIssueReportPreview => {
                 self.state.issue_report_preview = None;
             }
+            UiAction::ConfirmCloseWindow => {
+                self.close_confirmed = true;
+                self.pending_close = true;
+                self.state.close_notice = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            UiAction::CancelCloseWindow => {
+                self.state.close_notice = None;
+            }
         }
     }
+}
+
+pub(crate) fn backdrop_mood(state: &GuiState) -> crate::theme::BackdropMood {
+    if !state.service_available || state.is_windivert_failed() {
+        crate::theme::BackdropMood::Offline
+    } else if state.snapshot.paused {
+        crate::theme::BackdropMood::Paused
+    } else {
+        crate::theme::BackdropMood::Active
+    }
+}
+
+fn is_admin_required_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("access_denied")
+        || lower.contains("admin_required")
+        || lower.contains("requires_admin")
+        || lower.contains("administrator")
+        || lower.contains("права администратора")
+        || lower.contains("отказано в доступе")
+        || lower.contains("os error 5")
 }
 
 impl eframe::App for AdaptiveDpiApp {
@@ -900,6 +1103,8 @@ impl eframe::App for AdaptiveDpiApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.poll_tray_actions(ctx);
+        self.handle_close_request(ctx);
         if self.pending_close {
             self.pending_close = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -911,13 +1116,7 @@ impl eframe::App for AdaptiveDpiApp {
         }
 
         let outer_radius = 18.0_f32;
-        let mood = if !self.state.service_available || self.state.snapshot.fatal.is_some() {
-            crate::theme::BackdropMood::Offline
-        } else if self.state.snapshot.paused {
-            crate::theme::BackdropMood::Paused
-        } else {
-            crate::theme::BackdropMood::Active
-        };
+        let mood = backdrop_mood(&self.state);
 
         let mut pending = None;
 
@@ -1020,6 +1219,12 @@ impl eframe::App for AdaptiveDpiApp {
             }
         }
 
+        if let Some(close_action) = views::render_close_confirm_modal(ctx, &self.state) {
+            if pending.is_none() {
+                pending = Some(close_action);
+            }
+        }
+
         if let Some(action) = pending {
             self.handle_action(ctx, action);
         }
@@ -1032,11 +1237,13 @@ fn action_slot_for_cli(action: CliAction) -> ActionSlot {
         | CliAction::ClashSetup
         | CliAction::ClashRestore
         | CliAction::ClashRestoreFromBackup => ActionSlot::Clash,
-        CliAction::Calibrate => ActionSlot::Calibrate,
+        CliAction::Calibrate | CliAction::CalibrateApply => ActionSlot::Calibrate,
         CliAction::DoctorIssue => ActionSlot::Expert,
-        CliAction::UpdateCheck | CliAction::UpdateApply | CliAction::UpdateSetup => {
-            ActionSlot::Settings
-        }
+        CliAction::UpdateCheck
+        | CliAction::UpdateApply
+        | CliAction::UpdateSetup
+        | CliAction::DomainsAdd
+        | CliAction::DomainsRemove => ActionSlot::Settings,
         CliAction::Status
         | CliAction::ListSelection
         | CliAction::StartService

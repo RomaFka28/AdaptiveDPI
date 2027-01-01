@@ -59,12 +59,22 @@ pub enum UiAction {
     DiagnoseSingleDomain,
     /// Run strategy calibration (`calibrate --service <target> --json`).
     Calibrate,
+    /// Apply calibrated strategies (`calibrate --service <target> --apply --json`).
+    CalibrateApply,
+    /// Add a custom domain (`domains add <domain>`).
+    AddUserDomain,
+    /// Remove a custom domain (`domains remove <domain>`).
+    RemoveUserDomain,
     /// Open redacted issue report preview modal before copying.
     CopyIssueReport,
     /// Confirm copying the previewed issue report to clipboard.
     ConfirmCopyIssueReport,
     /// Close the issue report preview modal without touching the clipboard.
     CancelIssueReportPreview,
+    /// Confirm closing the GUI window while the service keeps running in the background.
+    ConfirmCloseWindow,
+    /// Dismiss the close confirmation notice and stay in the window.
+    CancelCloseWindow,
 }
 
 fn pill_color(status: PillStatus) -> Color32 {
@@ -397,6 +407,19 @@ pub fn render_overview_tab(
                             _ => "Clash Verge: не проверен",
                         };
                         status_badge(ui, clash_badge_text, pill_color(pills[3].status));
+                        let age_text = if state.service_available {
+                            match state.snapshot_age_secs(std::time::Instant::now()) {
+                                Some(secs) => format!("обновлено {secs} с назад"),
+                                None => "ожидание снимка".to_owned(),
+                            }
+                        } else {
+                            "нет связи со службой".to_owned()
+                        };
+                        ui.label(
+                            RichText::new(age_text)
+                                .size(11.5_f32)
+                                .color(theme::TEXT_SECONDARY),
+                        );
                     });
                 },
             );
@@ -439,6 +462,15 @@ pub fn render_overview_tab(
             ui.colored_label(theme::ACCENT_RED, err);
         }
 
+        if let Some(notice) = &state.close_notice {
+            ui.add_space(6.0_f32);
+            ui.label(
+                RichText::new(notice)
+                    .size(12.0_f32)
+                    .color(theme::TEXT_SECONDARY),
+            );
+        }
+
         if state.last_action_slot == Some(ActionSlot::Overview)
             && matches!(
                 state.last_action_label.as_deref(),
@@ -459,6 +491,47 @@ pub fn render_overview_tab(
     });
 
     ui.add_space(10.0_f32);
+
+    // Contextual first-run banner when the service is stopped or autostart is disabled.
+    if !state.service_available || state.autostart_enabled == Some(false) {
+        let (banner_text, btn_label, banner_action) = if !state.service_available {
+            (
+                "Служба AdaptiveDPI сейчас не запущена. Включите её, чтобы активировать защиту.",
+                "Включить службу",
+                UiAction::PrimaryToggle,
+            )
+        } else {
+            (
+                "Автозапуск с Windows выключен — включите его, чтобы защита работала после перезагрузки.",
+                "Включить автозапуск",
+                UiAction::ToggleAutostart,
+            )
+        };
+        glass_card_compact(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(banner_text)
+                            .size(12.5_f32)
+                            .color(theme::ACCENT_AMBER),
+                    )
+                    .wrap(),
+                );
+                if accent_button(
+                    ui,
+                    !state.busy,
+                    btn_label,
+                    theme::ACCENT_GREEN,
+                    vec2(178.0_f32, 32.0_f32),
+                )
+                .clicked()
+                {
+                    action = Some(banner_action);
+                }
+            });
+        });
+        ui.add_space(10.0_f32);
+    }
 
     // 2x2 Liquid Glass status tiles with vector icons.
     let pills = state.status_pills();
@@ -657,6 +730,52 @@ pub fn render_overview_tab(
         }
     });
 
+    action
+}
+
+/// Renders the close confirmation modal so the user knows the service keeps running.
+pub fn render_close_confirm_modal(ctx: &egui::Context, state: &GuiState) -> Option<UiAction> {
+    let notice = state.close_notice.as_deref()?;
+    let mut action = None;
+    let mut open = true;
+
+    egui::Window::new("Закрытие окна")
+        .collapsible(false)
+        .resizable(false)
+        .default_width(420.0_f32)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0_f32, 0.0_f32))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(notice)
+                        .size(13.0_f32)
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0_f32);
+            ui.horizontal(|ui| {
+                if accent_button(
+                    ui,
+                    true,
+                    "Закрыть окно",
+                    theme::ACCENT_BLUE,
+                    vec2(140.0_f32, 32.0_f32),
+                )
+                .clicked()
+                {
+                    action = Some(UiAction::ConfirmCloseWindow);
+                }
+                if secondary_button(ui, true, "Остаться").clicked() {
+                    action = Some(UiAction::CancelCloseWindow);
+                }
+            });
+        });
+
+    if !open && action.is_none() {
+        action = Some(UiAction::CancelCloseWindow);
+    }
     action
 }
 
@@ -1201,6 +1320,85 @@ pub fn render_calibrate_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiActio
             }
         });
 
+        if let Some(comp) = &state.last_calibrate_comparison {
+            ui.add_space(12.0_f32);
+            glass_subpanel(ui, |ui| {
+                ui.label(
+                    RichText::new("Сводка: было → стало")
+                        .size(13.5_f32)
+                        .strong(),
+                );
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("улучшено: {}", comp.improved))
+                            .size(12.5_f32)
+                            .color(theme::ACCENT_GREEN),
+                    );
+                    ui.label(
+                        RichText::new(format!("без изменений: {}", comp.kept_ok))
+                            .size(12.5_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        RichText::new(format!("регрессии: {}", comp.regressed))
+                            .size(12.5_f32)
+                            .color(if comp.regressed > 0 {
+                                theme::ACCENT_RED
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }),
+                    );
+                    ui.label(
+                        RichText::new(format!("сбой: {}", comp.still_failed))
+                            .size(12.5_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        RichText::new(format!("напрямую OK: {}", comp.direct_ok))
+                            .size(12.5_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        RichText::new(format!("пропущено: {}", comp.skipped))
+                            .size(12.5_f32)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+                if comp.has_local_read_limit {
+                    ui.add_space(4.0_f32);
+                    ui.label(
+                        RichText::new(
+                            "Stage 2: достигнут локальный лимит чтения (local_read_limit).",
+                        )
+                        .size(12.0_f32)
+                        .color(theme::ACCENT_AMBER),
+                    );
+                }
+                if let Some(reason) = &comp.apply_blocked_reason {
+                    ui.add_space(4.0_f32);
+                    ui.label(
+                        RichText::new(format!("Применение заблокировано: {reason}"))
+                            .size(12.0_f32)
+                            .color(theme::ACCENT_RED),
+                    );
+                }
+                ui.add_space(8.0_f32);
+                let can_apply = !state.busy && comp.can_apply();
+                if accent_button(
+                    ui,
+                    can_apply,
+                    "Применить найденные стратегии",
+                    theme::ACCENT_GREEN,
+                    vec2(248.0_f32, 34.0_f32),
+                )
+                .clicked()
+                {
+                    action = Some(UiAction::CalibrateApply);
+                }
+            });
+        }
+
         if state.last_action_slot == Some(ActionSlot::Calibrate) {
             render_action_feedback(ui, state);
         }
@@ -1314,8 +1512,29 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
                             ui.label(RichText::new("Причина").strong());
                             ui.end_row();
 
-                            for row in rows {
-                                ui.label(&row.domain);
+                            for row in &rows {
+                                let is_expanded = state.expanded_verdict_domain.as_deref()
+                                    == Some(row.domain.as_str());
+                                let domain_label = if is_expanded {
+                                    format!("▾ {}", row.domain)
+                                } else {
+                                    format!("▸ {}", row.domain)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(domain_label).color(theme::TEXT_PRIMARY),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .clicked()
+                                {
+                                    if is_expanded {
+                                        state.expanded_verdict_domain = None;
+                                    } else {
+                                        state.expanded_verdict_domain = Some(row.domain.clone());
+                                    }
+                                }
                                 ui.colored_label(verdict_color(row.kind), row.kind.tag());
                                 ui.label(RichText::new(&row.active_strategy).monospace());
                                 ui.label(row.switches.to_string());
@@ -1329,6 +1548,99 @@ pub fn render_expert_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction> 
                             }
                         });
                 });
+
+            // Expandable B05 telemetry details strictly inside Expert tab.
+            if let Some(expanded_domain) = state.expanded_verdict_domain.as_deref() {
+                if let Some(detail) = rows.iter().find(|r| r.domain == expanded_domain) {
+                    ui.add_space(10.0_f32);
+                    glass_subpanel(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("Детали выбора: {}", detail.domain))
+                                .size(13.5_f32)
+                                .strong(),
+                        );
+                        if let Some(hold) = &detail.switch_hold_reason {
+                            let label = crate::model::switch_hold_reason_label_ru(&hold.reason);
+                            let rem = hold
+                                .remaining_secs
+                                .map(|s| format!(" (осталось {s} с)"))
+                                .unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!("Удержание: {label}{rem}"))
+                                    .size(12.5_f32)
+                                    .color(theme::ACCENT_AMBER),
+                            );
+                        }
+                        if let Some(ws) = &detail.would_switch {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Shadow-кандидат: {} (причина: {}, evidence: {}, бюджет: {})",
+                                    ws.candidate, ws.reason, ws.evidence, ws.budget_remaining
+                                ))
+                                .size(12.0_f32)
+                                .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                        let mut counters = Vec::new();
+                        if let Some(b) = detail.switch_budget_remaining {
+                            counters.push(format!("бюджет смен: {b}"));
+                        }
+                        if let Some(d) = detail.dwell_remaining_secs.filter(|&v| v > 0) {
+                            counters.push(format!("dwell: {d} с"));
+                        }
+                        if let Some(p) = detail.probe_budget_remaining {
+                            counters.push(format!("бюджет проб: {p}"));
+                        }
+                        if detail.success_guard_active {
+                            counters.push("guard успеха: активен".to_owned());
+                        }
+                        if let Some(sb) = detail.sweep_backoff_remaining_secs.filter(|&v| v > 0) {
+                            counters.push(format!("sweep backoff: {sb} с"));
+                        }
+                        if !counters.is_empty() {
+                            ui.label(
+                                RichText::new(counters.join(" · "))
+                                    .size(12.0_f32)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                        if !detail.quarantined_strategies.is_empty() {
+                            let q_text: Vec<String> = detail
+                                .quarantined_strategies
+                                .iter()
+                                .map(|q| format!("{} ({} с)", q.strategy, q.remaining_seconds))
+                                .collect();
+                            ui.label(
+                                RichText::new(format!("Карантин: {}", q_text.join(", ")))
+                                    .size(12.0_f32)
+                                    .color(theme::ACCENT_RED),
+                            );
+                        }
+                        if !detail.strategies.is_empty() {
+                            ui.add_space(4.0_f32);
+                            for stat in &detail.strategies {
+                                let pct = stat
+                                    .success_ppm
+                                    .map(|ppm| format!("{:.0}%", f64::from(ppm) / 10_000.0))
+                                    .unwrap_or_else(|| "—".to_owned());
+                                let ttfb = stat
+                                    .ttfb_micros
+                                    .map(|us| format!("{:.1} ms", us as f64 / 1000.0))
+                                    .unwrap_or_else(|| "—".to_owned());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "  {} — попыток: {}, успехов: {}, доля: {}, TTFB: {}",
+                                        stat.strategy, stat.attempts, stat.successes, pct, ttfb
+                                    ))
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+                            }
+                        }
+                    });
+                }
+            }
         }
     });
 
@@ -1537,6 +1849,59 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
                     || label.starts_with("Обновление службы")
                     || label.starts_with("Загрузка обновления")
                     || label.starts_with("Страница релизов")
+            })
+        {
+            render_action_feedback(ui, state);
+        }
+    });
+
+    ui.add_space(14.0_f32);
+
+    // Card 2b: Custom domains (`U02`).
+    glass_card(ui, |ui| {
+        ui.label(RichText::new("Свои домены").size(16.5_f32).strong());
+        ui.add_space(6.0_f32);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Добавление или удаление пользовательского домена (например, example.com) через adpi-cli. Для добавления или удаления нужны права администратора (или меню adpi-setup [S]).",
+                )
+                .size(12.5_f32)
+                .color(theme::TEXT_SECONDARY),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            let input_w = (ui.available_width() - 250.0_f32).clamp(160.0_f32, 320.0_f32);
+            ui.add_enabled(
+                !state.busy,
+                egui::TextEdit::singleline(&mut state.user_domain_input)
+                    .hint_text("example.com")
+                    .desired_width(input_w),
+            );
+            if accent_button(
+                ui,
+                !state.busy,
+                "Добавить",
+                theme::ACCENT_GREEN,
+                vec2(106.0_f32, 32.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::AddUserDomain);
+            }
+            if secondary_button(ui, !state.busy, "Удалить").clicked() {
+                action = Some(UiAction::RemoveUserDomain);
+            }
+        });
+        if let Some(err) = &state.user_domain_error {
+            ui.add_space(6.0_f32);
+            ui.colored_label(theme::ACCENT_RED, err);
+        }
+        if state.last_action_slot == Some(ActionSlot::Settings)
+            && state.last_action_label.as_deref().is_some_and(|label| {
+                label.starts_with("Добавление домена") || label.starts_with("Удаление домена")
             })
         {
             render_action_feedback(ui, state);

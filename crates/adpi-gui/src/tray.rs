@@ -95,3 +95,78 @@ impl TrayController for NoopTrayController {
         None
     }
 }
+
+/// Safe adapter around `adpi_win::tray::NativeTray` (zero `unsafe` in `adpi-gui`).
+#[cfg(windows)]
+pub struct WindowsTrayController {
+    native: adpi_win::tray::NativeTray,
+    events: std::sync::mpsc::Receiver<adpi_win::tray::NativeTrayEvent>,
+    last_state: Option<TrayState>,
+}
+
+#[cfg(windows)]
+impl WindowsTrayController {
+    /// Spawns the native Win32 tray icon and returns an error in headless/Session 0 contexts.
+    pub fn spawn(initial: &TrayState) -> Result<Self, adpi_win::tray::NativeTrayError> {
+        let (native, events) = adpi_win::tray::NativeTray::spawn(to_native_tray_state(initial))?;
+        Ok(Self {
+            native,
+            events,
+            last_state: Some(initial.clone()),
+        })
+    }
+}
+
+#[cfg(windows)]
+fn to_native_tray_state(state: &TrayState) -> adpi_win::tray::TrayState {
+    let status = match state.status {
+        TrayStatusKind::Active => adpi_win::tray::NativeTrayStatus::Active,
+        TrayStatusKind::Paused => adpi_win::tray::NativeTrayStatus::Paused,
+        TrayStatusKind::Offline => adpi_win::tray::NativeTrayStatus::Offline,
+        TrayStatusKind::Unknown => adpi_win::tray::NativeTrayStatus::Unknown,
+    };
+    adpi_win::tray::TrayState {
+        status,
+        tooltip: state.tooltip.clone(),
+        is_paused: state.is_paused,
+    }
+}
+
+#[cfg(windows)]
+fn from_native_tray_event(event: adpi_win::tray::NativeTrayEvent) -> TrayMenuAction {
+    match event {
+        adpi_win::tray::NativeTrayEvent::ShowWindow => TrayMenuAction::ShowWindow,
+        adpi_win::tray::NativeTrayEvent::TogglePause => TrayMenuAction::TogglePause,
+        adpi_win::tray::NativeTrayEvent::OpenExpert => TrayMenuAction::OpenExpert,
+        adpi_win::tray::NativeTrayEvent::CopyIssueReport => TrayMenuAction::CopyIssueReport,
+        adpi_win::tray::NativeTrayEvent::Quit => TrayMenuAction::Quit,
+    }
+}
+
+#[cfg(windows)]
+impl TrayController for WindowsTrayController {
+    fn update(&mut self, state: &TrayState) {
+        if self.last_state.as_ref() == Some(state) {
+            return;
+        }
+        self.native.update(to_native_tray_state(state));
+        self.last_state = Some(state.clone());
+    }
+
+    fn poll_action(&mut self) -> Option<TrayMenuAction> {
+        self.events.try_recv().ok().map(from_native_tray_event)
+    }
+}
+
+/// Creates the best available tray controller, falling back to `NoopTrayController`
+/// when native tray initialization fails (for example in headless or Session 0 environments).
+#[must_use]
+pub fn default_tray_controller() -> Box<dyn TrayController> {
+    #[cfg(windows)]
+    {
+        if let Ok(controller) = WindowsTrayController::spawn(&TrayState::default()) {
+            return Box::new(controller);
+        }
+    }
+    Box::new(NoopTrayController::new())
+}
