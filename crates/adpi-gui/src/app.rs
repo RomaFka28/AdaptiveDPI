@@ -36,6 +36,9 @@ enum WorkerEvent {
         action: CliAction,
         result: Result<String, String>,
     },
+    SingleDiagnoseDone {
+        result: Result<String, String>,
+    },
     FilePicked(Result<Option<String>, String>),
 }
 
@@ -148,6 +151,49 @@ impl AdaptiveDpiApp {
                 clash,
                 autostart,
             });
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_mut(&mut self) -> &mut GuiState {
+        &mut self.state
+    }
+
+    fn start_diagnose_domain(&mut self, domain: String) {
+        if self.state.busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.state.busy = true;
+        self.state.active_action = Some(format!("Проверка домена {domain}"));
+        self.state.action_started_at = Some(Instant::now());
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        self.silent_rx = None;
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let result = match runner.run_diagnose_domain(&domain, &cancel) {
+                Ok(output) if output.success => {
+                    let body = if output.stdout.trim().is_empty() {
+                        "OK".to_owned()
+                    } else {
+                        output.stdout
+                    };
+                    Ok(body)
+                }
+                Ok(output) => {
+                    let msg = if output.stderr.trim().is_empty() {
+                        output.stdout
+                    } else {
+                        output.stderr
+                    };
+                    Err(format_cli_error(&msg))
+                }
+                Err(err) => Err(format_cli_error(&err)),
+            };
+            let _ = tx.send(WorkerEvent::SingleDiagnoseDone { result });
         });
     }
 
@@ -483,6 +529,27 @@ impl AdaptiveDpiApp {
                         self.start_background_update_check();
                     }
                 }
+                Ok(WorkerEvent::SingleDiagnoseDone { result }) => {
+                    self.state.busy = false;
+                    self.state.active_action = None;
+                    self.state.action_started_at = None;
+                    self.cancel_flag = None;
+                    keep = None;
+                    match result {
+                        Ok(out) => {
+                            let summary = format_diagnose_summary(&out);
+                            self.state.apply_action_result_with_summary(
+                                "Проверка домена",
+                                summary,
+                                out,
+                            );
+                        }
+                        Err(err) => self
+                            .state
+                            .apply_action_result("Проверка домена (ошибка)", err),
+                    }
+                    self.tray.update(&self.state.tray);
+                }
                 Ok(WorkerEvent::FilePicked(result)) => {
                     self.state.busy = false;
                     self.state.active_action = None;
@@ -610,11 +677,31 @@ impl AdaptiveDpiApp {
                 self.start_action(restore_action);
             }
             UiAction::Diagnose => self.start_action(CliAction::Diagnose),
+            UiAction::DiagnoseSingleDomain => {
+                match GuiState::validate_diagnose_domain(&self.state.diagnose_domain_input) {
+                    Ok(domain) => {
+                        self.state.diagnose_domain_error = None;
+                        self.state.diagnose_domain_input.clone_from(&domain);
+                        self.start_diagnose_domain(domain);
+                    }
+                    Err(msg) => {
+                        self.state.diagnose_domain_error = Some(msg.to_owned());
+                    }
+                }
+            }
             UiAction::Calibrate => self.start_action(CliAction::Calibrate),
             UiAction::CopyIssueReport => {
                 let report = format_issue_report(&self.state);
-                ctx.copy_text(report);
-                self.state.issue_report_copied = true;
+                self.state.issue_report_preview = Some(report);
+            }
+            UiAction::ConfirmCopyIssueReport => {
+                if let Some(report) = self.state.issue_report_preview.take() {
+                    ctx.copy_text(report);
+                    self.state.issue_report_copied = true;
+                }
+            }
+            UiAction::CancelIssueReportPreview => {
+                self.state.issue_report_preview = None;
             }
         }
     }
@@ -733,7 +820,7 @@ impl eframe::App for AdaptiveDpiApp {
                     .show(&mut main_ui, |ui| {
                         let tab_action = match self.state.active_tab {
                             crate::model::NavTab::Overview => {
-                                views::render_overview_tab(ui, &self.state, mood)
+                                views::render_overview_tab(ui, &mut self.state, mood)
                             }
                             crate::model::NavTab::ClashVerge => {
                                 views::render_clash_tab(ui, &mut self.state)
@@ -754,6 +841,12 @@ impl eframe::App for AdaptiveDpiApp {
                         ui.add_space(10.0_f32);
                     });
             });
+
+        if let Some(preview_action) = views::render_issue_report_preview(ctx, &self.state) {
+            if pending.is_none() {
+                pending = Some(preview_action);
+            }
+        }
 
         if let Some(action) = pending {
             self.handle_action(ctx, action);

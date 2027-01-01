@@ -43,10 +43,93 @@ $ErrorActionPreference = 'Stop'
 $script:CollectorRoot = $PSScriptRoot
 $script:ipPseudonyms = $null
 $script:ipCounter = 0
+$script:domainPseudonyms = $null
+$script:domainCounter = 0
+$script:domainAllowlist = @('example.com')
 
 function Reset-IpPseudonymMap {
     $script:ipPseudonyms = @{}
     $script:ipCounter = 0
+    $script:domainPseudonyms = @{}
+    $script:domainCounter = 0
+}
+
+function Get-DomainPseudonym {
+    param([string]$Domain)
+    if ([string]::IsNullOrWhiteSpace($Domain)) { return $Domain }
+    $normalized = $Domain.Trim().TrimEnd('.').ToLowerInvariant()
+    if ($script:domainAllowlist -contains $normalized) {
+        return $Domain
+    }
+    if ($null -eq $script:domainPseudonyms) {
+        $script:domainPseudonyms = @{}
+        $script:domainCounter = 0
+    }
+    if (-not $script:domainPseudonyms.ContainsKey($normalized)) {
+        $script:domainCounter = [int]$script:domainCounter + 1
+        $script:domainPseudonyms[$normalized] = '<DOMAIN-' + [string]$script:domainCounter + '>'
+    }
+    return $script:domainPseudonyms[$normalized]
+}
+
+function Test-DomainLikeValue {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    if ($Value -match '^<DOMAIN-\d+>$') { return $false }
+    if ($Value -notmatch '\.') { return $false }
+    if ($Value -match '\s|://|\\|/') { return $false }
+    $parts = $Value.TrimEnd('.').Split('.')
+    if ($parts.Count -lt 2) { return $false }
+    $tld = $parts[$parts.Count - 1]
+    if ($tld.Length -lt 2 -or $tld -notmatch '^\p{L}+$') { return $false }
+    $nonDomain = @('log','toml','yaml','yml','json','txt','exe','dll','ps1','md','rs','sys','bak','cfg','ini','conf','xml','csv','tmp','lock')
+    if ($nonDomain -contains $tld.ToLowerInvariant()) { return $false }
+    return $true
+}
+
+function Protect-DiagnosticDomainNode {
+    param($Node, [string]$ParentKey = '')
+    if ($null -eq $Node) { return $null }
+    if ($Node -is [string]) {
+        if (($ParentKey -eq 'domain' -or $ParentKey -eq 'domains') -and (Test-DomainLikeValue $Node)) {
+            return (Get-DomainPseudonym $Node)
+        }
+        return $Node
+    }
+    if ($Node -is [System.Collections.IDictionary]) {
+        foreach ($k in @($Node.Keys)) {
+            $Node[$k] = Protect-DiagnosticDomainNode -Node $Node[$k] -ParentKey ([string]$k)
+        }
+        return $Node
+    }
+    if ($Node -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($prop in @($Node.PSObject.Properties)) {
+            $prop.Value = Protect-DiagnosticDomainNode -Node $prop.Value -ParentKey $prop.Name
+        }
+        return $Node
+    }
+    if ($Node -is [System.Collections.IEnumerable] -and -not ($Node -is [string])) {
+        $items = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($el in $Node) {
+            $items.Add((Protect-DiagnosticDomainNode -Node $el -ParentKey $ParentKey))
+        }
+        return $items.ToArray()
+    }
+    return $Node
+}
+
+function Protect-DiagnosticDomainsInJson {
+    param([string]$JsonText, [string]$SectionName)
+    if ($SectionName -notin @('status', 'diagnose_suite')) { return $JsonText }
+    if ([string]::IsNullOrWhiteSpace($JsonText)) { return $JsonText }
+    try {
+        $doc = ConvertFrom-Json -InputObject $JsonText -ErrorAction Stop
+        $sanitized = Protect-DiagnosticDomainNode -Node $doc
+        $json = ConvertTo-Json -InputObject $sanitized -Depth 20 -Compress
+        return [regex]::Replace($json, '\\u003c((?:IP|DOMAIN)-\d+|REDACTED|user|host|share)\\u003e', '<$1>')
+    } catch {
+        return $JsonText
+    }
 }
 
 function Get-IpPseudonym {
@@ -353,12 +436,13 @@ function Invoke-CollectDiagBundle {
         }
     }
 
-    $maskingNote = 'IPv4/IPv6 -> <IP-N>; tokens/URL credentials -> <REDACTED>; user paths -> <user>; UNC host/share -> \\<host>\<share>'
+    $maskingNote = 'IPv4/IPv6 -> <IP-N>; user domains -> <DOMAIN-N>; tokens/URL credentials -> <REDACTED>; user paths -> <user>; UNC host/share -> \\<host>\<share>'
     $items = [ordered]@{}
     foreach ($name in $captureSpecs.Keys) {
         $spec = $captureSpecs[$name]
         $capture = $spec.capture
         $stdout = Protect-DiagnosticText ([string]$capture.stdout)
+        $stdout = Protect-DiagnosticDomainsInJson -JsonText $stdout -SectionName $name
         $stderr = Protect-DiagnosticText ([string]$capture.stderr)
         $item = [pscustomobject]@{
             title = $spec.title
