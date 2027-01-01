@@ -23,8 +23,6 @@ pub enum UiAction {
     PrimaryToggle,
     /// Enable or disable Windows SCM delayed autostart.
     ToggleAutostart,
-    /// Enable or disable the `[voice]` UDP contour (`adpi-cli voice enable|disable`).
-    ToggleVoice,
     /// Stop the running Windows service.
     StopService,
     /// Check for available AdaptiveDPI updates.
@@ -73,10 +71,6 @@ pub enum UiAction {
     ConfirmCopyIssueReport,
     /// Close the issue report preview modal without touching the clipboard.
     CancelIssueReportPreview,
-    /// Confirm closing the GUI window while the service keeps running in the background.
-    ConfirmCloseWindow,
-    /// Dismiss the close confirmation notice and stay in the window.
-    CancelCloseWindow,
 }
 
 fn pill_color(status: PillStatus) -> Color32 {
@@ -477,15 +471,6 @@ pub fn render_overview_tab(
             ui.colored_label(theme::ACCENT_RED, err);
         }
 
-        if let Some(notice) = &state.close_notice {
-            ui.add_space(6.0_f32);
-            ui.label(
-                RichText::new(notice)
-                    .size(12.0_f32)
-                    .color(theme::TEXT_SECONDARY),
-            );
-        }
-
         if state.last_action_slot == Some(ActionSlot::Overview)
             && matches!(
                 state.last_action_label.as_deref(),
@@ -749,52 +734,6 @@ pub fn render_overview_tab(
         }
     });
 
-    action
-}
-
-/// Renders the close confirmation modal so the user knows the service keeps running.
-pub fn render_close_confirm_modal(ctx: &egui::Context, state: &GuiState) -> Option<UiAction> {
-    let notice = state.close_notice.as_deref()?;
-    let mut action = None;
-    let mut open = true;
-
-    egui::Window::new("Закрытие окна")
-        .collapsible(false)
-        .resizable(false)
-        .default_width(420.0_f32)
-        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0_f32, 0.0_f32))
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(notice)
-                        .size(13.0_f32)
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
-            ui.add_space(10.0_f32);
-            ui.horizontal(|ui| {
-                if accent_button(
-                    ui,
-                    true,
-                    "Закрыть окно",
-                    theme::ACCENT_BLUE,
-                    vec2(140.0_f32, 32.0_f32),
-                )
-                .clicked()
-                {
-                    action = Some(UiAction::ConfirmCloseWindow);
-                }
-                if secondary_button(ui, true, "Остаться").clicked() {
-                    action = Some(UiAction::CancelCloseWindow);
-                }
-            });
-        });
-
-    if !open && action.is_none() {
-        action = Some(UiAction::CancelCloseWindow);
-    }
     action
 }
 
@@ -1936,75 +1875,6 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
         if state.last_action_slot == Some(ActionSlot::Settings)
             && state.last_action_label.as_deref().is_some_and(|label| {
                 label.starts_with("Добавление домена") || label.starts_with("Удаление домена")
-            })
-        {
-            render_action_feedback(ui, state);
-        }
-    });
-
-    ui.add_space(14.0_f32);
-
-    // Card 2c: Voice/UDP contour (`[voice]`).
-    glass_card(ui, |ui| {
-        ui.label(
-            RichText::new("Голос и игры ([voice])")
-                .size(16.5_f32)
-                .strong(),
-        );
-        ui.add_space(6.0_f32);
-        let (voice_badge, voice_color, voice_btn_label, voice_btn_color) =
-            match state.voice_enabled() {
-                Some(true) => (
-                    "Включён",
-                    theme::ACCENT_GREEN,
-                    "Выключить [voice]",
-                    theme::ACCENT_BLUE,
-                ),
-                Some(false) => (
-                    "Выключен",
-                    theme::ACCENT_AMBER,
-                    "Включить [voice]",
-                    theme::ACCENT_GREEN,
-                ),
-                None => (
-                    "Неизвестно",
-                    theme::TEXT_SECONDARY,
-                    "Включить [voice]",
-                    theme::ACCENT_GREEN,
-                ),
-            };
-        ui.horizontal_wrapped(|ui| {
-            status_badge(ui, voice_badge, voice_color);
-        });
-        ui.add_space(6.0_f32);
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Переключает секцию [voice] и filter.udp в service.toml (только IPv4). Для применения нужна перезагрузка службы и права администратора.",
-                )
-                .size(12.5_f32)
-                .color(theme::TEXT_SECONDARY),
-            )
-            .wrap(),
-        );
-        ui.add_space(8.0_f32);
-        if accent_button(
-            ui,
-            !state.busy,
-            voice_btn_label,
-            voice_btn_color,
-            vec2(180.0_f32, 34.0_f32),
-        )
-        .on_hover_text(
-            "Вызывает adpi-cli voice enable|disable с проверкой инвариантов service.toml",
-        )
-        .clicked()
-        {
-            action = Some(UiAction::ToggleVoice);
-        }
-        if state.last_action_slot == Some(ActionSlot::Settings)
-            && state.last_action_label.as_deref().is_some_and(|label| {
-                label.starts_with("Включение [voice]") || label.starts_with("Отключение [voice]")
             })
         {
             render_action_feedback(ui, state);

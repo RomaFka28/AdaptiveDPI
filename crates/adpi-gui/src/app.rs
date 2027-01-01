@@ -68,7 +68,6 @@ pub struct AdaptiveDpiApp {
     last_refresh_at: Option<Instant>,
     last_autostart_refresh_at: Option<Instant>,
     pending_close: bool,
-    close_confirmed: bool,
 }
 
 impl AdaptiveDpiApp {
@@ -99,7 +98,6 @@ impl AdaptiveDpiApp {
             last_refresh_at: None,
             last_autostart_refresh_at: None,
             pending_close: false,
-            close_confirmed: false,
         };
         app.start_refresh();
         app.start_background_update_check();
@@ -123,7 +121,6 @@ impl AdaptiveDpiApp {
             last_refresh_at: None,
             last_autostart_refresh_at: None,
             pending_close: false,
-            close_confirmed: false,
         }
     }
 
@@ -146,7 +143,6 @@ impl AdaptiveDpiApp {
             last_refresh_at: None,
             last_autostart_refresh_at: None,
             pending_close: false,
-            close_confirmed: false,
         }
     }
 
@@ -181,23 +177,8 @@ impl AdaptiveDpiApp {
     }
 
     #[cfg(test)]
-    pub(crate) fn close_confirmed(&self) -> bool {
-        self.close_confirmed
-    }
-
-    #[cfg(test)]
     pub(crate) fn pending_close(&self) -> bool {
         self.pending_close
-    }
-
-    /// Handles window close requests so closing via the titlebar X asks for confirmation
-    /// while the background service keeps running.
-    pub(crate) fn handle_close_request(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.state.close_notice =
-                Some("Служба продолжает работать в фоне. Закрыть окно интерфейса?".to_owned());
-        }
     }
 
     /// Closes the active confirmation modal or Issue report preview when `Escape` is pressed.
@@ -205,8 +186,6 @@ impl AdaptiveDpiApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.state.issue_report_preview.is_some() {
                 self.state.issue_report_preview = None;
-            } else if self.state.close_notice.is_some() {
-                self.state.close_notice = None;
             } else if self.state.confirm_uninstall {
                 self.state.confirm_uninstall = false;
             }
@@ -446,7 +425,6 @@ impl AdaptiveDpiApp {
                     self.handle_action(ctx, UiAction::CopyIssueReport);
                 }
                 TrayMenuAction::Quit => {
-                    self.close_confirmed = true;
                     self.pending_close = true;
                 }
             }
@@ -707,14 +685,6 @@ impl AdaptiveDpiApp {
                                     "Автозапуск с Windows выключен — после перезагрузки службу нужно запускать вручную."
                                         .to_owned(),
                                 ),
-                                CliAction::VoiceEnable => Some(
-                                    "Секция [voice] включена (filter.udp = true). Перезапустите службу AdaptiveDPI, чтобы применить изменение."
-                                        .to_owned(),
-                                ),
-                                CliAction::VoiceDisable => Some(
-                                    "Секция [voice] выключена. Перезапустите службу AdaptiveDPI, чтобы применить изменение."
-                                        .to_owned(),
-                                ),
                                 CliAction::UpdateCheck => self
                                     .state
                                     .update_check
@@ -727,7 +697,6 @@ impl AdaptiveDpiApp {
                                         setup_path,
                                     }) => match launch_downloaded_setup(&setup_path) {
                                         Ok(()) => {
-                                            self.close_confirmed = true;
                                             self.pending_close = true;
                                             Some(format!(
                                                 "Запущен установщик v{version}. Окно закроется, чтобы обновить все файлы и сохранить настройки."
@@ -792,14 +761,6 @@ impl AdaptiveDpiApp {
                                 format!(
                                     "Для добавления или удаления своих доменов нужны права администратора (или меню adpi-setup [S]).\n{err}"
                                 )
-                            } else if matches!(
-                                action,
-                                CliAction::VoiceEnable | CliAction::VoiceDisable
-                            ) && is_admin_required_error(&err)
-                            {
-                                format!(
-                                    "Для переключения [voice] нужны права администратора.\n{err}"
-                                )
                             } else {
                                 err
                             };
@@ -821,8 +782,6 @@ impl AdaptiveDpiApp {
                             | CliAction::Resume
                             | CliAction::AutostartEnable
                             | CliAction::AutostartDisable
-                            | CliAction::VoiceEnable
-                            | CliAction::VoiceDisable
                             | CliAction::UpdateApply
                             | CliAction::CalibrateApply
                             | CliAction::DomainsAdd
@@ -919,9 +878,6 @@ impl AdaptiveDpiApp {
             UiAction::ToggleAutostart => {
                 self.start_action(self.state.autostart_toggle_action());
             }
-            UiAction::ToggleVoice => {
-                self.start_action(self.state.voice_toggle_action());
-            }
             UiAction::StopService => {
                 self.start_action(CliAction::StopService);
             }
@@ -956,7 +912,6 @@ impl AdaptiveDpiApp {
             UiAction::UninstallApp => match launch_installed_uninstaller() {
                 Ok(()) => {
                     self.state.confirm_uninstall = false;
-                    self.close_confirmed = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Err(err) => {
@@ -1083,15 +1038,6 @@ impl AdaptiveDpiApp {
             UiAction::CancelIssueReportPreview => {
                 self.state.issue_report_preview = None;
             }
-            UiAction::ConfirmCloseWindow => {
-                self.close_confirmed = true;
-                self.pending_close = true;
-                self.state.close_notice = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            UiAction::CancelCloseWindow => {
-                self.state.close_notice = None;
-            }
         }
     }
 }
@@ -1125,7 +1071,6 @@ impl eframe::App for AdaptiveDpiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.poll_tray_actions(ctx);
-        self.handle_close_request(ctx);
         if self.pending_close {
             self.pending_close = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1240,12 +1185,6 @@ impl eframe::App for AdaptiveDpiApp {
             }
         }
 
-        if let Some(close_action) = views::render_close_confirm_modal(ctx, &self.state) {
-            if pending.is_none() {
-                pending = Some(close_action);
-            }
-        }
-
         if let Some(action) = pending {
             self.handle_action(ctx, action);
         }
@@ -1264,9 +1203,7 @@ fn action_slot_for_cli(action: CliAction) -> ActionSlot {
         | CliAction::UpdateApply
         | CliAction::UpdateSetup
         | CliAction::DomainsAdd
-        | CliAction::DomainsRemove
-        | CliAction::VoiceEnable
-        | CliAction::VoiceDisable => ActionSlot::Settings,
+        | CliAction::DomainsRemove => ActionSlot::Settings,
         CliAction::Status
         | CliAction::ListSelection
         | CliAction::StartService

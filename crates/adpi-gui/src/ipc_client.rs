@@ -412,10 +412,6 @@ pub enum CliAction {
     AutostartEnable,
     /// Disable Windows SCM autostart (`autostart disable --json`).
     AutostartDisable,
-    /// Enable the `[voice]` UDP contour (`voice enable --json`).
-    VoiceEnable,
-    /// Disable the `[voice]` UDP contour (`voice disable --json`).
-    VoiceDisable,
     /// Check Clash Verge status (`clash status --json`).
     ClashStatus,
     /// Patch Clash Verge profile with DIRECT rules (`clash patch`).
@@ -458,8 +454,6 @@ impl CliAction {
             Self::AutostartStatus => &["autostart", "status", "--json"],
             Self::AutostartEnable => &["autostart", "enable", "--json"],
             Self::AutostartDisable => &["autostart", "disable", "--json"],
-            Self::VoiceEnable => &["voice", "enable", "--json"],
-            Self::VoiceDisable => &["voice", "disable", "--json"],
             Self::ClashStatus => &["clash", "status", "--json"],
             Self::ClashSetup => &["clash", "patch"],
             Self::ClashRestore => &["clash", "restore"],
@@ -489,8 +483,6 @@ impl CliAction {
             Self::AutostartStatus => "Статус автозапуска",
             Self::AutostartEnable => "Включение автозапуска",
             Self::AutostartDisable => "Отключение автозапуска",
-            Self::VoiceEnable => "Включение [voice]",
-            Self::VoiceDisable => "Отключение [voice]",
             Self::ClashStatus => "Статус Clash Verge",
             Self::ClashSetup => "Настроить с Clash Verge",
             Self::ClashRestore | Self::ClashRestoreFromBackup => "Откатить Clash Verge",
@@ -516,8 +508,6 @@ impl CliAction {
             Self::Resume => Some("resume"),
             Self::AutostartEnable => Some("autostart-enable"),
             Self::AutostartDisable => Some("autostart-disable"),
-            Self::VoiceEnable => Some("voice-enable"),
-            Self::VoiceDisable => Some("voice-disable"),
             Self::UpdateApply => Some("update"),
             Self::CalibrateApply => Some("calibrate-apply-all"),
             Self::Status
@@ -563,8 +553,6 @@ impl CliAction {
             "resume" => Some((Self::Resume, CalibrateTarget::All)),
             "autostart-enable" => Some((Self::AutostartEnable, CalibrateTarget::All)),
             "autostart-disable" => Some((Self::AutostartDisable, CalibrateTarget::All)),
-            "voice-enable" => Some((Self::VoiceEnable, CalibrateTarget::All)),
-            "voice-disable" => Some((Self::VoiceDisable, CalibrateTarget::All)),
             "update" => Some((Self::UpdateApply, CalibrateTarget::All)),
             "calibrate-apply-all" => Some((Self::CalibrateApply, CalibrateTarget::All)),
             "calibrate-apply-youtube" => Some((Self::CalibrateApply, CalibrateTarget::YouTube)),
@@ -1684,10 +1672,7 @@ pub(crate) fn cli_action_timeout(action: CliAction) -> Option<Duration> {
         CliAction::Diagnose | CliAction::Calibrate | CliAction::CalibrateApply => {
             Some(Duration::from_secs(180))
         }
-        CliAction::DomainsAdd
-        | CliAction::DomainsRemove
-        | CliAction::VoiceEnable
-        | CliAction::VoiceDisable => Some(Duration::from_secs(30)),
+        CliAction::DomainsAdd | CliAction::DomainsRemove => Some(Duration::from_secs(30)),
         CliAction::UpdateSetup => Some(Duration::from_secs(360)),
         CliAction::UpdateApply => None,
     }

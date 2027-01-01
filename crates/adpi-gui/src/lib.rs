@@ -1232,8 +1232,6 @@ mod tests {
             (CliAction::Resume, "resume"),
             (CliAction::AutostartEnable, "autostart-enable"),
             (CliAction::AutostartDisable, "autostart-disable"),
-            (CliAction::VoiceEnable, "voice-enable"),
-            (CliAction::VoiceDisable, "voice-disable"),
             (CliAction::UpdateApply, "update"),
         ] {
             assert_eq!(action.elevated_verb(), Some(verb));
@@ -2729,10 +2727,9 @@ mod tests {
     }
 
     #[test]
-    fn close_confirm_modal_flow_cancels_and_confirms() {
+    fn close_request_does_not_block_with_confirmation_modal() {
         use crate::app::AdaptiveDpiApp;
         use crate::ipc_client::{CliOutput, CliRunner};
-        use crate::views::UiAction;
         use eframe::egui::{self, ViewportCommand, ViewportEvent, ViewportId};
         use std::sync::Arc;
 
@@ -2747,57 +2744,32 @@ mod tests {
             }
         }
 
-        let make_close_input = || {
-            let mut input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1040.0, 680.0),
-                )),
-                ..Default::default()
-            };
-            input
-                .viewports
-                .entry(ViewportId::ROOT)
-                .or_default()
-                .events
-                .push(ViewportEvent::Close);
-            input
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 680.0),
+            )),
+            ..Default::default()
         };
-        let has_cancel_close = |output: &egui::FullOutput| {
-            output
-                .viewport_output
-                .get(&ViewportId::ROOT)
-                .is_some_and(|vp| vp.commands.contains(&ViewportCommand::CancelClose))
-        };
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(ViewportEvent::Close);
 
         let mut app = AdaptiveDpiApp::with_runner(Arc::new(OkRunner));
         let ctx = egui::Context::default();
-
-        // 1. Unconfirmed close request must emit CancelClose and show close_notice.
-        let out_first = ctx.run(make_close_input(), |ctx| {
-            app.handle_close_request(ctx);
-            let _ = crate::views::render_close_confirm_modal(ctx, app.state());
+        let output = ctx.run(input, |ctx| {
+            app.handle_escape_key(ctx);
+            app.poll_tray_actions_for_test(ctx);
         });
-        assert!(has_cancel_close(&out_first));
-        assert!(app.state().close_notice.is_some());
-        assert!(!app.close_confirmed());
-
-        // 2. Canceling keeps close_confirmed false and clears the notice.
-        app.trigger_ui_action(&ctx, UiAction::CancelCloseWindow);
-        assert!(app.state().close_notice.is_none());
-        assert!(!app.close_confirmed());
-
-        // 3. Confirming marks close_confirmed and pending_close true.
-        app.trigger_ui_action(&ctx, UiAction::ConfirmCloseWindow);
-        assert!(app.state().close_notice.is_none());
-        assert!(app.close_confirmed());
-        assert!(app.pending_close());
-
-        // 4. Subsequent close request after confirmation must NOT emit CancelClose.
-        let out_confirmed = ctx.run(make_close_input(), |ctx| {
-            app.handle_close_request(ctx);
-        });
-        assert!(!has_cancel_close(&out_confirmed));
+        let has_cancel_close = output
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .is_some_and(|vp| vp.commands.contains(&ViewportCommand::CancelClose));
+        assert!(!has_cancel_close);
+        assert!(!app.pending_close());
     }
 
     #[test]
@@ -3133,60 +3105,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_toggle_action_and_elevated_verbs() {
-        let mut state = GuiState::new();
-        assert_eq!(state.voice_enabled(), None);
-        assert_eq!(state.voice_toggle_action(), CliAction::VoiceEnable);
-
-        state.apply_status_json(&serde_json::json!({
-            "service": "AdaptiveDPI",
-            "voice_game": "healthy",
-            "voice_enabled": false,
-        }));
-        assert_eq!(state.voice_enabled(), Some(false));
-        assert_eq!(state.voice_toggle_action(), CliAction::VoiceEnable);
-
-        state.apply_status_json(&serde_json::json!({
-            "service": "AdaptiveDPI",
-            "voice_enabled": true,
-        }));
-        assert_eq!(state.voice_enabled(), Some(true));
-        assert_eq!(state.voice_toggle_action(), CliAction::VoiceDisable);
-
-        state.apply_status_json(&serde_json::json!({
-            "service": "AdaptiveDPI",
-            "voice_game": "healthy",
-            "voice_enabled": null,
-        }));
-        assert_eq!(state.voice_enabled(), None);
-        assert_eq!(state.voice_toggle_action(), CliAction::VoiceEnable);
-
-        assert_eq!(
-            CliAction::VoiceEnable.args(),
-            &["voice", "enable", "--json"]
-        );
-        assert_eq!(
-            CliAction::VoiceDisable.args(),
-            &["voice", "disable", "--json"]
-        );
-        assert_eq!(CliAction::VoiceEnable.elevated_verb(), Some("voice-enable"));
-        assert_eq!(
-            CliAction::VoiceDisable.elevated_verb(),
-            Some("voice-disable")
-        );
-        assert_eq!(
-            CliAction::from_elevated_verb("voice-enable"),
-            Some(CliAction::VoiceEnable)
-        );
-        assert_eq!(
-            CliAction::from_elevated_verb("voice-disable"),
-            Some(CliAction::VoiceDisable)
-        );
-        assert_eq!(CliAction::from_elevated_verb("voice-enable-bad"), None);
-    }
-
-    #[test]
-    fn settings_voice_toggle_renders_and_pill_symbols_are_non_empty() {
+    fn settings_tab_omits_voice_toggle_and_pill_symbols_are_ascii() {
         use crate::model::PillStatus;
         use crate::views::pill_symbol;
 
@@ -3203,7 +3122,6 @@ mod tests {
         assert_ne!(symbols[0], symbols[3]);
 
         let mut state = GuiState::new();
-        state.snapshot.voice_enabled = Some(true);
         let ctx = eframe::egui::Context::default();
         let input = eframe::egui::RawInput {
             screen_rect: Some(eframe::egui::Rect::from_min_size(
@@ -3226,7 +3144,8 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(rendered_text.contains("[voice]"));
-        assert!(rendered_text.contains("Выключить [voice]"));
+        assert!(!rendered_text.contains("Включить [voice]"));
+        assert!(!rendered_text.contains("Выключить [voice]"));
+        assert!(!rendered_text.contains("Голос и игры ([voice])"));
     }
 }

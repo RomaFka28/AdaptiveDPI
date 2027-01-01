@@ -78,8 +78,6 @@ pub struct GuiState {
     pub user_domain_input: String,
     /// Validation error message for `user_domain_input`.
     pub user_domain_error: Option<String>,
-    /// Status hint shown when the window is closed (service continues in background).
-    pub close_notice: Option<String>,
     /// Timestamp when the active background action started (for elapsed timer).
     pub action_started_at: Option<Instant>,
     /// True after "Скопировать отчёт для Issue" writes to clipboard.
@@ -129,7 +127,6 @@ impl Default for GuiState {
             expanded_verdict_domain: None,
             user_domain_input: String::new(),
             user_domain_error: None,
-            close_notice: None,
             action_started_at: None,
             issue_report_copied: false,
             issue_report_preview: None,
@@ -269,22 +266,6 @@ impl GuiState {
             CliAction::AutostartDisable
         } else {
             CliAction::AutostartEnable
-        }
-    }
-
-    /// Returns whether the `[voice]` UDP contour is reported enabled, disabled, or unknown.
-    #[must_use]
-    pub fn voice_enabled(&self) -> Option<bool> {
-        self.snapshot.voice_enabled
-    }
-
-    /// Returns the `CliAction` triggered by toggling `[voice]` in `service.toml`.
-    #[must_use]
-    pub fn voice_toggle_action(&self) -> CliAction {
-        if matches!(self.voice_enabled(), Some(true)) {
-            CliAction::VoiceDisable
-        } else {
-            CliAction::VoiceEnable
         }
     }
 

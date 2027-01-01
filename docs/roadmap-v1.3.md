@@ -78,6 +78,8 @@ ID `B01–B16` приведены в точное соответствие с `r
 - `taskkill /IM` для управления процессами
 - Копирование кода под GPL / CC-BY-SA
 - VM / Hyper-V тесты жизненного цикла (запрещены решением владельца от 2026-12-22)
+- Переключатель включения/выключения `[voice]` в GUI (противоречит принципу «включил и забыл»; удалён в `v1.2.2`)
+- Модальное окно подтверждения при закрытии GUI (окно закрывается сразу, служба продолжает работать в фоне; удалено в `v1.2.2`)
 
 ---
 
@@ -137,7 +139,7 @@ ID `B01–B16` приведены в точное соответствие с `r
 | **3C** | `feat/w3c-config-preview-diff` | Влита (`d76eceb`) | `B13`: семантический diff `ConfigCommand::Preview` + `invalidates_learned_state`. |
 | **3D** | `feat/w3d-benches` | Влита (`2b8beda`) | `B14`: локальные `harness = false` бенчмарки (`pipeline_bench`, `win_bench`). |
 | **3E** | `feat/w3e-macos-sync` | Влита (`e927228`) | синхронизация `B01`/`B03` в `macos/Sources/AdaptiveCore/DiagnosticsService.swift` и `macos/Tests/FlowLabTests/AdaptiveCoreTests.swift` (`swift test` проверяется на `macos-15` в GitHub Actions). |
-| **3F** | `feat/w3f-voice-gui-a11y-docs` | Влита (`fa72005`) | `adpi-cli voice enable\|disable`, аддитивный `voice_enabled` в IPC `status`, `[voice]` и базовый a11y в GUI (без `accesskit`). |
+| **3F** | `feat/w3f-voice-gui-a11y-docs` | Влита (`fa72005`) | `adpi-cli voice enable\|disable`, аддитивный `voice_enabled` в IPC `status`, базовый a11y в GUI (без `accesskit`); переключатель `[voice]` и модалка закрытия окна в GUI затем удалены по принципу «включил и забыл» в `v1.2.2`. |
 
 ### Задачи Волны 3 (P2)
 
