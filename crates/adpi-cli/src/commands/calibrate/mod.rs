@@ -16,13 +16,16 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use adpi_config::ConfigBundle;
+use adpi_config::{ConfigBundle, RuleAction};
 use adpi_ipc::proto::MAX_TEST_OVERRIDE_TTL_SECS;
 use adpi_ipc::{Command, ConfigCommand, IpcTransport, Request, PROTOCOL_VERSION};
 use serde_json::Value;
 
+#[cfg(test)]
+use self::apply::apply_calibration_results;
 use self::apply::{
-    apply_calibration_results, has_applicable_winners, sweep_completeness, ApplySummary,
+    apply_calibration_results_with_control, has_applicable_winners, sweep_completeness,
+    ApplySummary,
 };
 #[cfg(test)]
 use self::probe::order_candidate_strategies;
@@ -110,7 +113,7 @@ impl CalibrateService {
         }
     }
 
-    /// Проверенный HTTPS URL (>20 КБ) для Stage 2 проверки TSPU 16KB-блока.
+    /// Проверенный HTTPS URL (>24 КБ) для Stage 2 проверки TSPU 16KB-блока.
     /// Хост каждого URL покрыт allow-правилом в `config/domains.toml`.
     #[must_use]
     pub(crate) const fn stage2_url(self) -> Option<&'static str> {
@@ -745,13 +748,18 @@ fn run_with_session(
 
     let mut cdn_cache = YouTubeCdnCache::new();
     let mut target_results = Vec::new();
+    let loaded_bundle = data_root.and_then(|dir| ConfigBundle::load(dir).ok());
     match target {
         CalibrateTarget::Service(service) => {
             for svc in service.targets() {
+                let current_configured = loaded_bundle.as_ref().and_then(|bundle| {
+                    lookup_current_configured_strategy(bundle, svc.probe_domain())
+                });
                 match calibrate_one_domain_with_cache(
                     Some(*svc),
                     svc.probe_domain(),
                     svc.stage2_url(),
+                    current_configured.as_deref(),
                     &candidate_strategies,
                     &mut cdn_cache,
                     ipc,
@@ -768,10 +776,14 @@ fn run_with_session(
             }
         }
         CalibrateTarget::Domain(domain) => {
+            let current_configured = loaded_bundle
+                .as_ref()
+                .and_then(|bundle| lookup_current_configured_strategy(bundle, domain));
             match calibrate_one_domain_with_cache(
                 None,
                 domain,
                 None,
+                current_configured.as_deref(),
                 &candidate_strategies,
                 &mut cdn_cache,
                 ipc,
@@ -862,9 +874,10 @@ fn run_with_session(
             return interactive_success(&preview_report.apply, apply_mode);
         }
 
-        let apply = apply_calibration_results(
+        let apply = apply_calibration_results_with_control(
             target,
             &preview_report.targets,
+            preview_report.control.ok,
             data_root,
             ipc,
             baseline_store_version,
@@ -890,9 +903,10 @@ fn run_with_session(
 
     let apply = match apply_mode {
         ApplyMode::DryRun => ApplySummary::default(),
-        ApplyMode::Apply => apply_calibration_results(
+        ApplyMode::Apply => apply_calibration_results_with_control(
             target,
             &target_results,
+            control.ok,
             data_root,
             ipc,
             baseline_store_version,
@@ -972,6 +986,36 @@ fn ensure_service_ready_for_calibration(status_json: &Value) -> Result<(), CliFa
         }
     }
     Ok(())
+}
+
+/// Находит первую настроенную стратегию из `domains.toml` для `domain`.
+fn lookup_current_configured_strategy(bundle: &ConfigBundle, domain: &str) -> Option<String> {
+    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+    let exact = bundle
+        .domains
+        .iter()
+        .find(|rule| rule.action == RuleAction::Allow && rule.pattern.eq_ignore_ascii_case(&lower));
+    let matched = exact.or_else(|| {
+        bundle.domains.iter().find(|rule| {
+            rule.action == RuleAction::Allow
+                && rule.pattern.strip_prefix("*.").is_some_and(|suffix| {
+                    let suffix_lower = suffix.to_ascii_lowercase();
+                    lower.ends_with(&format!(".{suffix_lower}"))
+                })
+                && !rule.exclusions.iter().any(|excl| {
+                    let excl_lower = excl.to_ascii_lowercase();
+                    if let Some(suffix) = excl_lower.strip_prefix("*.") {
+                        lower.ends_with(&format!(".{suffix}"))
+                    } else {
+                        lower == excl_lower
+                    }
+                })
+        })
+    })?;
+    matched
+        .strategy_candidates
+        .first()
+        .map(|strategy| strategy.as_str().to_owned())
 }
 
 /// Читает активные стратегии из `status_json.enabled_strategies`, а при отсутствии поля —

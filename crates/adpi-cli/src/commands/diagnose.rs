@@ -171,10 +171,23 @@ pub(crate) struct DomainProbe {
     pub(crate) tls_status: TlsProbeStatus,
     /// Задержка TLS-пробы в миллисекундах.
     pub(crate) tls_latency_ms: Option<u64>,
+    /// Детали HTTP/WinHTTP результата TLS-пробы.
+    pub(crate) tls_detail: TlsProbeDetail,
     /// Итоговый вердикт классификатора.
     pub(crate) verdict: DiagnosisVerdict,
     /// Предупреждение о возможной IPv6-утечке в обход `allow`-правила.
     pub(crate) ipv6_bypass_leak: bool,
+}
+
+/// Структурированные детали результата TLS/SNI HTTPS-пробы.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TlsProbeDetail {
+    /// HTTP-статус ответа при успешном завершении рукопожатия и получении заголовков.
+    pub(crate) http_status: Option<u16>,
+    /// Класс ошибки WinHTTP/TLS при сбое.
+    pub(crate) error_kind: Option<&'static str>,
+    /// Числовой код ошибки WinHTTP/Win32 при сбое.
+    pub(crate) os_error: Option<u32>,
 }
 
 /// Возвращает `true`, если `ip` является глобально маршрутизируемым IPv6-адресом.
@@ -486,22 +499,44 @@ fn run_tcp_stage(
     }
 }
 
-fn run_tls_stage(domain: &str, deadline: Option<Instant>) -> (TlsProbeStatus, Option<u64>) {
+fn classify_tls_probe_result(
+    result: Result<doh::TlsProbeDetail, doh::DohError>,
+) -> (TlsProbeStatus, TlsProbeDetail) {
+    match result {
+        Ok(detail) => (
+            TlsProbeStatus::Ok,
+            TlsProbeDetail {
+                http_status: Some(detail.http_status),
+                error_kind: None,
+                os_error: None,
+            },
+        ),
+        Err(error) => {
+            let (error_kind, os_error) = doh::classify_winhttp_error(&error);
+            (
+                TlsProbeStatus::BlockedOrFailed,
+                TlsProbeDetail {
+                    http_status: None,
+                    error_kind: Some(error_kind),
+                    os_error,
+                },
+            )
+        }
+    }
+}
+
+fn run_tls_stage(
+    domain: &str,
+    deadline: Option<Instant>,
+) -> (TlsProbeStatus, Option<u64>, TlsProbeDetail) {
     let tls_timeout = stage_timeout(TLS_TIMEOUT, deadline);
     if tls_timeout.is_zero() {
-        return (TlsProbeStatus::Skipped, None);
+        return (TlsProbeStatus::Skipped, None, TlsProbeDetail::default());
     }
     let started = Instant::now();
-    let ok = doh::probe_tls(domain, tls_timeout);
+    let (status, detail) = classify_tls_probe_result(doh::probe_tls_detailed(domain, tls_timeout));
     let elapsed = started.elapsed().as_millis() as u64;
-    (
-        if ok {
-            TlsProbeStatus::Ok
-        } else {
-            TlsProbeStatus::BlockedOrFailed
-        },
-        Some(elapsed),
-    )
+    (status, Some(elapsed), detail)
 }
 
 fn probe_domain_stages(
@@ -591,13 +626,13 @@ fn probe_domain_stages(
     };
 
     // Stage 3: TLS/SNI HTTPS probe (only when DNS is not NXDOMAIN and TCP succeeded).
-    let (tls_status, tls_latency_ms) = if dns_status != "doh_nxdomain"
+    let (tls_status, tls_latency_ms, tls_detail) = if dns_status != "doh_nxdomain"
         && dns_status != "dns_blocked"
         && tcp_status == TcpProbeStatus::Ok
     {
         run_tls_stage(domain, deadline)
     } else {
-        (TlsProbeStatus::Skipped, None)
+        (TlsProbeStatus::Skipped, None, TlsProbeDetail::default())
     };
 
     // Stage 4: Classify overall verdict.
@@ -619,6 +654,7 @@ fn probe_domain_stages(
         tcp_error,
         tls_status,
         tls_latency_ms,
+        tls_detail,
         verdict,
         ipv6_bypass_leak,
     }
@@ -658,6 +694,7 @@ fn probe_domain_bounded(
                 tcp_error: None,
                 tls_status,
                 tls_latency_ms: None,
+                tls_detail: TlsProbeDetail::default(),
                 verdict,
                 ipv6_bypass_leak: false,
             }
@@ -683,6 +720,7 @@ pub(crate) fn run(domain: &str, json_output: bool) -> RunResult {
         probe.tcp_error.as_deref(),
         &probe.tls_status,
         probe.tls_latency_ms,
+        &probe.tls_detail,
         &probe.verdict,
         probe.ipv6_bypass_leak,
         json_output,
@@ -975,6 +1013,7 @@ fn probe_to_json(
     tcp_error: Option<&str>,
     tls_status: &TlsProbeStatus,
     tls_latency_ms: Option<u64>,
+    tls_detail: &TlsProbeDetail,
     verdict: &DiagnosisVerdict,
     ipv6_bypass_leak: bool,
     control_ok: bool,
@@ -1006,9 +1045,9 @@ fn probe_to_json(
             "status": tls_status.as_str(),
             "latency_ms": tls_latency_ms,
             "phase": tls_phase,
-            "http_status": Value::Null,
-            "error_kind": Value::Null,
-            "os_error": Value::Null,
+            "http_status": tls_detail.http_status,
+            "error_kind": tls_detail.error_kind,
+            "os_error": tls_detail.os_error,
             "endpoint_matched": "unknown",
         },
         "application_status": "not_checked",
@@ -1056,6 +1095,7 @@ pub(crate) fn render_suite_output(report: &SuiteReport, format: OutputFormat) ->
                     entry.probe.tcp_error.as_deref(),
                     &entry.probe.tls_status,
                     entry.probe.tls_latency_ms,
+                    &entry.probe.tls_detail,
                     &entry.probe.verdict,
                     entry.probe.ipv6_bypass_leak,
                     report.summary.control_ok,
@@ -1181,6 +1221,7 @@ fn render_output(
     tcp_error: Option<&str>,
     tls_status: &TlsProbeStatus,
     tls_latency_ms: Option<u64>,
+    tls_detail: &TlsProbeDetail,
     verdict: &DiagnosisVerdict,
     ipv6_bypass_leak: bool,
     json_output: bool,
@@ -1200,6 +1241,7 @@ fn render_output(
             tcp_error,
             tls_status,
             tls_latency_ms,
+            tls_detail,
             verdict,
             ipv6_bypass_leak,
             false,
@@ -1406,6 +1448,7 @@ mod tests {
             None,
             &TlsProbeStatus::BlockedOrFailed,
             Some(400),
+            &TlsProbeDetail::default(),
             &verdict,
             false,
             false,
@@ -1430,6 +1473,7 @@ mod tests {
             None,
             &TlsProbeStatus::BlockedOrFailed,
             Some(400),
+            &TlsProbeDetail::default(),
             &verdict,
             false,
             true,
@@ -1448,6 +1492,119 @@ mod tests {
         assert!(parsed["tls"]["os_error"].is_null());
         assert_eq!(parsed["tls"]["endpoint_matched"], "unknown");
         assert_eq!(parsed["application_status"], "not_checked");
+    }
+
+    #[test]
+    fn tls_detail_reports_http_status_and_winhttp_error_metadata() {
+        let (ok_200, detail_200) =
+            classify_tls_probe_result(Ok(doh::TlsProbeDetail { http_status: 200 }));
+        let (ok_503, detail_503) =
+            classify_tls_probe_result(Ok(doh::TlsProbeDetail { http_status: 503 }));
+        assert_eq!(ok_200, TlsProbeStatus::Ok);
+        assert_eq!(ok_503, TlsProbeStatus::Ok);
+
+        for (status, detail, expected_code) in
+            [(ok_200, detail_200, 200), (ok_503, detail_503, 503)]
+        {
+            let verdict = classify_diagnosis("match", &TcpProbeStatus::Ok, &status);
+            let json_text = render_output(
+                "example.com",
+                "match",
+                &["93.184.216.34".to_owned()],
+                None,
+                false,
+                &["93.184.216.34".to_owned()],
+                None,
+                Some(Ipv4Addr::new(93, 184, 216, 34)),
+                &TcpProbeStatus::Ok,
+                Some(12),
+                None,
+                &status,
+                Some(42),
+                &detail,
+                &verdict,
+                false,
+                true,
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
+            assert_eq!(parsed["schema_version"], 1);
+            assert_eq!(parsed["tls"]["status"], "ok");
+            assert_eq!(parsed["tls"]["phase"], "https_headers");
+            assert_eq!(parsed["tls"]["http_status"], expected_code);
+            assert!(parsed["tls"]["error_kind"].is_null());
+            assert!(parsed["tls"]["os_error"].is_null());
+            assert_eq!(parsed["tls"]["endpoint_matched"], "unknown");
+        }
+
+        for (err, expected_kind, expected_code) in [
+            (doh::DohError::Timeout, "timeout", None),
+            (
+                doh::DohError::WinHttp {
+                    operation: "WinHttpReceiveResponse",
+                    code: 12002,
+                },
+                "timeout",
+                Some(12002),
+            ),
+            (
+                doh::DohError::WinHttp {
+                    operation: "WinHttpSendRequest",
+                    code: 12175,
+                },
+                "cert_error",
+                Some(12175),
+            ),
+            (
+                doh::DohError::WinHttp {
+                    operation: "WinHttpReceiveResponse",
+                    code: 12030,
+                },
+                "reset",
+                Some(12030),
+            ),
+            (
+                doh::DohError::WinHttp {
+                    operation: "WinHttpSendRequest",
+                    code: 12029,
+                },
+                "connect_error",
+                Some(12029),
+            ),
+        ] {
+            let (status, detail) = classify_tls_probe_result(Err(err));
+            assert_eq!(status, TlsProbeStatus::BlockedOrFailed);
+            let verdict = classify_diagnosis("match", &TcpProbeStatus::Ok, &status);
+            let json_text = render_output(
+                "example.com",
+                "match",
+                &["93.184.216.34".to_owned()],
+                None,
+                false,
+                &["93.184.216.34".to_owned()],
+                None,
+                Some(Ipv4Addr::new(93, 184, 216, 34)),
+                &TcpProbeStatus::Ok,
+                Some(12),
+                None,
+                &status,
+                Some(42),
+                &detail,
+                &verdict,
+                false,
+                true,
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&json_text).expect("valid json");
+            assert_eq!(parsed["schema_version"], 1);
+            assert_eq!(parsed["tls"]["status"], "blocked_or_failed");
+            assert_eq!(parsed["tls"]["phase"], "https_headers");
+            assert!(parsed["tls"]["http_status"].is_null());
+            assert_eq!(parsed["tls"]["error_kind"], expected_kind);
+            match expected_code {
+                Some(code) => assert_eq!(parsed["tls"]["os_error"], code),
+                None => assert!(parsed["tls"]["os_error"].is_null()),
+            }
+            assert_eq!(parsed["tls"]["endpoint_matched"], "unknown");
+        }
     }
 
     #[test]
@@ -1493,6 +1650,7 @@ mod tests {
             tcp_error: None,
             tls_status,
             tls_latency_ms,
+            tls_detail: TlsProbeDetail::default(),
             verdict,
             ipv6_bypass_leak: false,
         }
@@ -1806,7 +1964,7 @@ mod tests {
             "inconclusive"
         );
 
-        let (tls_status, tls_latency) = run_tls_stage("example.com", Some(expired));
+        let (tls_status, tls_latency, _tls_detail) = run_tls_stage("example.com", Some(expired));
         assert_eq!(tls_status, TlsProbeStatus::Skipped);
         assert_eq!(tls_latency, None);
         assert_eq!(
@@ -1880,6 +2038,7 @@ mod tests {
             None,
             &TlsProbeStatus::Ok,
             Some(30),
+            &TlsProbeDetail::default(),
             &verdict,
             true,
             false,
@@ -1900,6 +2059,7 @@ mod tests {
             None,
             &TlsProbeStatus::Ok,
             Some(30),
+            &TlsProbeDetail::default(),
             &verdict,
             true,
             true,

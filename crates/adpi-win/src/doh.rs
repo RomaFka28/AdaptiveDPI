@@ -307,6 +307,54 @@ fn apply_timeouts(handle: *mut c_void, budget: &RequestBudget) -> Result<(), Doh
     Ok(())
 }
 
+/// Detail returned by [`probe_tls_detailed`] when the TLS handshake and
+/// HTTP header exchange succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsProbeDetail {
+    /// Numeric HTTP status code returned by the server.
+    pub http_status: u16,
+}
+
+/// Maps a [`DohError`] to a coarse error kind label and optional WinHTTP/Win32
+/// error code.
+#[must_use]
+pub fn classify_winhttp_error(err: &DohError) -> (&'static str, Option<u32>) {
+    match err {
+        DohError::Timeout => ("timeout", None),
+        DohError::WinHttp { code: 12002, .. } => ("timeout", Some(12002)),
+        DohError::WinHttp {
+            code: code @ (12175 | 12044 | 12045 | 12038 | 12037 | 12057 | 12169),
+            ..
+        } => ("cert_error", Some(*code)),
+        DohError::WinHttp { code: 12029, .. } => ("connect_error", Some(12029)),
+        DohError::WinHttp {
+            code: code @ (12030 | 12031),
+            ..
+        } => ("reset", Some(*code)),
+        DohError::WinHttp { code: 12007, .. } => ("dns_error", Some(12007)),
+        DohError::WinHttp { code, .. } => ("winhttp_error", Some(*code)),
+        _ => ("winhttp_error", None),
+    }
+}
+
+/// Performs a TLS handshake with certificate validation against `host` through
+/// the system resolver and returns the HTTP status code from the headers.
+///
+/// WinHttp validates the certificate against the requested host, so any HTTP
+/// status (including 403 or 503) still proves the address really serves this
+/// name; only a transport, certificate or DNS failure returns an error.
+pub fn probe_tls_detailed(host: &str, timeout: Duration) -> Result<TlsProbeDetail, DohError> {
+    let budget = RequestBudget::from_timeout(timeout);
+    // No proxy: the probe must reach the address the hosts block names, and a
+    // proxy would resolve the name itself and prove nothing about the pin.
+    let (_session, _connect, request) =
+        open_request(host, "/", &budget, WINHTTP_ACCESS_TYPE_NO_PROXY, &[])?;
+    // Headers only: a large page must not turn a good certificate into a
+    // failure, so the body is never read here.
+    let http_status = send_request(&request, &budget)?;
+    Ok(TlsProbeDetail { http_status })
+}
+
 /// Returns true when `host` completes a TLS handshake with a valid
 /// certificate for its name through the system resolver.
 ///
@@ -316,21 +364,12 @@ fn apply_timeouts(handle: *mut c_void, budget: &RequestBudget) -> Result<(), Doh
 /// uses this to keep a pin only after the block points at the address.
 #[must_use]
 pub fn probe_tls(host: &str, timeout: Duration) -> bool {
-    let budget = RequestBudget::from_timeout(timeout);
-    // No proxy: the probe must reach the address the hosts block names, and a
-    // proxy would resolve the name itself and prove nothing about the pin.
-    let Ok((_session, _connect, request)) =
-        open_request(host, "/", &budget, WINHTTP_ACCESS_TYPE_NO_PROXY, &[])
-    else {
-        return false;
-    };
-    // Headers only: a large page must not turn a good certificate into a
-    // failure, so the body is never read here.
-    probe_result(send_request(&request, &budget))
+    probe_tls_detailed(host, timeout).is_ok()
 }
 
 /// Any completed exchange proves the certificate; only a transport failure
 /// is a failed probe.
+#[cfg(test)]
 fn probe_result(result: Result<u16, DohError>) -> bool {
     result.is_ok()
 }
@@ -1164,6 +1203,74 @@ mod tests {
             code: 12175,
         })));
         assert!(!probe_result(Err(DohError::InvalidTimeout)));
+    }
+
+    #[test]
+    fn classify_winhttp_error_covers_full_code_matrix() {
+        assert_eq!(
+            classify_winhttp_error(&DohError::Timeout),
+            ("timeout", None)
+        );
+        assert_eq!(
+            classify_winhttp_error(&DohError::WinHttp {
+                operation: "WinHttpReceiveResponse",
+                code: 12002,
+            }),
+            ("timeout", Some(12002))
+        );
+        for code in [12175, 12044, 12045, 12038, 12037, 12057, 12169] {
+            assert_eq!(
+                classify_winhttp_error(&DohError::WinHttp {
+                    operation: "WinHttpSendRequest",
+                    code,
+                }),
+                ("cert_error", Some(code)),
+                "unexpected classification for cert code {code}"
+            );
+        }
+        assert_eq!(
+            classify_winhttp_error(&DohError::WinHttp {
+                operation: "WinHttpSendRequest",
+                code: 12029,
+            }),
+            ("connect_error", Some(12029))
+        );
+        for code in [12030, 12031] {
+            assert_eq!(
+                classify_winhttp_error(&DohError::WinHttp {
+                    operation: "WinHttpReceiveResponse",
+                    code,
+                }),
+                ("reset", Some(code)),
+                "unexpected classification for reset code {code}"
+            );
+        }
+        assert_eq!(
+            classify_winhttp_error(&DohError::WinHttp {
+                operation: "WinHttpSendRequest",
+                code: 12007,
+            }),
+            ("dns_error", Some(12007))
+        );
+        assert_eq!(
+            classify_winhttp_error(&DohError::WinHttp {
+                operation: "WinHttpSendRequest",
+                code: 12152,
+            }),
+            ("winhttp_error", Some(12152))
+        );
+        assert_eq!(
+            classify_winhttp_error(&DohError::InvalidTimeout),
+            ("winhttp_error", None)
+        );
+        assert_eq!(
+            classify_winhttp_error(&DohError::InvalidJson),
+            ("winhttp_error", None)
+        );
+        assert_eq!(
+            classify_winhttp_error(&DohError::BodyTooLarge),
+            ("winhttp_error", None)
+        );
     }
     #[test]
     fn parses_a_answers_and_ttl() {

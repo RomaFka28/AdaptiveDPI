@@ -651,6 +651,7 @@ strategy_candidates = [\"http_host_split\"]
         winner: Some("tls_fake_badsum".to_owned()),
         winner_median_ms: Some(90),
         note: "ok".to_owned(),
+        current_configured: None,
     };
 
     let patched = patch_domains_toml(
@@ -723,9 +724,9 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
             stage2_verdict: Some(Stage2Verdict::Pass {
                 bytes_read: 4096,
                 content_length: Some(4096),
-                reached_cap: false,
             }),
             deep_probes: Vec::new(),
+            baseline_trial: false,
         }],
         stage2_url: CalibrateService::YouTube.stage2_url().map(str::to_owned),
         stage2_schannel_inconclusive: false,
@@ -734,6 +735,7 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
         winner: Some("tls_unknown_bad".to_owned()),
         winner_median_ms: Some(50),
         note: "ok".to_owned(),
+        current_configured: None,
     };
     let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder"]));
     let summary_bad = apply_calibration_results(
@@ -779,9 +781,9 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
             stage2_verdict: Some(Stage2Verdict::Pass {
                 bytes_read: 4096,
                 content_length: Some(4096),
-                reached_cap: false,
             }),
             deep_probes: Vec::new(),
+            baseline_trial: false,
         }],
         stage2_url: CalibrateService::YouTube.stage2_url().map(str::to_owned),
         stage2_schannel_inconclusive: false,
@@ -790,6 +792,7 @@ fn apply_rolls_back_domains_toml_on_ipc_failure_and_rejects_invalid_bundle() {
         winner: Some("tls_multidisorder".to_owned()),
         winner_median_ms: Some(80),
         note: "ok".to_owned(),
+        current_configured: None,
     };
     ipc.apply_error = Some(CliFailure::new(
         ExitCode::Runtime,
@@ -860,6 +863,7 @@ action = \"exclude\"
             errors: Vec::new(),
             stage2_verdict: None,
             deep_probes: Vec::new(),
+            baseline_trial: false,
         }],
         stage2_url: None,
         stage2_schannel_inconclusive: false,
@@ -868,6 +872,7 @@ action = \"exclude\"
         winner: Some("tls_fake_sni".to_owned()),
         winner_median_ms: Some(50),
         note: "ok".to_owned(),
+        current_configured: None,
     };
 
     let patched = patch_domains_toml(
@@ -911,6 +916,7 @@ action = \"exclude\"
         winner: Some("tls_fake_sni".to_owned()),
         winner_median_ms: Some(50),
         note: "ok".to_owned(),
+        current_configured: None,
     };
     let unchanged = patch_domains_toml(
         original,
@@ -1569,6 +1575,7 @@ strategy_candidates = [
         winner: Some("tls_fake_sni".to_owned()),
         winner_median_ms: Some(45),
         note: "ok".to_owned(),
+        current_configured: None,
     };
 
     let patched = patch_domains_toml(
@@ -1659,9 +1666,9 @@ fn sample_winning_target(domain: &str, winner: &str) -> TargetCalibration {
             stage2_verdict: Some(Stage2Verdict::Pass {
                 bytes_read: 4096,
                 content_length: Some(4096),
-                reached_cap: false,
             }),
             deep_probes: Vec::new(),
+            baseline_trial: false,
         }],
         stage2_url: CalibrateService::YouTube.stage2_url().map(str::to_owned),
         stage2_schannel_inconclusive: false,
@@ -1670,6 +1677,7 @@ fn sample_winning_target(domain: &str, winner: &str) -> TargetCalibration {
         winner: Some(winner.to_owned()),
         winner_median_ms: Some(55),
         note: "ok".to_owned(),
+        current_configured: None,
     }
 }
 
@@ -2394,15 +2402,19 @@ fn setup_two_stage1_winners(prober: &mut MockProber, domain: &str) {
 
 #[test]
 fn stage2_requires_complete_successful_response() {
-    assert!(matches!(
+    assert_eq!(
         classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
             status: 200,
             bytes_read: STAGE2_MAX_BODY_BYTES,
             content_length: Some(120_000),
             reached_cap: true,
         }),
-        Stage2Verdict::Fail { .. }
-    ));
+        Stage2Verdict::ReadLimitReached {
+            bytes_read: STAGE2_MAX_BODY_BYTES,
+            content_length: Some(120_000),
+            cap_bytes: STAGE2_MAX_BODY_BYTES,
+        }
+    );
     assert!(matches!(
         classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
             status: 200,
@@ -2957,7 +2969,6 @@ fn application_gate_rejects_missing_or_mismatched_https_evidence() {
     invalid.strategy_trials[0].stage2_verdict = Some(Stage2Verdict::Pass {
         bytes_read: 4096,
         content_length: None,
-        reached_cap: false,
     });
     assert!(!super::apply::has_applicable_winners(std::slice::from_ref(
         &invalid
@@ -3853,4 +3864,304 @@ fn extended_strategy_order_prioritizes_enabled_phase2_and_skips_disabled() {
     assert!(!extended_v121.iter().any(|s| s == "tls_hostfakesplit"));
     assert!(!extended_v121.iter().any(|s| s == "tls_seqovl_681"));
     assert!(extended_v121.iter().any(|s| s == "tls_fake_autottl"));
+}
+
+#[test]
+fn b06_stage2_boundary_cases_and_apply_gate() {
+    // cap - 1 with matching Content-Length -> Pass
+    assert_eq!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: STAGE2_MAX_BODY_BYTES - 1,
+            content_length: Some((STAGE2_MAX_BODY_BYTES - 1) as u64),
+            reached_cap: false,
+        }),
+        Stage2Verdict::Pass {
+            bytes_read: STAGE2_MAX_BODY_BYTES - 1,
+            content_length: Some((STAGE2_MAX_BODY_BYTES - 1) as u64),
+        }
+    );
+    // == cap with clean EOF -> Pass
+    assert_eq!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: STAGE2_MAX_BODY_BYTES,
+            content_length: Some(STAGE2_MAX_BODY_BYTES as u64),
+            reached_cap: false,
+        }),
+        Stage2Verdict::Pass {
+            bytes_read: STAGE2_MAX_BODY_BYTES,
+            content_length: Some(STAGE2_MAX_BODY_BYTES as u64),
+        }
+    );
+    // == cap with reached_cap=true -> ReadLimitReached
+    assert_eq!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: STAGE2_MAX_BODY_BYTES,
+            content_length: Some(STAGE2_MAX_BODY_BYTES as u64 + 1024),
+            reached_cap: true,
+        }),
+        Stage2Verdict::ReadLimitReached {
+            bytes_read: STAGE2_MAX_BODY_BYTES,
+            content_length: Some(STAGE2_MAX_BODY_BYTES as u64 + 1024),
+            cap_bytes: STAGE2_MAX_BODY_BYTES,
+        }
+    );
+    // Missing Content-Length with clean EOF -> Pass (but NOT auto-apply eligible)
+    assert_eq!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 4096,
+            content_length: None,
+            reached_cap: false,
+        }),
+        Stage2Verdict::Pass {
+            bytes_read: 4096,
+            content_length: None,
+        }
+    );
+    // Early EOF -> Fail
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+            status: 200,
+            bytes_read: 1024,
+            content_length: Some(4096),
+            reached_cap: false,
+        }),
+        Stage2Verdict::Fail {
+            bytes_read: 1024,
+            content_length: Some(4096),
+            ..
+        }
+    ));
+    // 204 / 206 -> Inconclusive
+    for status in [204, 206] {
+        assert!(matches!(
+            classify_stage2_outcome(&HttpsBodyProbeOutcome::Completed {
+                status,
+                bytes_read: 1024,
+                content_length: Some(1024),
+                reached_cap: false,
+            }),
+            Stage2Verdict::Inconclusive { .. }
+        ));
+    }
+    // MidBodyTimeout -> Fail
+    assert!(matches!(
+        classify_stage2_outcome(&HttpsBodyProbeOutcome::MidBodyTimeout {
+            status: 200,
+            bytes_read: 512,
+            content_length: Some(4096),
+            reason: "timed out".to_owned(),
+        }),
+        Stage2Verdict::Fail {
+            bytes_read: 512,
+            content_length: Some(4096),
+            ..
+        }
+    ));
+
+    // Apply-gate MUST reject ReadLimitReached, and JSON must serialize local_read_limit.
+    let mut read_limit_target = sample_winning_target("youtube.com", "tls_fake_sni");
+    read_limit_target.strategy_trials[0].stage2_verdict = Some(Stage2Verdict::ReadLimitReached {
+        bytes_read: STAGE2_MAX_BODY_BYTES,
+        content_length: Some(100_000),
+        cap_bytes: STAGE2_MAX_BODY_BYTES,
+    });
+    assert!(!super::apply::has_applicable_winners(std::slice::from_ref(
+        &read_limit_target
+    )));
+    let json_text = render_report(
+        &CalibrationReport {
+            control: ControlCheck {
+                domain: CONTROL_DOMAIN.to_owned(),
+                ok: true,
+                target_ip: Some(Ipv4Addr::new(93, 184, 216, 34)),
+                latency_ms: Some(15),
+                detail: "ok".to_owned(),
+            },
+            enabled_strategies: vec!["tls_fake_sni".to_owned()],
+            targets: vec![read_limit_target],
+            apply: ApplySummary::default(),
+        },
+        OutputFormat::Json,
+    );
+    let parsed: Value = serde_json::from_str(&json_text).expect("valid json");
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(
+        parsed["targets"][0]["trials"][0]["stage2"]["status"],
+        "local_read_limit"
+    );
+    assert_eq!(
+        parsed["targets"][0]["trials"][0]["stage2"]["bytes_read"],
+        STAGE2_MAX_BODY_BYTES
+    );
+    assert_eq!(
+        parsed["targets"][0]["trials"][0]["stage2"]["cap_bytes"],
+        STAGE2_MAX_BODY_BYTES
+    );
+    assert_eq!(
+        parsed["targets"][0]["trials"][0]["stage2"]["content_length"],
+        100_000
+    );
+}
+
+#[test]
+fn b04_paired_outcomes_json_schema_and_regression_apply_block() {
+    use super::probe::{classify_paired_outcome, PairedOutcome};
+
+    let make_trial =
+        |strategy: &str, baseline: bool, stage2: Option<Stage2Verdict>, ok_s1: bool| {
+            StrategyTrial {
+                strategy: strategy.to_owned(),
+                order_index: 0,
+                initial_successes: if ok_s1 { 2 } else { 0 },
+                initial_attempts: 2,
+                recheck_successes: if ok_s1 { 2 } else { 0 },
+                recheck_attempts: if ok_s1 { 2 } else { 0 },
+                latencies_ms: vec![40],
+                errors: vec![],
+                stage2_verdict: stage2,
+                deep_probes: Vec::new(),
+                baseline_trial: baseline,
+            }
+        };
+    let pass = || {
+        Some(Stage2Verdict::Pass {
+            bytes_read: 4096,
+            content_length: Some(4096),
+        })
+    };
+    let fail = || {
+        Some(Stage2Verdict::Fail {
+            bytes_read: 100,
+            content_length: Some(4096),
+            reason: "rst".to_owned(),
+        })
+    };
+
+    // 1. Improved: baseline failed, winner passed
+    let mut improved = sample_winning_target("youtube.com", "tls_fake_sni");
+    improved.current_configured = Some("tls_multidisorder".to_owned());
+    improved.strategy_trials = vec![
+        make_trial("tls_multidisorder", true, fail(), true),
+        make_trial("tls_fake_sni", false, pass(), true),
+    ];
+    assert_eq!(classify_paired_outcome(&improved), PairedOutcome::Improved);
+
+    // 2. KeptOk: baseline passed, winner passed
+    let mut kept_ok = sample_winning_target("youtube.com", "tls_multidisorder");
+    kept_ok.current_configured = Some("tls_multidisorder".to_owned());
+    kept_ok.strategy_trials[0].baseline_trial = true;
+    assert_eq!(classify_paired_outcome(&kept_ok), PairedOutcome::KeptOk);
+
+    // 3. Regressed: baseline passed, winner absent/failed
+    let mut regressed = sample_winning_target("youtube.com", "tls_multidisorder");
+    regressed.current_configured = Some("tls_multidisorder".to_owned());
+    regressed.strategy_trials[0].baseline_trial = true;
+    regressed.winner = None;
+    regressed.completeness = CalibrationCompleteness::Failed;
+    assert_eq!(
+        classify_paired_outcome(&regressed),
+        PairedOutcome::Regressed
+    );
+
+    // 4. StillFailed: baseline failed, winner absent
+    let mut still_failed = sample_winning_target("youtube.com", "tls_multidisorder");
+    still_failed.current_configured = Some("tls_multidisorder".to_owned());
+    still_failed.strategy_trials = vec![make_trial("tls_multidisorder", true, fail(), false)];
+    still_failed.winner = None;
+    still_failed.completeness = CalibrationCompleteness::Failed;
+    assert_eq!(
+        classify_paired_outcome(&still_failed),
+        PairedOutcome::StillFailed
+    );
+
+    // 5. DirectOk
+    let mut direct_ok = sample_winning_target("youtube.com", "direct");
+    direct_ok.direct_accessible = true;
+    direct_ok.completeness = CalibrationCompleteness::Direct;
+    assert_eq!(classify_paired_outcome(&direct_ok), PairedOutcome::DirectOk);
+
+    // 6. Skipped: no baseline trial present
+    let skipped = sample_winning_target("youtube.com", "tls_fake_sni");
+    assert_eq!(classify_paired_outcome(&skipped), PairedOutcome::Skipped);
+
+    // JSON includes schema_version=1 and comparison summary.
+    let report = CalibrationReport {
+        control: ControlCheck {
+            domain: CONTROL_DOMAIN.to_owned(),
+            ok: true,
+            target_ip: Some(Ipv4Addr::new(93, 184, 216, 34)),
+            latency_ms: Some(12),
+            detail: "ok".to_owned(),
+        },
+        enabled_strategies: vec!["tls_multidisorder".to_owned(), "tls_fake_sni".to_owned()],
+        targets: vec![
+            improved,
+            kept_ok,
+            regressed.clone(),
+            still_failed,
+            direct_ok,
+            skipped,
+        ],
+        apply: ApplySummary::default(),
+    };
+    let json_text = render_report(&report, OutputFormat::Json);
+    let parsed: Value = serde_json::from_str(&json_text).expect("valid json");
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["comparison"]["improved"], 1);
+    assert_eq!(parsed["comparison"]["kept_ok"], 1);
+    assert_eq!(parsed["comparison"]["regressed"], 1);
+    assert_eq!(parsed["comparison"]["still_failed"], 1);
+    assert_eq!(parsed["comparison"]["direct_ok"], 1);
+    assert_eq!(parsed["comparison"]["skipped"], 1);
+    assert!(parsed["comparison"]["apply_blocked_reason"].is_string());
+
+    // Text output contains comparison summary.
+    let text = render_report(&report, OutputFormat::Text);
+    assert!(
+        text.contains("improved=1, kept_ok=1, regressed=1, still_failed=1, direct_ok=1, skipped=1")
+    );
+    assert!(text.contains("Блокировка автоприменения:"));
+
+    // Apply-gate blocks on regression (even with allow_partial=true) and on !control.ok.
+    let dir = temp_config_dir("b04-block");
+    fs::write(dir.join(SERVICE_FILE), SAMPLE_SERVICE_TOML).unwrap();
+    fs::write(dir.join(STRATEGIES_FILE), SAMPLE_STRATEGIES_TOML).unwrap();
+    fs::write(
+        dir.join(DOMAINS_FILE),
+        "version = 1\n\n[[rules]]\npattern = \"youtube.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_multidisorder\"]\n",
+    )
+    .unwrap();
+    let mut ipc = MockIpc::new(Some(vec!["tls_multidisorder"]));
+    let blocked_regression = super::apply::apply_calibration_results_with_control(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        &[regressed],
+        true,
+        Some(&dir),
+        &mut ipc,
+        Some(1),
+        true,
+    );
+    assert!(!blocked_regression.applied);
+    assert!(!blocked_regression.saved);
+    assert!(blocked_regression.apply_blocked_reason.is_some());
+    assert_eq!(ipc.apply_calls, 0);
+
+    let ok_target = sample_winning_target("youtube.com", "tls_fake_sni");
+    let blocked_control = super::apply::apply_calibration_results_with_control(
+        &CalibrateTarget::Service(CalibrateService::YouTube),
+        &[ok_target],
+        false,
+        Some(&dir),
+        &mut ipc,
+        Some(1),
+        true,
+    );
+    assert!(!blocked_control.applied);
+    assert!(!blocked_control.saved);
+    assert!(blocked_control.apply_blocked_reason.is_some());
+    assert_eq!(ipc.apply_calls, 0);
 }

@@ -99,9 +99,14 @@ pub(crate) enum Stage2Verdict {
     Pass {
         bytes_read: usize,
         content_length: Option<u64>,
-        reached_cap: bool,
     },
-    /// TCP RST / обрыв / таймаут чтения посреди тела до достижения Content-Length (или 20 КБ).
+    /// Чтение тела остановилось на локальном пределе `cap_bytes` (не является ни отказом, ни допуском к автоприменению).
+    ReadLimitReached {
+        bytes_read: usize,
+        content_length: Option<u64>,
+        cap_bytes: usize,
+    },
+    /// TCP RST / обрыв / таймаут чтения посреди тела до достижения Content-Length (или 24 КБ).
     Fail {
         bytes_read: usize,
         content_length: Option<u64>,
@@ -142,17 +147,24 @@ pub(crate) fn classify_stage2_outcome(outcome: &HttpsBodyProbeOutcome) -> Stage2
                     ),
                 };
             }
-            if content_length.is_some_and(|length| length != *bytes_read as u64) || *reached_cap {
+            if *reached_cap {
+                return Stage2Verdict::ReadLimitReached {
+                    bytes_read: *bytes_read,
+                    content_length: *content_length,
+                    cap_bytes: STAGE2_MAX_BODY_BYTES,
+                };
+            }
+            if content_length.is_some_and(|length| length != *bytes_read as u64) {
                 return Stage2Verdict::Fail {
                     bytes_read: *bytes_read,
                     content_length: *content_length,
-                    reason: "тело не подтверждено полностью (длина или предел чтения)".to_owned(),
+                    reason: "тело не подтверждено полностью (длина меньше Content-Length)"
+                        .to_owned(),
                 };
             }
             Stage2Verdict::Pass {
                 bytes_read: *bytes_read,
                 content_length: *content_length,
-                reached_cap: *reached_cap,
             }
         }
         HttpsBodyProbeOutcome::PreBodyError { reason } => Stage2Verdict::Inconclusive {
@@ -629,6 +641,7 @@ pub(crate) struct StrategyTrial {
     pub(crate) errors: Vec<String>,
     pub(crate) stage2_verdict: Option<Stage2Verdict>,
     pub(crate) deep_probes: Vec<DeepProbeResult>,
+    pub(crate) baseline_trial: bool,
 }
 
 impl StrategyTrial {
@@ -678,6 +691,80 @@ pub(crate) struct TargetCalibration {
     pub(crate) winner: Option<String>,
     pub(crate) winner_median_ms: Option<u64>,
     pub(crate) note: String,
+    pub(crate) current_configured: Option<String>,
+}
+
+/// Парный исход сравнения выбранной стратегии с текущей настроенной.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PairedOutcome {
+    /// Текущая стратегия не прошла, а выбранная прошла.
+    Improved,
+    /// И текущая, и выбранная стратегии прошли.
+    KeptOk,
+    /// Текущая стратегия прошла, а выбранный результат не прошёл (регрессия).
+    Regressed,
+    /// Ни текущая, ни выбранная стратегии не прошли.
+    StillFailed,
+    /// Цель доступна напрямую (`direct 2/2`).
+    DirectOk,
+    /// Нет базового прогона для парного сравнения (или цель пропущена до перебора).
+    Skipped,
+}
+
+impl PairedOutcome {
+    /// Машиночитаемый идентификатор парного исхода.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Improved => "improved",
+            Self::KeptOk => "kept_ok",
+            Self::Regressed => "regressed",
+            Self::StillFailed => "still_failed",
+            Self::DirectOk => "direct_ok",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+fn trial_passed_for_comparison(trial: &StrategyTrial) -> bool {
+    match trial.stage2_verdict.as_ref() {
+        Some(Stage2Verdict::Pass { .. }) => true,
+        Some(
+            Stage2Verdict::Fail { .. }
+            | Stage2Verdict::ReadLimitReached { .. }
+            | Stage2Verdict::Inconclusive { .. },
+        ) => false,
+        None => trial.recheck_attempts > 0 && trial.recheck_successes > 0,
+    }
+}
+
+/// Классифицирует парный исход для одной цели без дополнительных сетевых запросов.
+#[must_use]
+pub(crate) fn classify_paired_outcome(target: &TargetCalibration) -> PairedOutcome {
+    if target.direct_accessible {
+        return PairedOutcome::DirectOk;
+    }
+    if target.resolution.target_ip.is_none() {
+        return PairedOutcome::Skipped;
+    }
+    let Some(baseline) = target.strategy_trials.iter().find(|t| t.baseline_trial) else {
+        return PairedOutcome::Skipped;
+    };
+    let baseline_ok = trial_passed_for_comparison(baseline);
+    let winner_ok = target
+        .winner
+        .as_deref()
+        .and_then(|winner| target.strategy_trials.iter().find(|t| t.strategy == winner))
+        .is_some_and(|trial| {
+            trial_passed_for_comparison(trial)
+                && target.completeness == CalibrationCompleteness::Full
+        });
+    match (baseline_ok, winner_ok) {
+        (false, true) => PairedOutcome::Improved,
+        (true, true) => PairedOutcome::KeptOk,
+        (true, false) => PairedOutcome::Regressed,
+        (false, false) => PairedOutcome::StillFailed,
+    }
 }
 
 /// Результат проверки контрольного домена (`example.com`).
@@ -910,19 +997,22 @@ pub(super) fn calibrate_one_domain(
 ) -> Result<TargetCalibration, CliFailure> {
     let mut cache = YouTubeCdnCache::new();
     calibrate_one_domain_with_cache(
-        service, domain, stage2_url, candidates, &mut cache, ipc, prober,
+        service, domain, stage2_url, None, candidates, &mut cache, ipc, prober,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn calibrate_one_domain_with_cache(
     service: Option<CalibrateService>,
     domain: &str,
     stage2_url: Option<&str>,
+    current_configured: Option<&str>,
     candidates: &[String],
     cdn_cache: &mut YouTubeCdnCache,
     ipc: &mut dyn CalibrateIpc,
     prober: &mut dyn CalibrateProber,
 ) -> Result<TargetCalibration, CliFailure> {
+    let current_configured_owned = current_configured.map(ToOwned::to_owned);
     let resolution = prober.resolve_target(domain);
     let Some(target_ip) = resolution.target_ip else {
         let note = if resolution.dns_status == "doh_nxdomain" {
@@ -943,6 +1033,7 @@ pub(super) fn calibrate_one_domain_with_cache(
             winner: None,
             winner_median_ms: None,
             note,
+            current_configured: current_configured_owned,
         });
     };
 
@@ -974,6 +1065,7 @@ pub(super) fn calibrate_one_domain_with_cache(
             note:
                 "наблюдался ServerHello напрямую (direct 2/2); доступность приложения не проверена"
                     .to_owned(),
+            current_configured: current_configured_owned,
         });
     }
 
@@ -991,13 +1083,14 @@ pub(super) fn calibrate_one_domain_with_cache(
             winner: None,
             winner_median_ms: None,
             note: "нет активных TLS-стратегий для перебора".to_owned(),
+            current_configured: current_configured_owned,
         });
     }
 
     // 2. Первичный перебор всех активных стратегий (2 попытки на каждую).
     let mut trials = Vec::with_capacity(candidates.len());
     for (order_index, strategy) in candidates.iter().enumerate() {
-        let trial = run_strategy_phase(
+        let mut trial = run_strategy_phase(
             domain,
             target_ip,
             strategy,
@@ -1006,6 +1099,7 @@ pub(super) fn calibrate_one_domain_with_cache(
             ipc,
             prober,
         )?;
+        trial.baseline_trial = current_configured == Some(strategy.as_str());
         trials.push(trial);
     }
 
@@ -1134,10 +1228,18 @@ pub(super) fn calibrate_one_domain_with_cache(
                 Some(Stage2Verdict::Inconclusive { .. })
             )
         });
-        let note = if has_inconclusive {
+        let has_read_limit = stage2_tested_indices.iter().any(|&idx| {
+            matches!(
+                trials[idx].stage2_verdict,
+                Some(Stage2Verdict::ReadLimitReached { .. })
+            )
+        });
+        let note = if has_read_limit {
+            "кандидаты не прошли Stage 2 (достигнут локальный предел чтения 24 КБ — не допускается к автоприменению) — не изменяйте domains.toml"
+        } else if has_inconclusive {
             "кандидаты не прошли Stage 2 (часть отклонена по обрыву/таймауту тела, часть inconclusive) — не изменяйте domains.toml"
         } else {
-            "кандидаты отклонены Stage 2 (обрыв/таймаут тела до Content-Length / 20 КБ) — не изменяйте domains.toml"
+            "кандидаты отклонены Stage 2 (обрыв/таймаут тела до Content-Length / 24 КБ) — не изменяйте domains.toml"
         };
         (None, None, note.to_owned())
     };
@@ -1181,6 +1283,7 @@ pub(super) fn calibrate_one_domain_with_cache(
         winner,
         winner_median_ms,
         note,
+        current_configured: current_configured_owned,
     })
 }
 
@@ -1757,6 +1860,7 @@ fn run_strategy_phase(
         errors,
         stage2_verdict: None,
         deep_probes: Vec::new(),
+        baseline_trial: false,
     })
 }
 

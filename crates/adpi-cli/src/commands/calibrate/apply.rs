@@ -12,7 +12,10 @@ use adpi_config::{
 
 use serde_json::Value;
 
-use super::probe::{CalibrationCompleteness, Stage2Verdict, TargetCalibration};
+use super::probe::{
+    classify_paired_outcome, CalibrationCompleteness, PairedOutcome, Stage2Verdict,
+    TargetCalibration,
+};
 use super::report::describe_tally;
 use super::{CalibrateIpc, CalibrateService, CalibrateTarget, CliFailure};
 
@@ -32,6 +35,7 @@ pub(crate) struct ApplySummary {
     pub(crate) updated_patterns: Vec<String>,
     pub(crate) added_patterns: Vec<String>,
     pub(crate) notes: Vec<String>,
+    pub(crate) apply_blocked_reason: Option<String>,
     pub(crate) error: Option<String>,
 }
 
@@ -85,7 +89,6 @@ fn applicable_winner(item: &TargetCalibration) -> Option<&str> {
         Stage2Verdict::Pass {
             bytes_read,
             content_length: Some(length),
-            reached_cap: false,
         } if *bytes_read > 0 && *length == *bytes_read as u64 => Some(winner),
         _ => None,
     }
@@ -1209,6 +1212,35 @@ fn handle_apply_failure(
     )
 }
 
+/// Возвращает причину блокировки автоприменения, если серия небезопасна или неполна.
+#[must_use]
+pub(super) fn check_apply_blocked_reason(
+    control_ok: bool,
+    results: &[TargetCalibration],
+    allow_partial: bool,
+) -> Option<String> {
+    if !control_ok {
+        return Some("контрольный домен недоступен — автоприменение заблокировано".to_owned());
+    }
+    if results
+        .iter()
+        .any(|item| classify_paired_outcome(item) == PairedOutcome::Regressed)
+    {
+        return Some(
+            "обнаружена регрессия относительно текущей стратегии — автоприменение заблокировано"
+                .to_owned(),
+        );
+    }
+    if sweep_completeness(results) == CalibrationCompleteness::Partial && !allow_partial {
+        return Some(
+            "серия калибровки неполна — автоприменение заблокировано (используйте --allow-partial)"
+                .to_owned(),
+        );
+    }
+    None
+}
+
+#[cfg(test)]
 pub(super) fn apply_calibration_results(
     target: &CalibrateTarget,
     results: &[TargetCalibration],
@@ -1217,23 +1249,53 @@ pub(super) fn apply_calibration_results(
     baseline_store_version: Option<u64>,
     allow_partial: bool,
 ) -> ApplySummary {
-    let completeness = sweep_completeness(results);
-    if completeness == CalibrationCompleteness::Partial && !allow_partial {
-        let note = if has_applicable_winners(results) {
-            format!(
-                "частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы)",
-                describe_tally(results)
-            )
+    apply_calibration_results_with_control(
+        target,
+        results,
+        true,
+        data_root,
+        ipc,
+        baseline_store_version,
+        allow_partial,
+    )
+}
+
+pub(super) fn apply_calibration_results_with_control(
+    target: &CalibrateTarget,
+    results: &[TargetCalibration],
+    control_ok: bool,
+    data_root: Option<&Path>,
+    ipc: &mut dyn CalibrateIpc,
+    baseline_store_version: Option<u64>,
+    allow_partial: bool,
+) -> ApplySummary {
+    if let Some(blocked_reason) = check_apply_blocked_reason(control_ok, results, allow_partial) {
+        let note = if sweep_completeness(results) == CalibrationCompleteness::Partial
+            && !allow_partial
+            && control_ok
+            && !results
+                .iter()
+                .any(|item| classify_paired_outcome(item) == PairedOutcome::Regressed)
+        {
+            if has_applicable_winners(results) {
+                format!(
+                    "частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы)",
+                    describe_tally(results)
+                )
+            } else {
+                format!(
+                    "частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён",
+                    describe_tally(results)
+                )
+            }
         } else {
-            format!(
-                "частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён",
-                describe_tally(results)
-            )
+            blocked_reason.clone()
         };
         return ApplySummary {
             requested: true,
             config_dir: data_root.map(|dir| dir.display().to_string()),
             notes: vec![note],
+            apply_blocked_reason: Some(blocked_reason),
             ..ApplySummary::default()
         };
     }
