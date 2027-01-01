@@ -27,9 +27,9 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use adpi_service::update::{
-    apply_update, AttestationStatement, AttestationTrust, HttpRequest, HttpResponse, InstallRoot,
-    ReleaseClient, ReleaseTransport, ReleaseVersion, RollbackOutcome, SelfTestProbe,
-    ServiceUpdateHost, UpdateError, UpdatePlan, UpdateReport, UpdateStatus,
+    apply_update, verify_staged_attempt, AttestationStatement, AttestationTrust, HttpRequest,
+    HttpResponse, InstallRoot, ReleaseClient, ReleaseTransport, ReleaseVersion, RollbackOutcome,
+    SelfTestProbe, ServiceUpdateHost, UpdateError, UpdatePlan, UpdateReport, UpdateStatus,
 };
 use adpi_service::ServiceControl;
 
@@ -217,7 +217,7 @@ impl UpdateOptions {
     {
         let check = match command {
             CliCommand::Update { check } => *check,
-            CliCommand::UpdateRecover => false,
+            CliCommand::UpdateRecover | CliCommand::UpdateApplyStaged(_) => false,
             _ => {
                 return Err(CliError::Usage(
                     "update options require the update command".to_owned(),
@@ -287,6 +287,40 @@ impl UpdateOutcome {
             "update": report,
         })
         .to_string()
+    }
+
+    /// Parses a JSON document emitted by [`Self::to_json`].
+    pub fn from_json(text: &str) -> Result<Self, UpdateError> {
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|error| UpdateError::Parse(format!("invalid update outcome JSON: {error}")))?;
+        let check_only = value
+            .get("check_only")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| {
+                UpdateError::Parse("update outcome JSON is missing boolean check_only".to_owned())
+            })?;
+        let available_text = value
+            .get("available")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                UpdateError::Parse("update outcome JSON is missing string available".to_owned())
+            })?;
+        let available = ReleaseVersion::parse(available_text)?;
+        let report = match value.get("update") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(report_value) => {
+                let parsed: UpdateReport =
+                    serde_json::from_value(report_value.clone()).map_err(|error| {
+                        UpdateError::Parse(format!("invalid update report JSON: {error}"))
+                    })?;
+                Some(parsed)
+            }
+        };
+        Ok(Self {
+            check_only,
+            available,
+            report,
+        })
     }
 
     /// Human-readable one-line summary.
@@ -422,6 +456,201 @@ where
         available: metadata.version,
         report: Some(report),
     })
+}
+
+/// Result of attempting to delegate installation to a verified staged CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffOutcome {
+    /// The staged CLI handled the update and returned its outcome.
+    Completed(UpdateOutcome),
+    /// The staged CLI does not support `--apply-staged` (usage exit code).
+    Unsupported,
+}
+
+/// Launches a verified staged `adpi-cli.exe` to apply a staged attempt.
+pub trait StagedHandoff {
+    /// Executes `staged_cli --json update --apply-staged <attempt_dir>`.
+    fn run(
+        &mut self,
+        staged_cli: &Path,
+        attempt_dir: &Path,
+        options: &UpdateOptions,
+    ) -> Result<HandoffOutcome, UpdateError>;
+}
+
+/// Runs one update with verified handoff to the staged `adpi-cli.exe`.
+///
+/// The parent stages assets using [`ReleaseClient::stage_for_handoff`] and
+/// holds the staging attempt lock until the child finishes. If the staged CLI
+/// is missing or returns [`HandoffOutcome::Unsupported`], the parent falls back
+/// to in-process verification and installation. Any completed outcome —
+/// including `RolledBack` or `RollbackFailed` — is returned directly without
+/// retrying.
+pub fn run_update_with_handoff<Transport, Control, Probe, Handoff>(
+    options: &UpdateOptions,
+    transport: Transport,
+    trust: &dyn AttestationTrust,
+    control: Control,
+    probe: Probe,
+    handoff: &mut Handoff,
+) -> Result<UpdateOutcome, UpdateError>
+where
+    Transport: ReleaseTransport,
+    Control: ServiceControl,
+    Probe: SelfTestProbe,
+    Handoff: StagedHandoff,
+{
+    if !staging_is_inside(&options.install_root, &options.staging_dir) {
+        return Err(UpdateError::Host(
+            "staging directory must be the .update-staging directory of the install root"
+                .to_owned(),
+        ));
+    }
+
+    let mut installer = InstallRoot::new(&options.install_root);
+    if let Some(data_root) = &options.data_root {
+        installer = installer.with_data_root(data_root);
+    }
+    installer.ensure_no_pending_rollback()?;
+    let installed = installer
+        .effective_installed_version()?
+        .ok_or(UpdateError::InstalledVersionUnknown)?;
+
+    let mut client = ReleaseClient::new(transport);
+    let metadata = client.latest_stable()?;
+    metadata.verify_attestation(trust)?;
+
+    if options.check {
+        let is_current = metadata.version <= installed;
+        if is_current {
+            probe.self_test(&installed).map_err(|error| {
+                UpdateError::Host(format!(
+                    "cannot confirm recorded version {installed} on the running service: {error}"
+                ))
+            })?;
+        }
+        installer.ensure_no_pending_rollback()?;
+        if installer.effective_installed_version()? != Some(installed) {
+            return Err(UpdateError::Host(
+                "the installed version changed during the release check; repeat the check"
+                    .to_owned(),
+            ));
+        }
+        if is_current {
+            return Ok(UpdateOutcome {
+                check_only: true,
+                available: installed,
+                report: Some(UpdateReport {
+                    status: UpdateStatus::UpToDate,
+                    previous_version: installed,
+                    installed_version: installed,
+                    rollback: RollbackOutcome::NotNeeded,
+                }),
+            });
+        }
+        return Ok(UpdateOutcome {
+            check_only: true,
+            available: metadata.version,
+            report: None,
+        });
+    }
+
+    let mut host = ServiceUpdateHost::new(control, installer, probe);
+    let planned = UpdatePlan::new(installed, metadata.version, options.staging_dir.clone())?;
+    if planned.is_current() {
+        let report = apply_update(&mut host, &planned)?;
+        return Ok(UpdateOutcome {
+            check_only: false,
+            available: metadata.version,
+            report: Some(report),
+        });
+    }
+
+    let staged = client.stage_for_handoff(&metadata, &options.staging_dir, trust)?;
+    if let Some(staged_cli) = staged.asset_path("adpi-cli.exe") {
+        match handoff.run(staged_cli, &staged.directory, options)? {
+            HandoffOutcome::Completed(outcome) => return Ok(outcome),
+            HandoffOutcome::Unsupported => {}
+        }
+    }
+
+    verify_staged_attempt(&staged.directory, trust)?;
+    let plan = staged.plan(installed)?;
+    let report = apply_update(&mut host, &plan)?;
+    Ok(UpdateOutcome {
+        check_only: false,
+        available: metadata.version,
+        report: Some(report),
+    })
+}
+
+/// Applies an already-staged attempt directory after re-verifying it from scratch.
+///
+/// The attempt directory must be a direct child of `options.staging_dir` with
+/// no `.` or `..` components. Sets `with_running_image` to the installed
+/// `adpi-cli.exe` so the parent process image can be safely moved aside before
+/// replacement. Never delegates to another CLI process.
+pub fn run_apply_staged<Control, Probe>(
+    options: &UpdateOptions,
+    attempt_dir: &Path,
+    trust: &dyn AttestationTrust,
+    control: Control,
+    probe: Probe,
+) -> Result<UpdateOutcome, UpdateError>
+where
+    Control: ServiceControl,
+    Probe: SelfTestProbe,
+{
+    if !staging_is_inside(&options.install_root, &options.staging_dir) {
+        return Err(UpdateError::Host(
+            "staging directory must be the .update-staging directory of the install root"
+                .to_owned(),
+        ));
+    }
+    if !is_direct_staging_child(&options.staging_dir, attempt_dir) {
+        return Err(UpdateError::Host(
+            "staged attempt directory must be a direct child of the staging directory".to_owned(),
+        ));
+    }
+
+    let mut installer = InstallRoot::new(&options.install_root)
+        .with_running_image(options.install_root.join("adpi-cli.exe"));
+    if let Some(data_root) = &options.data_root {
+        installer = installer.with_data_root(data_root);
+    }
+    installer.ensure_no_pending_rollback()?;
+    let installed = installer
+        .effective_installed_version()?
+        .ok_or(UpdateError::InstalledVersionUnknown)?;
+
+    let (metadata, verified) = verify_staged_attempt(attempt_dir, trust)?;
+    let plan = UpdatePlan::with_verified(
+        installed,
+        metadata.version,
+        attempt_dir.to_path_buf(),
+        verified,
+    )?;
+    let mut host = ServiceUpdateHost::new(control, installer, probe);
+    let report = apply_update(&mut host, &plan)?;
+    Ok(UpdateOutcome {
+        check_only: false,
+        available: metadata.version,
+        report: Some(report),
+    })
+}
+
+fn is_direct_staging_child(staging_dir: &Path, attempt_dir: &Path) -> bool {
+    if !attempt_dir.is_absolute() || has_dot_components(attempt_dir) {
+        return false;
+    }
+    if attempt_dir.parent() != Some(staging_dir) {
+        return false;
+    }
+    let Some(name) = attempt_dir.file_name() else {
+        return false;
+    };
+    let mut name_components = Path::new(name).components();
+    matches!(name_components.next(), Some(Component::Normal(_))) && name_components.next().is_none()
 }
 
 /// Outcome of downloading and verifying the full-app installer (`update --setup`).
@@ -1790,5 +2019,250 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(dest);
+    }
+
+    #[test]
+    fn update_outcome_json_roundtrips_all_statuses() {
+        let cases = [
+            UpdateOutcome {
+                check_only: true,
+                available: ReleaseVersion::new(2, 0, 0),
+                report: None,
+            },
+            UpdateOutcome {
+                check_only: false,
+                available: ReleaseVersion::new(2, 0, 0),
+                report: Some(UpdateReport {
+                    status: UpdateStatus::Installed,
+                    previous_version: ReleaseVersion::new(1, 0, 0),
+                    installed_version: ReleaseVersion::new(2, 0, 0),
+                    rollback: RollbackOutcome::NotNeeded,
+                }),
+            },
+            UpdateOutcome {
+                check_only: true,
+                available: ReleaseVersion::new(1, 0, 0),
+                report: Some(UpdateReport {
+                    status: UpdateStatus::UpToDate,
+                    previous_version: ReleaseVersion::new(1, 0, 0),
+                    installed_version: ReleaseVersion::new(1, 0, 0),
+                    rollback: RollbackOutcome::NotNeeded,
+                }),
+            },
+            UpdateOutcome {
+                check_only: false,
+                available: ReleaseVersion::new(2, 0, 0),
+                report: Some(UpdateReport {
+                    status: UpdateStatus::RolledBack,
+                    previous_version: ReleaseVersion::new(1, 0, 0),
+                    installed_version: ReleaseVersion::new(1, 0, 0),
+                    rollback: RollbackOutcome::Restored {
+                        version: ReleaseVersion::new(1, 0, 0),
+                        reason: "self-test failed".to_owned(),
+                    },
+                }),
+            },
+            UpdateOutcome {
+                check_only: false,
+                available: ReleaseVersion::new(2, 0, 0),
+                report: Some(UpdateReport {
+                    status: UpdateStatus::RollbackFailed,
+                    previous_version: ReleaseVersion::new(1, 0, 0),
+                    installed_version: ReleaseVersion::new(1, 0, 0),
+                    rollback: RollbackOutcome::Failed {
+                        reason: "boom".to_owned(),
+                        error: "restore failed".to_owned(),
+                    },
+                }),
+            },
+        ];
+        for expected in cases {
+            let encoded = expected.to_json();
+            let decoded = UpdateOutcome::from_json(&encoded).expect("roundtrip succeeds");
+            assert_eq!(decoded, expected);
+        }
+    }
+
+    struct RecordingHandoff {
+        calls: Vec<(PathBuf, PathBuf)>,
+        response: HandoffOutcome,
+    }
+
+    impl StagedHandoff for RecordingHandoff {
+        fn run(
+            &mut self,
+            staged_cli: &Path,
+            attempt_dir: &Path,
+            _options: &UpdateOptions,
+        ) -> Result<HandoffOutcome, UpdateError> {
+            self.calls
+                .push((staged_cli.to_path_buf(), attempt_dir.to_path_buf()));
+            Ok(self.response.clone())
+        }
+    }
+
+    #[test]
+    fn run_update_with_handoff_delegates_returns_rolled_back_and_falls_back_on_unsupported() {
+        // Completed (RolledBack) must be returned as-is without retrying.
+        let root = temp_dir("handoff-rolled-back");
+        seed_installed(&root, "0.1.0");
+        let rolled_back = UpdateOutcome {
+            check_only: false,
+            available: ReleaseVersion::new(0, 2, 0),
+            report: Some(UpdateReport {
+                status: UpdateStatus::RolledBack,
+                previous_version: ReleaseVersion::new(0, 1, 0),
+                installed_version: ReleaseVersion::new(0, 1, 0),
+                rollback: RollbackOutcome::Restored {
+                    version: ReleaseVersion::new(0, 1, 0),
+                    reason: "self-test failed".to_owned(),
+                },
+            }),
+        };
+        let mut handoff = RecordingHandoff {
+            calls: Vec::new(),
+            response: HandoffOutcome::Completed(rolled_back.clone()),
+        };
+        let outcome = run_update_with_handoff(
+            &options(&root, false),
+            FakeTransport {
+                routes: cli_release_routes(),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+            &mut handoff,
+        )
+        .expect("rolled back outcome returned directly");
+        assert_eq!(outcome, rolled_back);
+        assert_eq!(handoff.calls.len(), 1);
+        let (cli_path, attempt_dir) = &handoff.calls[0];
+        assert_eq!(cli_path, &attempt_dir.join("adpi-cli.exe"));
+        assert_eq!(
+            attempt_dir.parent(),
+            Some(options(&root, false).staging_dir.as_path())
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // Unsupported falls back to in-process install.
+        let root = temp_dir("handoff-fallback");
+        seed_installed(&root, "0.1.0");
+        let mut handoff = RecordingHandoff {
+            calls: Vec::new(),
+            response: HandoffOutcome::Unsupported,
+        };
+        let outcome = run_update_with_handoff(
+            &options(&root, false),
+            FakeTransport {
+                routes: cli_release_routes(),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+            &mut handoff,
+        )
+        .expect("unsupported falls back to in-process install");
+        assert_eq!(handoff.calls.len(), 1);
+        assert_eq!(
+            outcome.report.as_ref().map(|r| r.status),
+            Some(UpdateStatus::Installed)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_apply_staged_rejects_bad_paths_bad_sig_tampering_and_replaces_running_cli() {
+        let root = temp_dir("apply-staged-e2e");
+        seed_installed(&root, "0.1.0");
+        fs::write(root.join("adpi-cli.exe"), b"old-cli-v1").unwrap();
+        let opts = options(&root, false);
+
+        // Rejects attempt_dir outside staging_dir (.. and sibling).
+        let outside = root.join("sibling");
+        fs::create_dir_all(&outside).unwrap();
+        assert!(run_apply_staged(
+            &opts,
+            &outside,
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .is_err());
+        let dotdot = opts.staging_dir.join("..").join("sibling");
+        assert!(
+            run_apply_staged(&opts, &dotdot, &AcceptingTrust, FakeControl::new(), Healthy,)
+                .is_err()
+        );
+
+        // Stage a valid attempt using stage_for_handoff.
+        let mut client = adpi_service::update::ReleaseClient::new(FakeTransport {
+            routes: cli_release_routes(),
+            requests: Vec::new(),
+        });
+        let metadata = client.latest_stable().unwrap();
+        let staged = client
+            .stage_for_handoff(&metadata, &opts.staging_dir, &AcceptingTrust)
+            .expect("stage_for_handoff succeeds");
+
+        // Rejects invalid signature.
+        struct RejectTrust;
+        impl AttestationTrust for RejectTrust {
+            fn verify(
+                &self,
+                _statement: &AttestationStatement,
+                _signature: &str,
+            ) -> Result<(), UpdateError> {
+                Err(UpdateError::AttestationSignatureRejected {
+                    reason: "bad p256 sig".to_owned(),
+                })
+            }
+        }
+        assert!(matches!(
+            run_apply_staged(
+                &opts,
+                &staged.directory,
+                &RejectTrust,
+                FakeControl::new(),
+                Healthy,
+            ),
+            Err(UpdateError::AttestationSignatureRejected { .. })
+        ));
+
+        // Rejects tampered file (same length so SHA-256 mismatch is exercised).
+        let cli_asset = staged.directory.join("adpi-cli.exe");
+        let original_cli = fs::read(&cli_asset).unwrap();
+        let mut tampered_cli = original_cli.clone();
+        tampered_cli[0] ^= 0xff;
+        fs::write(&cli_asset, &tampered_cli).unwrap();
+        assert!(matches!(
+            run_apply_staged(
+                &opts,
+                &staged.directory,
+                &AcceptingTrust,
+                FakeControl::new(),
+                Healthy,
+            ),
+            Err(UpdateError::ChecksumMismatch { .. })
+        ));
+        fs::write(&cli_asset, original_cli).unwrap();
+
+        // End-to-end apply succeeds and replaces install_root/adpi-cli.exe.
+        let outcome = run_apply_staged(
+            &opts,
+            &staged.directory,
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .expect("run_apply_staged installs successfully");
+        assert_eq!(
+            outcome.report.as_ref().map(|r| r.status),
+            Some(UpdateStatus::Installed)
+        );
+        assert_eq!(fs::read(root.join("adpi-cli.exe")).unwrap(), CLI_EXE);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

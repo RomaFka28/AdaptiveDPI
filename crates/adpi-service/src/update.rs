@@ -78,6 +78,8 @@ pub const SETUP_BINARY_ASSET: &str = "AdaptiveDPI-Setup.exe";
 pub const MAX_SETUP_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 /// Asset name of the staging manifest written next to downloaded files.
 pub const STAGED_MANIFEST_FILE: &str = "staged.json";
+/// Asset name of the signed release manifest copied next to handoff files.
+pub const RELEASE_MANIFEST_FILE: &str = "release.json";
 /// File that records the installed version inside the install root.
 pub use adpi_config::UPDATE_STATE_FILE as INSTALL_STATE_FILE;
 /// Directory with the previous version kept for rollback.
@@ -551,6 +553,11 @@ impl ReleaseMetadata {
         })
     }
 
+    /// Serializes this manifest into JSON compatible with [`Self::from_json`].
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, UpdateError> {
+        serde_json::to_vec_pretty(self).map_err(|error| UpdateError::Parse(error.to_string()))
+    }
+
     /// Returns the asset with the given name.
     #[must_use]
     pub fn asset(&self, name: &str) -> Option<&ReleaseAsset> {
@@ -930,6 +937,12 @@ impl StagedRelease {
         self.assets.iter().find(|asset| asset.name == name)
     }
 
+    /// Returns the local path of the staged asset with the given name.
+    #[must_use]
+    pub fn asset_path(&self, name: &str) -> Option<&Path> {
+        self.asset(name).map(|asset| asset.path.as_path())
+    }
+
     /// Plans an update from the installed version to this release.
     ///
     /// The verified digests of this in-process release are carried into the
@@ -1220,6 +1233,30 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         staging_root: &Path,
         trust: &dyn AttestationTrust,
     ) -> Result<StagedRelease, UpdateError> {
+        self.stage_inner(metadata, staging_root, trust, true)
+    }
+
+    /// Downloads, verifies and stages a release for handoff to the new CLI.
+    ///
+    /// Performs the same cryptographic and size checks as [`Self::stage`], but
+    /// defers config schema parsing to the target CLI and writes `release.json`
+    /// so the child process can re-verify the staged directory from scratch.
+    pub fn stage_for_handoff(
+        &mut self,
+        metadata: &ReleaseMetadata,
+        staging_root: &Path,
+        trust: &dyn AttestationTrust,
+    ) -> Result<StagedRelease, UpdateError> {
+        self.stage_inner(metadata, staging_root, trust, false)
+    }
+
+    fn stage_inner(
+        &mut self,
+        metadata: &ReleaseMetadata,
+        staging_root: &Path,
+        trust: &dyn AttestationTrust,
+        validate_configs: bool,
+    ) -> Result<StagedRelease, UpdateError> {
         validate_plain_local_dir(staging_root, "staging root", DirPresence::MayBeCreated)?;
         metadata.validate()?;
         metadata.verify_attestation(trust)?;
@@ -1256,7 +1293,9 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             });
         }
 
-        validate_config_assets(&downloads)?;
+        if validate_configs {
+            validate_config_assets(&downloads)?;
+        }
 
         // Per-attempt directory: two updaters staging the same version never
         // share a path, so neither can remove or overwrite the other's files.
@@ -1316,6 +1355,22 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             drop(lock);
             let _ = fs::remove_dir_all(&directory);
             return Err(error);
+        }
+        if !validate_configs {
+            let release_bytes = match metadata.to_json_bytes() {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    drop(lock);
+                    let _ = fs::remove_dir_all(&directory);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = write_atomic(&directory.join(RELEASE_MANIFEST_FILE), &release_bytes)
+            {
+                drop(lock);
+                let _ = fs::remove_dir_all(&directory);
+                return Err(error);
+            }
         }
         // Bounded staging: a crashed updater must not leave an unbounded pile of
         // attempt directories next to the install root. The newest attempts,
@@ -2906,12 +2961,112 @@ fn read_staged_manifest(directory: &Path) -> Result<Option<StagedManifest>, Upda
     Ok(serde_json::from_slice(&bytes).ok())
 }
 
+fn read_staged_regular_file(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, UpdateError> {
+    let meta = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
+    if meta.file_type().is_symlink() || is_reparse_point_meta(&meta) || !meta.is_file() {
+        return Err(UpdateError::Host(format!(
+            "{label} {} must be a regular file",
+            path.display()
+        )));
+    }
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > limit {
+        return Err(UpdateError::ResponseTooLarge {
+            url: path.display().to_string(),
+            limit: max_bytes,
+        });
+    }
+    use std::io::Read as _;
+    let file = fs::File::open(path).map_err(|source| io_error(path, source))?;
+    let mut body = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut body)
+        .map_err(|source| io_error(path, source))?;
+    if body.len() > max_bytes {
+        return Err(UpdateError::ResponseTooLarge {
+            url: path.display().to_string(),
+            limit: max_bytes,
+        });
+    }
+    Ok(body)
+}
+
+/// Re-verifies a staged handoff directory from scratch without trusting `staged.json`.
+///
+/// Validates that `attempt_dir` is a plain local directory, parses and
+/// cryptographically verifies `release.json` against `trust`, recomputes the
+/// SHA-256 of every declared asset from disk, and validates config assets with
+/// the current process's parser.
+pub fn verify_staged_attempt(
+    attempt_dir: &Path,
+    trust: &dyn AttestationTrust,
+) -> Result<(ReleaseMetadata, BTreeMap<String, Sha256Digest>), UpdateError> {
+    validate_plain_local_dir(
+        attempt_dir,
+        "staged attempt directory",
+        DirPresence::MustExist,
+    )?;
+    let manifest_bytes = read_staged_regular_file(
+        &attempt_dir.join(RELEASE_MANIFEST_FILE),
+        "staged release manifest",
+        MAX_MANIFEST_BYTES,
+    )?;
+    let metadata = ReleaseMetadata::from_json(&manifest_bytes)?;
+    metadata.validate()?;
+    metadata.verify_attestation(trust)?;
+
+    let mut verified = BTreeMap::new();
+    let mut downloads = Vec::with_capacity(metadata.assets.len());
+    for asset in &metadata.assets {
+        let kind = classify_asset(&asset.name)?;
+        let body =
+            read_staged_regular_file(&attempt_dir.join(&asset.name), &asset.name, MAX_ASSET_BYTES)?;
+        let actual = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        if asset.size != actual {
+            return Err(UpdateError::AssetSizeMismatch {
+                name: asset.name.clone(),
+                declared: asset.size,
+                actual,
+            });
+        }
+        let digest = sha256(&body);
+        let expected = metadata
+            .checksums
+            .get(&asset.name)
+            .ok_or_else(|| UpdateError::MissingChecksum(asset.name.clone()))?;
+        if *expected != digest {
+            return Err(UpdateError::ChecksumMismatch {
+                name: asset.name.clone(),
+                expected: *expected,
+                actual: digest,
+            });
+        }
+        verified.insert(asset.name.clone(), digest);
+        downloads.push(Download {
+            name: asset.name.clone(),
+            kind,
+            body,
+            digest,
+        });
+    }
+
+    validate_config_assets(&downloads)?;
+    Ok((metadata, verified))
+}
+
 fn reject_unrecorded_files(directory: &Path, plan: &UpdatePlan) -> Result<(), UpdateError> {
     let entries = fs::read_dir(directory).map_err(|source| io_error(directory, source))?;
     for entry in entries {
         let entry = entry.map_err(|source| io_error(directory, source))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == STAGED_MANIFEST_FILE || name == STAGING_ATTEMPT_LOCK {
+        if name == STAGED_MANIFEST_FILE
+            || name == RELEASE_MANIFEST_FILE
+            || name == STAGING_ATTEMPT_LOCK
+        {
             continue;
         }
         if !plan.verified.contains_key(&name) {
@@ -4385,3 +4540,232 @@ fn sync_uninstall_display_version(_version: &ReleaseVersion) -> Result<(), Updat
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    use crate::FakeControl;
+
+    const FUTURE_STRATEGIES: &str = "version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\nfuture_flag = true\n\n[strategies.parameters]\nsplit_offset = 1\n";
+    const VALID_STRATEGIES: &str = "version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\nsplit_offset = 1\n";
+    const VALID_DOMAINS: &str = "version = 1\n\n[[rules]]\npattern = \"example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
+    const VALID_SERVICE: &str = "version = 1\n";
+
+    struct AcceptingHandoffTrust;
+    impl AttestationTrust for AcceptingHandoffTrust {
+        fn verify(
+            &self,
+            _statement: &AttestationStatement,
+            signature: &str,
+        ) -> Result<(), UpdateError> {
+            if signature == "valid-sig" {
+                Ok(())
+            } else {
+                Err(UpdateError::AttestationSignatureRejected {
+                    reason: "invalid signature".to_owned(),
+                })
+            }
+        }
+    }
+
+    struct MapTransport(BTreeMap<String, Vec<u8>>);
+    impl ReleaseTransport for MapTransport {
+        fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse, UpdateError> {
+            let body =
+                self.0.get(&request.url).cloned().ok_or_else(|| {
+                    UpdateError::Transport(format!("missing route {}", request.url))
+                })?;
+            Ok(HttpResponse::ok(body))
+        }
+    }
+
+    struct HealthyProbe;
+    impl SelfTestProbe for HealthyProbe {
+        fn self_test(&self, _version: &ReleaseVersion) -> Result<(), UpdateError> {
+            Ok(())
+        }
+    }
+
+    fn temp_handoff_dir(tag: &str) -> PathBuf {
+        let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("adpi-handoff-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn build_release(
+        strategies: &str,
+        signature: &str,
+    ) -> (ReleaseMetadata, BTreeMap<String, Vec<u8>>) {
+        let version = ReleaseVersion::new(2, 0, 0);
+        let files: [(&str, &[u8]); 5] = [
+            ("adpi-cli.exe", b"cli-v2"),
+            ("adpi-service.exe", b"svc-v2"),
+            ("service.toml", VALID_SERVICE.as_bytes()),
+            ("domains.toml", VALID_DOMAINS.as_bytes()),
+            ("strategies.toml", strategies.as_bytes()),
+        ];
+        let mut assets = Vec::new();
+        let mut checksums = BTreeMap::new();
+        let mut subjects = Vec::new();
+        let mut routes = BTreeMap::new();
+        for (name, body) in files {
+            let url = format!(
+                "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v{version}/{name}"
+            );
+            let digest = sha256(body);
+            assets.push(ReleaseAsset {
+                name: name.to_owned(),
+                url: url.clone(),
+                size: body.len() as u64,
+            });
+            checksums.insert(name.to_owned(), digest);
+            subjects.push(AttestationSubject {
+                name: name.to_owned(),
+                sha256: digest,
+            });
+            routes.insert(url, body.to_vec());
+        }
+        let metadata = ReleaseMetadata {
+            version,
+            channel: ReleaseChannel::Stable,
+            assets,
+            checksums,
+            attestation: Attestation {
+                predicate_type: "https://github.com/RomaFka28/AdaptiveDPI/release-attestation/v1"
+                    .to_owned(),
+                subjects,
+                signature: signature.to_owned(),
+            },
+        };
+        (metadata, routes)
+    }
+
+    #[test]
+    fn stage_for_handoff_accepts_future_toml_field_while_stage_rejects_it() {
+        let root = temp_handoff_dir("future-toml");
+        let staging = root.join(".update-staging");
+        let (metadata, routes) = build_release(FUTURE_STRATEGIES, "valid-sig");
+
+        let mut strict = ReleaseClient::new(MapTransport(routes.clone()));
+        assert!(matches!(
+            strict.stage(&metadata, &staging, &AcceptingHandoffTrust),
+            Err(UpdateError::InvalidConfig(_))
+        ));
+
+        let mut handoff = ReleaseClient::new(MapTransport(routes));
+        let staged = handoff
+            .stage_for_handoff(&metadata, &staging, &AcceptingHandoffTrust)
+            .expect("stage_for_handoff must defer config schema parsing");
+        assert!(staged.directory.join(RELEASE_MANIFEST_FILE).is_file());
+        assert_eq!(
+            staged.asset_path("adpi-cli.exe"),
+            Some(staged.directory.join("adpi-cli.exe").as_path())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_staged_attempt_rejects_tampering_bad_sig_missing_manifest_and_bad_toml() {
+        let root = temp_handoff_dir("verify-reject");
+        let staging = root.join(".update-staging");
+        let (metadata, routes) = build_release(VALID_STRATEGIES, "valid-sig");
+        let mut client = ReleaseClient::new(MapTransport(routes));
+        let staged = client
+            .stage_for_handoff(&metadata, &staging, &AcceptingHandoffTrust)
+            .expect("stage_for_handoff succeeds");
+
+        // Baseline valid attempt passes.
+        let (verified_meta, verified_map) =
+            verify_staged_attempt(&staged.directory, &AcceptingHandoffTrust)
+                .expect("valid attempt");
+        assert_eq!(verified_meta.version, metadata.version);
+        assert_eq!(verified_map.len(), 5);
+
+        // Missing release.json fails.
+        let missing_dir = root.join("missing");
+        fs::create_dir_all(&missing_dir).unwrap();
+        assert!(verify_staged_attempt(&missing_dir, &AcceptingHandoffTrust).is_err());
+
+        // Invalid signature fails.
+        let mut bad_sig = metadata.clone();
+        bad_sig.attestation.signature = "forged".to_owned();
+        let bad_sig_dir = root.join("bad-sig");
+        fs::create_dir_all(&bad_sig_dir).unwrap();
+        fs::write(
+            bad_sig_dir.join(RELEASE_MANIFEST_FILE),
+            bad_sig.to_json_bytes().unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_staged_attempt(&bad_sig_dir, &AcceptingHandoffTrust),
+            Err(UpdateError::AttestationSignatureRejected { .. })
+        ));
+
+        // Tampered asset bytes fail SHA-256 verification.
+        let tampered_path = staged.directory.join("adpi-cli.exe");
+        let orig = fs::read(&tampered_path).unwrap();
+        fs::write(&tampered_path, b"evil!!").unwrap();
+        assert!(matches!(
+            verify_staged_attempt(&staged.directory, &AcceptingHandoffTrust),
+            Err(UpdateError::ChecksumMismatch { .. })
+        ));
+        fs::write(&tampered_path, orig).unwrap();
+
+        // Invalid TOML fails config validation.
+        let (bad_toml_meta, bad_toml_routes) = build_release(FUTURE_STRATEGIES, "valid-sig");
+        let mut bad_client = ReleaseClient::new(MapTransport(bad_toml_routes));
+        let bad_staged = bad_client
+            .stage_for_handoff(&bad_toml_meta, &staging, &AcceptingHandoffTrust)
+            .expect("stage_for_handoff allows future TOML");
+        assert!(matches!(
+            verify_staged_attempt(&bad_staged.directory, &AcceptingHandoffTrust),
+            Err(UpdateError::InvalidConfig(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_release_accepts_release_manifest_file_in_staged_dir() {
+        let root = temp_handoff_dir("install-accepts-release-json");
+        let install_root = root.join("install");
+        let staging = install_root.join(".update-staging");
+        fs::create_dir_all(&install_root).unwrap();
+        fs::write(install_root.join("adpi-service.exe"), b"svc-v1").unwrap();
+        fs::write(install_root.join("adpi-cli.exe"), b"cli-v1").unwrap();
+        fs::write(
+            install_root.join(INSTALL_STATE_FILE),
+            serde_json::json!({ "version": "1.0.0", "channel": "stable" }).to_string(),
+        )
+        .unwrap();
+
+        let (metadata, routes) = build_release(VALID_STRATEGIES, "valid-sig");
+        let mut client = ReleaseClient::new(MapTransport(routes));
+        let staged = client
+            .stage_for_handoff(&metadata, &staging, &AcceptingHandoffTrust)
+            .expect("stage_for_handoff succeeds");
+        assert!(staged.directory.join(RELEASE_MANIFEST_FILE).is_file());
+
+        let (verified_meta, verified) =
+            verify_staged_attempt(&staged.directory, &AcceptingHandoffTrust).expect("verified");
+        let plan = UpdatePlan::with_verified(
+            ReleaseVersion::new(1, 0, 0),
+            verified_meta.version,
+            staged.directory.clone(),
+            verified,
+        )
+        .expect("plan builds");
+        let installer =
+            InstallRoot::new(&install_root).with_running_image(install_root.join("adpi-cli.exe"));
+        let mut host = ServiceUpdateHost::new(FakeControl::new(), installer, HealthyProbe);
+        let report =
+            apply_update(&mut host, &plan).expect("release.json must not trigger UnrecordedAsset");
+        assert_eq!(report.status, UpdateStatus::Installed);
+        assert_eq!(report.installed_version, ReleaseVersion::new(2, 0, 0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
