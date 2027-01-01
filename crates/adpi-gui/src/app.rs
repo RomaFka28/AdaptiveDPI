@@ -17,12 +17,12 @@ use crate::ipc_client::{
 use crate::model::{
     default_clash_profiles_dir, discover_clash_profiles, format_calibrate_summary,
     format_clash_action_summary, format_clash_status_summary, format_cli_error,
-    format_diagnose_summary, format_update_apply_summary, parse_setup_update_result, ActionSlot,
-    NavTab, SetupUpdateResult,
+    format_diagnose_summary, format_update_apply_summary, parse_calibrate_comparison,
+    parse_setup_update_result, ActionSlot, NavTab, SetupUpdateResult,
 };
 use crate::redact::format_issue_report;
 use crate::state::GuiState;
-use crate::tray::{NoopTrayController, TrayController};
+use crate::tray::{default_tray_controller, NoopTrayController, TrayController, TrayMenuAction};
 use crate::views::{self, UiAction};
 
 enum WorkerEvent {
@@ -88,7 +88,7 @@ impl AdaptiveDpiApp {
             state,
             runner: Arc::new(ProcessCliRunner::discover()),
             direct_poller,
-            tray: Box::new(NoopTrayController::new()),
+            tray: default_tray_controller(),
             rx: None,
             silent_rx: None,
             autostart_rx: None,
@@ -144,6 +144,16 @@ impl AdaptiveDpiApp {
             last_autostart_refresh_at: None,
             pending_close: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tray(&mut self, tray: Box<dyn TrayController>) {
+        self.tray = tray;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_tray_actions_for_test(&mut self, ctx: &egui::Context) {
+        self.poll_tray_actions(ctx);
     }
 
     #[cfg(test)]
@@ -355,6 +365,65 @@ impl AdaptiveDpiApp {
             };
             let _ = tx.send(WorkerEvent::ActionDone { action, result });
         });
+    }
+
+    fn start_user_domain_action(&mut self, action: CliAction, domain: String) {
+        if self.state.busy {
+            return;
+        }
+        self.state.busy = true;
+        self.state.active_action = Some(action.label().to_owned());
+        self.state.action_started_at = Some(Instant::now());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let result = match runner.run_user_domain(action, &domain, &cancel) {
+                Ok(output) if output.success => Ok(output.stdout),
+                Ok(output) => {
+                    let msg = if output.stderr.trim().is_empty() {
+                        output.stdout
+                    } else {
+                        output.stderr
+                    };
+                    Err(format_cli_error(&msg))
+                }
+                Err(err) => Err(format_cli_error(&err)),
+            };
+            let _ = tx.send(WorkerEvent::ActionDone { action, result });
+        });
+    }
+
+    fn poll_tray_actions(&mut self, ctx: &egui::Context) {
+        while let Some(tray_action) = self.tray.poll_action() {
+            match tray_action {
+                TrayMenuAction::ShowWindow => {
+                    self.state.tray.window_visible = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayMenuAction::TogglePause => {
+                    self.handle_action(ctx, UiAction::PrimaryToggle);
+                }
+                TrayMenuAction::OpenExpert => {
+                    self.state.set_tab(NavTab::Expert);
+                    self.state.tray.window_visible = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayMenuAction::CopyIssueReport => {
+                    self.handle_action(ctx, UiAction::CopyIssueReport);
+                }
+                TrayMenuAction::Quit => {
+                    self.pending_close = true;
+                }
+            }
+        }
     }
 
     fn start_file_picker(&mut self) {
@@ -644,7 +713,26 @@ impl AdaptiveDpiApp {
                                     None => None,
                                 },
                                 CliAction::Diagnose => format_diagnose_summary(&out),
-                                CliAction::Calibrate => format_calibrate_summary(&out),
+                                CliAction::Calibrate => {
+                                    self.state.last_calibrate_comparison =
+                                        parse_calibrate_comparison(&out);
+                                    self.state.last_calibrate_target =
+                                        Some(self.state.calibrate_target);
+                                    format_calibrate_summary(&out)
+                                }
+                                CliAction::CalibrateApply => {
+                                    self.state.last_calibrate_comparison =
+                                        parse_calibrate_comparison(&out);
+                                    format_calibrate_summary(&out)
+                                }
+                                CliAction::DomainsAdd => {
+                                    self.state.user_domain_input.clear();
+                                    Some("Пользовательский домен добавлен.".to_owned())
+                                }
+                                CliAction::DomainsRemove => {
+                                    self.state.user_domain_input.clear();
+                                    Some("Пользовательский домен удалён.".to_owned())
+                                }
                                 CliAction::ClashStatus => format_clash_status_summary(&out),
                                 CliAction::ClashSetup => format_clash_action_summary(false, &out),
                                 CliAction::ClashRestore | CliAction::ClashRestoreFromBackup => {
@@ -677,6 +765,9 @@ impl AdaptiveDpiApp {
                             | CliAction::AutostartEnable
                             | CliAction::AutostartDisable
                             | CliAction::UpdateApply
+                            | CliAction::CalibrateApply
+                            | CliAction::DomainsAdd
+                            | CliAction::DomainsRemove
                             | CliAction::ClashSetup
                             | CliAction::ClashRestore
                             | CliAction::ClashRestoreFromBackup
@@ -875,7 +966,47 @@ impl AdaptiveDpiApp {
                     }
                 }
             }
-            UiAction::Calibrate => self.start_action(CliAction::Calibrate),
+            UiAction::Calibrate => {
+                self.state.last_calibrate_comparison = None;
+                self.start_action(CliAction::Calibrate);
+            }
+            UiAction::CalibrateApply => {
+                if let Some(comp) = &self.state.last_calibrate_comparison {
+                    if !comp.can_apply() {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+                if let Some(target) = self.state.last_calibrate_target {
+                    self.state.calibrate_target = target;
+                }
+                self.start_action(CliAction::CalibrateApply);
+            }
+            UiAction::AddUserDomain => {
+                match GuiState::validate_user_domain(&self.state.user_domain_input) {
+                    Ok(domain) => {
+                        self.state.user_domain_error = None;
+                        self.state.user_domain_input.clone_from(&domain);
+                        self.start_user_domain_action(CliAction::DomainsAdd, domain);
+                    }
+                    Err(msg) => {
+                        self.state.user_domain_error = Some(msg.to_owned());
+                    }
+                }
+            }
+            UiAction::RemoveUserDomain => {
+                match GuiState::validate_user_domain(&self.state.user_domain_input) {
+                    Ok(domain) => {
+                        self.state.user_domain_error = None;
+                        self.state.user_domain_input.clone_from(&domain);
+                        self.start_user_domain_action(CliAction::DomainsRemove, domain);
+                    }
+                    Err(msg) => {
+                        self.state.user_domain_error = Some(msg.to_owned());
+                    }
+                }
+            }
             UiAction::CopyIssueReport => {
                 let report = format_issue_report(&self.state);
                 self.state.issue_report_preview = Some(report);
@@ -900,6 +1031,10 @@ impl eframe::App for AdaptiveDpiApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.poll_tray_actions(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.state.close_notice = Some("Служба продолжает работать в фоне".to_owned());
+        }
         if self.pending_close {
             self.pending_close = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1032,11 +1167,13 @@ fn action_slot_for_cli(action: CliAction) -> ActionSlot {
         | CliAction::ClashSetup
         | CliAction::ClashRestore
         | CliAction::ClashRestoreFromBackup => ActionSlot::Clash,
-        CliAction::Calibrate => ActionSlot::Calibrate,
+        CliAction::Calibrate | CliAction::CalibrateApply => ActionSlot::Calibrate,
         CliAction::DoctorIssue => ActionSlot::Expert,
-        CliAction::UpdateCheck | CliAction::UpdateApply | CliAction::UpdateSetup => {
-            ActionSlot::Settings
-        }
+        CliAction::UpdateCheck
+        | CliAction::UpdateApply
+        | CliAction::UpdateSetup
+        | CliAction::DomainsAdd
+        | CliAction::DomainsRemove => ActionSlot::Settings,
         CliAction::Status
         | CliAction::ListSelection
         | CliAction::StartService

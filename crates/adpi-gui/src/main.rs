@@ -12,9 +12,13 @@ fn main() -> eframe::Result<()> {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    match adpi_gui::ipc_client::parse_elevated_action_args(&args) {
+    match adpi_gui::ipc_client::parse_elevated_invocation(&args) {
         Ok(None) => {}
-        Ok(Some(action)) => std::process::exit(adpi_gui::ipc_client::run_elevated_helper(action)),
+        Ok(Some((action, target))) => {
+            std::process::exit(adpi_gui::ipc_client::run_elevated_helper_with_target(
+                action, target,
+            ));
+        }
         Err(_) => std::process::exit(2),
     }
 

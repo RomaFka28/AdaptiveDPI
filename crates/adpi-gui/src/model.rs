@@ -150,6 +150,18 @@ pub struct ServiceSnapshot {
     pub state: Option<String>,
     /// Whether maintenance pause mode is active.
     pub paused: bool,
+    /// Origin of the current pause (`"none"`, `"manual"`, `"vpn_auto"`).
+    pub pause_origin: Option<String>,
+    /// Live WinDivert handle state (`"open_active"`, `"open_paused_direct"`, `"released"`, `"failed_leaked"`, `"not_loaded"`).
+    pub driver_handle: Option<String>,
+    /// Monotonic service control state transition sequence number.
+    pub state_seq: Option<u64>,
+    /// Whether `[limits].vpn_auto_pause` is enabled in the active service config.
+    pub vpn_auto_pause_enabled: Option<bool>,
+    /// Whether the service is currently auto-paused due to a detected full-tunnel VPN.
+    pub vpn_auto_paused: bool,
+    /// Whether a third-party full-tunnel VPN adapter was detected.
+    pub vpn_detected: Option<bool>,
     /// Reported uptime in seconds.
     pub uptime_secs: Option<u64>,
     /// Reported WinDivert state string.
@@ -327,6 +339,103 @@ pub struct SelectionEntry {
     pub quarantined: bool,
     /// Last reported probe outcome string (e.g. `ok`, `timeout`, `rst`).
     pub last_probe_outcome: Option<String>,
+    /// Remaining probe budget in the current window (`B05`).
+    pub probe_budget_remaining: Option<u32>,
+    /// Shadow projection of a switch that would have been applied (`B05`).
+    pub would_switch: Option<WouldSwitchInfo>,
+    /// Reason why the selector holds the current strategy (`B05`).
+    pub switch_hold_reason: Option<SwitchHoldReasonInfo>,
+    /// Remaining switch budget in the rolling window (`B05`).
+    pub switch_budget_remaining: Option<u32>,
+    /// Remaining minimum dwell time in whole seconds (`B05`).
+    pub dwell_remaining_secs: Option<u64>,
+    /// Whether fresh-success guard suppresses passive failover (`B05`).
+    pub success_guard_active: bool,
+    /// Remaining exponential sweep backoff in whole seconds (`B05`).
+    pub sweep_backoff_remaining_secs: Option<u64>,
+    /// Detailed list of quarantined strategies with remaining cooldown (`B05`).
+    pub quarantined_strategies: Vec<QuarantinedStrategyInfo>,
+    /// Per-strategy handshake counters (`B05`).
+    pub strategies: Vec<StrategyStatInfo>,
+}
+
+/// Shadow switch projection (`B05`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WouldSwitchInfo {
+    /// Candidate strategy identifier.
+    pub candidate: String,
+    /// Blocker label (`verdict` or `breaker`).
+    pub reason: String,
+    /// Evidence label (`tls_failing`, `throttled`, `breaker`, etc.).
+    pub evidence: String,
+    /// Switch budget remaining when computed.
+    pub budget_remaining: u32,
+    /// Age of the projection in seconds.
+    pub age_seconds: u64,
+}
+
+/// Reason why the selector is holding the current strategy (`B05`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwitchHoldReasonInfo {
+    /// Machine label of the hold reason.
+    pub reason: String,
+    /// Optional remaining duration in seconds (e.g. for `dwell_active`).
+    pub remaining_secs: Option<u64>,
+}
+
+/// One quarantined strategy and its remaining cooldown (`B05`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuarantinedStrategyInfo {
+    /// Strategy identifier.
+    pub strategy: String,
+    /// Remaining cooldown in whole seconds.
+    pub remaining_seconds: u64,
+}
+
+/// Per-strategy handshake counters (`B05`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StrategyStatInfo {
+    /// Strategy identifier.
+    pub strategy: String,
+    /// Total recorded handshake attempts.
+    pub attempts: u64,
+    /// Total successful handshake attempts.
+    pub successes: u64,
+    /// Success rate in parts-per-million (`None` before first attempt).
+    pub success_ppm: Option<u32>,
+    /// EWMA handshake latency in microseconds (`None` before first attempt).
+    pub ttfb_micros: Option<u64>,
+}
+
+/// Parsed calibration before->after comparison summary (`B04` + `B06`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CalibrationComparison {
+    /// Schema version reported by `adpi-cli calibrate --json`.
+    pub schema_version: Option<u32>,
+    /// Targets improved over current configuration.
+    pub improved: u64,
+    /// Targets kept working without regression.
+    pub kept_ok: u64,
+    /// Targets that regressed compared to current configuration.
+    pub regressed: u64,
+    /// Targets that remain failing.
+    pub still_failed: u64,
+    /// Targets reachable directly without DPI bypass.
+    pub direct_ok: u64,
+    /// Targets skipped (e.g. inconclusive or missing baseline).
+    pub skipped: u64,
+    /// Reason why `--apply` is blocked, if any.
+    pub apply_blocked_reason: Option<String>,
+    /// True when at least one trial hit `stage2.status = "local_read_limit"` (`B06`).
+    pub has_local_read_limit: bool,
+}
+
+impl CalibrationComparison {
+    /// Returns `true` only when applying calibration results is permitted (`B04`).
+    #[must_use]
+    pub fn can_apply(&self) -> bool {
+        self.regressed == 0 && self.apply_blocked_reason.is_none()
+    }
 }
 
 /// Normalized classification for the Expert Verdict Board.
@@ -376,6 +485,24 @@ pub struct VerdictEntry {
     pub attribution: String,
     /// Explicit score hint if supplied by the service.
     pub score_hint: Option<i64>,
+    /// Remaining probe budget in the current window (`B05`).
+    pub probe_budget_remaining: Option<u32>,
+    /// Shadow switch projection (`B05`).
+    pub would_switch: Option<WouldSwitchInfo>,
+    /// Reason why the selector holds the current strategy (`B05`).
+    pub switch_hold_reason: Option<SwitchHoldReasonInfo>,
+    /// Remaining switch budget in the rolling window (`B05`).
+    pub switch_budget_remaining: Option<u32>,
+    /// Remaining dwell time in seconds (`B05`).
+    pub dwell_remaining_secs: Option<u64>,
+    /// Whether fresh-success guard is active (`B05`).
+    pub success_guard_active: bool,
+    /// Remaining sweep backoff in seconds (`B05`).
+    pub sweep_backoff_remaining_secs: Option<u64>,
+    /// Quarantined strategies with remaining cooldowns (`B05`).
+    pub quarantined_strategies: Vec<QuarantinedStrategyInfo>,
+    /// Per-strategy handshake statistics (`B05`).
+    pub strategies: Vec<StrategyStatInfo>,
 }
 
 /// One aggregated row in the Expert strategy Ladder.
@@ -409,6 +536,9 @@ pub fn parse_status_snapshot(value: &Value) -> ServiceSnapshot {
             .get("paused")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        pause_origin: str_field(value, "pause_origin"),
+        driver_handle: str_field(value, "driver_handle"),
+        state_seq: value.get("state_seq").and_then(Value::as_u64),
         uptime_secs: value.get("uptime_secs").and_then(Value::as_u64),
         windivert: str_field(value, "windivert"),
         pipeline: str_field(value, "pipeline"),
@@ -421,6 +551,15 @@ pub fn parse_status_snapshot(value: &Value) -> ServiceSnapshot {
         voice_game_state: str_field(value, "voice_game"),
         ..ServiceSnapshot::default()
     };
+
+    if let Some(vpn) = value.get("vpn_auto_pause").filter(|v| v.is_object()) {
+        snap.vpn_auto_pause_enabled = vpn.get("enabled").and_then(Value::as_bool);
+        snap.vpn_auto_paused = vpn
+            .get("auto_paused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        snap.vpn_detected = vpn.get("vpn_detected").and_then(Value::as_bool);
+    }
 
     if let Some(pin) = value.get("dns_pin").filter(|v| v.is_object()) {
         snap.dns_pin_enabled = pin.get("enabled").and_then(Value::as_bool);
@@ -574,6 +713,23 @@ fn parse_selection_item(item: &Value) -> SelectionEntry {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     let score_hint = item.get("score").and_then(Value::as_i64);
+    let quarantined_strategies = match item.get("quarantined") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|entry| {
+                let strategy = entry.get("strategy")?.as_str()?.to_owned();
+                let remaining_seconds = entry
+                    .get("remaining_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                Some(QuarantinedStrategyInfo {
+                    strategy,
+                    remaining_seconds,
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let quarantined = match item.get("quarantined") {
         Some(Value::Array(arr)) => !arr.is_empty(),
         Some(Value::Bool(flag)) => *flag,
@@ -584,6 +740,87 @@ fn parse_selection_item(item: &Value) -> SelectionEntry {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let probe_budget_remaining = item
+        .get("probe_budget_remaining")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let would_switch = item
+        .get("would_switch")
+        .filter(|v| v.is_object())
+        .and_then(|ws| {
+            let candidate = ws.get("candidate")?.as_str()?.to_owned();
+            let reason = ws
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let evidence = ws
+                .get("evidence")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let budget_remaining = ws
+                .get("budget_remaining")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let age_seconds = ws.get("age_seconds").and_then(Value::as_u64).unwrap_or(0);
+            Some(WouldSwitchInfo {
+                candidate,
+                reason,
+                evidence,
+                budget_remaining,
+                age_seconds,
+            })
+        });
+    let switch_hold_reason = item
+        .get("switch_hold_reason")
+        .filter(|v| v.is_object())
+        .and_then(|hold| {
+            let reason = hold.get("reason")?.as_str()?.to_owned();
+            let remaining_secs = hold.get("remaining_secs").and_then(Value::as_u64);
+            Some(SwitchHoldReasonInfo {
+                reason,
+                remaining_secs,
+            })
+        });
+    let switch_budget_remaining = item
+        .get("switch_budget_remaining")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let dwell_remaining_secs = item.get("dwell_remaining_secs").and_then(Value::as_u64);
+    let success_guard_active = item
+        .get("success_guard_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sweep_backoff_remaining_secs = item
+        .get("sweep_backoff_remaining_secs")
+        .and_then(Value::as_u64);
+    let strategies = item
+        .get("strategies")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let strategy = s.get("strategy")?.as_str()?.to_owned();
+                    let attempts = s.get("attempts").and_then(Value::as_u64).unwrap_or(0);
+                    let successes = s.get("successes").and_then(Value::as_u64).unwrap_or(0);
+                    let success_ppm = s
+                        .get("success_ppm")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok());
+                    let ttfb_micros = s.get("ttfb_micros").and_then(Value::as_u64);
+                    Some(StrategyStatInfo {
+                        strategy,
+                        attempts,
+                        successes,
+                        success_ppm,
+                        ttfb_micros,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let (server_bytes_after_hello, client_bytes_after_hello, attribution) =
         match item.get("traffic").filter(|v| v.is_object()) {
@@ -614,6 +851,15 @@ fn parse_selection_item(item: &Value) -> SelectionEntry {
         score_hint,
         quarantined,
         last_probe_outcome,
+        probe_budget_remaining,
+        would_switch,
+        switch_hold_reason,
+        switch_budget_remaining,
+        dwell_remaining_secs,
+        success_guard_active,
+        sweep_backoff_remaining_secs,
+        quarantined_strategies,
+        strategies,
     }
 }
 
@@ -928,6 +1174,15 @@ pub fn build_verdict_board(
                 .clone()
                 .unwrap_or_else(|| "unknown".to_owned()),
             score_hint: entry.score_hint,
+            probe_budget_remaining: entry.probe_budget_remaining,
+            would_switch: entry.would_switch.clone(),
+            switch_hold_reason: entry.switch_hold_reason.clone(),
+            switch_budget_remaining: entry.switch_budget_remaining,
+            dwell_remaining_secs: entry.dwell_remaining_secs,
+            success_guard_active: entry.success_guard_active,
+            sweep_backoff_remaining_secs: entry.sweep_backoff_remaining_secs,
+            quarantined_strategies: entry.quarantined_strategies.clone(),
+            strategies: entry.strategies.clone(),
         })
         .collect()
 }
@@ -1112,6 +1367,19 @@ pub fn format_diagnose_summary(raw: &str) -> Option<String> {
             (None, None) => String::new(),
         };
         let status_label = diagnose_verdict_label_ru(verdict);
+        let tls_http_status = entry
+            .get("tls")
+            .and_then(|t| t.get("http_status"))
+            .and_then(Value::as_u64);
+        let tls_error_kind = entry
+            .get("tls")
+            .and_then(|t| t.get("error_kind"))
+            .and_then(Value::as_str);
+        let tls_detail = match (tls_http_status, tls_error_kind) {
+            (Some(code), _) => format!(" [HTTP {code}]"),
+            (None, Some(kind)) => format!(" [{}]", diagnose_tls_error_label_ru(kind)),
+            (None, None) => String::new(),
+        };
         let has_ipv6_leak = entry
             .get("ipv6_bypass_leak")
             .and_then(Value::as_bool)
@@ -1122,7 +1390,7 @@ pub fn format_diagnose_summary(raw: &str) -> Option<String> {
             ""
         };
         (
-            format!("• {domain} — {status_label}{strategy}{latency}{leak_note}"),
+            format!("• {domain} — {status_label}{tls_detail}{strategy}{latency}{leak_note}"),
             has_ipv6_leak,
         )
     };
@@ -1206,6 +1474,84 @@ fn diagnose_verdict_label_ru(verdict: &str) -> &str {
     }
 }
 
+fn diagnose_tls_error_label_ru(error_kind: &str) -> &str {
+    match error_kind {
+        "timeout" => "таймаут",
+        "cert_error" => "ошибка сертификата",
+        "reset" => "сброс соединения",
+        "connect_error" => "ошибка соединения",
+        "dns_error" => "ошибка DNS",
+        "winhttp_error" => "ошибка TLS/WinHTTP",
+        other => other,
+    }
+}
+
+/// Parses `comparison` (`B04`) and `local_read_limit` (`B06`) from `adpi-cli calibrate --json`.
+#[must_use]
+pub fn parse_calibrate_comparison(raw: &str) -> Option<CalibrationComparison> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let schema_version = value
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let has_local_read_limit =
+        value
+            .get("targets")
+            .and_then(Value::as_array)
+            .is_some_and(|targets| {
+                targets.iter().any(|target| {
+                    target
+                        .get("trials")
+                        .and_then(Value::as_array)
+                        .is_some_and(|trials| {
+                            trials.iter().any(|trial| {
+                                trial
+                                    .get("stage2")
+                                    .and_then(|s| s.get("status"))
+                                    .and_then(Value::as_str)
+                                    == Some("local_read_limit")
+                            })
+                        })
+                })
+            });
+
+    let comp = value.get("comparison").filter(|v| v.is_object())?;
+    let get_u64 = |key: &str| comp.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let apply_blocked_reason = comp
+        .get("apply_blocked_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    Some(CalibrationComparison {
+        schema_version,
+        improved: get_u64("improved"),
+        kept_ok: get_u64("kept_ok"),
+        regressed: get_u64("regressed"),
+        still_failed: get_u64("still_failed"),
+        direct_ok: get_u64("direct_ok"),
+        skipped: get_u64("skipped"),
+        apply_blocked_reason,
+        has_local_read_limit,
+    })
+}
+
+/// Formats a human-readable Russian label for a `SwitchHoldReason` (`B05`).
+#[must_use]
+pub fn switch_hold_reason_label_ru(reason: &str) -> &str {
+    match reason {
+        "shadow_disabled" => "автоподбор отключён",
+        "ip_blocked" => "IP заблокирован общим вердиктом",
+        "current_healthy" => "текущая стратегия исправна",
+        "passive_episode_spent" => "пассивная смена в эпизоде уже использована",
+        "all_alternatives_blocked" => "все альтернативы заблокированы или в карантине",
+        "dwell_active" => "идёт минимальная выдержка (dwell)",
+        "switch_budget_exhausted" => "бюджет переключений исчерпан",
+        other => other,
+    }
+}
+
 /// Formats `adpi-cli calibrate --service all --json` into a readable Russian summary for users.
 #[must_use]
 pub fn format_calibrate_summary(raw: &str) -> Option<String> {
@@ -1216,6 +1562,21 @@ pub fn format_calibrate_summary(raw: &str) -> Option<String> {
     if let Some(tally) = value.get("tally").and_then(Value::as_str) {
         if !tally.trim().is_empty() {
             lines.push(format!("Сводка: {tally}"));
+        }
+    }
+    if let Some(comp) = parse_calibrate_comparison(raw) {
+        lines.push(format!(
+            "Было -> стало: улучшено={}, без изменений={}, регрессии={}, сбой={}, напрямую OK={}, пропущено={}",
+            comp.improved, comp.kept_ok, comp.regressed, comp.still_failed, comp.direct_ok, comp.skipped
+        ));
+        if comp.has_local_read_limit {
+            lines.push(
+                "Примечание Stage 2: достигнут локальный лимит чтения (local_read_limit)."
+                    .to_owned(),
+            );
+        }
+        if let Some(reason) = comp.apply_blocked_reason {
+            lines.push(format!("Применение заблокировано: {reason}"));
         }
     }
     if let Some(apply) = value.get("apply") {

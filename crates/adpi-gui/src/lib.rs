@@ -626,23 +626,23 @@ mod tests {
     #[test]
     fn simple_status_headline_matches_service_state() {
         let mut state = GuiState::new();
-        assert_eq!(state.service_status_headline(), "Служба недоступна");
+        assert_eq!(state.service_status_headline(), "Служба не запущена");
         assert_eq!(state.primary_button_label(), "Включить службу");
         assert_eq!(state.primary_action(), CliAction::StartService);
 
         state.apply_status_json(&serde_json::json!({ "paused": false }));
-        assert_eq!(state.service_status_headline(), "Защита активна");
+        assert_eq!(state.service_status_headline(), "Работает");
         assert_eq!(state.primary_button_label(), "Приостановить защиту");
         assert_eq!(state.primary_action(), CliAction::Pause);
 
         state.apply_status_json(&serde_json::json!({ "paused": true }));
-        assert_eq!(state.service_status_headline(), "Служба на паузе");
+        assert_eq!(state.service_status_headline(), "Пауза вручную");
         assert_eq!(state.primary_button_label(), "Возобновить защиту");
         assert_eq!(state.primary_action(), CliAction::Resume);
 
         state
             .apply_status_json(&serde_json::json!({ "paused": false, "fatal": "WinDivert error" }));
-        assert_eq!(state.service_status_headline(), "Ошибка pipeline");
+        assert_eq!(state.service_status_headline(), "Отказ WinDivert");
     }
 
     #[test]
@@ -2653,5 +2653,403 @@ mod tests {
         assert_eq!(runner.0.load(Ordering::Relaxed), 0);
         assert!(app.state().service_available);
         assert!(app.state().snapshot.paused);
+    }
+
+    #[test]
+    fn b07_status_parses_pause_origin_driver_handle_state_seq_and_legacy_fallback() {
+        let mut state = GuiState::new();
+        assert_eq!(state.service_status_headline(), "Служба не запущена");
+        assert!(state.last_snapshot_at.is_none());
+
+        // Legacy service payload without new B07 fields.
+        state.apply_status_json(&json!({
+            "service": "AdaptiveDPI",
+            "version": "1.0.0",
+            "state": "paused",
+            "paused": true
+        }));
+        assert_eq!(state.snapshot.pause_origin, None);
+        assert_eq!(state.snapshot.driver_handle, None);
+        assert_eq!(state.snapshot.state_seq, None);
+        assert!(!state.is_vpn_auto_paused());
+        assert_eq!(state.service_status_headline(), "Пауза вручную");
+        assert!(state.last_snapshot_at.is_some());
+
+        // VPN auto-pause payload.
+        state.apply_status_json(&json!({
+            "service": "AdaptiveDPI",
+            "version": "1.0.0",
+            "state": "paused",
+            "paused": true,
+            "pause_origin": "vpn_auto",
+            "driver_handle": "open_paused_direct",
+            "state_seq": 42,
+            "vpn_auto_pause": {
+                "enabled": true,
+                "auto_paused": true,
+                "vpn_detected": true
+            }
+        }));
+        assert_eq!(state.snapshot.pause_origin.as_deref(), Some("vpn_auto"));
+        assert_eq!(
+            state.snapshot.driver_handle.as_deref(),
+            Some("open_paused_direct")
+        );
+        assert_eq!(state.snapshot.state_seq, Some(42));
+        assert_eq!(state.snapshot.vpn_auto_pause_enabled, Some(true));
+        assert!(state.snapshot.vpn_auto_paused);
+        assert_eq!(state.snapshot.vpn_detected, Some(true));
+        assert!(state.is_vpn_auto_paused());
+        assert_eq!(state.service_status_headline(), "Автопауза (обнаружен VPN)");
+        assert!(state.tray.tooltip.contains("VPN"));
+
+        // WinDivert leaked/failed state.
+        state.apply_status_json(&json!({
+            "service": "AdaptiveDPI",
+            "version": "1.0.0",
+            "state": "running",
+            "paused": false,
+            "driver_handle": "failed_leaked",
+            "state_seq": 43
+        }));
+        assert!(state.is_windivert_failed());
+        assert_eq!(state.service_status_headline(), "Отказ WinDivert");
+
+        // Not installed error message.
+        state.mark_unavailable("Service AdaptiveDPI is not installed (1060)");
+        assert!(state.is_service_not_installed());
+        assert_eq!(state.service_status_headline(), "Не установлена");
+    }
+
+    #[test]
+    fn b02_diagnose_summary_formats_http_status_and_tls_error_kind() {
+        let http_raw = json!({
+            "domain": "example.com",
+            "verdict": "ok",
+            "tls": { "latency_ms": 120, "http_status": 403, "error_kind": null }
+        })
+        .to_string();
+        let http_summary = crate::model::format_diagnose_summary(&http_raw).expect("summary");
+        assert!(http_summary.contains("HTTP 403"), "got: {http_summary}");
+
+        for (kind, expected_ru) in [
+            ("timeout", "таймаут"),
+            ("cert_error", "ошибка сертификата"),
+            ("reset", "сброс соединения"),
+        ] {
+            let err_raw = json!({
+                "domain": "blocked.example",
+                "verdict": "tls_failed",
+                "tls": { "latency_ms": 500, "http_status": null, "error_kind": kind }
+            })
+            .to_string();
+            let summary = crate::model::format_diagnose_summary(&err_raw).expect("summary");
+            assert!(
+                summary.contains(expected_ru),
+                "expected '{expected_ru}' in '{summary}'"
+            );
+        }
+    }
+
+    #[test]
+    fn b04_b06_calibrate_comparison_parses_all_outcomes_local_read_limit_and_apply_gate() {
+        let regressed_json = json!({
+            "schema_version": 1,
+            "tally": "пройдено=1, напрямую=1, частично=0, ошибок=1 из 3",
+            "comparison": {
+                "improved": 2,
+                "kept_ok": 1,
+                "regressed": 1,
+                "still_failed": 1,
+                "direct_ok": 1,
+                "skipped": 2,
+                "apply_blocked_reason": null
+            },
+            "targets": [
+                {
+                    "service": "youtube",
+                    "trials": [
+                        {
+                            "strategy": "s1",
+                            "stage2": { "status": "local_read_limit", "bytes_read": 65536, "cap_bytes": 65536 }
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+
+        let comp = crate::model::parse_calibrate_comparison(&regressed_json).expect("comparison");
+        assert_eq!(comp.schema_version, Some(1));
+        assert_eq!(comp.improved, 2);
+        assert_eq!(comp.kept_ok, 1);
+        assert_eq!(comp.regressed, 1);
+        assert_eq!(comp.still_failed, 1);
+        assert_eq!(comp.direct_ok, 1);
+        assert_eq!(comp.skipped, 2);
+        assert!(comp.has_local_read_limit);
+        assert!(!comp.can_apply(), "regression must block apply");
+
+        let summary = crate::model::format_calibrate_summary(&regressed_json).expect("summary");
+        assert!(summary.contains("local_read_limit"));
+        assert!(summary.contains("регрессии=1"));
+
+        let blocked_json = json!({
+            "schema_version": 1,
+            "comparison": {
+                "improved": 1,
+                "kept_ok": 0,
+                "regressed": 0,
+                "still_failed": 0,
+                "direct_ok": 0,
+                "skipped": 1,
+                "apply_blocked_reason": "control_failed"
+            },
+            "targets": []
+        })
+        .to_string();
+        let blocked = crate::model::parse_calibrate_comparison(&blocked_json).expect("blocked");
+        assert!(
+            !blocked.can_apply(),
+            "apply_blocked_reason must block apply"
+        );
+
+        let allowed_json = json!({
+            "schema_version": 1,
+            "comparison": {
+                "improved": 1,
+                "kept_ok": 1,
+                "regressed": 0,
+                "still_failed": 0,
+                "direct_ok": 0,
+                "skipped": 0,
+                "apply_blocked_reason": null
+            },
+            "targets": []
+        })
+        .to_string();
+        let allowed = crate::model::parse_calibrate_comparison(&allowed_json).expect("allowed");
+        assert!(allowed.can_apply());
+    }
+
+    #[test]
+    fn b05_selection_entry_parses_hold_reason_quarantine_and_strategies_and_renders_in_expert() {
+        let mut state = GuiState::new();
+        state.apply_status_json(&json!({
+            "service": "AdaptiveDPI",
+            "version": "1.0.0",
+            "state": "running",
+            "paused": false
+        }));
+        state.apply_selection_json(&json!({
+            "entries": [{
+                "domain": "youtube.com",
+                "active_strategy": "split2",
+                "last_switch_reason": "verdict",
+                "switches": 2,
+                "probe_budget_remaining": 3,
+                "switch_budget_remaining": 4,
+                "dwell_remaining_secs": 18,
+                "success_guard_active": true,
+                "sweep_backoff_remaining_secs": 10,
+                "quarantined": [{ "strategy": "fake1", "remaining_seconds": 45 }],
+                "would_switch": {
+                    "candidate": "disorder2",
+                    "reason": "verdict",
+                    "evidence": "tls_failing",
+                    "budget_remaining": 4,
+                    "age_seconds": 2
+                },
+                "switch_hold_reason": {
+                    "reason": "dwell_active",
+                    "remaining_secs": 18
+                },
+                "strategies": [{
+                    "strategy": "split2",
+                    "attempts": 10,
+                    "successes": 9,
+                    "success_ppm": 900000,
+                    "ttfb_micros": 12500
+                }]
+            }]
+        }));
+        assert_eq!(state.selection.len(), 1);
+        let entry = &state.selection[0];
+        assert_eq!(entry.probe_budget_remaining, Some(3));
+        assert_eq!(entry.switch_budget_remaining, Some(4));
+        assert_eq!(entry.dwell_remaining_secs, Some(18));
+        assert!(entry.success_guard_active);
+        assert_eq!(entry.sweep_backoff_remaining_secs, Some(10));
+        assert_eq!(entry.quarantined_strategies.len(), 1);
+        assert_eq!(entry.quarantined_strategies[0].remaining_seconds, 45);
+        assert_eq!(
+            entry.would_switch.as_ref().map(|w| w.candidate.as_str()),
+            Some("disorder2")
+        );
+        assert_eq!(
+            entry.switch_hold_reason.as_ref().map(|h| h.reason.as_str()),
+            Some("dwell_active")
+        );
+        assert_eq!(entry.strategies.len(), 1);
+        assert_eq!(entry.strategies[0].success_ppm, Some(900_000));
+        assert_eq!(entry.strategies[0].ttfb_micros, Some(12_500));
+
+        // Expand row and render Expert tab without panicking.
+        state.expanded_verdict_domain = Some("youtube.com".to_owned());
+        state.set_tab(crate::model::NavTab::Expert);
+        let ctx = eframe::egui::Context::default();
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1040.0, 680.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::views::render_expert_tab(ui, &mut state);
+            });
+        });
+    }
+
+    #[test]
+    fn u02_user_domain_validation_rejects_trailing_dot_ip_and_flags() {
+        assert_eq!(
+            GuiState::validate_user_domain("example.com"),
+            Ok("example.com".to_owned())
+        );
+        assert_eq!(
+            GuiState::validate_user_domain("  Sub.Example.ORG  "),
+            Ok("sub.example.org".to_owned())
+        );
+        assert!(GuiState::validate_user_domain("").is_err());
+        assert!(GuiState::validate_user_domain("--flag.com").is_err());
+        assert!(GuiState::validate_user_domain("1.1.1.1").is_err());
+        assert!(GuiState::validate_user_domain("1.1.1.1.").is_err());
+        assert!(GuiState::validate_user_domain("127.0.0.1.").is_err());
+        assert!(GuiState::validate_user_domain("::1").is_err());
+        assert!(GuiState::validate_user_domain("https://example.com").is_err());
+        assert!(GuiState::validate_user_domain("localhost").is_err());
+
+        // Verify strict elevated allowlist for CalibrateApply targets.
+        for target in crate::ipc_client::CalibrateTarget::ALL {
+            let verb = CliAction::CalibrateApply
+                .elevated_verb_with_target(target)
+                .expect("calibrate-apply verb");
+            let parsed = crate::ipc_client::parse_elevated_invocation(&[
+                "--elevated-action".to_owned(),
+                verb.to_owned(),
+            ])
+            .expect("valid invocation");
+            assert_eq!(parsed, Some((CliAction::CalibrateApply, target)));
+        }
+        assert!(crate::ipc_client::parse_elevated_invocation(&[
+            "--elevated-action".to_owned(),
+            "calibrate-apply-evil".to_owned(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn u02_tray_actions_dispatch_via_mock_controller() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use crate::tray::{TrayController, TrayMenuAction, TrayState};
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        struct MockTray {
+            queue: VecDeque<TrayMenuAction>,
+            updates: Arc<Mutex<Vec<TrayState>>>,
+        }
+        impl TrayController for MockTray {
+            fn update(&mut self, state: &TrayState) {
+                self.updates.lock().expect("lock").push(state.clone());
+            }
+            fn poll_action(&mut self) -> Option<TrayMenuAction> {
+                self.queue.pop_front()
+            }
+        }
+        struct OkRunner;
+        impl CliRunner for OkRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let mock = MockTray {
+            queue: VecDeque::from([TrayMenuAction::OpenExpert, TrayMenuAction::CopyIssueReport]),
+            updates,
+        };
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(OkRunner));
+        app.set_tray(Box::new(mock));
+        let ctx = eframe::egui::Context::default();
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1040.0, 680.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.poll_tray_actions_for_test(ctx);
+        });
+        assert_eq!(app.state().active_tab, crate::model::NavTab::Expert);
+        assert!(app.state().issue_report_preview.is_some());
+    }
+
+    #[test]
+    fn wave2d_layout_renders_cleanly_at_840x560_and_1040x680() {
+        let mut state = GuiState::new();
+        state.apply_status_json(&json!({
+            "service": "AdaptiveDPI",
+            "version": "1.0.0",
+            "state": "paused",
+            "paused": true,
+            "pause_origin": "vpn_auto",
+            "driver_handle": "open_paused_direct",
+            "state_seq": 7,
+            "vpn_auto_pause": { "enabled": true, "auto_paused": true, "vpn_detected": true }
+        }));
+        state.last_calibrate_comparison = Some(crate::model::CalibrationComparison {
+            schema_version: Some(1),
+            improved: 1,
+            kept_ok: 1,
+            regressed: 0,
+            still_failed: 0,
+            direct_ok: 1,
+            skipped: 0,
+            apply_blocked_reason: None,
+            has_local_read_limit: true,
+        });
+        state.autostart_enabled = Some(false);
+
+        for (w, h) in [(840.0_f32, 560.0_f32), (1040.0_f32, 680.0_f32)] {
+            let ctx = eframe::egui::Context::default();
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = crate::views::render_overview_tab(
+                        ui,
+                        &mut state,
+                        crate::theme::BackdropMood::Paused,
+                    );
+                    let _ = crate::views::render_calibrate_tab(ui, &mut state);
+                    let _ = crate::views::render_settings_tab(ui, &mut state);
+                    let _ = crate::views::render_expert_tab(ui, &mut state);
+                });
+            });
+        }
     }
 }
