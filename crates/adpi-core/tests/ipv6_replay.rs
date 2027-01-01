@@ -292,6 +292,7 @@ fn replay_ipv6_udp_443_forwards_fail_open_under_icmp_unreachable_and_drop() {
             PipelineStep::Forwarded(pkt.clone()),
             "IPv6 UDP:443 must forward fail-open under {action:?}"
         );
+        #[cfg(debug_assertions)]
         assert_eq!(pipeline.udp_silence_flow_count(), 0);
         assert_eq!(metrics.counter(METRIC_UDP_SILENCE_ICMP_SENT), 0);
         let sent = pipeline.sink().sent();

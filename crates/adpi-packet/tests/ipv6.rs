@@ -184,7 +184,7 @@ fn rejects_routing_header_with_nonzero_segments_left() {
     let addr = PacketAddr::outbound().with_ipv6(true);
     let tcp = build_tcp_segment(40000, 443, 9, 0x18, b"ext!");
     let mut routing = vec![0u8; 16];
-    routing[3] = 1; // segments_left != 0 (RFC 8200 §8.1)
+    routing[3] = 1; // segments_left != 0 (RFC 8200 §4.4)
     let packet = build_ipv6_packet(IPPROTO_TCP, 55, &[(IPPROTO_ROUTING, routing)], &tcp);
     assert_eq!(
         PacketView::parse(&packet, &addr).err(),
