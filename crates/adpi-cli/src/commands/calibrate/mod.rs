@@ -16,13 +16,16 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use adpi_config::ConfigBundle;
+use adpi_config::{ConfigBundle, RuleAction};
 use adpi_ipc::proto::MAX_TEST_OVERRIDE_TTL_SECS;
 use adpi_ipc::{Command, ConfigCommand, IpcTransport, Request, PROTOCOL_VERSION};
 use serde_json::Value;
 
+#[cfg(test)]
+use self::apply::apply_calibration_results;
 use self::apply::{
-    apply_calibration_results, has_applicable_winners, sweep_completeness, ApplySummary,
+    apply_calibration_results_with_control, check_apply_blocked_reason, has_applicable_winners,
+    sweep_completeness, ApplySummary,
 };
 #[cfg(test)]
 use self::probe::order_candidate_strategies;
@@ -110,7 +113,7 @@ impl CalibrateService {
         }
     }
 
-    /// Проверенный HTTPS URL (>20 КБ) для Stage 2 проверки TSPU 16KB-блока.
+    /// Проверенный HTTPS URL (>24 КБ) для Stage 2 проверки TSPU 16KB-блока.
     /// Хост каждого URL покрыт allow-правилом в `config/domains.toml`.
     #[must_use]
     pub(crate) const fn stage2_url(self) -> Option<&'static str> {
@@ -745,13 +748,18 @@ fn run_with_session(
 
     let mut cdn_cache = YouTubeCdnCache::new();
     let mut target_results = Vec::new();
+    let loaded_bundle = data_root.and_then(|dir| ConfigBundle::load(dir).ok());
     match target {
         CalibrateTarget::Service(service) => {
             for svc in service.targets() {
+                let current_configured = loaded_bundle.as_ref().and_then(|bundle| {
+                    lookup_current_configured_strategy(bundle, svc.probe_domain())
+                });
                 match calibrate_one_domain_with_cache(
                     Some(*svc),
                     svc.probe_domain(),
                     svc.stage2_url(),
+                    current_configured.as_deref(),
                     &candidate_strategies,
                     &mut cdn_cache,
                     ipc,
@@ -768,10 +776,14 @@ fn run_with_session(
             }
         }
         CalibrateTarget::Domain(domain) => {
+            let current_configured = loaded_bundle
+                .as_ref()
+                .and_then(|bundle| lookup_current_configured_strategy(bundle, domain));
             match calibrate_one_domain_with_cache(
                 None,
                 domain,
                 None,
+                current_configured.as_deref(),
                 &candidate_strategies,
                 &mut cdn_cache,
                 ipc,
@@ -802,20 +814,33 @@ fn run_with_session(
                 super::error_output(false, "interactive_io_failed", &error.to_string()),
             );
         }
-        let is_partial_blocked = sweep_completeness(&preview_report.targets)
-            == CalibrationCompleteness::Partial
-            && !allow_partial;
-        if is_partial_blocked {
-            let msg = if has_applicable_winners(&preview_report.targets) {
-                format!(
-                    "Частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы).\n",
-                    self::report::describe_tally(&preview_report.targets)
-                )
+        if let Some(blocked_reason) = check_apply_blocked_reason(
+            preview_report.control.ok,
+            &preview_report.targets,
+            allow_partial,
+        ) {
+            let is_only_partial = sweep_completeness(&preview_report.targets)
+                == CalibrationCompleteness::Partial
+                && !allow_partial
+                && preview_report.control.ok
+                && !preview_report.targets.iter().any(|item| {
+                    self::probe::classify_paired_outcome(item)
+                        == self::probe::PairedOutcome::Regressed
+                });
+            let msg = if is_only_partial {
+                if has_applicable_winners(&preview_report.targets) {
+                    format!(
+                        "Частичный результат ({}) — domains.toml не изменён (используйте --allow-partial, чтобы применить только подтверждённые сервисы).\n",
+                        self::report::describe_tally(&preview_report.targets)
+                    )
+                } else {
+                    format!(
+                        "Частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён.\n",
+                        self::report::describe_tally(&preview_report.targets)
+                    )
+                }
             } else {
-                format!(
-                    "Частичный результат ({}) — подтверждённых сервисов для применения нет, domains.toml не изменён.\n",
-                    self::report::describe_tally(&preview_report.targets)
-                )
+                format!("{blocked_reason} — domains.toml не изменён.\n")
             };
             if let Err(error) = write_and_flush(writer, &msg) {
                 return RunResult::failed(
@@ -862,9 +887,10 @@ fn run_with_session(
             return interactive_success(&preview_report.apply, apply_mode);
         }
 
-        let apply = apply_calibration_results(
+        let apply = apply_calibration_results_with_control(
             target,
             &preview_report.targets,
+            preview_report.control.ok,
             data_root,
             ipc,
             baseline_store_version,
@@ -890,9 +916,10 @@ fn run_with_session(
 
     let apply = match apply_mode {
         ApplyMode::DryRun => ApplySummary::default(),
-        ApplyMode::Apply => apply_calibration_results(
+        ApplyMode::Apply => apply_calibration_results_with_control(
             target,
             &target_results,
+            control.ok,
             data_root,
             ipc,
             baseline_store_version,
@@ -972,6 +999,54 @@ fn ensure_service_ready_for_calibration(status_json: &Value) -> Result<(), CliFa
         }
     }
     Ok(())
+}
+
+/// Находит первую настроенную стратегию из `domains.toml` для `domain`.
+///
+/// Учитывает `exclude`-правила и выбирает наиболее специфичное `allow`-правило
+/// (точное совпадение > самый длинный wildcard-суффикс).
+fn lookup_current_configured_strategy(bundle: &ConfigBundle, domain: &str) -> Option<String> {
+    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+    let matches_pattern = |pattern: &str| -> Option<usize> {
+        let pat_lower = pattern.to_ascii_lowercase();
+        if pat_lower == lower {
+            return Some(usize::MAX);
+        }
+        pat_lower.strip_prefix("*.").and_then(|suffix| {
+            lower
+                .ends_with(&format!(".{suffix}"))
+                .then_some(suffix.len())
+        })
+    };
+    let excluded = bundle
+        .domains
+        .iter()
+        .any(|rule| rule.action == RuleAction::Exclude && matches_pattern(&rule.pattern).is_some());
+    if excluded {
+        return None;
+    }
+    let matched = bundle
+        .domains
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Allow)
+        .filter_map(|rule| {
+            let specificity = matches_pattern(&rule.pattern)?;
+            let is_excluded_by_rule = rule.exclusions.iter().any(|excl| {
+                let excl_lower = excl.to_ascii_lowercase();
+                if let Some(suffix) = excl_lower.strip_prefix("*.") {
+                    lower.ends_with(&format!(".{suffix}"))
+                } else {
+                    lower == excl_lower
+                }
+            });
+            (!is_excluded_by_rule).then_some((specificity, rule))
+        })
+        .max_by_key(|(specificity, _)| *specificity)
+        .map(|(_, rule)| rule)?;
+    matched
+        .strategy_candidates
+        .first()
+        .map(|strategy| strategy.as_str().to_owned())
 }
 
 /// Читает активные стратегии из `status_json.enabled_strategies`, а при отсутствии поля —
