@@ -15,6 +15,7 @@ fn summary_json_reports_omitted_details_instead_of_truncation() {
             ipv4: None,
             active_strategy: Some("tls_split".to_owned()),
             last_switch_reason: None,
+            name_source: None,
             switches: 0,
             probe_attempts: 0,
             probe_budget_remaining: 12,
@@ -52,6 +53,7 @@ fn selection_json_includes_per_strategy_counters() {
             ipv4: None,
             active_strategy: Some("tls_split".to_owned()),
             last_switch_reason: None,
+            name_source: None,
             switches: 0,
             probe_attempts: 0,
             probe_budget_remaining: 12,
@@ -89,6 +91,17 @@ fn selection_json_includes_per_strategy_counters() {
     assert!(
         value["domains"][0]["traffic"].is_null(),
         "no traffic is null, not a zero"
+    );
+    assert!(
+        value["domains"][0].get("name_source").is_none(),
+        "name_source is omitted from JSON when None"
+    );
+    let mut with_source = view.clone();
+    with_source.domains[0].name_source = Some("tls_sni".to_owned());
+    let with_source_json = with_source.to_json();
+    assert_eq!(
+        with_source_json["domains"][0]["name_source"],
+        json!("tls_sni")
     );
     let mut measured = view.clone();
     measured.domains[0].traffic = Some(super::DomainTrafficView {

@@ -261,6 +261,16 @@ pub trait Controller {
     /// Принимает audit event, возникший при обработке потока.
     fn observe(&self, event: &AuditEvent);
 
+    /// Records the classification evidence observed for a domain.
+    ///
+    /// Default is a no-op so existing custom controllers stay unchanged.
+    fn note_domain_evidence(
+        &mut self,
+        _domain: &DomainName,
+        _evidence: crate::classify::ClassificationEvidence,
+    ) {
+    }
+
     /// Публикует traffic-сводку для control plane.
     ///
     /// Presentation-only односторонний хук: pipeline вызывает его на
