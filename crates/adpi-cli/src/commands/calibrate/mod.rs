@@ -848,7 +848,9 @@ fn run_with_session(
                     super::error_output(false, "interactive_io_failed", &error.to_string()),
                 );
             }
-            return interactive_success(&preview_report.apply, apply_mode);
+            let mut blocked_apply = preview_report.apply.clone();
+            blocked_apply.apply_blocked_reason = Some(blocked_reason);
+            return interactive_success(&blocked_apply, apply_mode);
         }
         if !has_applicable_winners(&preview_report.targets) {
             if let Err(error) = write_and_flush(

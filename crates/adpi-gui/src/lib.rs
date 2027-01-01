@@ -2714,11 +2714,58 @@ mod tests {
         }));
         assert!(state.is_windivert_failed());
         assert_eq!(state.service_status_headline(), "Отказ WinDivert");
+        assert_eq!(
+            crate::app::backdrop_mood(&state),
+            crate::theme::BackdropMood::Offline
+        );
 
         // Not installed error message.
         state.mark_unavailable("Service AdaptiveDPI is not installed (1060)");
         assert!(state.is_service_not_installed());
         assert_eq!(state.service_status_headline(), "Не установлена");
+    }
+
+    #[test]
+    fn close_confirm_modal_flow_cancels_and_confirms() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use crate::views::UiAction;
+        use std::sync::Arc;
+
+        struct OkRunner;
+        impl CliRunner for OkRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(OkRunner));
+        let ctx = eframe::egui::Context::default();
+        app.state_mut().close_notice =
+            Some("Служба продолжает работать в фоне. Закрыть окно интерфейса?".to_owned());
+
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(1040.0, 680.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            let _ = crate::views::render_close_confirm_modal(ctx, app.state());
+        });
+
+        app.trigger_ui_action(&ctx, UiAction::CancelCloseWindow);
+        assert!(app.state().close_notice.is_none());
+
+        app.state_mut().close_notice =
+            Some("Служба продолжает работать в фоне. Закрыть окно интерфейса?".to_owned());
+        app.trigger_ui_action(&ctx, UiAction::ConfirmCloseWindow);
+        assert!(app.state().close_notice.is_none());
     }
 
     #[test]

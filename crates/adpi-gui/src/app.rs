@@ -68,6 +68,7 @@ pub struct AdaptiveDpiApp {
     last_refresh_at: Option<Instant>,
     last_autostart_refresh_at: Option<Instant>,
     pending_close: bool,
+    close_confirmed: bool,
 }
 
 impl AdaptiveDpiApp {
@@ -98,6 +99,7 @@ impl AdaptiveDpiApp {
             last_refresh_at: None,
             last_autostart_refresh_at: None,
             pending_close: false,
+            close_confirmed: false,
         };
         app.start_refresh();
         app.start_background_update_check();
@@ -121,6 +123,7 @@ impl AdaptiveDpiApp {
             last_refresh_at: None,
             last_autostart_refresh_at: None,
             pending_close: false,
+            close_confirmed: false,
         }
     }
 
@@ -143,6 +146,7 @@ impl AdaptiveDpiApp {
             last_refresh_at: None,
             last_autostart_refresh_at: None,
             pending_close: false,
+            close_confirmed: false,
         }
     }
 
@@ -420,6 +424,7 @@ impl AdaptiveDpiApp {
                     self.handle_action(ctx, UiAction::CopyIssueReport);
                 }
                 TrayMenuAction::Quit => {
+                    self.close_confirmed = true;
                     self.pending_close = true;
                 }
             }
@@ -747,11 +752,24 @@ impl AdaptiveDpiApp {
                                 out,
                             );
                         }
-                        Err(err) => self.state.apply_action_result_in_slot(
-                            action_slot_for_cli(action),
-                            format!("{} (ошибка)", action.label()),
-                            err,
-                        ),
+                        Err(err) => {
+                            let message = if matches!(
+                                action,
+                                CliAction::DomainsAdd | CliAction::DomainsRemove
+                            ) && is_admin_required_error(&err)
+                            {
+                                format!(
+                                    "Для добавления или удаления своих доменов нужны права администратора (или меню adpi-setup [S]).\n{err}"
+                                )
+                            } else {
+                                err
+                            };
+                            self.state.apply_action_result_in_slot(
+                                action_slot_for_cli(action),
+                                format!("{} (ошибка)", action.label()),
+                                message,
+                            );
+                        }
                     }
                     self.tray.update(&self.state.tray);
                     if action == CliAction::StartService && action_ok {
@@ -894,6 +912,7 @@ impl AdaptiveDpiApp {
             UiAction::UninstallApp => match launch_installed_uninstaller() {
                 Ok(()) => {
                     self.state.confirm_uninstall = false;
+                    self.close_confirmed = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Err(err) => {
@@ -1020,8 +1039,37 @@ impl AdaptiveDpiApp {
             UiAction::CancelIssueReportPreview => {
                 self.state.issue_report_preview = None;
             }
+            UiAction::ConfirmCloseWindow => {
+                self.close_confirmed = true;
+                self.state.close_notice = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            UiAction::CancelCloseWindow => {
+                self.state.close_notice = None;
+            }
         }
     }
+}
+
+pub(crate) fn backdrop_mood(state: &GuiState) -> crate::theme::BackdropMood {
+    if !state.service_available || state.is_windivert_failed() {
+        crate::theme::BackdropMood::Offline
+    } else if state.snapshot.paused {
+        crate::theme::BackdropMood::Paused
+    } else {
+        crate::theme::BackdropMood::Active
+    }
+}
+
+fn is_admin_required_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("access_denied")
+        || lower.contains("admin_required")
+        || lower.contains("requires_admin")
+        || lower.contains("administrator")
+        || lower.contains("права администратора")
+        || lower.contains("отказано в доступе")
+        || lower.contains("os error 5")
 }
 
 impl eframe::App for AdaptiveDpiApp {
@@ -1032,8 +1080,10 @@ impl eframe::App for AdaptiveDpiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.poll_tray_actions(ctx);
-        if ctx.input(|i| i.viewport().close_requested()) {
-            self.state.close_notice = Some("Служба продолжает работать в фоне".to_owned());
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.state.close_notice =
+                Some("Служба продолжает работать в фоне. Закрыть окно интерфейса?".to_owned());
         }
         if self.pending_close {
             self.pending_close = false;
@@ -1046,13 +1096,7 @@ impl eframe::App for AdaptiveDpiApp {
         }
 
         let outer_radius = 18.0_f32;
-        let mood = if !self.state.service_available || self.state.snapshot.fatal.is_some() {
-            crate::theme::BackdropMood::Offline
-        } else if self.state.snapshot.paused {
-            crate::theme::BackdropMood::Paused
-        } else {
-            crate::theme::BackdropMood::Active
-        };
+        let mood = backdrop_mood(&self.state);
 
         let mut pending = None;
 
@@ -1152,6 +1196,12 @@ impl eframe::App for AdaptiveDpiApp {
         if let Some(preview_action) = views::render_issue_report_preview(ctx, &self.state) {
             if pending.is_none() {
                 pending = Some(preview_action);
+            }
+        }
+
+        if let Some(close_action) = views::render_close_confirm_modal(ctx, &self.state) {
+            if pending.is_none() {
+                pending = Some(close_action);
             }
         }
 

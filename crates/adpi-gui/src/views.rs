@@ -71,6 +71,10 @@ pub enum UiAction {
     ConfirmCopyIssueReport,
     /// Close the issue report preview modal without touching the clipboard.
     CancelIssueReportPreview,
+    /// Confirm closing the GUI window while the service keeps running in the background.
+    ConfirmCloseWindow,
+    /// Dismiss the close confirmation notice and stay in the window.
+    CancelCloseWindow,
 }
 
 fn pill_color(status: PillStatus) -> Color32 {
@@ -726,6 +730,52 @@ pub fn render_overview_tab(
         }
     });
 
+    action
+}
+
+/// Renders the close confirmation modal so the user knows the service keeps running.
+pub fn render_close_confirm_modal(ctx: &egui::Context, state: &GuiState) -> Option<UiAction> {
+    let notice = state.close_notice.as_deref()?;
+    let mut action = None;
+    let mut open = true;
+
+    egui::Window::new("Закрытие окна")
+        .collapsible(false)
+        .resizable(false)
+        .default_width(420.0_f32)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0_f32, 0.0_f32))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(notice)
+                        .size(13.0_f32)
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0_f32);
+            ui.horizontal(|ui| {
+                if accent_button(
+                    ui,
+                    true,
+                    "Закрыть окно",
+                    theme::ACCENT_BLUE,
+                    vec2(140.0_f32, 32.0_f32),
+                )
+                .clicked()
+                {
+                    action = Some(UiAction::ConfirmCloseWindow);
+                }
+                if secondary_button(ui, true, "Остаться").clicked() {
+                    action = Some(UiAction::CancelCloseWindow);
+                }
+            });
+        });
+
+    if !open && action.is_none() {
+        action = Some(UiAction::CancelCloseWindow);
+    }
     action
 }
 
@@ -1814,7 +1864,7 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
         ui.add(
             egui::Label::new(
                 RichText::new(
-                    "Добавление или удаление пользовательского домена (например, example.com) через adpi-cli.",
+                    "Добавление или удаление пользовательского домена (например, example.com) через adpi-cli. Для добавления или удаления нужны права администратора (или меню adpi-setup [S]).",
                 )
                 .size(12.5_f32)
                 .color(theme::TEXT_SECONDARY),
