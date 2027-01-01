@@ -53,7 +53,8 @@ pub use ipfrag::{
     IPV4_TCP_FRAGMENT_MIN_BYTES,
 };
 pub use quic::{
-    parse_quic_initial, QuicError, QuicInitial, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1,
+    is_quic_initial_header, parse_quic_initial, QuicError, QuicInitial,
+    QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1, QUIC_VERSION_2,
 };
 pub use tcp::{
     rewrite_tcp_timestamp, tcp_timestamp_option, TcpHeader, TcpSegment, TcpTimestamp, TCP_FLAG_ACK,

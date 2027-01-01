@@ -23,6 +23,8 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::ops::Range;
 
+use crate::decision::QuicAction;
+
 use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 
 /// Stable identity of one selector state entry.
@@ -319,6 +321,10 @@ pub struct RuleIndex {
     no_direct_exact: BTreeSet<DomainName>,
     /// Reverse-label suffix keys where selector fallback must not downgrade to direct.
     no_direct_suffixes: BTreeSet<String>,
+    /// Exact domains with an explicit per-domain QUIC action override.
+    exact_quic_actions: BTreeMap<DomainName, QuicAction>,
+    /// Reverse-label suffix keys with an explicit per-domain QUIC action override.
+    suffix_quic_actions: BTreeMap<String, QuicAction>,
 }
 
 impl RuleIndex {
@@ -437,6 +443,17 @@ impl RuleIndex {
             self.no_direct_exact.insert(group_key);
         }
         self.no_direct_suffixes.insert(key);
+    }
+
+    /// Assigns an explicit per-domain QUIC action override for an exact domain.
+    pub fn set_quic_action_exact(&mut self, domain: DomainName, action: QuicAction) {
+        self.exact_quic_actions.insert(domain, action);
+    }
+
+    /// Assigns an explicit per-domain QUIC action override for strict subdomains of `apex`.
+    pub fn set_quic_action_suffix(&mut self, apex: DomainName, action: QuicAction) {
+        self.suffix_quic_actions
+            .insert(suffix_key(apex.as_str()), action);
     }
 
     /// Returns the number of configured zone group keys.
@@ -566,6 +583,8 @@ pub struct RuleCandidates {
     suffix_groups: ArenaTrie<DomainName>,
     /// Hot-path trie for wildcard `no_direct` rules in `index`.
     no_direct_suffixes: ArenaTrie<()>,
+    /// Hot-path trie for wildcard per-domain QUIC action overrides in `index`.
+    suffix_quic_actions: ArenaTrie<QuicAction>,
 }
 
 impl RuleCandidates {
@@ -595,6 +614,12 @@ impl RuleCandidates {
                 .iter()
                 .map(|key| (key.as_str(), ())),
         );
+        let suffix_quic_actions = ArenaTrie::build(
+            index
+                .suffix_quic_actions
+                .iter()
+                .map(|(key, action)| (key.as_str(), *action)),
+        );
         Self {
             exact,
             index,
@@ -602,6 +627,7 @@ impl RuleCandidates {
             suffix_excludes,
             suffix_groups,
             no_direct_suffixes,
+            suffix_quic_actions,
         }
     }
 
@@ -729,6 +755,31 @@ impl RuleCandidates {
             RuleKey::Domain(domain) => self.is_no_direct(domain),
             RuleKey::Ipv4(_) => false,
         }
+    }
+
+    /// Returns the explicit per-domain QUIC action override for `domain`, if any.
+    ///
+    /// Exclude rules always return `None`. An exact allow rule without an
+    /// override returns `None` instead of inheriting a wildcard suffix override.
+    #[must_use]
+    pub fn quic_action_for(&self, domain: &DomainName) -> Option<QuicAction> {
+        if self.is_domain_excluded(domain) {
+            return None;
+        }
+        if let Some(action) = self.index.exact_quic_actions.get(domain).copied() {
+            return Some(action);
+        }
+        if self.exact.contains_key(domain) {
+            return None;
+        }
+        if self
+            .suffix
+            .lookup(domain)
+            .is_some_and(|rule| !rule.applies_to(domain))
+        {
+            return None;
+        }
+        self.suffix_quic_actions.lookup(domain).copied()
     }
 
     /// Returns true when an exact or wildcard exclude removes `domain`.

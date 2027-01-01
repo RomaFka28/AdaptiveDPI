@@ -19,11 +19,28 @@ use std::borrow::Cow;
 
 use crate::quic_crypto::{
     aes128_gcm_open, aes128_header_protection_mask, quic_nonce, quic_v1_client_initial_keys,
+    quic_v2_client_initial_keys,
 };
 use crate::tls::{extract_sni_from_handshake, extract_sni_from_partial_handshake};
 
-/// The only QUIC version this module decrypts.
+/// QUIC version 1 (RFC 9000).
 pub const QUIC_VERSION_1: u32 = 1;
+
+/// QUIC version 2 (RFC 9369).
+pub const QUIC_VERSION_2: u32 = 0x6b33_43cf;
+
+/// Returns true when the first long-header byte and version identify an Initial packet.
+///
+/// In QUIC v1 the long-header type bits are `0b00` (`0xc0`); in QUIC v2
+/// (RFC 9369 §3.2) they are `0b01` (`0xd0`).
+#[must_use]
+pub const fn is_quic_initial_header(first: u8, version: u32) -> bool {
+    match version {
+        QUIC_VERSION_1 => (first & 0xf0) == 0xc0,
+        QUIC_VERSION_2 => (first & 0xf0) == 0xd0,
+        _ => false,
+    }
+}
 
 /// Smallest UDP payload a client Initial datagram may have (RFC 9000 14.1).
 ///
@@ -101,7 +118,7 @@ impl std::error::Error for QuicError {}
 /// Decrypted fields of one QUIC v1 client Initial packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuicInitial {
-    /// QUIC version, always [`QUIC_VERSION_1`].
+    /// QUIC version ([`QUIC_VERSION_1`] or [`QUIC_VERSION_2`]).
     pub version: u32,
     /// Destination connection ID that selects the Initial keys.
     pub dcid: Vec<u8>,
@@ -150,24 +167,27 @@ pub struct QuicCryptoFragment {
 /// authentication, or CRYPTO data above the reassembly bound.
 pub fn parse_quic_initial(datagram: &[u8]) -> Result<QuicInitial, QuicError> {
     let first = *datagram.first().ok_or(QuicError::Truncated)?;
-    if first & 0x80 == 0 || first & LONG_HEADER_INITIAL != LONG_HEADER_INITIAL {
+    if first & 0x80 == 0 {
         return Err(QuicError::NotInitial);
     }
-    // The long-header type bits must name an Initial packet; Handshake, 0-RTT
-    // and Retry use different keys and are outside this parser.
     if first & FIXED_BIT == 0 {
         return Err(QuicError::Malformed);
-    }
-    if first & 0x30 != 0 {
-        return Err(QuicError::NotInitial);
     }
     if datagram.len() < 7 {
         return Err(QuicError::Truncated);
     }
 
     let version = u32::from_be_bytes([datagram[1], datagram[2], datagram[3], datagram[4]]);
-    if version != QUIC_VERSION_1 {
-        return Err(QuicError::UnsupportedVersion);
+    let is_v2 = match version {
+        QUIC_VERSION_1 => false,
+        QUIC_VERSION_2 => true,
+        _ => return Err(QuicError::UnsupportedVersion),
+    };
+    let expected_header_bits = if is_v2 { 0xd0 } else { LONG_HEADER_INITIAL };
+    // The long-header type bits must name an Initial packet: 0b00 in v1,
+    // 0b01 in v2 (RFC 9369 §3.2). Handshake, 0-RTT and Retry use different keys.
+    if first & 0xf0 != expected_header_bits {
+        return Err(QuicError::NotInitial);
     }
 
     let mut offset = 5;
@@ -220,10 +240,14 @@ pub fn parse_quic_initial(datagram: &[u8]) -> Result<QuicInitial, QuicError> {
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or(QuicError::Truncated)?;
 
-    let keys = quic_v1_client_initial_keys(&dcid);
+    let keys = if is_v2 {
+        quic_v2_client_initial_keys(&dcid)
+    } else {
+        quic_v1_client_initial_keys(&dcid)
+    };
     let mask = aes128_header_protection_mask(&keys.hp, &sample);
     let first_unprotected = first ^ (mask[0] & 0x0f);
-    if first_unprotected & LONG_HEADER_INITIAL != LONG_HEADER_INITIAL {
+    if first_unprotected & 0xf0 != expected_header_bits {
         return Err(QuicError::HeaderProtection);
     }
     let pn_len = usize::from(first_unprotected & 0x03) + 1;
@@ -510,5 +534,108 @@ mod tests {
             parse_crypto_frames(&offset_overflow),
             Err(QuicError::CryptoTooLarge)
         );
+    }
+
+    fn build_client_hello_handshake(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        let entry_len = 1 + 2 + name.len();
+        let sni_ext_len = 2 + entry_len;
+        let ext_total = 4 + sni_ext_len;
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+        body.extend_from_slice(&[0x11; 32]); // random
+        body.push(0); // session id len
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+        body.extend_from_slice(&[1, 0]); // compression methods
+        body.extend_from_slice(&(ext_total as u16).to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes()); // server_name ext type
+        body.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
+        body.extend_from_slice(&(entry_len as u16).to_be_bytes());
+        body.push(0); // host_name
+        body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        body.extend_from_slice(name);
+        let mut handshake = vec![0x01]; // ClientHello
+        let len = body.len();
+        handshake.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        handshake.extend_from_slice(&body);
+        handshake
+    }
+
+    fn build_test_initial(version: u32, dcid: &[u8], sni: &str, pn: u64) -> Vec<u8> {
+        use crate::quic_crypto::{aes128_gcm_seal, quic_v2_initial_keys};
+
+        let (first_byte, keys) = if version == QUIC_VERSION_2 {
+            (0xd3u8, quic_v2_initial_keys(dcid).0)
+        } else {
+            (0xc3u8, quic_v1_client_initial_keys(dcid))
+        };
+        let hello = build_client_hello_handshake(sni);
+        let mut header = vec![first_byte];
+        header.extend_from_slice(&version.to_be_bytes());
+        header.push(dcid.len() as u8);
+        header.extend_from_slice(dcid);
+        header.push(0); // scid len
+        header.push(0); // token len
+
+        let mut frames = vec![0x06, 0x00]; // CRYPTO at offset 0
+        frames.push(0x40 | ((hello.len() >> 8) as u8 & 0x3f));
+        frames.push(hello.len() as u8);
+        frames.extend_from_slice(&hello);
+
+        let pn_len = 4usize;
+        let overhead = header.len() + 2 + pn_len + 16;
+        let datagram_len = (frames.len() + overhead).max(QUIC_INITIAL_MIN_DATAGRAM_LEN);
+        frames.resize(datagram_len - overhead, 0);
+
+        let declared_len = pn_len + frames.len() + 16;
+        header.push(0x40 | ((declared_len >> 8) as u8 & 0x3f));
+        header.push(declared_len as u8);
+        let pn_offset = header.len();
+        header.extend_from_slice(&pn.to_be_bytes()[4..]);
+
+        let nonce = quic_nonce(&keys.iv, pn);
+        let sealed = aes128_gcm_seal(&keys.key, &nonce, &header, &frames);
+        let mut packet = header;
+        packet.extend_from_slice(&sealed);
+
+        let sample: [u8; 16] = packet[pn_offset + 4..pn_offset + 20]
+            .try_into()
+            .expect("sample");
+        let mask = aes128_header_protection_mask(&keys.hp, &sample);
+        packet[0] ^= mask[0] & 0x0f;
+        for (index, byte) in packet[pn_offset..pn_offset + pn_len].iter_mut().enumerate() {
+            *byte ^= mask[1 + index];
+        }
+        packet
+    }
+
+    #[test]
+    fn quic_v1_and_v2_initial_decrypt_and_extract_sni() {
+        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        for (version, expected_first_mask) in [(QUIC_VERSION_1, 0xc0u8), (QUIC_VERSION_2, 0xd0u8)] {
+            let packet = build_test_initial(version, &dcid, "youtube.com", 7);
+            assert_eq!(packet[0] & 0xf0, expected_first_mask);
+            assert!(is_quic_initial_header(packet[0], version));
+            let parsed = parse_quic_initial(&packet).expect("decrypt Initial");
+            assert_eq!(parsed.version, version);
+            assert_eq!(parsed.dcid, dcid);
+            assert_eq!(parsed.packet_number, 7);
+            assert_eq!(parsed.sni.as_deref(), Some("youtube.com"));
+        }
+    }
+
+    #[test]
+    fn quic_v2_wrong_long_header_type_is_rejected() {
+        let dcid = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut v2 = build_test_initial(QUIC_VERSION_2, &dcid, "example.com", 1);
+        v2[0] = 0xc3; // v1 Initial type bits on a v2 packet
+        assert_eq!(parse_quic_initial(&v2), Err(QuicError::NotInitial));
+        assert!(!is_quic_initial_header(v2[0], QUIC_VERSION_2));
+
+        let mut v1 = build_test_initial(QUIC_VERSION_1, &dcid, "example.com", 1);
+        v1[0] = 0xd3; // v2 Initial type bits on a v1 packet
+        assert_eq!(parse_quic_initial(&v1), Err(QuicError::NotInitial));
+        assert!(!is_quic_initial_header(v1[0], QUIC_VERSION_1));
     }
 }

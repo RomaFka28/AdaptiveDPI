@@ -17,6 +17,7 @@ fn allow_rule(pattern: &str, exclusions: &[&str]) -> DomainRule {
         exclusions: exclusions.iter().map(|s| (*s).to_owned()).collect(),
         group: None,
         no_direct: false,
+        quic_action: None,
     }
 }
 
@@ -28,6 +29,7 @@ fn exclude_rule(pattern: &str) -> DomainRule {
         exclusions: Vec::new(),
         group: None,
         no_direct: false,
+        quic_action: None,
     }
 }
 

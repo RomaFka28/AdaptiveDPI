@@ -4279,3 +4279,61 @@ fn split_only_and_fake_only_composites_build() {
     assert!(plan.fake_packets.is_empty());
     assert_eq!(plan.outputs.len(), 2);
 }
+
+#[test]
+fn policy_forwards_quic_action_udplen_and_ipfrag_profiles() {
+    let udplen_doc = composite_strategy_doc(
+        "[[strategies.steps]]\nkind = \"udplen\"\nincrement = 8\nmax_mtu = 1400\n",
+    );
+    let policy = build_runtime_policy(&bundle(&udplen_doc, COMPOSITE_DOMAINS)).expect("udplen");
+    let strategy = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("composite_shipped"))
+        .expect("udplen strategy");
+    assert_eq!(strategy.chain(), vec!["udplen"]);
+
+    let ipfrag_doc = composite_strategy_doc(
+        "[[strategies.steps]]\nkind = \"ipfrag\"\npos_tcp = 32\npos_udp = 8\ndisorder = true\n",
+    );
+    let policy = build_runtime_policy(&bundle(&ipfrag_doc, COMPOSITE_DOMAINS)).expect("ipfrag");
+    let strategy = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("composite_shipped"))
+        .expect("ipfrag strategy");
+    assert_eq!(strategy.chain(), vec!["ipfrag"]);
+
+    let domains_with_quic_action = r#"
+version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["composite_shipped"]
+quic_action = "drop"
+
+[[rules]]
+pattern = "*.googlevideo.com"
+action = "allow"
+strategy_candidates = ["composite_shipped"]
+quic_action = "icmp_unreachable"
+"#;
+    let mut cfg = bundle(&ipfrag_doc, domains_with_quic_action);
+    cfg.service.filter.udp = true;
+    cfg.service.voice.enabled = true;
+    cfg.service.voice.udplen_increment = Some(12);
+    cfg.service.voice.fake = Some(adpi_config::VoiceFakeConfig::default());
+
+    let policy = build_runtime_policy(&cfg).expect("policy with quic_action and udplen_increment");
+    let quic = policy.pipeline.quic.expect("quic policy");
+    assert_eq!(quic.udplen_increment, Some(12));
+    assert_eq!(
+        quic.allowlist
+            .quic_action_for(&adpi_model::DomainName::parse("youtube.com").unwrap()),
+        Some(adpi_core::QuicAction::Drop)
+    );
+    assert_eq!(
+        quic.allowlist
+            .quic_action_for(&adpi_model::DomainName::parse("rr1.googlevideo.com").unwrap()),
+        Some(adpi_core::QuicAction::IcmpUnreachable)
+    );
+}

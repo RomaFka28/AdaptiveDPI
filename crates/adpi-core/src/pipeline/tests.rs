@@ -2703,6 +2703,7 @@ fn voice_fake_pre_junk_pipeline_emits_burst_with_and_without_delay() {
                 allowlist: crate::rules::RuleCandidates::default(),
                 fragment_bytes: 0,
                 voice: Some(profile),
+                udplen_increment: None,
             }),
             ..PipelineConfig::default()
         };

@@ -645,6 +645,16 @@ fn validate_voice(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valid
             "service.voice.enabled requires IPv4-only capture (ipv4 = true, ipv6 = false)",
         );
     }
+    if let Some(increment) = voice.udplen_increment {
+        if !(2..=64).contains(&increment) {
+            push(
+                issues,
+                ValidationCode::InvalidVoiceConfig,
+                "service.voice.udplen_increment",
+                format!("udplen_increment {increment} must be between 2 and 64"),
+            );
+        }
+    }
     if !voice.enabled {
         return;
     }
@@ -816,6 +826,8 @@ fn validate_strategy_steps(
     let mut has_split = false;
     let mut has_hostfakesplit = false;
     let mut has_syndata = false;
+    let mut has_udplen = false;
+    let mut ipfrag_parameters: Option<&BTreeMap<String, toml::Value>> = None;
     for (step_index, step) in steps.iter().enumerate() {
         let kind_field = format!("strategies[{index}].steps[{step_index}].kind");
         let Some(specs) = step_parameter_specs(step.kind.as_str()) else {
@@ -824,7 +836,7 @@ fn validate_strategy_steps(
                 ValidationCode::InvalidStrategySteps,
                 kind_field,
                 format!(
-                    "unknown step kind {:?}; expected a fake, split, hostfakesplit or syndata step",
+                    "unknown step kind {:?}; expected a fake, split, hostfakesplit, syndata, udplen or ipfrag step",
                     step.kind
                 ),
             );
@@ -847,6 +859,8 @@ fn validate_strategy_steps(
             "split" => has_split = true,
             "hostfakesplit" => has_hostfakesplit = true,
             "syndata" => has_syndata = true,
+            "udplen" => has_udplen = true,
+            "ipfrag" => ipfrag_parameters = Some(&step.parameters),
             _ => {}
         }
         if (has_split || fake_parameters.is_some()) && has_hostfakesplit {
@@ -867,7 +881,55 @@ fn validate_strategy_steps(
             );
             continue;
         }
+        let standalone_count = usize::from(has_udplen) + usize::from(ipfrag_parameters.is_some());
+        if (has_udplen || ipfrag_parameters.is_some())
+            && (has_split
+                || fake_parameters.is_some()
+                || has_hostfakesplit
+                || has_syndata
+                || standalone_count > 1)
+        {
+            push(
+                issues,
+                ValidationCode::InvalidStrategySteps,
+                kind_field,
+                "udplen and ipfrag cannot be combined with other step kinds",
+            );
+            continue;
+        }
         validate_step_parameters(index, step_index, strategy, step, specs, issues, warnings);
+    }
+    if let Some(params) = ipfrag_parameters {
+        let pos_tcp = params.get("pos_tcp").and_then(toml::Value::as_integer);
+        let pos_udp = params.get("pos_udp").and_then(toml::Value::as_integer);
+        if pos_tcp.is_none() && pos_udp.is_none() {
+            push(
+                issues,
+                ValidationCode::InvalidStrategySteps,
+                format!("strategies[{index}].steps"),
+                "ipfrag step requires pos_tcp, pos_udp, or both",
+            );
+        }
+        if let Some(pos) = pos_tcp {
+            if pos % 8 != 0 {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    format!("strategies[{index}].steps"),
+                    format!("ipfrag pos_tcp {pos} must be a multiple of 8"),
+                );
+            }
+        }
+        if let Some(pos) = pos_udp {
+            if pos % 8 != 0 {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    format!("strategies[{index}].steps"),
+                    format!("ipfrag pos_udp {pos} must be a multiple of 8"),
+                );
+            }
+        }
     }
     if has_syndata && strategy.risk != crate::schema::RiskLevel::High {
         push(
@@ -1577,6 +1639,43 @@ const SYNDATA_PARAMETERS: &[ParameterSpec] = &[
     },
 ];
 
+const UDPLEN_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "increment",
+        kind: ParameterKind::Integer { min: 2, max: 64 },
+        required: true,
+    },
+    ParameterSpec {
+        name: "max_mtu",
+        kind: ParameterKind::Integer {
+            min: 576,
+            max: 65_535,
+        },
+        required: false,
+    },
+];
+
+const IPFRAG_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "pos_tcp",
+        kind: ParameterKind::Integer {
+            min: 24,
+            max: 1_400,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "pos_udp",
+        kind: ParameterKind::Integer { min: 8, max: 1_400 },
+        required: false,
+    },
+    ParameterSpec {
+        name: "disorder",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+];
+
 const HOSTFAKESPLIT_PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec {
         name: "fake_host",
@@ -1669,6 +1768,8 @@ fn step_parameter_specs(kind: &str) -> Option<&'static [ParameterSpec]> {
         "split" => Some(TLS_SPLIT_PARAMETERS),
         "hostfakesplit" => Some(HOSTFAKESPLIT_PARAMETERS),
         "syndata" => Some(SYNDATA_PARAMETERS),
+        "udplen" => Some(UDPLEN_PARAMETERS),
+        "ipfrag" => Some(IPFRAG_PARAMETERS),
         _ => None,
     }
 }
@@ -2531,6 +2632,14 @@ fn validate_domains(
                 ValidationCode::InvalidPattern,
                 format!("domains[{index}].exclusions"),
                 "an exclude rule cannot list exclusions; list every excluded pattern as its own rule",
+            );
+        }
+        if rule.action == RuleAction::Exclude && rule.quic_action.is_some() {
+            push(
+                issues,
+                ValidationCode::InvalidPattern,
+                format!("domains[{index}].quic_action"),
+                "an exclude rule cannot specify quic_action",
             );
         }
         if let Some(group) = rule.group.as_deref() {
