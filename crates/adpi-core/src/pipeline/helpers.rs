@@ -298,6 +298,63 @@ pub(super) fn held_release_plan(
     ))
 }
 
+/// Возвращает план выпуска для стратегий, чьи выходные пакеты нельзя
+/// свести к простому `(boundaries, disorder, seqovl, fakes)` по захваченным
+/// сегментам: `HostFakeSplit` (подделки вплетены в `outputs`) и
+/// `TlsRecordSplit`/`Composite` с `seqovl_pattern != Real`.
+///
+/// Применяет стратегию к синтетическому пакету с полной пересобранной 1-й
+/// TLS-записью `first = held.payload[..expected_len]`, сохраняет PSH только на
+/// последнем реальном куске (или на хвосте при его наличии), добавляет
+/// неизменный хвост и режет результат по `mss`. Если стратегия ушла в
+/// fail-open (Direct без подделок), возвращает `None`.
+pub(super) fn held_synthetic_plan(
+    strategy: &Strategy,
+    held: &HeldClientHello,
+    origin: u32,
+    expected_len: usize,
+    mss: usize,
+    ctx: ApplyContext,
+) -> Option<(TransformPlan, usize)> {
+    let first = held.segments.first()?;
+    let last_flags = held.segments.last()?.flags;
+    let has_tail = held.payload.len() > expected_len;
+    let synthetic_flags = if !has_tail && (last_flags & TCP_FLAG_PSH != 0) {
+        first.flags | TCP_FLAG_PSH
+    } else {
+        first.flags & !TCP_FLAG_PSH
+    };
+    let view = PacketView::parse(&first.packet.bytes, &first.packet.addr).ok()?;
+    let payload = held.payload.get(..expected_len)?;
+    let bytes = rebuild_tcp_payload(&view, origin, synthetic_flags, payload, true)?;
+    let packet = PacketRecord::new(bytes, first.packet.addr);
+    let synth_view = PacketView::parse(&packet.bytes, &packet.addr).ok()?;
+    let plan = catch_unwind(AssertUnwindSafe(|| {
+        strategy.apply_with_context(&synth_view, ctx)
+    }))
+    .ok()?;
+    let transformed = plan.outputs.len() > 1
+        || !plan.fake_packets.is_empty()
+        || plan
+            .outputs
+            .first()
+            .is_some_and(|output| output.kind != OutPacketKind::Original);
+    if !transformed || plan.outputs.is_empty() {
+        return None;
+    }
+    let mut outputs = plan.outputs;
+    let tail_bytes = append_held_tail(held, origin, expected_len, &mut outputs)?;
+    let original = first.packet.clone();
+    let plan = TransformPlan {
+        original,
+        outputs,
+        fake_packets: plan.fake_packets,
+        seq_delta: plan.seq_delta,
+    };
+    let plan = adpi_strategies::mss::limit_plan(plan, mss)?;
+    Some((plan, tail_bytes))
+}
+
 /// Возвращает подделки fake-шага для собранного ClientHello.
 ///
 /// Синтетический пакет нужен только для синтетических сегментов: реальные

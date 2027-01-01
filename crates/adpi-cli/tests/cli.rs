@@ -333,6 +333,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         domain: None,
         apply_mode: dry_mode,
         allow_partial: false,
+        extended: false,
     } = default_cmd.command
     else {
         panic!(
@@ -359,6 +360,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         domain: None,
         apply_mode: apply_only,
         allow_partial: false,
+        extended: false,
     } = service_apply_json.command
     else {
         panic!(
@@ -377,6 +379,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         domain: None,
         apply_mode: ask_mode,
         allow_partial: false,
+        extended: false,
     } = ask_cmd.command
     else {
         panic!("unexpected ask calibrate command: {:?}", ask_cmd.command);
@@ -393,6 +396,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
         domain: Some(ref host),
         apply_mode: domain_mode,
         allow_partial: false,
+        extended: false,
     } = domain_cmd.command
     else {
         panic!(
@@ -412,6 +416,7 @@ fn calibrate_arguments_are_parsed_and_conflicts_rejected() {
             domain: None,
             apply_mode,
             allow_partial: true,
+            extended: false,
         } if apply_mode == apply_only
     ));
 

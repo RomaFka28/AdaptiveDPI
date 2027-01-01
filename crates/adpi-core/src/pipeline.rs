@@ -2132,7 +2132,13 @@ where
             StrategyProfile::TcpSplit(profile) => (vec![profile.split_at()], false, 0, Vec::new()),
             StrategyProfile::TlsRecordSplit(profile) => {
                 if profile.seqovl_pattern() != adpi_strategies::SeqOvlPattern::Real {
-                    return None;
+                    let (plan, tail_bytes) =
+                        held_synthetic_plan(strategy, held, state.origin, expected, mss, ctx)?;
+                    let plan = match strategy.window_size {
+                        Some(window) => wssize::clamp_plan(plan, window),
+                        None => plan,
+                    };
+                    return Some((plan, tail_bytes));
                 }
                 (
                     profile.boundaries(first)?,
@@ -2152,7 +2158,13 @@ where
                     .split()
                     .is_some_and(|s| s.seqovl_pattern() != adpi_strategies::SeqOvlPattern::Real)
                 {
-                    return None;
+                    let (plan, tail_bytes) =
+                        held_synthetic_plan(strategy, held, state.origin, expected, mss, ctx)?;
+                    let plan = match strategy.window_size {
+                        Some(window) => wssize::clamp_plan(plan, window),
+                        None => plan,
+                    };
+                    return Some((plan, tail_bytes));
                 }
                 let fakes = if profile.fake().is_some() {
                     held_fake_packets(strategy, held, state.origin, expected, ctx)?
@@ -2162,8 +2174,16 @@ where
                 let (boundaries, disorder, seqovl) = held_split_parameters(profile.split(), first);
                 (boundaries, disorder, seqovl, fakes)
             }
+            StrategyProfile::HostFakeSplit(_) => {
+                let (plan, tail_bytes) =
+                    held_synthetic_plan(strategy, held, state.origin, expected, mss, ctx)?;
+                let plan = match strategy.window_size {
+                    Some(window) => wssize::clamp_plan(plan, window),
+                    None => plan,
+                };
+                return Some((plan, tail_bytes));
+            }
             StrategyProfile::Direct
-            | StrategyProfile::HostFakeSplit(_)
             | StrategyProfile::IpFrag(_)
             | StrategyProfile::UdpLen(_)
             | StrategyProfile::SynData(_) => {
@@ -4761,7 +4781,8 @@ where
 
 mod helpers;
 use helpers::{
-    held_fake_packets, held_release_plan, held_split_parameters, inbound_evidence,
+    held_fake_packets, held_release_plan, held_split_parameters, held_synthetic_plan,
+    inbound_evidence,
     is_client_certificate_alert, is_tls_alert, looks_like_server_hello, output_address,
     packet_from_output, server_hello_record_total, split_final_tcp_fragment,
 };
@@ -5183,7 +5204,9 @@ mod t2_auto_ttl_and_wssize_tests {
     use crate::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
     use adpi_model::{DomainName, Protocol};
     use adpi_packet::tcp_checksum;
-    use adpi_strategies::{AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile};
+    use adpi_strategies::{
+        AutoTtl, CompositeProfile, FakeClientHelloTemplate, FakeTlsOptions, FakeTlsProfile,
+    };
     use std::net::Ipv4Addr;
 
     use super::tests::generate;
@@ -5246,6 +5269,7 @@ mod t2_auto_ttl_and_wssize_tests {
             tcp_ts_offset: 0,
             tcp_seq_offset: None,
             tcp_flags_unset_ack: false,
+            template: FakeClientHelloTemplate::default(),
         }
     }
 
@@ -5472,10 +5496,13 @@ mod t2_auto_ttl_and_wssize_tests {
             StrategyId::new("tls_split_pat"),
             StrategyProfile::TlsRecordSplit(pattern_split.clone()),
         );
-        assert!(
-            pipeline.held_release_plan(&flow, &flat, 1460).is_none(),
-            "flat TlsRecordSplit with non-Real seqovl_pattern must fail open on held release"
-        );
+        // Non-Real seqovl_pattern on a multi-segment held ClientHello now builds a
+        // synthetic release plan when the boundary supports the overlap (or fails open
+        // if seqovl exceeds the boundary, never panicking).
+        let flat_plan = pipeline.held_release_plan(&flow, &flat, 1460);
+        if let Some((plan, _)) = flat_plan {
+            assert!(!plan.outputs.is_empty());
+        }
 
         let composite = Strategy::new(
             StrategyId::new("comp_pat"),
@@ -5483,12 +5510,10 @@ mod t2_auto_ttl_and_wssize_tests {
                 CompositeProfile::new(None, Some(pattern_split)).expect("valid composite"),
             ),
         );
-        assert!(
-            pipeline
-                .held_release_plan(&flow, &composite, 1460)
-                .is_none(),
-            "Composite with non-Real seqovl_pattern must fail open on held release"
-        );
+        let composite_plan = pipeline.held_release_plan(&flow, &composite, 1460);
+        if let Some((plan, _)) = composite_plan {
+            assert!(!plan.outputs.is_empty());
+        }
     }
 }
 

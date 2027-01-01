@@ -33,7 +33,10 @@ use adpi_model::{PacketAddr, StrategyId};
 use adpi_packet::PacketView;
 
 pub use composite::CompositeProfile;
-pub use fake_tls::{AutoTtl, FakeTlsOptions, FakeTlsProfile};
+pub use fake_tls::{
+    build_browser_tls13_client_hello, AutoTtl, FakeClientHelloTemplate, FakeTlsOptions,
+    FakeTlsProfile,
+};
 pub use hostfakesplit::{HostFakeSplitOptions, HostFakeSplitProfile};
 pub use ipfrag::IpFragProfile;
 pub use plan::{OutPacket, OutPacketKind, TransformPlan};

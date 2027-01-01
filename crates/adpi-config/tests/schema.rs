@@ -1448,8 +1448,13 @@ fn invalid_strategy_parameter_types_and_ranges_are_rejected() {
         ("tls_fake_sni", "fake_host = 7\nttl = 3\n", "fake_host"),
         (
             "tls_fake_sni",
-            "fake_host = \"example.org\"\nttl = 9\n",
+            "fake_host = \"example.org\"\nttl = 17\n",
             "ttl",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 8\nfake_template = \"unknown\"\n",
+            "fake_template",
         ),
         ("http_host_split", "split_offset = 70000\n", "split_offset"),
         (

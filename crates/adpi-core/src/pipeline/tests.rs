@@ -731,7 +731,8 @@ fn has_tcp_md5_option(options: &[u8]) -> bool {
 #[test]
 fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
     use adpi_strategies::{
-        ApplyContext, AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile,
+        ApplyContext, AutoTtl, CompositeProfile, FakeClientHelloTemplate, FakeTlsOptions,
+        FakeTlsProfile,
         TlsRecordSplitProfile, TlsSplitPosition,
     };
 
@@ -778,6 +779,7 @@ fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
         tcp_ts_offset: 0,
         tcp_seq_offset: None,
         tcp_flags_unset_ack: false,
+        template: FakeClientHelloTemplate::default(),
     };
     let sni_midsld_split = |disorder: bool| {
         TlsRecordSplitProfile::with_positions(vec![
@@ -2731,7 +2733,8 @@ fn voice_fake_pre_junk_pipeline_emits_burst_with_and_without_delay() {
 #[test]
 fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
     use adpi_strategies::{
-        CompositeProfile, FakeTlsOptions, FakeTlsProfile, HostFakeSplitOptions,
+        CompositeProfile, FakeClientHelloTemplate, FakeTlsOptions, FakeTlsProfile,
+        HostFakeSplitOptions,
         HostFakeSplitProfile, SeqOvlPattern, SynDataProfile, TlsRecordSplitProfile,
         TlsSplitPosition,
     };
@@ -2786,6 +2789,7 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
                         tcp_ts_offset: -600_000,
                         tcp_seq_offset: None,
                         tcp_flags_unset_ack: false,
+                        template: FakeClientHelloTemplate::default(),
                     })
                     .expect("fake ts"),
                 ),
@@ -2832,8 +2836,8 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
         injector_hops: None,
     };
 
-    // 1. tls_hostfakesplit: held_release_plan_with_context fails open (None, per T2.1);
-    //    on full reassembled >1460B ClientHello, apply() emits MD5 fake + disordered outputs.
+    // 1. tls_hostfakesplit: held_release_plan_with_context now transforms the
+    //    reassembled >1460B ClientHello via held_synthetic_plan, emitting MD5 fake + disordered outputs.
     {
         let flow = key_with_client_port(43_000);
         let mut pipeline = empty_pipeline();
@@ -2844,12 +2848,11 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
             &[&hello[..first_cut], &hello[first_cut..]],
             &[0x10, 0x18],
         );
-        assert!(
-            pipeline
-                .held_release_plan_with_context(&flow, &hfs, DEFAULT_MSS, ctx)
-                .is_none(),
-            "tls_hostfakesplit currently fails open in held_release_plan_with_context"
-        );
+        let (held_plan, held_tail) = pipeline
+            .held_release_plan_with_context(&flow, &hfs, DEFAULT_MSS, ctx)
+            .expect("tls_hostfakesplit transforms held ClientHello");
+        assert_eq!(held_tail, 0);
+        assert!(held_plan.outputs.iter().any(|o| o.impostor));
 
         let full_pkt = generate::tcp_packet(TLS_PORT, origin, 0x18, &hello);
         let full_view = PacketView::parse(&full_pkt.bytes, &addr).expect("parse full hello");
@@ -3004,8 +3007,8 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
         assert_eq!(wire, hello);
     }
 
-    // 3. tls_seqovl_681: held_release_plan_with_context fails open (None, non-Real seqovl_pattern);
-    //    on full reassembled >1460B ClientHello, apply() emits disordered 681B-overlap segments.
+    // 3. tls_seqovl_681: held_release_plan_with_context now transforms the
+    //    reassembled >1460B ClientHello via held_synthetic_plan, emitting disordered 681B-overlap segments.
     {
         let flow = key_with_client_port(43_002);
         let mut pipeline = empty_pipeline();
@@ -3016,12 +3019,11 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
             &[&hello[..first_cut], &hello[first_cut..]],
             &[0x10, 0x18],
         );
-        assert!(
-            pipeline
-                .held_release_plan_with_context(&flow, &seqovl_681, DEFAULT_MSS, ctx)
-                .is_none(),
-            "tls_seqovl_681 (SeqOvlPattern::Google) currently fails open in held_release_plan_with_context"
-        );
+        let (held_plan, held_tail) = pipeline
+            .held_release_plan_with_context(&flow, &seqovl_681, DEFAULT_MSS, ctx)
+            .expect("tls_seqovl_681 transforms held ClientHello");
+        assert_eq!(held_tail, 0);
+        assert!(held_plan.outputs.len() >= 2);
 
         let full_pkt = generate::tcp_packet(TLS_PORT, origin, 0x18, &hello);
         let full_view = PacketView::parse(&full_pkt.bytes, &addr).expect("parse full hello");

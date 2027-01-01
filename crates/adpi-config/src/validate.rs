@@ -1112,7 +1112,7 @@ fn validate_step_cross_fields(
 /// FakeTlsProfile::MAX_TTL.
 const TLS_RECORD_SPLIT_MAX: u64 = 16_384;
 const TCP_SPLIT_MAX: u64 = 65_495;
-const FAKE_TLS_MAX_TTL: u64 = 8;
+const FAKE_TLS_MAX_TTL: u64 = 16;
 const FAKE_TLS_MAX_REPEATS: u64 = 8;
 const FAKE_TLS_MAX_SEQ_OFFSET: u64 = 65_535;
 const FAKE_TLS_MAX_ACK_OFFSET: i64 = 65_535;
@@ -1129,6 +1129,8 @@ const MAX_SEQOVL: u64 = 1_024;
 const SPLIT_POSITION_NAMES: [&str; 6] = ["sni", "sniext", "host", "sld", "midsld", "endhost"];
 /// Mirrors SeqOvlPattern::NAMES.
 const SEQOVL_PATTERN_NAMES: [&str; 5] = ["real", "google", "iana", "stun", "zero"];
+/// Mirrors FakeClientHelloTemplate::NAMES.
+const FAKE_TEMPLATE_NAMES: [&str; 2] = ["minimal", "tls13_browser"];
 
 /// Maximum absolute offset a split position suffix may carry.
 ///
@@ -1397,6 +1399,13 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         kind: ParameterKind::Boolean,
         required: false,
     },
+    ParameterSpec {
+        name: "fake_template",
+        kind: ParameterKind::Enum {
+            allowed: &FAKE_TEMPLATE_NAMES,
+        },
+        required: false,
+    },
 ];
 
 const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
@@ -1536,6 +1545,13 @@ const FAKE_STEP_PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec {
         name: "tcp_flags_unset_ack",
         kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "fake_template",
+        kind: ParameterKind::Enum {
+            allowed: &FAKE_TEMPLATE_NAMES,
+        },
         required: false,
     },
 ];

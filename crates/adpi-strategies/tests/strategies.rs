@@ -7,7 +7,8 @@ use adpi_packet::{
     TCP_FLAG_SYN,
 };
 use adpi_strategies::{
-    mss, quic_fake, ApplyContext, AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile,
+    mss, quic_fake, ApplyContext, AutoTtl, CompositeProfile, FakeClientHelloTemplate,
+    FakeTlsOptions, FakeTlsProfile,
     IpFragProfile, OutPacketKind, ProfileError, Strategy, StrategyProfile, TcpSplitProfile,
     TlsRecordSplitProfile, TlsSplitPosition, TransformPlan, UdpLenProfile,
 };
@@ -278,6 +279,7 @@ fn fake_options(sni: &str) -> FakeTlsOptions {
         tcp_ts_offset: 0,
         tcp_seq_offset: None,
         tcp_flags_unset_ack: false,
+        template: FakeClientHelloTemplate::default(),
     }
 }
 
@@ -1057,10 +1059,10 @@ fn fake_tls_random_depends_on_the_original_packet() {
 #[test]
 fn fake_tls_ttl_cap_is_enforced() {
     let domain = DomainName::parse("example.com").expect("domain");
-    let accepted = FakeTlsProfile::new(domain.clone(), 8).expect("ttl 8 must be accepted");
-    assert_eq!(accepted.ttl(), 8);
+    let accepted = FakeTlsProfile::new(domain.clone(), 16).expect("ttl 16 must be accepted");
+    assert_eq!(accepted.ttl(), 16);
     assert_eq!(
-        FakeTlsProfile::new(domain, 9),
+        FakeTlsProfile::new(domain, 17),
         Err(ProfileError::TtlTooLarge)
     );
 }
@@ -1695,6 +1697,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             tcp_ts_offset: 0,
             tcp_seq_offset: None,
             tcp_flags_unset_ack: false,
+            template: FakeClientHelloTemplate::default(),
         }),
         Err(ProfileError::SplitConflict)
     );
@@ -1720,6 +1723,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             tcp_ts_offset: 0,
             tcp_seq_offset: None,
             tcp_flags_unset_ack: false,
+            template: FakeClientHelloTemplate::default(),
         }),
         Err(ProfileError::AckOffsetTooLarge)
     );
@@ -2134,6 +2138,7 @@ fn composite_fake_profile(sni: &str) -> FakeTlsProfile {
         tcp_ts_offset: 0,
         tcp_seq_offset: None,
         tcp_flags_unset_ack: false,
+        template: FakeClientHelloTemplate::default(),
     })
     .expect("valid fake step")
 }
@@ -2188,6 +2193,7 @@ fn composite_fake_and_split_is_byte_identical_to_tls_fake_sni() {
         tcp_ts_offset: 0,
         tcp_seq_offset: None,
         tcp_flags_unset_ack: false,
+        template: FakeClientHelloTemplate::default(),
     });
     let split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MID_SLD])
         .expect("pos")
@@ -2268,6 +2274,7 @@ fn composite_fake_only_matches_the_flat_fake() {
         tcp_ts_offset: 0,
         tcp_seq_offset: None,
         tcp_flags_unset_ack: false,
+        template: FakeClientHelloTemplate::default(),
     });
     let composite = composite_strategy(Some(composite_fake_profile("www.google.com")), None);
 

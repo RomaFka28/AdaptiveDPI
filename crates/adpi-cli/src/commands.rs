@@ -222,6 +222,8 @@ pub enum CliCommand {
         apply_mode: CalibrateApplyMode,
         /// Разрешить `--apply` для подтверждённых сервисов при частичном проходе (`partial`).
         allow_partial: bool,
+        /// Расширенный проход: проверять все доступные Phase-2 стратегии, включённые в службе.
+        extended: bool,
     },
     /// Применить конфигурацию через сервис.
     ConfigApply(String),
@@ -624,6 +626,7 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
     let mut domain: Option<String> = None;
     let mut apply_mode: Option<CalibrateApplyMode> = None;
     let mut allow_partial = false;
+    let mut extended = false;
     let mut index = 0_usize;
 
     while index < rest.len() {
@@ -697,6 +700,13 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
                 allow_partial = true;
                 index += 1;
             }
+            "--extended" => {
+                if extended {
+                    return Err(CliError::Usage("duplicate --extended flag".to_owned()));
+                }
+                extended = true;
+                index += 1;
+            }
             other => {
                 return Err(CliError::Usage(format!(
                     "unexpected calibrate argument: {other}"
@@ -716,6 +726,7 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
         domain,
         apply_mode: apply_mode.unwrap_or(CalibrateApplyMode::DryRun),
         allow_partial,
+        extended,
     })
 }
 
@@ -975,9 +986,10 @@ pub fn render_help() -> String {
                              not necessarily a block
   diagnose <domain>          read-only DPI detector (DNS vs DoH, TCP/443, TLS/SNI)
   diagnose --suite           read-only DPI suite across control and key services
-  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply] [--allow-partial]
+  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply] [--allow-partial] [--extended]
                              active strategy calibration via SetTestOverride; --apply updates domains.toml,
-                             --ask-apply prompts before applying discovered strategies
+                             --ask-apply prompts before applying discovered strategies,
+                             --extended probes the extended Phase-2 candidate pool enabled in the service
   clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]
                              idempotently insert DIRECT rules for AdaptiveDPI domains at the top of rules:
 
@@ -1239,6 +1251,7 @@ pub fn run_with_streams_timeout(
         domain,
         apply_mode,
         allow_partial,
+        extended,
     } = &cli.command
     {
         if cli.json && *apply_mode == CalibrateApplyMode::Ask {
@@ -1284,6 +1297,7 @@ pub fn run_with_streams_timeout(
             &target,
             apply_mode,
             *allow_partial,
+            *extended,
             format,
             transport,
             budget,

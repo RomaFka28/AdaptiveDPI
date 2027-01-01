@@ -2748,9 +2748,9 @@ fn custom_domain_skips_stage2() {
 #[test]
 fn all_stage2_url_hosts_are_covered_by_default_domains_toml() {
     let domains_toml = include_str!("../../../../../config/domains.toml");
-    let bundle =
-        ConfigBundle::from_toml_strs(SAMPLE_SERVICE_TOML, domains_toml, SAMPLE_STRATEGIES_TOML)
-            .expect("default domains.toml parses");
+    let strategies_toml = include_str!("../../../../../config/strategies.toml");
+    let bundle = ConfigBundle::from_toml_strs(SAMPLE_SERVICE_TOML, domains_toml, strategies_toml)
+        .expect("default domains.toml parses");
     validate_bundle(&bundle).expect("default domains.toml validates");
 
     for svc in CalibrateService::All.targets() {
@@ -3687,9 +3687,9 @@ fn report_application_verified_requires_non_empty_full_deep_probes() {
 #[test]
 fn matches_rule_pattern_covers_all_shipped_service_allow_rules_and_excludes_others() {
     let domains_toml = include_str!("../../../../../config/domains.toml");
-    let bundle =
-        ConfigBundle::from_toml_strs(SAMPLE_SERVICE_TOML, domains_toml, SAMPLE_STRATEGIES_TOML)
-            .expect("default domains.toml parses");
+    let strategies_toml = include_str!("../../../../../config/strategies.toml");
+    let bundle = ConfigBundle::from_toml_strs(SAMPLE_SERVICE_TOML, domains_toml, strategies_toml)
+        .expect("default domains.toml parses");
     validate_bundle(&bundle).expect("default domains.toml validates");
 
     let non_service_allow = [
@@ -3782,4 +3782,75 @@ fn ask_setup_returns_valid_json_apply_summary_when_partial_blocked() {
     assert_eq!(doc["requested"], false);
     assert_eq!(doc["saved"], false);
     assert_eq!(doc["applied"], false);
+}
+
+#[test]
+fn calibrate_cli_parses_extended_flag_and_rejects_duplicate() {
+    let args: Vec<String> = ["adpi", "calibrate", "--service", "youtube", "--extended"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    let parsed = crate::commands::parse(&args).expect("parse --extended");
+    match parsed.command {
+        crate::commands::CliCommand::Calibrate {
+            service,
+            extended,
+            allow_partial,
+            ..
+        } => {
+            assert_eq!(service.as_deref(), Some("youtube"));
+            assert!(extended);
+            assert!(!allow_partial);
+        }
+        other => panic!("expected Calibrate, got {other:?}"),
+    }
+
+    let dup: Vec<String> = ["adpi", "calibrate", "--extended", "--extended"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(crate::commands::parse(&dup).is_err());
+}
+
+#[test]
+fn extended_strategy_order_prioritizes_enabled_phase2_and_skips_disabled() {
+    let enabled = vec![
+        "tls_split".to_owned(),
+        "tls_fake_md5".to_owned(),
+        "tls_fake_autottl".to_owned(),
+        "tls_fake_badsum".to_owned(),
+        "tls_fake_sni".to_owned(),
+        "tls_multidisorder".to_owned(),
+        "tls_seqovl_681".to_owned(),
+        "tls_hostfakesplit".to_owned(),
+    ];
+    let extended = super::probe::order_candidate_strategies_with_extended(&enabled, true);
+    assert_eq!(
+        extended,
+        vec![
+            "tls_multidisorder",
+            "tls_fake_sni",
+            "tls_fake_autottl",
+            "tls_fake_badsum",
+            "tls_fake_md5",
+            "tls_hostfakesplit",
+            "tls_seqovl_681",
+            "tls_split",
+        ]
+    );
+
+    // Disabled strategies absent from `enabled_strategies` are never injected
+    // because SetTestOverride in adpi-win rejects disabled strategies.
+    let v121_enabled = vec![
+        "tls_split".to_owned(),
+        "tls_multidisorder".to_owned(),
+        "tls_fake_sni".to_owned(),
+        "tls_fake_badsum".to_owned(),
+        "tls_fake_md5".to_owned(),
+        "tls_fake_autottl".to_owned(),
+    ];
+    let extended_v121 = super::probe::order_candidate_strategies_with_extended(&v121_enabled, true);
+    assert!(!extended_v121.iter().any(|s| s == "tls_hostfakesplit"));
+    assert!(!extended_v121.iter().any(|s| s == "tls_seqovl_681"));
+    assert!(extended_v121.iter().any(|s| s == "tls_fake_autottl"));
 }
