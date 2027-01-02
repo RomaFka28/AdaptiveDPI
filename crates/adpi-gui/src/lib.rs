@@ -1,4 +1,4 @@
-//! Native desktop GUI crate for AdaptiveDPI built on `egui`/`eframe` and `adpi-ipc`.
+//! Native desktop GUI crate for AdaptiveDPI built on Silk CPU renderer (`egui`/`winit`) and `adpi-ipc`.
 //!
 //! All domain models, IPC protocol mapping, Verdict Board classification,
 //! strategy Ladder sorting, and secret redaction live in
@@ -9,6 +9,7 @@ pub mod icon;
 pub mod ipc_client;
 pub mod model;
 pub mod redact;
+pub mod renderer;
 pub mod state;
 pub mod theme;
 pub mod views;
@@ -800,45 +801,30 @@ mod tests {
     }
 
     #[test]
-    fn liquid_glass_geometry_bounds_and_mood_accents() {
-        let rect = eframe::egui::Rect::from_min_size(
-            eframe::egui::pos2(10.0_f32, 20.0_f32),
-            eframe::egui::vec2(200.0_f32, 100.0_f32),
-        );
-        let pts = crate::theme::rounded_rect_perimeter_points(rect, 16.0_f32, 6);
-        assert!(!pts.is_empty());
-        for p in &pts {
-            assert!(
-                p.x >= rect.left() - 0.01_f32
-                    && p.x <= rect.right() + 0.01_f32
-                    && p.y >= rect.top() - 0.01_f32
-                    && p.y <= rect.bottom() + 0.01_f32,
-                "point out of bounds: {p:?} for {rect:?}"
-            );
-        }
-
-        let zero_pts = crate::theme::rounded_rect_perimeter_points(rect, 0.0_f32, 6);
-        assert_eq!(zero_pts.len(), 4);
-        let huge_pts = crate::theme::rounded_rect_perimeter_points(rect, 999.0_f32, 4);
-        assert!(!huge_pts.is_empty());
-        assert!(crate::theme::rounded_rect_perimeter_points(
-            eframe::egui::Rect::NOTHING,
-            8.0_f32,
-            4
-        )
-        .is_empty());
-
+    fn silk_mood_accents_and_tones_are_distinct() {
         let a = crate::theme::mood_accent(crate::theme::BackdropMood::Active);
         let p = crate::theme::mood_accent(crate::theme::BackdropMood::Paused);
         let o = crate::theme::mood_accent(crate::theme::BackdropMood::Offline);
         assert_ne!(a, p);
+        assert_eq!(
+            crate::theme::mood_tone(crate::theme::BackdropMood::Active),
+            0.0
+        );
+        assert_eq!(
+            crate::theme::mood_tone(crate::theme::BackdropMood::Paused),
+            1.0
+        );
+        assert_eq!(
+            crate::theme::mood_tone(crate::theme::BackdropMood::Offline),
+            2.0
+        );
         assert_ne!(a, o);
         assert_ne!(p, o);
     }
 
     #[test]
     fn headless_static_layout_stays_within_window_bounds() {
-        let ctx = eframe::egui::Context::default();
+        let ctx = egui::Context::default();
         let w = 1040.0_f32;
         let h = 680.0_f32;
         let mut base_state = GuiState::new();
@@ -869,51 +855,43 @@ mod tests {
             Some(r#"{"patched":true,"managed_rule_count":36,"backup_exists":true}"#.to_owned());
 
         for tab in crate::model::NavTab::ALL {
-            let input = eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(
-                    eframe::egui::pos2(0.0_f32, 0.0_f32),
-                    eframe::egui::vec2(w, h),
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0_f32, 0.0_f32),
+                    egui::vec2(w, h),
                 )),
                 ..Default::default()
             };
             let output = ctx.run(input, |ctx| {
                 let mut st = base_state.clone();
                 st.set_tab(tab);
-                eframe::egui::CentralPanel::default()
-                    .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
                     .show(ctx, |ui| {
-                        crate::theme::paint_window_backdrop(
-                            ui.painter(),
-                            ctx.screen_rect(),
-                            18.0_f32,
-                            crate::theme::BackdropMood::Active,
-                        );
                         let total = ui.max_rect();
                         let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
-                        let sidebar_rect = eframe::egui::Rect::from_min_max(
+                        let sidebar_rect = egui::Rect::from_min_max(
                             total.min,
-                            eframe::egui::pos2(total.left() + sidebar_w, total.bottom()),
+                            egui::pos2(total.left() + sidebar_w, total.bottom()),
                         );
-                        let content_rect = eframe::egui::Rect::from_min_max(
-                            eframe::egui::pos2(sidebar_rect.right() + 14.0_f32, total.top()),
+                        let content_rect = egui::Rect::from_min_max(
+                            egui::pos2(sidebar_rect.right() + 14.0_f32, total.top()),
                             total.max,
                         );
-                        let mut s_ui =
-                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(sidebar_rect));
+                        let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(sidebar_rect));
                         let _ = crate::views::render_sidebar(
                             &mut s_ui,
                             &mut st,
                             crate::theme::BackdropMood::Active,
                         );
-                        let mut c_ui =
-                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(content_rect));
-                        crate::theme::render_titlebar_drag_strip(
+                        let mut c_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+                        crate::theme::render_silk_header(
                             &mut c_ui,
                             tab.label(),
                             Some(("Активна", crate::theme::ACCENT_GREEN)),
                         );
                         c_ui.add_space(6.0_f32);
-                        eframe::egui::ScrollArea::vertical()
+                        egui::ScrollArea::vertical()
                             .id_salt(("test_scroll", tab.label()))
                             .auto_shrink([false, false])
                             .show(&mut c_ui, |ui| {
@@ -952,11 +930,11 @@ mod tests {
                         "unclipped right-edge overflow on {tab:?}: {raw:?} > {w}"
                     );
                 }
-                if let eframe::egui::Shape::Text(t) = &clipped.shape {
+                if let egui::Shape::Text(t) = &clipped.shape {
                     if t.galley.text() == "Активна" {
                         found_title_badge = true;
                         assert!(
-                            raw.min.x > w * 0.6_f32 && raw.max.x <= w,
+                            raw.min.x > 200.0_f32 && raw.max.x <= w,
                             "titlebar status badge misplaced on {tab:?}: {raw:?}"
                         );
                     }
@@ -1016,10 +994,10 @@ mod tests {
             crate::model::NavTab::Overview,
             crate::model::NavTab::ClashVerge,
         ] {
-            let input = eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(
-                    eframe::egui::pos2(0.0_f32, 0.0_f32),
-                    eframe::egui::vec2(w, h),
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0_f32, 0.0_f32),
+                    egui::vec2(w, h),
                 )),
                 ..Default::default()
             };
@@ -1027,18 +1005,17 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 let mut st = clean_state.clone();
                 st.set_tab(tab);
-                eframe::egui::CentralPanel::default()
-                    .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
                     .show(ctx, |ui| {
                         let total = ui.max_rect();
                         let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
-                        let content_rect = eframe::egui::Rect::from_min_max(
-                            eframe::egui::pos2(total.left() + sidebar_w + 14.0_f32, total.top()),
+                        let content_rect = egui::Rect::from_min_max(
+                            egui::pos2(total.left() + sidebar_w + 14.0_f32, total.top()),
                             total.max,
                         );
-                        let mut c_ui =
-                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(content_rect));
-                        crate::theme::render_titlebar_drag_strip(
+                        let mut c_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+                        crate::theme::render_silk_header(
                             &mut c_ui,
                             tab.label(),
                             Some(("Активна", crate::theme::ACCENT_GREEN)),
@@ -1436,20 +1413,20 @@ mod tests {
         assert_eq!(app.state().autostart_enabled, Some(false));
 
         // Simulate clicking the «Включить службу» button through handle_action.
-        let ctx = eframe::egui::Context::default();
-        let screen = eframe::egui::Rect::from_min_size(
-            eframe::egui::pos2(0.0_f32, 0.0_f32),
-            eframe::egui::vec2(1040.0_f32, 680.0_f32),
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(
+            egui::pos2(0.0_f32, 0.0_f32),
+            egui::vec2(1040.0_f32, 680.0_f32),
         );
         let mut button_pos = None;
         let mut seen_enable_service = false;
         let output = ctx.run(
-            eframe::egui::RawInput {
+            egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
             |ctx| {
-                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = crate::views::render_overview_tab(
                         ui,
                         app.state_mut(),
@@ -1459,7 +1436,7 @@ mod tests {
             },
         );
         for clipped in &output.shapes {
-            if let eframe::egui::Shape::Text(t) = &clipped.shape {
+            if let egui::Shape::Text(t) = &clipped.shape {
                 if t.galley.text() == "Включить службу" {
                     seen_enable_service = true;
                     button_pos = Some(clipped.shape.visual_bounding_rect().center());
@@ -1470,21 +1447,21 @@ mod tests {
         let click_pos = button_pos.expect("button position");
 
         let _ = ctx.run(
-            eframe::egui::RawInput {
+            egui::RawInput {
                 screen_rect: Some(screen),
                 events: vec![
-                    eframe::egui::Event::PointerMoved(click_pos),
-                    eframe::egui::Event::PointerButton {
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
                         pos: click_pos,
-                        button: eframe::egui::PointerButton::Primary,
+                        button: egui::PointerButton::Primary,
                         pressed: true,
-                        modifiers: eframe::egui::Modifiers::NONE,
+                        modifiers: egui::Modifiers::NONE,
                     },
                 ],
                 ..Default::default()
             },
             |ctx| {
-                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = crate::views::render_overview_tab(
                         ui,
                         app.state_mut(),
@@ -1495,18 +1472,18 @@ mod tests {
         );
         let mut triggered = None;
         let _ = ctx.run(
-            eframe::egui::RawInput {
+            egui::RawInput {
                 screen_rect: Some(screen),
-                events: vec![eframe::egui::Event::PointerButton {
+                events: vec![egui::Event::PointerButton {
                     pos: click_pos,
-                    button: eframe::egui::PointerButton::Primary,
+                    button: egui::PointerButton::Primary,
                     pressed: false,
-                    modifiers: eframe::egui::Modifiers::NONE,
+                    modifiers: egui::Modifiers::NONE,
                 }],
                 ..Default::default()
             },
             |ctx| {
-                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ctx, |ui| {
                     triggered = crate::views::render_overview_tab(
                         ui,
                         app.state_mut(),
@@ -1897,7 +1874,7 @@ mod tests {
         }
 
         let mut app = AdaptiveDpiApp::with_runner(Arc::new(SilentMockRunner));
-        let ctx = eframe::egui::Context::default();
+        let ctx = egui::Context::default();
         app.trigger_ui_action(
             &ctx,
             crate::views::UiAction::SelectTab(crate::model::NavTab::Expert),
@@ -1917,33 +1894,32 @@ mod tests {
 
     #[test]
     fn sidebar_update_button_renders_within_bounds_when_update_available() {
-        let ctx = eframe::egui::Context::default();
+        let ctx = egui::Context::default();
         let w = 1040.0_f32;
         let h = 680.0_f32;
         let mut st = GuiState::new();
         st.apply_update_check_json(r#"{"check_only":true,"available":"9.9.9","up_to_date":false}"#);
         assert_eq!(st.available_update_version(), Some("9.9.9"));
 
-        let input = eframe::egui::RawInput {
-            screen_rect: Some(eframe::egui::Rect::from_min_size(
-                eframe::egui::pos2(0.0_f32, 0.0_f32),
-                eframe::egui::vec2(w, h),
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0_f32, 0.0_f32),
+                egui::vec2(w, h),
             )),
             ..Default::default()
         };
         let mut rendered_update_text = false;
         let output = ctx.run(input, |ctx| {
-            eframe::egui::CentralPanel::default()
-                .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
                 .show(ctx, |ui| {
                     let total = ui.max_rect();
                     let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
-                    let sidebar_rect = eframe::egui::Rect::from_min_max(
+                    let sidebar_rect = egui::Rect::from_min_max(
                         total.min,
-                        eframe::egui::pos2(total.left() + sidebar_w, total.bottom()),
+                        egui::pos2(total.left() + sidebar_w, total.bottom()),
                     );
-                    let mut s_ui =
-                        ui.new_child(eframe::egui::UiBuilder::new().max_rect(sidebar_rect));
+                    let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(sidebar_rect));
                     let _ = crate::views::render_sidebar(
                         &mut s_ui,
                         &mut st,
@@ -1955,7 +1931,7 @@ mod tests {
         assert!(rendered_update_text);
         let mut found_update_button = false;
         for clipped in &output.shapes {
-            if let eframe::egui::Shape::Text(text) = &clipped.shape {
+            if let egui::Shape::Text(text) = &clipped.shape {
                 if text.galley.text().contains("Обновить до v9.9.9") {
                     let raw = clipped.shape.visual_bounding_rect();
                     assert!(
@@ -2189,7 +2165,7 @@ mod tests {
             }
         }
 
-        let ctx = eframe::egui::Context::default();
+        let ctx = egui::Context::default();
         let mut app = AdaptiveDpiApp::with_runner(Arc::new(NoopRunner));
         app.trigger_ui_action(&ctx, UiAction::SelectTab(NavTab::Overview));
         app.trigger_ui_action(&ctx, UiAction::FullAppUpdate);
@@ -2266,7 +2242,7 @@ mod tests {
             }
         }
 
-        let ctx = eframe::egui::Context::default();
+        let ctx = egui::Context::default();
         let mut app = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
         app.state_mut().mark_unavailable(
             r"connect C:\Users\Имя\err token=topsecret999 host=youtube.com ip=203.0.113.10",
@@ -2292,18 +2268,14 @@ mod tests {
         assert!(report.contains("<IP-"), "{report}");
         assert!(report.contains("[REDACTED]"), "{report}");
 
-        // Opening preview must NOT mark copied or touch clipboard.
+        // CopyIssueReport copies the strictly redacted report directly and shows a toast.
         app.trigger_ui_action(&ctx, UiAction::CopyIssueReport);
-        assert_eq!(
-            app.state().issue_report_preview.as_deref(),
-            Some(report.as_str())
-        );
-        assert!(!app.state().issue_report_copied);
-
-        // Cancelling preview must keep copied=false and clear preview.
-        app.trigger_ui_action(&ctx, UiAction::CancelIssueReportPreview);
         assert!(app.state().issue_report_preview.is_none());
-        assert!(!app.state().issue_report_copied);
+        assert!(app.state().issue_report_copied);
+        assert_eq!(
+            app.active_toast_message(),
+            Some("Отчёт скопирован в буфер обмена!")
+        );
     }
 
     #[test]
@@ -2327,11 +2299,11 @@ mod tests {
     #[test]
     fn layout_renders_all_tabs_at_840x560_and_1040x680() {
         use crate::model::{ActionSlot, NavTab};
-        use eframe::egui;
+        use egui;
 
         for (w, h) in [(840.0_f32, 560.0_f32), (1040.0_f32, 680.0_f32)] {
             let ctx = egui::Context::default();
-            crate::theme::apply_macos_theme(&ctx);
+            crate::theme::apply_silk_theme(&ctx);
             for tab in NavTab::ALL {
                 let mut state = GuiState::new();
                 state.set_tab(tab);
@@ -2371,7 +2343,7 @@ mod tests {
         use crate::app::AdaptiveDpiApp;
         use crate::ipc_client::{CliOutput, CliRunner};
         use crate::model::{ActionSlot, NavTab};
-        use eframe::egui;
+        use egui;
         use std::sync::Arc;
 
         struct StubRunner;
@@ -2386,7 +2358,7 @@ mod tests {
         }
 
         let ctx = egui::Context::default();
-        crate::theme::apply_macos_theme(&ctx);
+        crate::theme::apply_silk_theme(&ctx);
 
         // MINOR #5: Feedback tagged with ActionSlot::Calibrate must render in Calibrate,
         // NOT in Overview or ClashVerge, even when the label has no "Калибровка" prefix.
@@ -2465,7 +2437,7 @@ mod tests {
     fn auto_poll_pauses_when_viewport_is_minimized() {
         use crate::app::AdaptiveDpiApp;
         use crate::ipc_client::{CliOutput, CliRunner};
-        use eframe::egui;
+        use egui;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -2719,7 +2691,7 @@ mod tests {
     fn close_request_does_not_block_with_confirmation_modal() {
         use crate::app::AdaptiveDpiApp;
         use crate::ipc_client::{CliOutput, CliRunner};
-        use eframe::egui::{self, ViewportCommand, ViewportEvent, ViewportId};
+        use egui::{self, ViewportCommand, ViewportEvent, ViewportId};
         use std::sync::Arc;
 
         struct OkRunner;
@@ -2936,16 +2908,16 @@ mod tests {
         // Expand row and render Expert tab without panicking.
         state.expanded_verdict_domain = Some("youtube.com".to_owned());
         state.set_tab(crate::model::NavTab::Expert);
-        let ctx = eframe::egui::Context::default();
-        let input = eframe::egui::RawInput {
-            screen_rect: Some(eframe::egui::Rect::from_min_size(
-                eframe::egui::Pos2::ZERO,
-                eframe::egui::vec2(1040.0, 680.0),
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 680.0),
             )),
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| {
-            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ctx, |ui| {
                 let _ = crate::views::render_expert_tab(ui, &mut state);
             });
         });
@@ -3016,16 +2988,16 @@ mod tests {
         state.autostart_enabled = Some(false);
 
         for (w, h) in [(840.0_f32, 560.0_f32), (1040.0_f32, 680.0_f32)] {
-            let ctx = eframe::egui::Context::default();
-            let input = eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(
-                    eframe::egui::Pos2::ZERO,
-                    eframe::egui::vec2(w, h),
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
                 )),
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = crate::views::render_overview_tab(
                         ui,
                         &mut state,
@@ -3057,16 +3029,16 @@ mod tests {
         assert_ne!(symbols[0], symbols[3]);
 
         let mut state = GuiState::new();
-        let ctx = eframe::egui::Context::default();
-        let input = eframe::egui::RawInput {
-            screen_rect: Some(eframe::egui::Rect::from_min_size(
-                eframe::egui::Pos2::ZERO,
-                eframe::egui::vec2(960.0_f32, 720.0_f32),
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0_f32, 720.0_f32),
             )),
             ..Default::default()
         };
         let output = ctx.run(input, |ctx| {
-            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ctx, |ui| {
                 let _ = crate::views::render_settings_tab(ui, &mut state);
             });
         });
@@ -3074,7 +3046,7 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                eframe::egui::Shape::Text(t) => Some(t.galley.text()),
+                egui::Shape::Text(t) => Some(t.galley.text()),
                 _ => None,
             })
             .collect::<Vec<_>>()

@@ -1,19 +1,16 @@
-//! macOS Tahoe Liquid Glass `egui` views with floating sidebar and 4 clean tabs.
+//! Aurora Silk `egui` views with collapsible sidebar and 5 functional tabs.
 
 use std::path::Path;
 
-use eframe::egui::{
-    self, pos2, vec2, Color32, CornerRadius, CursorIcon, RichText, Sense, Shape, Stroke,
-    StrokeKind, Ui, ViewportCommand,
-};
+use egui::{self, pos2, vec2, Color32, CornerRadius, CursorIcon, RichText, Sense, Stroke, Ui};
 
 use crate::ipc_client::CalibrateTarget;
 use crate::model::{sanitize_ui_emoji, ActionSlot, NavTab, PillStatus, StatusPill, VerdictKind};
 use crate::state::GuiState;
 use crate::theme::{
     self, accent_button, format_bytes_human, glass_card, glass_card_compact,
-    glass_card_with_margin, glass_checkbox, glass_subpanel, secondary_button, status_badge,
-    BackdropMood, MetricIcon,
+    glass_card_with_margin, glass_checkbox, glass_subpanel, secondary_button,
+    secondary_button_sized, status_badge, BackdropMood, MetricIcon,
 };
 
 /// User action emitted by rendering controls.
@@ -104,203 +101,273 @@ fn verdict_color(kind: VerdictKind) -> Color32 {
     }
 }
 
-/// Renders the detached floating macOS Tahoe Liquid Glass sidebar.
+/// Renders the collapsible Aurora Silk sidebar (`64px` collapsed ↔ `224px` expanded).
 pub fn render_sidebar(ui: &mut Ui, state: &mut GuiState, mood: BackdropMood) -> Option<UiAction> {
+    render_sidebar_with_toggle(ui, state, mood, None)
+}
+
+/// Renders the collapsible Aurora Silk sidebar (`64px` collapsed ↔ `224px` expanded).
+///
+/// Icons remain locked at a fixed X position (`left + 32px`) while labels smoothly fade and clip
+/// as the panel opens or closes.
+pub fn render_sidebar_with_toggle(
+    ui: &mut Ui,
+    state: &mut GuiState,
+    mood: BackdropMood,
+    sidebar_open: Option<&mut bool>,
+) -> Option<UiAction> {
     let mut action = None;
     let sidebar_rect = ui.max_rect();
-    let bg_idx = ui.painter().add(Shape::Noop);
+    let accent = theme::mood_accent(mood);
+    let text_alpha = ((sidebar_rect.width() - 84.0_f32) / 100.0_f32).clamp(0.0_f32, 1.0_f32);
+    let show_bottom = text_alpha > 0.65_f32;
+    let icon_center_x = sidebar_rect.left() + 32.0_f32;
+    let label_x = sidebar_rect.left() + 56.0_f32;
+    let clip_rect = egui::Rect::from_min_max(
+        sidebar_rect.min,
+        pos2(
+            (sidebar_rect.right() - 8.0_f32).max(sidebar_rect.left() + 56.0_f32),
+            sidebar_rect.bottom(),
+        ),
+    );
+    let clipped = ui.painter().with_clip_rect(clip_rect);
 
-    let inner_rect = sidebar_rect.shrink2(vec2(14.0_f32, 14.0_f32));
+    ui.painter()
+        .rect_filled(sidebar_rect, CornerRadius::ZERO, theme::SILK_SIDEBAR_FILL);
+    ui.painter().vline(
+        sidebar_rect.right(),
+        sidebar_rect.top()..=sidebar_rect.bottom(),
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+    );
+
+    let pad_x = 8.0_f32;
+    let inner_rect = sidebar_rect.shrink2(vec2(pad_x, 14.0_f32));
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(inner_rect)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
+    child.spacing_mut().item_spacing.y = 0.0_f32;
 
-    // Top row: authentic macOS traffic lights + drag region.
-    child.horizontal(|ui| {
-        theme::render_traffic_lights(ui);
-        let drag_w = ui.available_width().max(16.0_f32);
-        let (_, drag_resp) =
-            ui.allocate_exact_size(vec2(drag_w, 18.0_f32), Sense::click_and_drag());
-        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    // Top bar: stationary hamburger icon (`left + 32px`) + clipping brand title.
+    let header_h = 38.0_f32;
+    let (hdr_rect, hdr_resp) =
+        child.allocate_exact_size(vec2(child.available_width(), header_h), Sense::click());
+    let btn_rect = egui::Rect::from_center_size(
+        pos2(icon_center_x, hdr_rect.center().y),
+        vec2(40.0_f32, 36.0_f32),
+    );
+    let btn_hovered = hdr_resp.hovered()
+        && ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| btn_rect.contains(p));
+    if btn_hovered {
+        ui.painter().rect_filled(
+            btn_rect,
+            CornerRadius::same(8),
+            Color32::from_white_alpha(14),
+        );
+    }
+    theme::paint_hamburger(ui.painter(), btn_rect.center(), theme::TEXT_PRIMARY);
+    if let Some(open) = sidebar_open {
+        let tip = if *open {
+            "Свернуть меню"
+        } else {
+            "Развернуть меню"
+        };
+        if hdr_resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            *open = !*open;
         }
-    });
-
-    child.add_space(16.0_f32);
-
-    // Brand emblem + title + state caption.
-    let accent = theme::mood_accent(mood);
-    child.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0_f32;
-        let (icon_rect, _) = ui.allocate_exact_size(vec2(34.0_f32, 34.0_f32), Sense::hover());
-        theme::paint_app_emblem(ui.painter(), icon_rect, accent);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0_f32;
-            ui.label(
-                RichText::new("AdaptiveDPI")
-                    .size(16.5_f32)
-                    .strong()
-                    .color(theme::TEXT_PRIMARY),
-            );
-            let sub = match mood {
-                BackdropMood::Active => "Защита активна",
-                BackdropMood::Paused => "Режим паузы",
-                BackdropMood::Offline => "Служба недоступна",
-            };
-            ui.label(RichText::new(sub).size(11.0_f32).color(accent));
-        });
-    });
+    }
+    if text_alpha > 0.02_f32 {
+        let title_col = theme::TEXT_PRIMARY.linear_multiply(text_alpha);
+        let sub_col = accent.linear_multiply(text_alpha);
+        let sub = match mood {
+            BackdropMood::Active => "Защита активна",
+            BackdropMood::Paused => "Режим паузы",
+            BackdropMood::Offline => "Служба недоступна",
+        };
+        let title_galley = clipped.layout_no_wrap(
+            "AdaptiveDPI".to_owned(),
+            theme::bold_font(ui.ctx(), 15.5_f32),
+            title_col,
+        );
+        let sub_galley = clipped.layout_no_wrap(
+            sub.to_owned(),
+            egui::FontId::proportional(11.0_f32),
+            sub_col,
+        );
+        let total_h = title_galley.size().y + sub_galley.size().y;
+        let top_y = hdr_rect.center().y - total_h * 0.5_f32;
+        clipped.galley(pos2(label_x, top_y), title_galley, title_col);
+        clipped.galley(pos2(label_x, top_y + 18.0_f32), sub_galley, sub_col);
+    }
 
     child.add_space(18.0_f32);
 
-    // 4 Liquid Glass navigation capsules with custom vector icons.
+    // Animated Silk vertical active tab marker locked to exact row geometry.
+    let active_idx = NavTab::ALL
+        .iter()
+        .position(|&t| t == state.active_tab)
+        .unwrap_or(0) as f32;
+    let marker =
+        child
+            .ctx()
+            .animate_value_with_time(egui::Id::new("silk_nav_marker"), active_idx, 0.20);
+    let nav_top_y = child.cursor().top();
+    let row_h = 44.0_f32;
+    let row_gap = 6.0_f32;
+    let row_step = row_h + row_gap;
+    child.painter().rect_filled(
+        egui::Rect::from_min_size(
+            pos2(
+                sidebar_rect.left() + 4.0_f32,
+                nav_top_y + (row_h - 24.0_f32) * 0.5_f32 + row_step * marker,
+            ),
+            vec2(3.0_f32, 24.0_f32),
+        ),
+        CornerRadius::same(2),
+        accent,
+    );
+
+    // 5 Silk navigation entries: icons fixed at `icon_center_x`, text clips & fades.
     for tab in NavTab::ALL {
         let selected = state.active_tab == tab;
         let (row_rect, resp) =
-            child.allocate_exact_size(vec2(child.available_width(), 38.0_f32), Sense::click());
+            child.allocate_exact_size(vec2(child.available_width(), row_h), Sense::click());
+        let resp = if text_alpha < 0.5_f32 {
+            resp.on_hover_text(tab.label())
+        } else {
+            resp
+        };
+        let active_anim = child.ctx().animate_bool_with_time(resp.id, selected, 0.18);
         let hovered = resp.hovered();
         if child.is_rect_visible(row_rect) {
-            let cr = CornerRadius::same(11);
-            if selected {
+            let alpha = (active_anim * 28.0) as u8 + if hovered { 18 } else { 0 };
+            if alpha > 0 {
                 child.painter().rect_filled(
                     row_rect,
-                    cr,
-                    Color32::from_rgba_unmultiplied(
-                        theme::ACCENT_BLUE.r(),
-                        theme::ACCENT_BLUE.g(),
-                        theme::ACCENT_BLUE.b(),
-                        72,
-                    ),
-                );
-                child.painter().rect_stroke(
-                    row_rect,
-                    cr,
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 195, 255, 130)),
-                    StrokeKind::Inside,
-                );
-                child.painter().line_segment(
-                    [
-                        pos2(row_rect.left() + 12.0_f32, row_rect.top() + 1.0_f32),
-                        pos2(row_rect.right() - 12.0_f32, row_rect.top() + 1.0_f32),
-                    ],
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
-                );
-            } else if hovered {
-                child.painter().rect_filled(
-                    row_rect,
-                    cr,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                );
-                child.painter().rect_stroke(
-                    row_rect,
-                    cr,
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
-                    StrokeKind::Inside,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha),
                 );
             }
-
             let icon_color = if selected {
-                Color32::WHITE
+                accent
             } else if hovered {
-                theme::TEXT_PRIMARY
+                Color32::WHITE
             } else {
                 theme::TEXT_SECONDARY
             };
             let icon_rect = egui::Rect::from_center_size(
-                pos2(row_rect.left() + 20.0_f32, row_rect.center().y),
-                vec2(18.0_f32, 18.0_f32),
+                pos2(icon_center_x, row_rect.center().y),
+                vec2(20.0_f32, 20.0_f32),
             );
             theme::paint_nav_icon(child.painter(), icon_rect, tab, icon_color);
 
-            let galley = child.painter().layout_no_wrap(
-                tab.label().to_owned(),
-                egui::FontId::proportional(13.5_f32),
-                icon_color,
-            );
-            child.painter().galley(
-                pos2(
-                    row_rect.left() + 38.0_f32,
-                    row_rect.center().y - galley.size().y * 0.5_f32,
-                ),
-                galley,
-                icon_color,
-            );
+            if text_alpha > 0.02_f32 {
+                let text_color = (if selected {
+                    theme::TEXT_PRIMARY
+                } else if hovered {
+                    Color32::WHITE
+                } else {
+                    theme::TEXT_SECONDARY
+                })
+                .linear_multiply(text_alpha);
+                let galley = clipped.layout_no_wrap(
+                    tab.label().to_owned(),
+                    egui::FontId::proportional(13.5_f32),
+                    text_color,
+                );
+                clipped.galley(
+                    pos2(label_x, row_rect.center().y - galley.size().y * 0.5_f32),
+                    galley,
+                    text_color,
+                );
+            }
         }
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
             action = Some(UiAction::SelectTab(tab));
         }
-        child.add_space(4.0_f32);
+        child.add_space(row_gap);
     }
 
-    // Bottom utility actions.
-    child.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-        ui.add_space(2.0_f32);
-        if let Some((gui_v, svc_v)) = state.version_mismatch() {
-            ui.label(
-                RichText::new(format!("GUI v{gui_v} · Служба v{svc_v}"))
-                    .size(12.0_f32)
-                    .color(theme::ACCENT_AMBER),
-            );
-        } else {
-            let version = state
-                .snapshot
-                .version
-                .as_deref()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| state.gui_version());
-            ui.label(
-                RichText::new(format!("Версия v{version}"))
-                    .size(12.0_f32)
-                    .color(theme::TEXT_SECONDARY),
-            );
-        }
-        ui.add_space(6.0_f32);
-        let refresh_label = if state.busy {
-            "Обновляем..."
-        } else {
-            "Обновить статус"
-        };
-        if secondary_button(ui, !state.busy, refresh_label).clicked() {
-            action = Some(UiAction::Refresh);
-        }
-        ui.add_space(4.0_f32);
-        let copy_label = if state.issue_report_copied {
-            "Отчёт скопирован"
-        } else {
-            "Скопировать отчёт"
-        };
-        if secondary_button(ui, true, copy_label).clicked() {
-            action = Some(UiAction::CopyIssueReport);
-        }
-        ui.add_space(8.0_f32);
-        let (sep_rect, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 1.0_f32), Sense::hover());
-        ui.painter().line_segment(
-            [
-                pos2(sep_rect.left(), sep_rect.center().y),
-                pos2(sep_rect.right(), sep_rect.center().y),
-            ],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
-        );
-        if let Some(new_ver) = state.available_update_version() {
-            ui.add_space(8.0_f32);
-            if accent_button(
-                ui,
-                !state.busy,
-                &format!("Обновить до v{new_ver}"),
-                theme::ACCENT_GREEN,
-                vec2(ui.available_width(), 34.0_f32),
-            )
-            .clicked()
-            {
-                action = Some(UiAction::FullAppUpdate);
+    // Bottom utility actions (full sidebar inner width, smoothly shown when expanded).
+    if show_bottom {
+        let bottom_alpha = ((text_alpha - 0.65_f32) / 0.35_f32).clamp(0.0_f32, 1.0_f32);
+        child.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.set_opacity(bottom_alpha);
+            ui.spacing_mut().item_spacing.y = 0.0_f32;
+            ui.add_space(2.0_f32);
+            if let Some((gui_v, svc_v)) = state.version_mismatch() {
+                ui.label(
+                    RichText::new(format!("GUI v{gui_v} · Служба v{svc_v}"))
+                        .size(11.5_f32)
+                        .color(theme::ACCENT_AMBER),
+                );
+            } else {
+                let version = state
+                    .snapshot
+                    .version
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| state.gui_version());
+                ui.label(
+                    RichText::new(format!("Версия v{version}"))
+                        .size(11.5_f32)
+                        .color(theme::TEXT_SECONDARY),
+                );
             }
-        }
-    });
+            ui.add_space(10.0_f32);
+            let full_w = ui.available_width();
+            let refresh_label = if state.busy {
+                "Обновляем..."
+            } else {
+                "Обновить статус"
+            };
+            if secondary_button_sized(ui, !state.busy, refresh_label, vec2(full_w, 34.0_f32))
+                .clicked()
+            {
+                action = Some(UiAction::Refresh);
+            }
+            ui.add_space(6.0_f32);
+            let copy_label = if state.issue_report_copied {
+                "Отчёт скопирован"
+            } else {
+                "Скопировать отчёт"
+            };
+            if secondary_button_sized(ui, true, copy_label, vec2(full_w, 34.0_f32)).clicked() {
+                action = Some(UiAction::CopyIssueReport);
+            }
+            ui.add_space(10.0_f32);
+            let (sep_rect, _) = ui.allocate_exact_size(vec2(full_w, 1.0_f32), Sense::hover());
+            ui.painter().line_segment(
+                [
+                    pos2(sep_rect.left(), sep_rect.center().y),
+                    pos2(sep_rect.right(), sep_rect.center().y),
+                ],
+                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+            );
+            if let Some(new_ver) = state.available_update_version() {
+                ui.add_space(10.0_f32);
+                if accent_button(
+                    ui,
+                    !state.busy,
+                    &format!("Обновить до v{new_ver}"),
+                    theme::ACCENT_GREEN,
+                    vec2(full_w, 34.0_f32),
+                )
+                .clicked()
+                {
+                    action = Some(UiAction::FullAppUpdate);
+                }
+            }
+        });
+    }
 
-    theme::set_glass_sidebar_backdrop(ui, bg_idx, sidebar_rect);
     action
 }
 
@@ -309,17 +376,18 @@ pub fn render_busy_banner(ui: &mut Ui, state: &GuiState, can_cancel: bool) -> Op
     if !state.busy {
         return None;
     }
+    let accent = theme::active_accent(ui.ctx());
     let mut action = None;
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(
-            theme::ACCENT_BLUE.r(),
-            theme::ACCENT_BLUE.g(),
-            theme::ACCENT_BLUE.b(),
+            accent.r(),
+            accent.g(),
+            accent.b(),
             36,
         ))
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(120, 195, 255, 118),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120),
         ))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(egui::Margin::symmetric(14, 10))
@@ -441,7 +509,7 @@ pub fn render_overview_tab(
                         !state.busy,
                         state.primary_button_label(),
                         btn_color,
-                        vec2(178.0_f32, 38.0_f32),
+                        vec2(196.0_f32, 38.0_f32),
                     )
                     .clicked()
                     {
@@ -458,7 +526,7 @@ pub fn render_overview_tab(
                 !state.busy,
                 state.primary_button_label(),
                 btn_color,
-                vec2(ui.available_width().min(220.0_f32), 36.0_f32),
+                vec2(ui.available_width(), 38.0_f32),
             )
             .clicked()
             {
@@ -475,13 +543,9 @@ pub fn render_overview_tab(
             && matches!(
                 state.last_action_label.as_deref(),
                 Some(
-                    "Запуск службы"
-                        | "Запуск службы (ошибка)"
-                        | "Остановка службы"
+                    "Запуск службы (ошибка)"
                         | "Остановка службы (ошибка)"
-                        | "Пауза"
                         | "Пауза (ошибка)"
-                        | "Возобновить"
                         | "Возобновить (ошибка)"
                 )
             )
@@ -533,38 +597,38 @@ pub fn render_overview_tab(
         ui.add_space(10.0_f32);
     }
 
-    // 2x2 Liquid Glass status tiles with vector icons.
+    // Responsive status tiles: 2x2 grid on wide windows, single column when narrow.
     let pills = state.status_pills();
-    ui.columns(2, |cols| {
+    if ui.available_width() < 460.0_f32 {
         render_simple_card(
-            &mut cols[0],
+            ui,
             MetricIcon::Network,
             "Защита сети",
             friendly_pipeline_value(&pills[0]),
             pills[0].status,
             false,
         );
-        cols[0].add_space(8.0_f32);
+        ui.add_space(8.0_f32);
         render_simple_card(
-            &mut cols[0],
-            MetricIcon::DnsLock,
-            "Защита DNS",
-            friendly_dns_value(&pills[2]),
-            pills[2].status,
-            false,
-        );
-
-        render_simple_card(
-            &mut cols[1],
+            ui,
             MetricIcon::VoiceGame,
             "Голос и игры",
             friendly_voice_game_value(&pills[1]),
             pills[1].status,
             false,
         );
-        cols[1].add_space(8.0_f32);
+        ui.add_space(8.0_f32);
+        render_simple_card(
+            ui,
+            MetricIcon::DnsLock,
+            "Защита DNS",
+            friendly_dns_value(&pills[2]),
+            pills[2].status,
+            false,
+        );
+        ui.add_space(8.0_f32);
         let resp = render_simple_card(
-            &mut cols[1],
+            ui,
             MetricIcon::ClashLayers,
             "Clash Verge",
             friendly_clash_value(&pills[3], state.clash.has_adaptive_group),
@@ -573,18 +637,63 @@ pub fn render_overview_tab(
         );
         if resp.clicked()
             || (resp.has_focus()
-                && cols[1]
-                    .input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)))
+                && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)))
         {
             action = Some(UiAction::SelectTab(NavTab::ClashVerge));
         }
-    });
+    } else {
+        ui.columns(2, |cols| {
+            render_simple_card(
+                &mut cols[0],
+                MetricIcon::Network,
+                "Защита сети",
+                friendly_pipeline_value(&pills[0]),
+                pills[0].status,
+                false,
+            );
+            cols[0].add_space(8.0_f32);
+            render_simple_card(
+                &mut cols[0],
+                MetricIcon::DnsLock,
+                "Защита DNS",
+                friendly_dns_value(&pills[2]),
+                pills[2].status,
+                false,
+            );
+
+            render_simple_card(
+                &mut cols[1],
+                MetricIcon::VoiceGame,
+                "Голос и игры",
+                friendly_voice_game_value(&pills[1]),
+                pills[1].status,
+                false,
+            );
+            cols[1].add_space(8.0_f32);
+            let resp = render_simple_card(
+                &mut cols[1],
+                MetricIcon::ClashLayers,
+                "Clash Verge",
+                friendly_clash_value(&pills[3], state.clash.has_adaptive_group),
+                pills[3].status,
+                true,
+            );
+            if resp.clicked()
+                || (resp.has_focus()
+                    && cols[1].input(|i| {
+                        i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+                    }))
+            {
+                action = Some(UiAction::SelectTab(NavTab::ClashVerge));
+            }
+        });
+    }
 
     ui.add_space(10.0_f32);
 
     // Windows autostart glass card.
     glass_card_compact(ui, |ui| {
-        let text_w = (ui.available_width() - 180.0_f32).max(180.0_f32);
+        let narrow = ui.available_width() < 480.0_f32;
         let (badge_text, badge_color, desc) = match state.autostart_enabled {
             Some(true) => (
                 "Включён",
@@ -602,52 +711,92 @@ pub fn render_overview_tab(
                 "Включите постоянный запуск службы после перезагрузки Windows.",
             ),
         };
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2(text_w, 0.0_f32),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_max_width(text_w);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Автозапуск с Windows")
-                                .size(16.0_f32)
-                                .strong(),
-                        );
-                        status_badge(ui, badge_text, badge_color);
-                    });
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(desc)
-                                .size(12.5_f32)
-                                .color(theme::TEXT_SECONDARY),
-                        )
-                        .wrap(),
-                    );
-                },
-            );
-            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                ui.add_space(2.0_f32);
-                let clicked = if matches!(state.autostart_enabled, Some(true)) {
-                    ui.add_sized(vec2(154.0_f32, 34.0_f32), |ui: &mut Ui| {
-                        secondary_button(ui, !state.busy, "Выключить")
-                    })
-                    .clicked()
-                } else {
-                    accent_button(
-                        ui,
-                        !state.busy,
-                        "Включить",
-                        theme::ACCENT_GREEN,
-                        vec2(154.0_f32, 34.0_f32),
-                    )
-                    .clicked()
-                };
-                if clicked {
-                    action = Some(UiAction::ToggleAutostart);
-                }
+        if narrow {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Автозапуск с Windows")
+                        .size(16.0_f32)
+                        .strong(),
+                );
+                status_badge(ui, badge_text, badge_color);
             });
-        });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(desc)
+                        .size(12.5_f32)
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0_f32);
+            let w = ui.available_width();
+            let clicked = if matches!(state.autostart_enabled, Some(true)) {
+                secondary_button_sized(ui, !state.busy, "Выключить", vec2(w, 34.0_f32)).clicked()
+            } else {
+                accent_button(
+                    ui,
+                    !state.busy,
+                    "Включить",
+                    theme::ACCENT_GREEN,
+                    vec2(w, 34.0_f32),
+                )
+                .clicked()
+            };
+            if clicked {
+                action = Some(UiAction::ToggleAutostart);
+            }
+        } else {
+            let text_w = (ui.available_width() - 180.0_f32).max(180.0_f32);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(text_w, 0.0_f32),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(text_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Автозапуск с Windows")
+                                    .size(16.0_f32)
+                                    .strong(),
+                            );
+                            status_badge(ui, badge_text, badge_color);
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(desc)
+                                    .size(12.5_f32)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    ui.add_space(4.0_f32);
+                    let clicked = if matches!(state.autostart_enabled, Some(true)) {
+                        secondary_button_sized(
+                            ui,
+                            !state.busy,
+                            "Выключить",
+                            vec2(154.0_f32, 34.0_f32),
+                        )
+                        .clicked()
+                    } else {
+                        accent_button(
+                            ui,
+                            !state.busy,
+                            "Включить",
+                            theme::ACCENT_GREEN,
+                            vec2(154.0_f32, 34.0_f32),
+                        )
+                        .clicked()
+                    };
+                    if clicked {
+                        action = Some(UiAction::ToggleAutostart);
+                    }
+                });
+            });
+        }
 
         if state.last_action_slot == Some(ActionSlot::Overview)
             && state.last_action_label.as_deref().is_some_and(|label| {
@@ -663,58 +812,114 @@ pub fn render_overview_tab(
 
     // Quick site check glass card.
     glass_card_compact(ui, |ui| {
-        let text_w = (ui.available_width() - 180.0_f32).max(180.0_f32);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2(text_w, 0.0_f32),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_max_width(text_w);
-                    ui.label(RichText::new("Проверка сайтов").size(16.0_f32).strong());
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Быстро проверяет, открываются ли YouTube, Discord, Roblox и X.",
-                            )
-                            .size(12.5_f32)
-                            .color(theme::TEXT_SECONDARY),
-                        )
-                        .wrap(),
-                    );
-                },
-            );
-            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                ui.add_space(2.0_f32);
-                if accent_button(
-                    ui,
-                    !state.busy,
-                    "Проверить сайты",
-                    theme::ACCENT_BLUE,
-                    vec2(154.0_f32, 34.0_f32),
+        let narrow = ui.available_width() < 480.0_f32;
+        if narrow {
+            ui.label(RichText::new("Проверка сайтов").size(16.0_f32).strong());
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Быстро проверяет, открываются ли YouTube, Discord, Roblox и X.")
+                        .size(12.5_f32)
+                        .color(theme::TEXT_SECONDARY),
                 )
-                .clicked()
-                {
-                    action = Some(UiAction::Diagnose);
-                }
-            });
-        });
-
-        ui.add_space(8.0_f32);
-        ui.horizontal(|ui| {
-            let input_w = (ui.available_width() - 170.0_f32).max(160.0_f32);
+                .wrap(),
+            );
+            ui.add_space(8.0_f32);
+            if accent_button(
+                ui,
+                !state.busy,
+                "Проверить сайты",
+                theme::ACCENT_BLUE,
+                vec2(ui.available_width(), 34.0_f32),
+            )
+            .clicked()
+            {
+                action = Some(UiAction::Diagnose);
+            }
+            ui.add_space(8.0_f32);
             let resp = ui.add_sized(
-                vec2(input_w, 30.0_f32),
+                vec2(ui.available_width(), 34.0_f32),
                 egui::TextEdit::singleline(&mut state.diagnose_domain_input)
+                    .margin(egui::Margin::symmetric(10, 7))
                     .hint_text("Проверка одного домена (например, youtube.com)"),
             );
             let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if enter_pressed && !state.busy {
                 action = Some(UiAction::DiagnoseSingleDomain);
             }
-            if secondary_button(ui, !state.busy, "Проверить домен").clicked() {
+            ui.add_space(6.0_f32);
+            if secondary_button_sized(
+                ui,
+                !state.busy,
+                "Проверить домен",
+                vec2(ui.available_width(), 34.0_f32),
+            )
+            .clicked()
+            {
                 action = Some(UiAction::DiagnoseSingleDomain);
             }
-        });
+        } else {
+            let text_w = (ui.available_width() - 180.0_f32).max(180.0_f32);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(text_w, 0.0_f32),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(text_w);
+                        ui.label(RichText::new("Проверка сайтов").size(16.0_f32).strong());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Быстро проверяет, открываются ли YouTube, Discord, Roblox и X.",
+                                )
+                                .size(12.5_f32)
+                                .color(theme::TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    ui.add_space(4.0_f32);
+                    if accent_button(
+                        ui,
+                        !state.busy,
+                        "Проверить сайты",
+                        theme::ACCENT_BLUE,
+                        vec2(154.0_f32, 34.0_f32),
+                    )
+                    .clicked()
+                    {
+                        action = Some(UiAction::Diagnose);
+                    }
+                });
+            });
+
+            ui.add_space(8.0_f32);
+            ui.horizontal(|ui| {
+                let input_w = (ui.available_width() - 162.0_f32).max(160.0_f32);
+                let resp = ui.add_sized(
+                    vec2(input_w, 34.0_f32),
+                    egui::TextEdit::singleline(&mut state.diagnose_domain_input)
+                        .margin(egui::Margin::symmetric(10, 7))
+                        .hint_text("Проверка одного домена (например, youtube.com)"),
+                );
+                let enter_pressed =
+                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if enter_pressed && !state.busy {
+                    action = Some(UiAction::DiagnoseSingleDomain);
+                }
+                if secondary_button_sized(
+                    ui,
+                    !state.busy,
+                    "Проверить домен",
+                    vec2(154.0_f32, 34.0_f32),
+                )
+                .clicked()
+                {
+                    action = Some(UiAction::DiagnoseSingleDomain);
+                }
+            });
+        }
         if let Some(err) = &state.diagnose_domain_error {
             ui.label(RichText::new(err).size(11.5_f32).color(theme::ACCENT_RED));
         }
@@ -820,17 +1025,35 @@ fn friendly_voice_game_value(pill: &StatusPill) -> (&'static str, &str) {
     }
 }
 
-fn friendly_dns_value(pill: &StatusPill) -> (&'static str, &str) {
+fn format_dns_detail(detail: &str) -> String {
+    let mut pinned = None;
+    let mut failed = None;
+    for part in detail.split(',') {
+        let trimmed = part.trim();
+        if let Some(v) = trimmed.strip_prefix("pinned=") {
+            pinned = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = trimmed.strip_prefix("failed=") {
+            failed = v.trim().parse::<u64>().ok();
+        }
+    }
+    match (pinned, failed) {
+        (Some(p), Some(f)) if f > 0 => format!("Закреплено: {p} · сбой: {f} (автоповтор)"),
+        (Some(p), Some(_)) => format!("Закреплено адресов: {p}"),
+        _ => detail.to_owned(),
+    }
+}
+
+fn friendly_dns_value(pill: &StatusPill) -> (&'static str, String) {
     match pill.status {
-        PillStatus::Healthy => ("Включена", pill.detail.as_str()),
-        PillStatus::Warning => ("Частично", pill.detail.as_str()),
+        PillStatus::Healthy => ("Включена", format_dns_detail(&pill.detail)),
+        PillStatus::Warning => ("Частично", format_dns_detail(&pill.detail)),
         PillStatus::Unknown if pill.value.eq_ignore_ascii_case("Off") => {
-            ("Выключена", "DNS Pin отключён в настройках")
+            ("Выключена", "DNS Pin отключён в настройках".to_owned())
         }
         PillStatus::Unknown if pill.value.eq_ignore_ascii_case("N/A") => {
-            ("Ожидание", "Проверка DNS выполняется...")
+            ("Ожидание", "Проверка DNS выполняется...".to_owned())
         }
-        _ => ("Нет данных", "Защищённый DNS"),
+        _ => ("Нет данных", "Защищённый DNS".to_owned()),
     }
 }
 
@@ -850,7 +1073,7 @@ fn render_simple_card(
     ui: &mut Ui,
     icon: MetricIcon,
     title: &str,
-    (value, subtitle): (&str, &str),
+    (value, subtitle): (&str, impl AsRef<str>),
     status: PillStatus,
     show_chevron: bool,
 ) -> egui::Response {
@@ -878,17 +1101,20 @@ fn render_simple_card(
 
             if show_chevron {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("›")
-                            .size(22.0_f32)
-                            .color(theme::TEXT_SECONDARY),
+                    let (chev_rect, _) =
+                        ui.allocate_exact_size(vec2(16.0_f32, 24.0_f32), Sense::hover());
+                    theme::paint_chevron_right(
+                        ui.painter(),
+                        chev_rect.center(),
+                        12.0_f32,
+                        theme::TEXT_SECONDARY,
                     );
                 });
             }
         });
         ui.add_space(6.0_f32);
         ui.label(
-            RichText::new(subtitle)
+            RichText::new(subtitle.as_ref())
                 .size(12.0_f32)
                 .color(theme::TEXT_SECONDARY),
         );
@@ -1292,7 +1518,7 @@ pub fn render_calibrate_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiActio
                     ui.label(
                         RichText::new(format!("улучшено: {}", comp.improved))
                             .size(12.5_f32)
-                            .color(theme::ACCENT_GREEN),
+                            .color(theme::synced_color(ui.ctx(), theme::ACCENT_GREEN)),
                     );
                     ui.label(
                         RichText::new(format!("без изменений: {}", comp.kept_ok))
@@ -1742,11 +1968,14 @@ pub fn render_settings_tab(ui: &mut Ui, state: &mut GuiState) -> Option<UiAction
                 egui::Label::new(
                     RichText::new(&state.update_check.summary)
                         .size(13.0_f32)
-                        .color(if is_up_to_date_display {
-                            theme::ACCENT_GREEN
-                        } else {
-                            theme::ACCENT_AMBER
-                        }),
+                        .color(theme::synced_color(
+                            ui.ctx(),
+                            if is_up_to_date_display {
+                                theme::ACCENT_GREEN
+                            } else {
+                                theme::ACCENT_AMBER
+                            },
+                        )),
                 )
                 .wrap(),
             );

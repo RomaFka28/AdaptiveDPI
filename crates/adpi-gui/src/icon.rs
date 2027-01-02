@@ -1,7 +1,5 @@
 //! Embedded AdaptiveDPI window and taskbar icon loader backed by `docs/assets/logo.ico`.
 
-use eframe::egui;
-
 const LOGO_ICO: &[u8] = include_bytes!("../../../docs/assets/logo.ico");
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -52,6 +50,20 @@ pub fn extract_ico_png(ico: &[u8], preferred_size: u8) -> Option<&[u8]> {
 /// Decodes the official AdaptiveDPI application icon for window and taskbar display.
 #[must_use]
 pub fn load_app_icon() -> Option<egui::IconData> {
-    let png = extract_ico_png(LOGO_ICO, 128)?;
-    eframe::icon_data::from_png_bytes(png).ok()
+    let png_bytes = extract_ico_png(LOGO_ICO, 128)?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    let mut rgba = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut rgba).ok()?;
+    rgba.truncate(info.buffer_size());
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    Some(egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    })
 }
