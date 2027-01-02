@@ -62,7 +62,7 @@ pub enum UiAction {
     AddUserDomain,
     /// Remove a custom domain (`domains remove <domain>`).
     RemoveUserDomain,
-    /// Open redacted issue report preview modal before copying.
+    /// Copy the `SanitizeMode::Public`-redacted issue report directly to clipboard and show a toast.
     CopyIssueReport,
     /// Confirm copying the previewed issue report to clipboard.
     ConfirmCopyIssueReport,

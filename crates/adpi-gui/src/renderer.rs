@@ -395,8 +395,19 @@ impl Canvas {
             }
             let [x, y] = patch.pos.unwrap_or_default();
             let mut pixels = font.srgba_pixels(Some(0.45_f32));
-            for row in y..y + ph {
-                let start = row * self.atlas.width + x;
+            for row in y..y.saturating_add(ph) {
+                let Some(start) = row
+                    .checked_mul(self.atlas.width)
+                    .and_then(|r| r.checked_add(x))
+                else {
+                    break;
+                };
+                let Some(end) = start.checked_add(pw) else {
+                    break;
+                };
+                if end > self.atlas.alpha.len() || x.saturating_add(pw) > self.atlas.width {
+                    break;
+                }
                 for a in &mut self.atlas.alpha[start..start + pw] {
                     if let Some(px) = pixels.next() {
                         *a = px.a();
