@@ -39,7 +39,7 @@ fn clamp_output(output: &mut OutPacket, window_size: u16) {
         if view.tcp().is_none() {
             return;
         }
-        usize::from(view.ipv4().header_len)
+        view.ip_header_len()
     };
 
     let offset = ip_header_len + TCP_WINDOW_OFFSET;

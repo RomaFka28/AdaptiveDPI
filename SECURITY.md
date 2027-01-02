@@ -2,7 +2,7 @@
 
 ## Поддерживаемые версии
 
-Поддерживаемый релиз — v1.1.0. Версия v1.1.1 готовится к слиянию и ещё не опубликована. Installer и WinDivert trust anchor реализованы и проверены живьём; pinned release key и P-256 verifier подключены. Текущее состояние — docs/status.md.
+Поддерживаемый релиз — v1.2.2 (2027-01-02). Installer и WinDivert trust anchor реализованы и проверены живьём; pinned release key и P-256 verifier подключены, подпись релизов автоматизирована в CI (`ADPI_RELEASE_SIGNING_KEY`). Текущее состояние — docs/status.md.
 
 ## Сообщение об уязвимости
 
@@ -16,7 +16,7 @@ https://github.com/RomaFka28/AdaptiveDPI/security/advisories/new
 
 ## Драйверные тесты
 
-WinDivert и реальные packet-тесты разрешены только в изолированной VM со снапшотом или в отдельно согласованном окне с rollback. Hosted CI не загружает драйвер. Изменения routes, DNS, firewall, Secure Boot или test-signing требуют отдельного согласования.
+WinDivert и реальные packet-тесты разрешены только в отдельно согласованном живом окне на основной машине с планом отката (VM/Hyper-V не используются по решению владельца от 2026-12-22). Hosted CI не загружает драйвер. Изменения routes, DNS, firewall, Secure Boot или test-signing требуют отдельного согласования.
 
 ## Приватность
 

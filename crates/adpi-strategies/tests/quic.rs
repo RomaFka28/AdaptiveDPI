@@ -91,8 +91,8 @@ fn fake_initial_round_trips_through_the_production_parser() {
         let parsed = PacketView::parse(&record.bytes, &record.addr).expect("fake parses");
         let udp = parsed.udp().expect("fake is UDP");
         assert_eq!(udp.header.dst_port, QUIC_PORT);
-        assert_eq!(parsed.ipv4().ttl, 4, "the profile TTL is applied");
-        assert_eq!(parsed.ipv4().protocol, 17);
+        assert_eq!(parsed.ttl(), 4, "the profile TTL is applied");
+        assert_eq!(parsed.ip().protocol(), 17);
         assert!(
             udp.payload.len() >= 1200,
             "a client Initial datagram is at least 1200 bytes, got {}",

@@ -8,21 +8,27 @@ planned -> assigned -> implementing -> review-1 -> fix-1 -> review-2 -> ... -> d
 ~~~
 
 - planned: task is in the plan, no worktree yet.
-- assigned: Helium implementer subagent assigned, task branch/worktree created.
+- assigned: implementer subagent assigned, task branch/worktree created.
 - implementing: TDD edits (`RED -> GREEN`) in progress.
-- review-N: independent Helium delta reviewer reads the diff (or Neon director gate for phase/release).
-- fix-N: Helium fixer resolves findings (a fixer never reviews its own fix).
+- review-N: independent delta reviewer reads the diff (or director gate for phase/release).
+- fix-N: fixer resolves findings (a fixer never reviews its own fix).
 - done: completion rules in section 4 are met.
 - blocked: external dependency, access or approval is required.
 - parked: a Minor/finding is consciously deferred with a ruling.
 
 ## 2. Roles and Agent Architecture
 
-The workflow operates under the unified **Neon + Helium** model (Carbon and Hydrogen are no longer used):
+Use the column for the active environment. Hydrogen and Carbon are retired. Record the platform, model, effort and session in the ledger. Changing platforms does not permit self-review.
 
-- **Orchestrator & Director (`Neon`, `Gemini Neon (High)`)**: decomposes work into isolated mini-tasks, manages worktrees and `feature/task-N-...` branches, dispatches subagents, runs workspace-level checks (`cargo fmt`, `cargo check`, `cargo clippy -D warnings`, `cargo test`), merges approved branches, maintains `.superpowers/sdd/<plan-name>/progress.md`, and owns **Checkpoint 1** (plan architecture review) and **Checkpoint 2 / final director gate** for a phase or release.
-- **Implementer (`Helium` subagent, `Gemini Helium (Medium)` / `Gemini Helium (High)`)**: implements an isolated mini-task in its assigned worktree following TDD (`RED -> GREEN`) and runs local crate/target tests.
-- **Delta Reviewer (`Helium`, separate independent subagent session, `Gemini Helium (Medium)` / `Gemini Helium (High)`)**: verifies another agent's mini-task delta (`SPEC_COMPLIANT: yes`, `CRITICAL: 0`, `IMPORTANT: 0`). Iron rule: an implementer or fixer **never** reviews its own code or its own fix.
+| Role | Codex | Antigravity |
+|---|---|---|
+| Orchestration, architecture decisions, director gate | GPT-6.3 Astra (Low) | Gemini Neon (High) |
+| Implementation and fixes | GPT-6.2 Sol (Medium) | Gemini Helium (Medium) |
+| Independent delta review in a separate session | GPT-6.2 Sol (High) | Gemini Helium (High) |
+
+- **Orchestrator & Director**: decomposes work into isolated mini-tasks, manages worktrees and `feature/task-N-...` branches, dispatches subagents, runs workspace-level checks (`cargo fmt`, `cargo check`, `cargo clippy -D warnings`, `cargo test`), merges approved branches, maintains `.superpowers/sdd/<plan-name>/progress.md`, and owns **Checkpoint 1** (plan architecture review) and **Checkpoint 2 / final director gate** for a phase or release.
+- **Implementer**: implements an isolated mini-task in its assigned worktree following TDD (`RED -> GREEN`) and runs local crate/target tests.
+- **Delta Reviewer**: verifies another agent's mini-task delta (`SPEC_COMPLIANT: yes`, `CRITICAL: 0`, `IMPORTANT: 0`). Iron rule: an implementer or fixer **never** reviews its own code or its own fix.
 - Reviewer prompts are strictly neutral and delta-only: commit range (`BASE..HEAD`), file list, and what is claimed. Do not ask a reviewer to study the whole repository.
 - Do not keep an implementer/fixer in an unbounded fix loop.
 
@@ -44,18 +50,18 @@ Minor findings are recorded as deferred in the ledger and do not block the task.
 
 Gate requirements by class:
 
-- **Class A / Class B**: **1 clean delta review pass by an independent `Helium` reviewer** over `BASE..HEAD` (for test changes, mutation checks are mandatory).
+- **Class A / Class B**: **1 clean delta review pass by an independent reviewer** over `BASE..HEAD` (for test changes, mutation checks are mandatory).
 - **Class C**:
-  - **Mini-task gate**: **1 clean delta review pass by an independent `Helium` reviewer** on the task's final commit. Any fix after a review resets the pass and requires a fresh independent `Helium` delta review on the new commit.
-  - **Phase / release final gate**: **1 clean `Neon` director gate** over the aggregated final state of the phase/release. If `Neon` raises findings and a fix is applied: first pass a clean `Helium` delta review on the fix, then re-run the final `Neon` director gate.
+  - **Mini-task gate**: **1 clean delta review pass by an independent reviewer** on the task's final commit. Any fix after a review resets the pass and requires a fresh independent delta review on the new commit.
+  - **Phase / release final gate**: **1 clean director gate** over the aggregated final state of the phase/release. If the director raises findings and a fix is applied: first pass a clean delta review on the fix, then re-run the final director gate.
 
 ## 4. Task completion rule
 
 A task is done when:
 
-1. For **Class A / Class B**: an independent `Helium` delta reviewer has completed 1 clean review pass on the final commit (with mandatory mutation checks when tests changed).
-2. For **Class C**: an independent `Helium` delta reviewer has completed 1 clean review pass on the task's final commit (any fix after review resets the pass and requires a new independent `Helium` review).
-3. At phase or release closure (when Class C changes are included): `Neon` has passed the final director gate over the aggregated final state (if `Neon` finds issues, fix -> clean `Helium` delta review on the fix -> repeat `Neon` director gate).
+1. For **Class A / Class B**: an independent delta reviewer has completed 1 clean review pass on the final commit (with mandatory mutation checks when tests changed).
+2. For **Class C**: an independent delta reviewer has completed 1 clean review pass on the task's final commit (any fix after review resets the pass and requires a new independent review).
+3. At phase or release closure (when Class C changes are included): the director has passed the final director gate over the aggregated final state (if the director finds issues, fix -> clean delta review on the fix -> repeat director gate).
 4. The implementer/fixer session never reviewed its own code or fix.
 5. No Critical/Important findings remain open.
 6. The ledger contains commits, review range (`BASE..HEAD`), test evidence and deferred minors.
@@ -73,8 +79,8 @@ For each task record:
 ~~~text
 Task N: status
 Task N: branch/worktree
-Task N: implementer role/session (Helium)
-Task N: reviewer role/session (Helium / Neon) + diff path
+Task N: implementer role/session (platform, model, effort)
+Task N: reviewer role/session (platform, model, effort) + diff path
 Task N: findings (Critical/Important/Minor)
 Task N: fix round R/5
 Task N: test evidence
@@ -115,13 +121,14 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
 - Different tasks may be reviewed in parallel within the 10-subagent limit.
 - The reviewer does not edit code and does not run the full suite without a concrete reason.
 - The fixer gets the findings verbatim and the Orchestrator ruling.
-- After a fix, a fresh independent `Helium` session reviews the updated delta/fix commit (never the fixer itself).
+- After a fix, a fresh independent reviewer session reviews the updated delta/fix commit (never the fixer itself).
 
 ## 8. Evidence
 
 - TDD: RED command/output and GREEN command/output.
 - Orchestrator full suite: `cargo fmt`, `cargo check`, `cargo clippy -D warnings`, workspace `cargo test`, MSRV.
 - Live/driver: only with approval, a window, rollback and a saved transcript.
+- Installer lifecycle (install/upgrade/reboot/uninstall/NEG): live on the main machine only, per `docs/testing/maintenance-window.md`. No VMs (owner decision 2026-12-22).
 - Machine-local evidence lives in `.superpowers/sdd/<plan>/evidence/` and is not tracked in the repository.
 
 ## 9. Git and GitHub
@@ -129,10 +136,10 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
 - Commits only in task branches.
 - Push/PR after task review.
 - Merge only after the applicable gate in sections 3a–4 is clean on the final commit:
-  - **Class A / Class B**: 1 clean `Helium` delta review (mutation checks required for tests).
-  - **Class C**: 1 clean `Helium` delta review on the task's final commit; phase/release integration additionally requires a clean `Neon` director gate.
+  - **Class A / Class B**: 1 clean delta review (mutation checks required for tests).
+  - **Class C**: 1 clean delta review on the task's final commit; phase/release integration additionally requires a clean director gate.
 - Clean = `SPEC_COMPLIANT: yes`, `CRITICAL: 0`, `IMPORTANT: 0`. Minor findings do not block.
-- Any fix after a review resets the review pass and requires a fresh independent `Helium` delta review on the new commit (and if the fix followed a `Neon` gate, a repeat `Neon` gate after the clean `Helium` pass).
+- Any fix after a review resets the review pass and requires a fresh independent delta review on the new commit (and if the fix followed a director gate, a repeat director gate after the clean pass).
 - Before any merge and before any push to GitHub, refresh every text document
   (README, docs/spec, decisions, security-review, release notes and
   checklist, runbooks, installer README, PROGRESS.md) so it matches the code and

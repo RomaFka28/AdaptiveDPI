@@ -204,6 +204,7 @@ fn quic_config(allowed: &str, ttl: u8, repeats: u8) -> PipelineConfig {
             allowlist: RuleCandidates::from_exact(exact),
             fragment_bytes: 0,
             voice: None,
+            udplen_increment: None,
         }),
         ..PipelineConfig::default()
     }
@@ -291,7 +292,7 @@ fn allowlisted_sni_sends_fakes_then_the_original_once() {
     for fake in &sent[..3] {
         assert!(fake.addr.impostor, "fakes are impostor packets");
         let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
-        assert_eq!(view.ipv4().ttl, 4);
+        assert_eq!(view.ttl(), 4);
         let initial = parse_quic_initial(view.udp().expect("UDP").payload).expect("fake decrypts");
         assert_eq!(initial.sni.as_deref(), Some(DECOY_HOST));
     }
@@ -1595,6 +1596,7 @@ fn voice_branch_sends_fakes_then_the_original_once() {
             allowlist: RuleCandidates::from_exact(BTreeMap::new()),
             fragment_bytes: 0,
             voice: Some(VoiceFakeProfile::new(3, 6).expect("voice profile")),
+            udplen_increment: None,
         }),
         ..PipelineConfig::default()
     };
@@ -1610,7 +1612,7 @@ fn voice_branch_sends_fakes_then_the_original_once() {
     for fake in &sent[..6] {
         assert!(fake.addr.impostor, "fakes are impostor packets");
         let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
-        assert_eq!(view.ipv4().ttl, 3);
+        assert_eq!(view.ttl(), 3);
         let udp = view.udp().expect("fake is UDP");
         assert_eq!(udp.header.dst_port, 50_000);
         assert_eq!(udp.payload.len(), 1200);
@@ -1637,6 +1639,7 @@ fn a_udp_port_outside_the_voice_ranges_stays_direct() {
             allowlist: RuleCandidates::from_exact(BTreeMap::new()),
             fragment_bytes: 0,
             voice: Some(VoiceFakeProfile::new(3, 6).expect("voice profile")),
+            udplen_increment: None,
         }),
         ..PipelineConfig::default()
     };
@@ -1668,6 +1671,7 @@ fn voice_config() -> PipelineConfig {
             allowlist: RuleCandidates::from_exact(BTreeMap::new()),
             fragment_bytes: 0,
             voice: Some(VoiceFakeProfile::new(3, 6).expect("voice profile")),
+            udplen_increment: None,
         }),
         ..PipelineConfig::default()
     }
@@ -1741,17 +1745,17 @@ fn a_media_payload_is_not_faked() {
 fn voice_fake_copies_the_captured_ttl_and_identification() {
     let packet = udp_packet(50_000, &voice_discovery());
     let view = PacketView::parse(&packet.bytes, &packet.addr).expect("packet parses");
-    assert_eq!(view.ipv4().identification, 0x1234);
-    assert_eq!(view.ipv4().ttl, 64);
+    assert_eq!(view.ipv4().expect("IPv4 header").identification, 0x1234);
+    assert_eq!(view.ttl(), 64);
 
     let profile = VoiceFakeProfile::new(0, 1).expect("ttl 0 is valid");
     let fakes = adpi_strategies::voice_fake::fake_datagrams(&view, profile);
     assert_eq!(fakes.len(), 1, "one fake datagram per repeat");
 
     let fake = PacketView::parse(&fakes[0].bytes, &fakes[0].address).expect("fake parses");
-    assert_eq!(fake.ipv4().ttl, 64, "ttl 0 keeps the captured TTL");
+    assert_eq!(fake.ttl(), 64, "ttl 0 keeps the captured TTL");
     assert_eq!(
-        fake.ipv4().identification,
+        fake.ipv4().expect("IPv4 header").identification,
         0x1234,
         "the decoy reuses the captured identification"
     );
@@ -1768,6 +1772,7 @@ fn quic_drop_mode_drops_allowlisted_initial_and_forwards_unlisted() {
             allowlist: RuleCandidates::from_exact(exact),
             fragment_bytes: 0,
             voice: None,
+            udplen_increment: None,
         }),
         ..PipelineConfig::default()
     };
@@ -1818,6 +1823,7 @@ fn quic_icmp_unreachable_mode_injects_inbound_icmp_and_drops_allowlisted_initial
             allowlist: RuleCandidates::from_exact(exact),
             fragment_bytes: 0,
             voice: None,
+            udplen_increment: None,
         }),
         ..PipelineConfig::default()
     };
@@ -1887,7 +1893,7 @@ fn raknet_handshake_on_port_49152_triggers_fakes_while_game_data_passes_direct()
     for fake in &sent[..6] {
         assert!(fake.addr.impostor, "fakes are impostor packets");
         let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
-        assert_eq!(view.ipv4().ttl, 3);
+        assert_eq!(view.ttl(), 3);
         let udp = view.udp().expect("fake is UDP");
         assert_eq!(udp.header.dst_port, 49_152);
         assert_eq!(udp.payload.len(), 1200);
@@ -2386,4 +2392,186 @@ fn udp_voice_pipeline_tracks_class_and_first_reply_metric() {
         1,
         "only the first server reply increments the voice reply metric"
     );
+}
+
+fn initial_v2_with_dcid_and_pn(
+    dcid: &[u8],
+    fragments: &[(u64, &[u8])],
+    packet_number: u64,
+) -> Vec<u8> {
+    use adpi_packet::quic::QUIC_VERSION_2;
+    use adpi_packet::quic_crypto::quic_v2_initial_keys;
+
+    assert!(dcid.len() <= 20);
+    let (keys, _) = quic_v2_initial_keys(dcid);
+    let packet_number_len = 4usize;
+
+    let mut header = vec![0xd3];
+    header.extend_from_slice(&QUIC_VERSION_2.to_be_bytes());
+    header.push(dcid.len() as u8);
+    header.extend_from_slice(dcid);
+    header.push(0); // scid len
+    header.push(0); // token len
+
+    let mut frames = Vec::new();
+    for (offset, data) in fragments {
+        frames.push(0x06);
+        write_varint(&mut frames, *offset as usize);
+        write_varint(&mut frames, data.len());
+        frames.extend_from_slice(data);
+    }
+    let overhead = header.len() + 2 + packet_number_len + 16;
+    let datagram_len = (frames.len() + overhead).max(1200);
+    let plaintext_len = datagram_len - overhead;
+    frames.resize(plaintext_len, 0x00);
+
+    write_varint(&mut header, packet_number_len + plaintext_len + 16);
+    let packet_number_offset = header.len();
+    header.extend_from_slice(&packet_number.to_be_bytes()[4..]);
+
+    let nonce = quic_nonce(&keys.iv, packet_number);
+    let sealed = aes128_gcm_seal(&keys.key, &nonce, &header, &frames);
+    let mut packet = header;
+    packet.extend_from_slice(&sealed);
+
+    let sample: [u8; 16] = packet[packet_number_offset + 4..packet_number_offset + 20]
+        .try_into()
+        .expect("sample");
+    let mask = aes128_header_protection_mask(&keys.hp, &sample);
+    packet[0] ^= mask[0] & 0x0f;
+    for (index, byte) in packet[packet_number_offset..packet_number_offset + packet_number_len]
+        .iter_mut()
+        .enumerate()
+    {
+        *byte ^= mask[1 + index];
+    }
+    packet
+}
+
+#[test]
+fn quic_v2_per_domain_action_overrides_global_fake() {
+    let mut exact = BTreeMap::new();
+    exact.insert(domain("youtube.com"), vec![StrategyId::new("direct")]);
+    exact.insert(domain("example.com"), vec![StrategyId::new("direct")]);
+    let mut index = adpi_core::rules::RuleIndex::default();
+    index.set_quic_action_exact(domain("youtube.com"), adpi_core::QuicAction::Drop);
+
+    let config = PipelineConfig {
+        quic: Some(QuicPipelineConfig {
+            action: adpi_core::QuicAction::Fake,
+            fake: Some(QuicFakeProfile::new(domain(DECOY_HOST), 3, 1).expect("valid fake profile")),
+            allowlist: RuleCandidates::new(exact, index),
+            fragment_bytes: 0,
+            voice: None,
+            udplen_increment: None,
+        }),
+        ..PipelineConfig::default()
+    };
+
+    let yt_hello = client_hello("youtube.com", 0);
+    let yt_initial = initial_v2_with_dcid_and_pn(&CONNECTION_ID, &[(0, &yt_hello)], 1);
+    let ex_hello = client_hello("example.com", 0);
+    let ex_initial = initial_v2_with_dcid_and_pn(&CONNECTION_ID, &[(0, &ex_hello)], 2);
+
+    let yt_packet = udp_packet(QUIC_PORT, &yt_initial);
+    let ex_packet = udp_packet(QUIC_PORT, &ex_initial);
+
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(vec![yt_packet, ex_packet.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Dropped);
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(ex_packet)
+    );
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        1,
+        "example.com inherits global fake action on QUIC v2"
+    );
+    assert_eq!(
+        metrics.counter(METRIC_UDP_TRANSFORMED),
+        1,
+        "only example.com was transformed with fake"
+    );
+}
+
+#[test]
+fn voice_branch_applies_udplen_increment_and_fails_open() {
+    let payload = voice_discovery();
+    let packet = udp_packet(50_000, &payload);
+    let orig_len = packet.bytes.len();
+    let config = PipelineConfig {
+        quic: Some(QuicPipelineConfig {
+            action: adpi_core::QuicAction::Fake,
+            fake: None,
+            allowlist: RuleCandidates::from_exact(BTreeMap::new()),
+            fragment_bytes: 0,
+            voice: Some(VoiceFakeProfile::new(3, 2).expect("voice profile")),
+            udplen_increment: Some(8),
+        }),
+        ..PipelineConfig::default()
+    };
+
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(vec![packet]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    match pipeline.run_next().unwrap() {
+        PipelineStep::Forwarded(sent) => {
+            assert_eq!(sent.bytes.len(), orig_len + 8);
+        }
+        other => panic!("expected padded Forwarded packet, got {other:?}"),
+    }
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+}
+
+#[test]
+fn udplen_and_ipfrag_strategy_profiles_apply_and_fail_open() {
+    use adpi_strategies::{IpFragProfile, Strategy, StrategyProfile, UdpLenProfile};
+
+    let udplen_strategy = Strategy::new(
+        StrategyId::new("udp_pad"),
+        StrategyProfile::UdpLen(UdpLenProfile::new(8).expect("valid udplen")),
+    );
+    let packet = udp_packet(50_000, &voice_discovery());
+    let view = PacketView::parse(&packet.bytes, &packet.addr).expect("valid view");
+    let plan = udplen_strategy.apply(&view);
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.outputs[0].bytes.len(), packet.bytes.len() + 8);
+
+    // Oversized MTU falls back to fail-open direct.
+    let too_big_strategy = Strategy::new(
+        StrategyId::new("udp_pad_big"),
+        StrategyProfile::UdpLen(UdpLenProfile::with_max_mtu(8, 576).expect("valid udplen")),
+    );
+    let large_payload = vec![0u8; 600];
+    let large_packet = udp_packet(50_000, &large_payload);
+    let large_view =
+        PacketView::parse(&large_packet.bytes, &large_packet.addr).expect("valid view");
+    let fallback_plan = too_big_strategy.apply(&large_view);
+    assert!(
+        fallback_plan.outputs.is_empty() || fallback_plan.outputs[0].bytes == *large_packet.bytes
+    );
+
+    let ipfrag_strategy = Strategy::new(
+        StrategyId::new("udp_frag"),
+        StrategyProfile::IpFrag(IpFragProfile::new(None, Some(8), false).expect("valid ipfrag")),
+    );
+    let frag_plan = ipfrag_strategy.apply(&view);
+    assert_eq!(frag_plan.outputs.len(), 2);
 }

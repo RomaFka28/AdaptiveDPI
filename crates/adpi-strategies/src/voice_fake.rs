@@ -210,8 +210,11 @@ pub fn fake_datagrams(packet: &PacketView<'_>, profile: VoiceFakeProfile) -> Vec
     if !is_discovery_payload(udp.payload) {
         return Vec::new();
     }
+    let Some(ipv4) = packet.ipv4() else {
+        return Vec::new();
+    };
     let ttl = if profile.ttl() == 0 {
-        packet.ipv4().ttl
+        ipv4.ttl
     } else {
         profile.ttl()
     };
@@ -228,7 +231,7 @@ pub fn fake_datagrams(packet: &PacketView<'_>, profile: VoiceFakeProfile) -> Vec
                 udp.header.dst_port,
                 ttl,
                 &body,
-                Some(packet.ipv4().identification),
+                Some(ipv4.identification),
             ) else {
                 return Vec::new();
             };
@@ -237,7 +240,7 @@ pub fn fake_datagrams(packet: &PacketView<'_>, profile: VoiceFakeProfile) -> Vec
                 .collect()
         }
         VoiceFakeMode::PreJunk => {
-            let base_id = packet.ipv4().identification;
+            let base_id = ipv4.identification;
             let count = 1 + 2 * usize::from(profile.repeats());
             let mut fakes = Vec::with_capacity(count);
             let mut seq_idx: u16 = 0;
@@ -269,7 +272,9 @@ fn decoy_host() -> DomainName {
 
 /// Deterministic 8-byte connection ID for the fake Initial.
 fn flow_connection_id(packet: &PacketView<'_>) -> [u8; 8] {
-    let ipv4 = packet.ipv4();
+    let Some(ipv4) = packet.ipv4() else {
+        return [0; 8];
+    };
     let Some(udp) = packet.udp() else {
         return [0; 8];
     };
@@ -461,7 +466,7 @@ mod tests {
         let addr = adpi_model::PacketAddr::outbound();
         let raw = build_udp_packet(&discovery());
         let view = adpi_packet::PacketView::parse(&raw, &addr).expect("parse");
-        let base_id = view.ipv4().identification;
+        let base_id = view.ipv4().unwrap().identification;
         let profile = super::VoiceFakeProfile::with_mode(4, 2, super::VoiceFakeMode::PreJunk, 5)
             .expect("profile");
         assert_eq!(profile.mode(), super::VoiceFakeMode::PreJunk);
@@ -483,9 +488,9 @@ mod tests {
                 u16::from_be_bytes([fake.bytes[10], fake.bytes[11]]),
                 adpi_packet::ipv4_header_checksum(&fake.bytes).expect("ipv4 csum")
             );
-            assert_eq!(parsed.ipv4().ttl, 4);
+            assert_eq!(parsed.ttl(), 4);
             assert_eq!(
-                parsed.ipv4().identification,
+                parsed.ipv4().unwrap().identification,
                 base_id.wrapping_add(u16::try_from(idx).expect("idx"))
             );
             assert_eq!(parsed.udp().expect("udp").payload, want);

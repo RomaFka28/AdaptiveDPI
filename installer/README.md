@@ -1,6 +1,6 @@
 # Installer policy
 
-Статус: **1.0.0 (опубликован)**. Актуальное состояние — [docs/status.md](../docs/status.md).
+Статус: **актуально для v1.2.2 (2027-01-02)**. Актуальное состояние — [docs/status.md](../docs/status.md).
 `adpi-cli.exe` содержит настоящие локальные SCM-команды
 `install`, `start`, `stop` и `uninstall`: они копируют только собственные
 файлы, создают demand-start-службу AdaptiveDPI от LocalSystem и удаляют только

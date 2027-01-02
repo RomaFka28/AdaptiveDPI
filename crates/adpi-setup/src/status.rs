@@ -1453,6 +1453,13 @@ impl CliSource {
                     return;
                 };
                 if summary["saved"] != true {
+                    if let Some(reason) = summary["apply_blocked_reason"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        println!("Применение заблокировано: {reason}");
+                    }
                     return;
                 }
                 let Some(target) = summary["new_version"].as_u64() else {

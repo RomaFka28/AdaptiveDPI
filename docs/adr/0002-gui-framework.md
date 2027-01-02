@@ -5,6 +5,8 @@
 - **Задача:** T4.1 (Phase 4, Wave 6 — нативный Rust Desktop GUI поверх `adpi-ipc`)
 - **Связанные документы:** `docs/adr/0001-windivert-binding.md`, `.github/workflows/ci.yml`, `rust-toolchain.toml`
 
+- **Обновление 2027-01-02 (`v1.2.2`):** абстракция `src/tray.rs` и системный трей Windows намеренно удалены по принципу «включил и забыл» (GUI запускается по ярлыку и закрывается сразу без удержания в трее; служба продолжает работать в фоне).
+
 ## Контекст
 
 Для AdaptiveDPI нужен лёгкий нативный Desktop GUI (`crates/adpi-gui`), который:

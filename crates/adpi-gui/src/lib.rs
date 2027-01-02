@@ -1,7 +1,7 @@
-//! Native desktop GUI crate for AdaptiveDPI built on `egui`/`eframe` and `adpi-ipc`.
+//! Native desktop GUI crate for AdaptiveDPI built on Silk CPU renderer (`egui`/`winit`) and `adpi-ipc`.
 //!
 //! All domain models, IPC protocol mapping, Verdict Board classification,
-//! strategy Ladder sorting, tray state abstraction, and secret redaction live in
+//! strategy Ladder sorting, and secret redaction live in
 //! pure headless modules so they can be verified without a window or GPU.
 
 pub mod app;
@@ -9,9 +9,9 @@ pub mod icon;
 pub mod ipc_client;
 pub mod model;
 pub mod redact;
+pub mod renderer;
 pub mod state;
 pub mod theme;
-pub mod tray;
 pub mod views;
 
 pub use app::AdaptiveDpiApp;
@@ -21,7 +21,6 @@ pub use model::{
 };
 pub use redact::{format_issue_report, redact_secrets};
 pub use state::GuiState;
-pub use tray::{NoopTrayController, TrayController, TrayMenuAction, TrayState, TrayStatusKind};
 
 #[cfg(test)]
 mod tests {
@@ -37,7 +36,6 @@ mod tests {
     use crate::model::{classify_verdict, GuiMode, PillStatus, SelectionEntry, VerdictKind};
     use crate::redact::{format_issue_report, redact_secrets};
     use crate::state::GuiState;
-    use crate::tray::{NoopTrayController, TrayController, TrayStatusKind};
 
     fn response_frame(request_id: u64, ok: bool, data: Option<serde_json::Value>) -> Vec<u8> {
         let resp = if ok {
@@ -130,7 +128,6 @@ mod tests {
         assert!(state.service_available);
         assert_eq!(state.primary_button_label(), "Приостановить защиту");
         assert_eq!(state.primary_action(), CliAction::Pause);
-        assert_eq!(state.tray.status, TrayStatusKind::Active);
 
         let pills = state.status_pills();
         assert_eq!(pills[0].label, "Pipeline");
@@ -266,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn handles_unavailable_service_and_tray_sync() {
+    fn handles_unavailable_service() {
         let (client_transport, mut server_transport) = MemoryTransport::pair();
         server_transport.close();
 
@@ -283,12 +280,6 @@ mod tests {
         assert_eq!(state.primary_button_label(), "Включить службу");
         assert_eq!(state.primary_action(), CliAction::StartService);
         assert_eq!(state.status_pills()[0].status, PillStatus::Offline);
-        assert_eq!(state.tray.status, TrayStatusKind::Offline);
-
-        let mut tray = NoopTrayController::new();
-        tray.update(&state.tray);
-        assert_eq!(tray.last_state(), Some(&state.tray));
-        assert_eq!(tray.poll_action(), None);
     }
 
     #[test]
@@ -626,23 +617,23 @@ mod tests {
     #[test]
     fn simple_status_headline_matches_service_state() {
         let mut state = GuiState::new();
-        assert_eq!(state.service_status_headline(), "Служба недоступна");
+        assert_eq!(state.service_status_headline(), "Служба не запущена");
         assert_eq!(state.primary_button_label(), "Включить службу");
         assert_eq!(state.primary_action(), CliAction::StartService);
 
         state.apply_status_json(&serde_json::json!({ "paused": false }));
-        assert_eq!(state.service_status_headline(), "Защита активна");
+        assert_eq!(state.service_status_headline(), "Работает");
         assert_eq!(state.primary_button_label(), "Приостановить защиту");
         assert_eq!(state.primary_action(), CliAction::Pause);
 
         state.apply_status_json(&serde_json::json!({ "paused": true }));
-        assert_eq!(state.service_status_headline(), "Служба на паузе");
+        assert_eq!(state.service_status_headline(), "Пауза вручную");
         assert_eq!(state.primary_button_label(), "Возобновить защиту");
         assert_eq!(state.primary_action(), CliAction::Resume);
 
         state
             .apply_status_json(&serde_json::json!({ "paused": false, "fatal": "WinDivert error" }));
-        assert_eq!(state.service_status_headline(), "Ошибка pipeline");
+        assert_eq!(state.service_status_headline(), "Отказ WinDivert");
     }
 
     #[test]
@@ -810,45 +801,30 @@ mod tests {
     }
 
     #[test]
-    fn liquid_glass_geometry_bounds_and_mood_accents() {
-        let rect = eframe::egui::Rect::from_min_size(
-            eframe::egui::pos2(10.0_f32, 20.0_f32),
-            eframe::egui::vec2(200.0_f32, 100.0_f32),
-        );
-        let pts = crate::theme::rounded_rect_perimeter_points(rect, 16.0_f32, 6);
-        assert!(!pts.is_empty());
-        for p in &pts {
-            assert!(
-                p.x >= rect.left() - 0.01_f32
-                    && p.x <= rect.right() + 0.01_f32
-                    && p.y >= rect.top() - 0.01_f32
-                    && p.y <= rect.bottom() + 0.01_f32,
-                "point out of bounds: {p:?} for {rect:?}"
-            );
-        }
-
-        let zero_pts = crate::theme::rounded_rect_perimeter_points(rect, 0.0_f32, 6);
-        assert_eq!(zero_pts.len(), 4);
-        let huge_pts = crate::theme::rounded_rect_perimeter_points(rect, 999.0_f32, 4);
-        assert!(!huge_pts.is_empty());
-        assert!(crate::theme::rounded_rect_perimeter_points(
-            eframe::egui::Rect::NOTHING,
-            8.0_f32,
-            4
-        )
-        .is_empty());
-
+    fn silk_mood_accents_and_tones_are_distinct() {
         let a = crate::theme::mood_accent(crate::theme::BackdropMood::Active);
         let p = crate::theme::mood_accent(crate::theme::BackdropMood::Paused);
         let o = crate::theme::mood_accent(crate::theme::BackdropMood::Offline);
         assert_ne!(a, p);
+        assert_eq!(
+            crate::theme::mood_tone(crate::theme::BackdropMood::Active),
+            0.0
+        );
+        assert_eq!(
+            crate::theme::mood_tone(crate::theme::BackdropMood::Paused),
+            1.0
+        );
+        assert_eq!(
+            crate::theme::mood_tone(crate::theme::BackdropMood::Offline),
+            2.0
+        );
         assert_ne!(a, o);
         assert_ne!(p, o);
     }
 
     #[test]
     fn headless_static_layout_stays_within_window_bounds() {
-        let ctx = eframe::egui::Context::default();
+        let ctx = egui::Context::default();
         let w = 1040.0_f32;
         let h = 680.0_f32;
         let mut base_state = GuiState::new();
@@ -870,6 +846,7 @@ mod tests {
             is_active: true,
         });
 
+        base_state.last_action_slot = Some(crate::model::ActionSlot::Clash);
         base_state.last_action_label = Some("Статус Clash Verge".to_owned());
         base_state.last_action_summary = Some(
             "Профиль уже настроен: добавлено 36 DIRECT-правил, резервная копия есть.".to_owned(),
@@ -878,51 +855,43 @@ mod tests {
             Some(r#"{"patched":true,"managed_rule_count":36,"backup_exists":true}"#.to_owned());
 
         for tab in crate::model::NavTab::ALL {
-            let input = eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(
-                    eframe::egui::pos2(0.0_f32, 0.0_f32),
-                    eframe::egui::vec2(w, h),
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0_f32, 0.0_f32),
+                    egui::vec2(w, h),
                 )),
                 ..Default::default()
             };
             let output = ctx.run(input, |ctx| {
                 let mut st = base_state.clone();
                 st.set_tab(tab);
-                eframe::egui::CentralPanel::default()
-                    .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
                     .show(ctx, |ui| {
-                        crate::theme::paint_window_backdrop(
-                            ui.painter(),
-                            ctx.screen_rect(),
-                            18.0_f32,
-                            crate::theme::BackdropMood::Active,
-                        );
                         let total = ui.max_rect();
                         let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
-                        let sidebar_rect = eframe::egui::Rect::from_min_max(
+                        let sidebar_rect = egui::Rect::from_min_max(
                             total.min,
-                            eframe::egui::pos2(total.left() + sidebar_w, total.bottom()),
+                            egui::pos2(total.left() + sidebar_w, total.bottom()),
                         );
-                        let content_rect = eframe::egui::Rect::from_min_max(
-                            eframe::egui::pos2(sidebar_rect.right() + 14.0_f32, total.top()),
+                        let content_rect = egui::Rect::from_min_max(
+                            egui::pos2(sidebar_rect.right() + 14.0_f32, total.top()),
                             total.max,
                         );
-                        let mut s_ui =
-                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(sidebar_rect));
+                        let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(sidebar_rect));
                         let _ = crate::views::render_sidebar(
                             &mut s_ui,
                             &mut st,
                             crate::theme::BackdropMood::Active,
                         );
-                        let mut c_ui =
-                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(content_rect));
-                        crate::theme::render_titlebar_drag_strip(
+                        let mut c_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+                        crate::theme::render_silk_header(
                             &mut c_ui,
                             tab.label(),
                             Some(("Активна", crate::theme::ACCENT_GREEN)),
                         );
                         c_ui.add_space(6.0_f32);
-                        eframe::egui::ScrollArea::vertical()
+                        egui::ScrollArea::vertical()
                             .id_salt(("test_scroll", tab.label()))
                             .auto_shrink([false, false])
                             .show(&mut c_ui, |ui| {
@@ -930,7 +899,7 @@ mod tests {
                                     crate::model::NavTab::Overview => {
                                         crate::views::render_overview_tab(
                                             ui,
-                                            &st,
+                                            &mut st,
                                             crate::theme::BackdropMood::Active,
                                         )
                                     }
@@ -961,11 +930,11 @@ mod tests {
                         "unclipped right-edge overflow on {tab:?}: {raw:?} > {w}"
                     );
                 }
-                if let eframe::egui::Shape::Text(t) = &clipped.shape {
+                if let egui::Shape::Text(t) = &clipped.shape {
                     if t.galley.text() == "Активна" {
                         found_title_badge = true;
                         assert!(
-                            raw.min.x > w * 0.6_f32 && raw.max.x <= w,
+                            raw.min.x > 200.0_f32 && raw.max.x <= w,
                             "titlebar status badge misplaced on {tab:?}: {raw:?}"
                         );
                     }
@@ -1025,10 +994,10 @@ mod tests {
             crate::model::NavTab::Overview,
             crate::model::NavTab::ClashVerge,
         ] {
-            let input = eframe::egui::RawInput {
-                screen_rect: Some(eframe::egui::Rect::from_min_size(
-                    eframe::egui::pos2(0.0_f32, 0.0_f32),
-                    eframe::egui::vec2(w, h),
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0_f32, 0.0_f32),
+                    egui::vec2(w, h),
                 )),
                 ..Default::default()
             };
@@ -1036,18 +1005,17 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 let mut st = clean_state.clone();
                 st.set_tab(tab);
-                eframe::egui::CentralPanel::default()
-                    .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
                     .show(ctx, |ui| {
                         let total = ui.max_rect();
                         let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
-                        let content_rect = eframe::egui::Rect::from_min_max(
-                            eframe::egui::pos2(total.left() + sidebar_w + 14.0_f32, total.top()),
+                        let content_rect = egui::Rect::from_min_max(
+                            egui::pos2(total.left() + sidebar_w + 14.0_f32, total.top()),
                             total.max,
                         );
-                        let mut c_ui =
-                            ui.new_child(eframe::egui::UiBuilder::new().max_rect(content_rect));
-                        crate::theme::render_titlebar_drag_strip(
+                        let mut c_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+                        crate::theme::render_silk_header(
                             &mut c_ui,
                             tab.label(),
                             Some(("Активна", crate::theme::ACCENT_GREEN)),
@@ -1056,7 +1024,7 @@ mod tests {
                         let _ = match tab {
                             crate::model::NavTab::Overview => crate::views::render_overview_tab(
                                 &mut c_ui,
-                                &st,
+                                &mut st,
                                 crate::theme::BackdropMood::Active,
                             ),
                             crate::model::NavTab::ClashVerge => {
@@ -1256,6 +1224,7 @@ mod tests {
 
         assert_eq!(CliAction::from_elevated_verb("status"), None);
         assert_eq!(CliAction::from_elevated_verb("uninstall"), None);
+        assert_eq!(CliAction::from_elevated_verb("voice-enable-extra"), None);
         assert_eq!(parse_elevated_action_args(&[]), Ok(None));
         assert!(parse_elevated_action_args(&["--elevated-action".to_owned()]).is_err());
         assert!(parse_elevated_action_args(&[
@@ -1444,30 +1413,30 @@ mod tests {
         assert_eq!(app.state().autostart_enabled, Some(false));
 
         // Simulate clicking the «Включить службу» button through handle_action.
-        let ctx = eframe::egui::Context::default();
-        let screen = eframe::egui::Rect::from_min_size(
-            eframe::egui::pos2(0.0_f32, 0.0_f32),
-            eframe::egui::vec2(1040.0_f32, 680.0_f32),
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(
+            egui::pos2(0.0_f32, 0.0_f32),
+            egui::vec2(1040.0_f32, 680.0_f32),
         );
         let mut button_pos = None;
         let mut seen_enable_service = false;
         let output = ctx.run(
-            eframe::egui::RawInput {
+            egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
             |ctx| {
-                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = crate::views::render_overview_tab(
                         ui,
-                        app.state(),
+                        app.state_mut(),
                         crate::theme::BackdropMood::Offline,
                     );
                 });
             },
         );
         for clipped in &output.shapes {
-            if let eframe::egui::Shape::Text(t) = &clipped.shape {
+            if let egui::Shape::Text(t) = &clipped.shape {
                 if t.galley.text() == "Включить службу" {
                     seen_enable_service = true;
                     button_pos = Some(clipped.shape.visual_bounding_rect().center());
@@ -1478,24 +1447,24 @@ mod tests {
         let click_pos = button_pos.expect("button position");
 
         let _ = ctx.run(
-            eframe::egui::RawInput {
+            egui::RawInput {
                 screen_rect: Some(screen),
                 events: vec![
-                    eframe::egui::Event::PointerMoved(click_pos),
-                    eframe::egui::Event::PointerButton {
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
                         pos: click_pos,
-                        button: eframe::egui::PointerButton::Primary,
+                        button: egui::PointerButton::Primary,
                         pressed: true,
-                        modifiers: eframe::egui::Modifiers::NONE,
+                        modifiers: egui::Modifiers::NONE,
                     },
                 ],
                 ..Default::default()
             },
             |ctx| {
-                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ctx, |ui| {
                     let _ = crate::views::render_overview_tab(
                         ui,
-                        app.state(),
+                        app.state_mut(),
                         crate::theme::BackdropMood::Offline,
                     );
                 });
@@ -1503,21 +1472,21 @@ mod tests {
         );
         let mut triggered = None;
         let _ = ctx.run(
-            eframe::egui::RawInput {
+            egui::RawInput {
                 screen_rect: Some(screen),
-                events: vec![eframe::egui::Event::PointerButton {
+                events: vec![egui::Event::PointerButton {
                     pos: click_pos,
-                    button: eframe::egui::PointerButton::Primary,
+                    button: egui::PointerButton::Primary,
                     pressed: false,
-                    modifiers: eframe::egui::Modifiers::NONE,
+                    modifiers: egui::Modifiers::NONE,
                 }],
                 ..Default::default()
             },
             |ctx| {
-                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ctx, |ui| {
                     triggered = crate::views::render_overview_tab(
                         ui,
-                        app.state(),
+                        app.state_mut(),
                         crate::theme::BackdropMood::Offline,
                     );
                 });
@@ -1905,7 +1874,7 @@ mod tests {
         }
 
         let mut app = AdaptiveDpiApp::with_runner(Arc::new(SilentMockRunner));
-        let ctx = eframe::egui::Context::default();
+        let ctx = egui::Context::default();
         app.trigger_ui_action(
             &ctx,
             crate::views::UiAction::SelectTab(crate::model::NavTab::Expert),
@@ -1925,33 +1894,32 @@ mod tests {
 
     #[test]
     fn sidebar_update_button_renders_within_bounds_when_update_available() {
-        let ctx = eframe::egui::Context::default();
+        let ctx = egui::Context::default();
         let w = 1040.0_f32;
         let h = 680.0_f32;
         let mut st = GuiState::new();
         st.apply_update_check_json(r#"{"check_only":true,"available":"9.9.9","up_to_date":false}"#);
         assert_eq!(st.available_update_version(), Some("9.9.9"));
 
-        let input = eframe::egui::RawInput {
-            screen_rect: Some(eframe::egui::Rect::from_min_size(
-                eframe::egui::pos2(0.0_f32, 0.0_f32),
-                eframe::egui::vec2(w, h),
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0_f32, 0.0_f32),
+                egui::vec2(w, h),
             )),
             ..Default::default()
         };
         let mut rendered_update_text = false;
         let output = ctx.run(input, |ctx| {
-            eframe::egui::CentralPanel::default()
-                .frame(eframe::egui::Frame::NONE.inner_margin(eframe::egui::Margin::same(12)))
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
                 .show(ctx, |ui| {
                     let total = ui.max_rect();
                     let sidebar_w = 212.0_f32.min(total.width() * 0.34_f32);
-                    let sidebar_rect = eframe::egui::Rect::from_min_max(
+                    let sidebar_rect = egui::Rect::from_min_max(
                         total.min,
-                        eframe::egui::pos2(total.left() + sidebar_w, total.bottom()),
+                        egui::pos2(total.left() + sidebar_w, total.bottom()),
                     );
-                    let mut s_ui =
-                        ui.new_child(eframe::egui::UiBuilder::new().max_rect(sidebar_rect));
+                    let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(sidebar_rect));
                     let _ = crate::views::render_sidebar(
                         &mut s_ui,
                         &mut st,
@@ -1963,7 +1931,7 @@ mod tests {
         assert!(rendered_update_text);
         let mut found_update_button = false;
         for clipped in &output.shapes {
-            if let eframe::egui::Shape::Text(text) = &clipped.shape {
+            if let egui::Shape::Text(text) = &clipped.shape {
                 if text.galley.text().contains("Обновить до v9.9.9") {
                     let raw = clipped.shape.visual_bounding_rect();
                     assert!(
@@ -2197,7 +2165,7 @@ mod tests {
             }
         }
 
-        let ctx = eframe::egui::Context::default();
+        let ctx = egui::Context::default();
         let mut app = AdaptiveDpiApp::with_runner(Arc::new(NoopRunner));
         app.trigger_ui_action(&ctx, UiAction::SelectTab(NavTab::Overview));
         app.trigger_ui_action(&ctx, UiAction::FullAppUpdate);
@@ -2220,5 +2188,871 @@ mod tests {
             "UpdateSetup timeout must cover sequential manifest and download requests: {setup_timeout:?}"
         );
         assert_eq!(setup_timeout, Duration::from_secs(360));
+    }
+
+    #[test]
+    fn format_diagnose_summary_supports_legacy_new_codes_and_ipv6_leak() {
+        let suite = serde_json::json!({
+            "schema_version": 1,
+            "summary": {
+                "headline": "контрольный сайт доступен",
+                "ok": 1,
+                "total": 4,
+                "failed": 3,
+                "likely_blocked": 1,
+                "blocked": 1
+            },
+            "entries": [
+                { "domain": "example.com", "verdict": "ok", "ipv6_bypass_leak": false },
+                { "domain": "a.example.org", "verdict": "tcp_refused", "ipv6_bypass_leak": true },
+                { "domain": "b.example.org", "verdict": "tls_failed", "ipv6_bypass_leak": false },
+                { "domain": "c.example.org", "verdict": "sni_blocked", "ipv6_bypass_leak": false }
+            ]
+        })
+        .to_string();
+        let out = crate::model::format_diagnose_summary(&suite).expect("summary");
+        assert!(out.contains("сбоев: 3"), "{out}");
+        assert!(out.contains("вероятных блокировок: 1"), "{out}");
+        assert!(out.contains("TCP ОТКЛОНЁН (443)"), "{out}");
+        assert!(out.contains("СБОЙ TLS/SNI"), "{out}");
+        assert!(out.contains("БЛОКИРОВКА SNI"), "{out}");
+        assert!(out.contains("Утечка IPv6"), "{out}");
+
+        // Legacy single-domain JSON with ip_blocked / dns_blocked.
+        let single = r#"{"domain":"foo.test","verdict":"ip_blocked","tcp":{"latency_ms":120}}"#;
+        let single_out = crate::model::format_diagnose_summary(single).expect("single");
+        assert!(single_out.contains("БЛОКИРОВКА IP"), "{single_out}");
+    }
+
+    #[test]
+    fn issue_report_strict_public_redaction_and_preview_cancel_flow() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use crate::views::UiAction;
+        use std::sync::Arc;
+
+        struct StubRunner;
+        impl CliRunner for StubRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
+        app.state_mut().mark_unavailable(
+            r"connect C:\Users\Имя\err token=topsecret999 host=youtube.com ip=203.0.113.10",
+        );
+        app.state_mut().apply_action_result(
+            "Диагностика",
+            "peer=198.51.100.7 domain=discord.com ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        );
+
+        let report = format_issue_report(app.state());
+        for leak in [
+            "Имя",
+            "topsecret999",
+            "youtube.com",
+            "203.0.113.10",
+            "198.51.100.7",
+            "discord.com",
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        ] {
+            assert!(!report.contains(leak), "leaked `{leak}` in:\n{report}");
+        }
+        assert!(report.contains("<DOMAIN-"), "{report}");
+        assert!(report.contains("<IP-"), "{report}");
+        assert!(report.contains("[REDACTED]"), "{report}");
+
+        // CopyIssueReport copies the strictly redacted report directly and shows a toast.
+        app.trigger_ui_action(&ctx, UiAction::CopyIssueReport);
+        assert!(app.state().issue_report_preview.is_none());
+        assert!(app.state().issue_report_copied);
+        assert_eq!(
+            app.active_toast_message(),
+            Some("Отчёт скопирован в буфер обмена!")
+        );
+    }
+
+    #[test]
+    fn single_domain_validation_and_action() {
+        assert_eq!(
+            GuiState::validate_diagnose_domain("  Example.COM  "),
+            Ok("example.com".to_owned())
+        );
+        assert!(GuiState::validate_diagnose_domain("").is_err());
+        assert!(GuiState::validate_diagnose_domain("bad domain.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("https://example.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("localhost").is_err());
+        assert!(GuiState::validate_diagnose_domain("--foo.bar").is_err());
+        assert!(GuiState::validate_diagnose_domain("-h.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("--config=evil.toml").is_err());
+        assert!(GuiState::validate_diagnose_domain("user:pass@example.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("a-.com").is_err());
+        assert!(GuiState::validate_diagnose_domain("1.1.1.1").is_err());
+    }
+
+    #[test]
+    fn layout_renders_all_tabs_at_840x560_and_1040x680() {
+        use crate::model::{ActionSlot, NavTab};
+        use egui;
+
+        for (w, h) in [(840.0_f32, 560.0_f32), (1040.0_f32, 680.0_f32)] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_silk_theme(&ctx);
+            for tab in NavTab::ALL {
+                let mut state = GuiState::new();
+                state.set_tab(tab);
+                state.apply_action_result_in_slot(
+                    ActionSlot::Calibrate,
+                    "Произвольный заголовок",
+                    "готово",
+                );
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = match tab {
+                            NavTab::Overview => crate::views::render_overview_tab(
+                                ui,
+                                &mut state,
+                                crate::theme::BackdropMood::Offline,
+                            ),
+                            NavTab::ClashVerge => crate::views::render_clash_tab(ui, &mut state),
+                            NavTab::Calibrate => crate::views::render_calibrate_tab(ui, &mut state),
+                            NavTab::Expert => crate::views::render_expert_tab(ui, &mut state),
+                            NavTab::Settings => crate::views::render_settings_tab(ui, &mut state),
+                        };
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn action_slot_routes_feedback_and_escape_closes_modals() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use crate::model::{ActionSlot, NavTab};
+        use egui;
+        use std::sync::Arc;
+
+        struct StubRunner;
+        impl CliRunner for StubRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let ctx = egui::Context::default();
+        crate::theme::apply_silk_theme(&ctx);
+
+        // MINOR #5: Feedback tagged with ActionSlot::Calibrate must render in Calibrate,
+        // NOT in Overview or ClashVerge, even when the label has no "Калибровка" prefix.
+        let needle = "UNIQUE_CALIBRATE_SLOT_BANNER_42";
+        let render_tab_text = |tab: NavTab| -> String {
+            let mut state = GuiState::new();
+            state.set_tab(tab);
+            state.apply_action_result_in_slot(
+                ActionSlot::Calibrate,
+                "Custom label without prefix",
+                needle,
+            );
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1040.0, 680.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = match tab {
+                        NavTab::Overview => crate::views::render_overview_tab(
+                            ui,
+                            &mut state,
+                            crate::theme::BackdropMood::Offline,
+                        ),
+                        NavTab::ClashVerge => crate::views::render_clash_tab(ui, &mut state),
+                        NavTab::Calibrate => crate::views::render_calibrate_tab(ui, &mut state),
+                        NavTab::Expert => crate::views::render_expert_tab(ui, &mut state),
+                        NavTab::Settings => crate::views::render_settings_tab(ui, &mut state),
+                    };
+                });
+            });
+            let mut collected = String::new();
+            for clipped in output.shapes {
+                if let egui::Shape::Text(text_shape) = clipped.shape {
+                    collected.push_str(&text_shape.galley.job.text);
+                    collected.push('\n');
+                }
+            }
+            collected
+        };
+        assert!(render_tab_text(NavTab::Calibrate).contains(needle));
+        assert!(!render_tab_text(NavTab::Overview).contains(needle));
+        assert!(!render_tab_text(NavTab::ClashVerge).contains(needle));
+
+        // Call production `handle_escape_key` directly.
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
+        app.state_mut().issue_report_preview = Some("preview".to_owned());
+        app.state_mut().confirm_uninstall = true;
+
+        let esc_input = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc_input(), |ctx| {
+            app.handle_escape_key(ctx);
+        });
+        assert!(app.state().issue_report_preview.is_none());
+        assert!(app.state().confirm_uninstall);
+
+        let _ = ctx.run(esc_input(), |ctx| {
+            app.handle_escape_key(ctx);
+        });
+        assert!(!app.state().confirm_uninstall);
+    }
+
+    #[test]
+    fn auto_poll_pauses_when_viewport_is_minimized() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use egui;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingRunner(AtomicUsize);
+        impl CliRunner for CountingRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(CliOutput {
+                    success: true,
+                    stdout: r#"{"state":"running","paused":false}"#.to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let runner = Arc::new(CountingRunner(AtomicUsize::new(0)));
+        let mut app = AdaptiveDpiApp::with_runner(runner.clone());
+        app.set_auto_poll_enabled(true);
+
+        let ctx = egui::Context::default();
+        let make_input = |minimized: bool| {
+            let mut viewports = egui::ViewportIdMap::default();
+            viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    minimized: Some(minimized),
+                    ..Default::default()
+                },
+            );
+            egui::RawInput {
+                viewports,
+                ..Default::default()
+            }
+        };
+
+        // Call production `poll_if_due` directly while minimized.
+        let mut minimized_delay = None;
+        let _ = ctx.run(make_input(true), |ctx| {
+            minimized_delay = app.poll_if_due(ctx);
+        });
+        assert!(minimized_delay.is_none());
+        assert!(!app.has_pending_silent_refresh());
+        assert_eq!(runner.0.load(Ordering::Relaxed), 0);
+
+        // When restored (not minimized), `poll_if_due` starts a silent refresh.
+        let mut active_delay = None;
+        let _ = ctx.run(make_input(false), |ctx| {
+            active_delay = app.poll_if_due(ctx);
+        });
+        assert!(active_delay.is_some());
+        assert!(app.has_pending_silent_refresh());
+    }
+
+    #[test]
+    fn autostart_rx_ignored_when_busy_and_cleared_on_new_action() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use std::sync::{mpsc, Arc};
+
+        struct StubRunner;
+        impl CliRunner for StubRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        // 1. Late autostart result arriving while `busy` must be ignored.
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
+        app.state_mut().autostart_enabled = Some(false);
+        app.state_mut().busy = true;
+        let (tx, rx) = mpsc::channel();
+        app.inject_autostart_rx(rx);
+        tx.send(Some(json!({
+            "enabled": true,
+            "start_mode": "delayed_auto"
+        })))
+        .expect("send stale autostart");
+        app.drain_events();
+        assert_eq!(app.state().autostart_enabled, Some(false));
+        assert!(!app.has_pending_autostart_refresh());
+
+        // 2. Starting a new refresh must clear any pending `autostart_rx`.
+        let mut app2 = AdaptiveDpiApp::with_runner(Arc::new(StubRunner));
+        let (_tx2, rx2) = mpsc::channel();
+        app2.inject_autostart_rx(rx2);
+        assert!(app2.has_pending_autostart_refresh());
+        app2.start_refresh();
+        assert!(!app2.has_pending_autostart_refresh());
+    }
+
+    #[test]
+    fn direct_ipc_poller_updates_state_and_handles_offline_without_spawning_cli() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{
+            poll_status_and_selection, CliOutput, CliRunner, DirectIpcPoller, DirectPollResult,
+        };
+        use adpi_ipc::{IpcTransport, MemoryTransport};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1. Test TransportIpcClient happy path via poll_status_and_selection.
+        let (ct, st) = MemoryTransport::pair();
+        let handle = std::thread::spawn(move || {
+            let mut st = st;
+            let _ = st.recv_frame_until(std::time::Instant::now() + Duration::from_secs(1));
+            let _ = st.send_frame(&response_frame(
+                1,
+                true,
+                Some(json!({
+                    "service": "running",
+                    "paused": false,
+                    "version": "1.2.3"
+                })),
+            ));
+            let _ = st.recv_frame_until(std::time::Instant::now() + Duration::from_secs(1));
+            let _ = st.send_frame(&response_frame(
+                2,
+                true,
+                Some(json!({
+                    "entries": []
+                })),
+            ));
+        });
+        let mut client = TransportIpcClient::new(ct).with_timeout(Duration::from_millis(300));
+        let ok_res = poll_status_and_selection(&mut client);
+        handle.join().expect("server thread finishes");
+        assert!(ok_res.status.is_ok());
+        assert!(ok_res.selection.is_some());
+
+        // 2. Test TransportIpcClient offline fallback (server closes immediately).
+        let (ct_closed, mut st_closed) = MemoryTransport::pair();
+        st_closed.close();
+        let mut offline_client =
+            TransportIpcClient::new(ct_closed).with_timeout(Duration::from_millis(100));
+        let err_res = poll_status_and_selection(&mut offline_client);
+        assert!(err_res.status.is_err());
+        assert!(err_res.selection.is_none());
+
+        // 3. Verify AdaptiveDpiApp uses direct poller without calling CliRunner.
+        struct FailIfCalledRunner(AtomicUsize);
+        impl CliRunner for FailIfCalledRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err("CliRunner must not be invoked during direct IPC silent poll".to_owned())
+            }
+        }
+        struct StaticPoller(AtomicUsize);
+        impl DirectIpcPoller for StaticPoller {
+            fn poll(&self) -> DirectPollResult {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                DirectPollResult {
+                    status: Ok(json!({
+                        "service": "running",
+                        "paused": true,
+                        "version": "9.9.9"
+                    })),
+                    selection: Some(json!({ "entries": [] })),
+                }
+            }
+        }
+
+        let runner = Arc::new(FailIfCalledRunner(AtomicUsize::new(0)));
+        let poller = Arc::new(StaticPoller(AtomicUsize::new(0)));
+        let mut app = AdaptiveDpiApp::with_runner_and_poller(runner.clone(), poller.clone());
+        app.start_silent_refresh();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while app.has_pending_silent_refresh() && std::time::Instant::now() < deadline {
+            app.drain_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(poller.0.load(Ordering::Relaxed), 1);
+        assert_eq!(runner.0.load(Ordering::Relaxed), 0);
+        assert!(app.state().service_available);
+        assert!(app.state().snapshot.paused);
+    }
+
+    #[test]
+    fn b07_status_parses_pause_origin_driver_handle_state_seq_and_legacy_fallback() {
+        let mut state = GuiState::new();
+        assert_eq!(state.service_status_headline(), "Служба не запущена");
+        assert!(state.last_snapshot_at.is_none());
+
+        // Legacy service payload without new B07 fields.
+        state.apply_status_json(&json!({
+            "service": "AdaptiveDPI",
+            "version": "1.0.0",
+            "state": "paused",
+            "paused": true
+        }));
+        assert_eq!(state.snapshot.pause_origin, None);
+        assert_eq!(state.snapshot.driver_handle, None);
+        assert_eq!(state.snapshot.state_seq, None);
+        assert!(!state.is_vpn_auto_paused());
+        assert_eq!(state.service_status_headline(), "Пауза вручную");
+        assert!(state.last_snapshot_at.is_some());
+
+        // VPN auto-pause payload.
+        state.apply_status_json(&json!({
+            "service": "AdaptiveDPI",
+            "version": "1.0.0",
+            "state": "paused",
+            "paused": true,
+            "pause_origin": "vpn_auto",
+            "driver_handle": "open_paused_direct",
+            "state_seq": 42,
+            "vpn_auto_pause": {
+                "enabled": true,
+                "auto_paused": true,
+                "vpn_detected": true
+            }
+        }));
+        assert_eq!(state.snapshot.pause_origin.as_deref(), Some("vpn_auto"));
+        assert_eq!(
+            state.snapshot.driver_handle.as_deref(),
+            Some("open_paused_direct")
+        );
+        assert_eq!(state.snapshot.state_seq, Some(42));
+        assert_eq!(state.snapshot.vpn_auto_pause_enabled, Some(true));
+        assert!(state.snapshot.vpn_auto_paused);
+        assert_eq!(state.snapshot.vpn_detected, Some(true));
+        assert!(state.is_vpn_auto_paused());
+        assert_eq!(state.service_status_headline(), "Автопауза (обнаружен VPN)");
+
+        // WinDivert leaked/failed state.
+        state.apply_status_json(&json!({
+            "service": "AdaptiveDPI",
+            "version": "1.0.0",
+            "state": "running",
+            "paused": false,
+            "driver_handle": "failed_leaked",
+            "state_seq": 43
+        }));
+        assert!(state.is_windivert_failed());
+        assert_eq!(state.service_status_headline(), "Отказ WinDivert");
+        assert_eq!(
+            crate::app::backdrop_mood(&state),
+            crate::theme::BackdropMood::Offline
+        );
+
+        // Not installed error message.
+        state.mark_unavailable("Service AdaptiveDPI is not installed (1060)");
+        assert!(state.is_service_not_installed());
+        assert_eq!(state.service_status_headline(), "Не установлена");
+    }
+
+    #[test]
+    fn close_request_does_not_block_with_confirmation_modal() {
+        use crate::app::AdaptiveDpiApp;
+        use crate::ipc_client::{CliOutput, CliRunner};
+        use egui::{self, ViewportCommand, ViewportEvent, ViewportId};
+        use std::sync::Arc;
+
+        struct OkRunner;
+        impl CliRunner for OkRunner {
+            fn run(&self, _action: CliAction) -> Result<CliOutput, String> {
+                Ok(CliOutput {
+                    success: true,
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 680.0),
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(ViewportEvent::Close);
+
+        let mut app = AdaptiveDpiApp::with_runner(Arc::new(OkRunner));
+        let ctx = egui::Context::default();
+        let output = ctx.run(input, |ctx| {
+            app.handle_escape_key(ctx);
+        });
+        let has_cancel_close = output
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .is_some_and(|vp| vp.commands.contains(&ViewportCommand::CancelClose));
+        assert!(!has_cancel_close);
+        assert!(!app.pending_close());
+    }
+
+    #[test]
+    fn b02_diagnose_summary_formats_http_status_and_tls_error_kind() {
+        let http_raw = json!({
+            "domain": "example.com",
+            "verdict": "ok",
+            "tls": { "latency_ms": 120, "http_status": 403, "error_kind": null }
+        })
+        .to_string();
+        let http_summary = crate::model::format_diagnose_summary(&http_raw).expect("summary");
+        assert!(http_summary.contains("HTTP 403"), "got: {http_summary}");
+
+        for (kind, expected_ru) in [
+            ("timeout", "таймаут"),
+            ("cert_error", "ошибка сертификата"),
+            ("reset", "сброс соединения"),
+        ] {
+            let err_raw = json!({
+                "domain": "blocked.example",
+                "verdict": "tls_failed",
+                "tls": { "latency_ms": 500, "http_status": null, "error_kind": kind }
+            })
+            .to_string();
+            let summary = crate::model::format_diagnose_summary(&err_raw).expect("summary");
+            assert!(
+                summary.contains(expected_ru),
+                "expected '{expected_ru}' in '{summary}'"
+            );
+        }
+    }
+
+    #[test]
+    fn b04_b06_calibrate_comparison_parses_all_outcomes_local_read_limit_and_apply_gate() {
+        let regressed_json = json!({
+            "schema_version": 1,
+            "tally": "пройдено=1, напрямую=1, частично=0, ошибок=1 из 3",
+            "comparison": {
+                "improved": 2,
+                "kept_ok": 1,
+                "regressed": 1,
+                "still_failed": 1,
+                "direct_ok": 1,
+                "skipped": 2,
+                "apply_blocked_reason": null
+            },
+            "targets": [
+                {
+                    "service": "youtube",
+                    "trials": [
+                        {
+                            "strategy": "s1",
+                            "stage2": { "status": "local_read_limit", "bytes_read": 65536, "cap_bytes": 65536 }
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+
+        let comp = crate::model::parse_calibrate_comparison(&regressed_json).expect("comparison");
+        assert_eq!(comp.schema_version, Some(1));
+        assert_eq!(comp.improved, 2);
+        assert_eq!(comp.kept_ok, 1);
+        assert_eq!(comp.regressed, 1);
+        assert_eq!(comp.still_failed, 1);
+        assert_eq!(comp.direct_ok, 1);
+        assert_eq!(comp.skipped, 2);
+        assert!(comp.has_local_read_limit);
+        assert!(!comp.can_apply(), "regression must block apply");
+
+        let summary = crate::model::format_calibrate_summary(&regressed_json).expect("summary");
+        assert!(summary.contains("local_read_limit"));
+        assert!(summary.contains("регрессии=1"));
+
+        let blocked_json = json!({
+            "schema_version": 1,
+            "comparison": {
+                "improved": 1,
+                "kept_ok": 0,
+                "regressed": 0,
+                "still_failed": 0,
+                "direct_ok": 0,
+                "skipped": 1,
+                "apply_blocked_reason": "control_failed"
+            },
+            "targets": []
+        })
+        .to_string();
+        let blocked = crate::model::parse_calibrate_comparison(&blocked_json).expect("blocked");
+        assert!(
+            !blocked.can_apply(),
+            "apply_blocked_reason must block apply"
+        );
+
+        let allowed_json = json!({
+            "schema_version": 1,
+            "comparison": {
+                "improved": 1,
+                "kept_ok": 1,
+                "regressed": 0,
+                "still_failed": 0,
+                "direct_ok": 0,
+                "skipped": 0,
+                "apply_blocked_reason": null
+            },
+            "targets": []
+        })
+        .to_string();
+        let allowed = crate::model::parse_calibrate_comparison(&allowed_json).expect("allowed");
+        assert!(allowed.can_apply());
+    }
+
+    #[test]
+    fn b05_selection_entry_parses_hold_reason_quarantine_and_strategies_and_renders_in_expert() {
+        let mut state = GuiState::new();
+        state.apply_status_json(&json!({
+            "service": "AdaptiveDPI",
+            "version": "1.0.0",
+            "state": "running",
+            "paused": false
+        }));
+        state.apply_selection_json(&json!({
+            "entries": [{
+                "domain": "youtube.com",
+                "active_strategy": "split2",
+                "last_switch_reason": "verdict",
+                "switches": 2,
+                "probe_budget_remaining": 3,
+                "switch_budget_remaining": 4,
+                "dwell_remaining_secs": 18,
+                "success_guard_active": true,
+                "sweep_backoff_remaining_secs": 10,
+                "quarantined": [{ "strategy": "fake1", "remaining_seconds": 45 }],
+                "would_switch": {
+                    "candidate": "disorder2",
+                    "reason": "verdict",
+                    "evidence": "tls_failing",
+                    "budget_remaining": 4,
+                    "age_seconds": 2
+                },
+                "switch_hold_reason": {
+                    "reason": "dwell_active",
+                    "remaining_secs": 18
+                },
+                "strategies": [{
+                    "strategy": "split2",
+                    "attempts": 10,
+                    "successes": 9,
+                    "success_ppm": 900000,
+                    "ttfb_micros": 12500
+                }]
+            }]
+        }));
+        assert_eq!(state.selection.len(), 1);
+        let entry = &state.selection[0];
+        assert_eq!(entry.probe_budget_remaining, Some(3));
+        assert_eq!(entry.switch_budget_remaining, Some(4));
+        assert_eq!(entry.dwell_remaining_secs, Some(18));
+        assert!(entry.success_guard_active);
+        assert_eq!(entry.sweep_backoff_remaining_secs, Some(10));
+        assert_eq!(entry.quarantined_strategies.len(), 1);
+        assert_eq!(entry.quarantined_strategies[0].remaining_seconds, 45);
+        assert_eq!(
+            entry.would_switch.as_ref().map(|w| w.candidate.as_str()),
+            Some("disorder2")
+        );
+        assert_eq!(
+            entry.switch_hold_reason.as_ref().map(|h| h.reason.as_str()),
+            Some("dwell_active")
+        );
+        assert_eq!(entry.strategies.len(), 1);
+        assert_eq!(entry.strategies[0].success_ppm, Some(900_000));
+        assert_eq!(entry.strategies[0].ttfb_micros, Some(12_500));
+
+        // Expand row and render Expert tab without panicking.
+        state.expanded_verdict_domain = Some("youtube.com".to_owned());
+        state.set_tab(crate::model::NavTab::Expert);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1040.0, 680.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::views::render_expert_tab(ui, &mut state);
+            });
+        });
+    }
+
+    #[test]
+    fn u02_user_domain_validation_rejects_trailing_dot_ip_and_flags() {
+        assert_eq!(
+            GuiState::validate_user_domain("example.com"),
+            Ok("example.com".to_owned())
+        );
+        assert_eq!(
+            GuiState::validate_user_domain("  Sub.Example.ORG  "),
+            Ok("sub.example.org".to_owned())
+        );
+        assert!(GuiState::validate_user_domain("").is_err());
+        assert!(GuiState::validate_user_domain("--flag.com").is_err());
+        assert!(GuiState::validate_user_domain("1.1.1.1").is_err());
+        assert!(GuiState::validate_user_domain("1.1.1.1.").is_err());
+        assert!(GuiState::validate_user_domain("127.0.0.1.").is_err());
+        assert!(GuiState::validate_user_domain("::1").is_err());
+        assert!(GuiState::validate_user_domain("https://example.com").is_err());
+        assert!(GuiState::validate_user_domain("localhost").is_err());
+
+        // Verify strict elevated allowlist for CalibrateApply targets.
+        for target in crate::ipc_client::CalibrateTarget::ALL {
+            let verb = CliAction::CalibrateApply
+                .elevated_verb_with_target(target)
+                .expect("calibrate-apply verb");
+            let parsed = crate::ipc_client::parse_elevated_invocation(&[
+                "--elevated-action".to_owned(),
+                verb.to_owned(),
+            ])
+            .expect("valid invocation");
+            assert_eq!(parsed, Some((CliAction::CalibrateApply, target)));
+        }
+        assert!(crate::ipc_client::parse_elevated_invocation(&[
+            "--elevated-action".to_owned(),
+            "calibrate-apply-evil".to_owned(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn wave2d_layout_renders_cleanly_at_840x560_and_1040x680() {
+        let mut state = GuiState::new();
+        state.apply_status_json(&json!({
+            "service": "AdaptiveDPI",
+            "version": "1.0.0",
+            "state": "paused",
+            "paused": true,
+            "pause_origin": "vpn_auto",
+            "driver_handle": "open_paused_direct",
+            "state_seq": 7,
+            "vpn_auto_pause": { "enabled": true, "auto_paused": true, "vpn_detected": true }
+        }));
+        state.last_calibrate_comparison = Some(crate::model::CalibrationComparison {
+            schema_version: Some(1),
+            improved: 1,
+            kept_ok: 1,
+            regressed: 0,
+            still_failed: 0,
+            direct_ok: 1,
+            skipped: 0,
+            apply_blocked_reason: None,
+            has_local_read_limit: true,
+        });
+        state.autostart_enabled = Some(false);
+
+        for (w, h) in [(840.0_f32, 560.0_f32), (1040.0_f32, 680.0_f32)] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = crate::views::render_overview_tab(
+                        ui,
+                        &mut state,
+                        crate::theme::BackdropMood::Paused,
+                    );
+                    let _ = crate::views::render_calibrate_tab(ui, &mut state);
+                    let _ = crate::views::render_settings_tab(ui, &mut state);
+                    let _ = crate::views::render_expert_tab(ui, &mut state);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn settings_tab_omits_voice_toggle_and_pill_symbols_are_ascii() {
+        use crate::model::PillStatus;
+        use crate::views::pill_symbol;
+
+        let symbols = [
+            pill_symbol(PillStatus::Healthy),
+            pill_symbol(PillStatus::Warning),
+            pill_symbol(PillStatus::Offline),
+            pill_symbol(PillStatus::Unknown),
+        ];
+        assert!(symbols.iter().all(|s| !s.is_empty() && s.is_ascii()));
+        assert_ne!(symbols[0], symbols[1]);
+        assert_ne!(symbols[0], symbols[2]);
+        assert_ne!(symbols[1], symbols[2]);
+        assert_ne!(symbols[0], symbols[3]);
+
+        let mut state = GuiState::new();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0_f32, 720.0_f32),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::views::render_settings_tab(ui, &mut state);
+            });
+        });
+        let rendered_text: String = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!rendered_text.contains("Включить [voice]"));
+        assert!(!rendered_text.contains("Выключить [voice]"));
+        assert!(!rendered_text.contains("Голос и игры ([voice])"));
     }
 }

@@ -620,7 +620,7 @@ fn hostfakesplit_reassembles_byte_for_byte_and_covers_all_variants() {
                     "{label}: fake checksum must be corrupted"
                 );
                 assert_eq!(
-                    fview.ipv4().header_len,
+                    fview.ip_header_len() as u8,
                     20,
                     "{label}: ipv4 header stays 20 bytes"
                 );
@@ -910,6 +910,6 @@ fn hostfakesplit_md5_option_overflow_fails_open_and_auto_ttl_resolves() {
         .filter(|o| o.kind == OutPacketKind::Fake)
     {
         let fview = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
-        assert_eq!(fview.ipv4().ttl, 7, "10 hops - delta 3 = ttl 7");
+        assert_eq!(fview.ttl(), 7, "10 hops - delta 3 = ttl 7");
     }
 }

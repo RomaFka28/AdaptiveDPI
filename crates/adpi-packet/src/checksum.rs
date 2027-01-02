@@ -1,16 +1,18 @@
-//! Internet checksums (RFC 1071) and in-place repair for IPv4 TCP.
+//! Internet checksums (RFC 1071) and in-place repair for IPv4/IPv6 TCP.
 //!
 //! A strategy that edits a header or payload invalidates the checksum, so the
 //! bytes have to be repaired before reinjection. The mutating repair API
-//! (`fix_ipv4_checksum` and `fix_tcp_checksum`) is IPv4 TCP only; the pure
-//! checksum helpers such as `ipv4_header_checksum` stay protocol-agnostic.
+//! (`fix_tcp_checksum`) supports both IPv4 and IPv6 TCP; `fix_ipv4_checksum`
+//! is IPv4 TCP only and returns `ParseError::Unsupported` for IPv6 or non-TCP.
+//! The pure checksum helpers such as `ipv4_header_checksum` stay
+//! protocol-agnostic.
 //! The parser never rejects a packet because a captured checksum is stale:
 //! hardware offload and capture order make the field unreliable, and dropping
 //! the packet would break fail-open.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::ip::{parse_ipv4, IPPROTO_TCP, IPPROTO_UDP};
+use crate::ip::{parse_ip, parse_ipv4, IpHeader, IPPROTO_TCP, IPPROTO_UDP};
 use crate::tcp::parse_tcp;
 use crate::udp::parse_udp;
 use crate::view::ParseError;
@@ -69,50 +71,63 @@ pub fn fix_ipv4_checksum(packet: &mut [u8]) -> Result<(), ParseError> {
 /// Returns the value the TCP checksum field should hold.
 ///
 /// The field itself is treated as zero. The checksum covers the TCP header,
-/// the payload and the IPv4 pseudo header, so a TTL change alone leaves it
-/// valid.
+/// the payload and the IPv4 or IPv6 pseudo header, so a TTL / hop limit change
+/// alone leaves it valid.
 pub fn tcp_checksum(packet: &[u8]) -> Result<u16, ParseError> {
-    let (header, segment) = parse_ipv4(packet)?;
-    if header.protocol != IPPROTO_TCP {
+    let (header, segment) = parse_ip(packet)?;
+    if header.protocol() != IPPROTO_TCP {
         return Err(ParseError::Unsupported);
     }
     parse_tcp(segment)?;
 
-    transport_checksum(
-        header.src,
-        header.dst,
-        IPPROTO_TCP,
-        segment,
-        TCP_CHECKSUM_OFFSET,
-    )
+    match header {
+        IpHeader::V4(h) => {
+            transport_checksum(h.src, h.dst, IPPROTO_TCP, segment, TCP_CHECKSUM_OFFSET)
+        }
+        IpHeader::V6(h) => ipv6_tcp_checksum(h.src, h.dst, segment),
+    }
 }
 
 /// Rewrites the TCP checksum in place.
 ///
-/// Part of the mutating repair API, which is IPv4 TCP only: any other IPv4
-/// protocol is refused with `ParseError::Unsupported` and left untouched.
+/// Supports both IPv4 TCP and IPv6 TCP. Any other protocol is refused with
+/// `ParseError::Unsupported` and left untouched.
 pub fn fix_tcp_checksum(packet: &mut [u8]) -> Result<(), ParseError> {
     let (offset, value) = {
-        let (header, segment) = parse_ipv4(packet)?;
-        if header.protocol != IPPROTO_TCP {
+        let (header, segment) = parse_ip(packet)?;
+        if header.protocol() != IPPROTO_TCP {
             return Err(ParseError::Unsupported);
         }
         parse_tcp(segment)?;
 
-        (
-            usize::from(header.header_len) + TCP_CHECKSUM_OFFSET,
-            transport_checksum(
-                header.src,
-                header.dst,
-                IPPROTO_TCP,
-                segment,
-                TCP_CHECKSUM_OFFSET,
-            )?,
-        )
+        let value = match header {
+            IpHeader::V4(h) => {
+                transport_checksum(h.src, h.dst, IPPROTO_TCP, segment, TCP_CHECKSUM_OFFSET)?
+            }
+            IpHeader::V6(h) => ipv6_tcp_checksum(h.src, h.dst, segment)?,
+        };
+        (header.header_len() + TCP_CHECKSUM_OFFSET, value)
     };
 
     packet[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
     Ok(())
+}
+
+/// Returns the value the TCP checksum field should hold for an IPv6/TCP segment.
+///
+/// Uses the RFC 8200 §8.1 IPv6 pseudo-header (16-byte src, 16-byte dst, 32-bit
+/// upper-layer packet length, 3 zero bytes + next header).
+pub fn ipv6_tcp_checksum(src: Ipv6Addr, dst: Ipv6Addr, segment: &[u8]) -> Result<u16, ParseError> {
+    parse_tcp(segment)?;
+    transport_checksum_v6(src, dst, IPPROTO_TCP, segment, TCP_CHECKSUM_OFFSET)
+}
+
+/// Returns the value the UDP checksum field should hold for an IPv6/UDP segment.
+///
+/// Uses the RFC 8200 §8.1 IPv6 pseudo-header.
+pub fn ipv6_udp_checksum(src: Ipv6Addr, dst: Ipv6Addr, segment: &[u8]) -> Result<u16, ParseError> {
+    parse_udp(segment)?;
+    transport_checksum_v6(src, dst, IPPROTO_UDP, segment, UDP_CHECKSUM_OFFSET)
 }
 
 /// Returns the value the UDP checksum field should hold for an IPv4/UDP segment.
@@ -126,6 +141,21 @@ pub(crate) fn ipv4_udp_checksum(
 ) -> Result<u16, ParseError> {
     parse_udp(segment)?;
     transport_checksum(src, dst, IPPROTO_UDP, segment, UDP_CHECKSUM_OFFSET)
+}
+
+/// Computes a transport checksum over an IPv6 pseudo header and segment with
+/// its checksum field treated as zero.
+fn transport_checksum_v6(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    next_header: u8,
+    segment: &[u8],
+    checksum_offset: usize,
+) -> Result<u16, ParseError> {
+    let mut acc = pseudo_header_sum_v6(src, dst, next_header, segment.len())?;
+    acc = add_bytes(acc, &segment[..checksum_offset]);
+    acc = add_bytes(acc, &segment[checksum_offset + 2..]);
+    Ok(fold_checksum(acc))
 }
 
 /// Computes a transport checksum over an IPv4 pseudo header and segment with
@@ -221,6 +251,22 @@ fn pseudo_header_sum(
     acc = add_bytes(acc, &dst.octets());
     acc = add_bytes(acc, &[0, protocol]);
     Ok(acc + u64::from(len))
+}
+
+/// Sums the RFC 8200 §8.1 IPv6 pseudo header used by transport checksums.
+fn pseudo_header_sum_v6(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    next_header: u8,
+    len: usize,
+) -> Result<u64, ParseError> {
+    let len = u32::try_from(len).map_err(|_| ParseError::Malformed)?;
+
+    let mut acc = add_bytes(0, &src.octets());
+    acc = add_bytes(acc, &dst.octets());
+    acc = add_bytes(acc, &len.to_be_bytes());
+    acc = add_bytes(acc, &[0, 0, 0, next_header]);
+    Ok(acc)
 }
 
 #[cfg(test)]

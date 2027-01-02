@@ -18,52 +18,52 @@ version = 1
 [[rules]]
 pattern = "discord.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "gateway.discord.gg"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "cdn.discordapp.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "media.discordapp.net"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "youtube.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "www.youtube.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "m.youtube.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "i.ytimg.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "yt3.ggpht.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "*.youtube.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 # Служебные узлы c.youtube.com (generate_204): disordered split на них
 # иногда даёт RST, из-за чего YouTube считает узел мёртвым и SABR виснет.
@@ -71,12 +71,12 @@ strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 [[rules]]
 pattern = "*.c.youtube.com"
 action = "allow"
-strategy_candidates = ["tls_split", "tls_multidisorder"]
+strategy_candidates = ["tls_split", "tls_multidisorder", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "*.googlevideo.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 # Аватарки YouTube отдаются с yt3.googleusercontent.com; провайдер рвёт
 # соединение по SNI (DNS совпадает с DoH, пакетная стратегия — единственный
@@ -84,44 +84,44 @@ strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 [[rules]]
 pattern = "yt3.googleusercontent.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "*.ytimg.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "*.ggpht.com"
 action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "x.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 # t.co — редиректор X; без правила TLS-хендшейк виснет и короткие ссылки
 # не открываются.
 [[rules]]
 pattern = "t.co"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "www.x.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "api.x.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "pbs.twimg.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_multidisorder"]
+strategy_candidates = ["tls_fake_sni", "tls_multidisorder", "tls_fake_autottl", "tls_fake_badsum", "tls_fake_md5"]
 
 [[rules]]
 pattern = "github.com"

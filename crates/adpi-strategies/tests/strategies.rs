@@ -7,9 +7,10 @@ use adpi_packet::{
     TCP_FLAG_SYN,
 };
 use adpi_strategies::{
-    mss, quic_fake, ApplyContext, AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile,
-    IpFragProfile, OutPacketKind, ProfileError, Strategy, StrategyProfile, TcpSplitProfile,
-    TlsRecordSplitProfile, TlsSplitPosition, TransformPlan, UdpLenProfile,
+    mss, quic_fake, ApplyContext, AutoTtl, CompositeProfile, FakeClientHelloTemplate,
+    FakeTlsOptions, FakeTlsProfile, IpFragProfile, OutPacketKind, ProfileError, Strategy,
+    StrategyProfile, TcpSplitProfile, TlsRecordSplitProfile, TlsSplitPosition, TransformPlan,
+    UdpLenProfile,
 };
 
 const SRC_IP: [u8; 4] = [203, 0, 113, 10];
@@ -192,8 +193,8 @@ fn client_hello_without_sni() -> Vec<u8> {
 fn tcp_options_of(packet: &[u8]) -> Vec<u8> {
     let view = PacketView::parse(packet, &outbound_addr()).expect("packet parses");
     let tcp = view.tcp().expect("tcp segment");
-    let start = usize::from(view.ipv4().header_len) + 20;
-    let end = usize::from(view.ipv4().header_len) + usize::from(tcp.header.header_len);
+    let start = view.ip_header_len() + 20;
+    let end = view.ip_header_len() + usize::from(tcp.header.header_len);
     packet[start..end].to_vec()
 }
 
@@ -224,7 +225,7 @@ fn assert_valid_checksums(packet: &[u8]) {
     let view = PacketView::parse(packet, &outbound_addr()).expect("output parses");
     if view.is_tcp() {
         let expected_tcp = tcp_checksum(packet).expect("tcp checksum");
-        let offset = usize::from(view.ipv4().header_len) + 16;
+        let offset = view.ip_header_len() + 16;
         assert_eq!(
             &packet[offset..offset + 2],
             &expected_tcp.to_be_bytes(),
@@ -278,6 +279,7 @@ fn fake_options(sni: &str) -> FakeTlsOptions {
         tcp_ts_offset: 0,
         tcp_seq_offset: None,
         tcp_flags_unset_ack: false,
+        template: FakeClientHelloTemplate::default(),
     }
 }
 
@@ -410,7 +412,11 @@ fn tcp_split_preserves_tcp_options_and_rebuilds_lengths() {
     let payload = client_hello("github.com");
     let bytes = tcp_packet_with_options(&payload, SEQ, TCP_PSH_ACK, &[], &TCP_TIMESTAMP_OPTIONS);
     let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
-    assert_eq!(view.ipv4().header_len, 20, "fixture has no IPv4 options");
+    assert_eq!(
+        view.ipv4().expect("IPv4").header_len,
+        20,
+        "fixture has no IPv4 options"
+    );
     assert_eq!(
         view.tcp().expect("tcp segment").header.header_len,
         32,
@@ -443,12 +449,13 @@ fn tcp_split_preserves_tcp_options_and_rebuilds_lengths() {
             PacketView::parse(&output.bytes, &outbound_addr())
                 .expect("output parses")
                 .ipv4()
+                .expect("IPv4")
                 .header_len,
         );
         let view = PacketView::parse(&output.bytes, &outbound_addr()).expect("output parses");
         let tcp = view.tcp().expect("output tcp");
         assert_eq!(
-            view.ipv4().header_len,
+            view.ipv4().expect("IPv4").header_len,
             20,
             "IPv4 header must stay optionless"
         );
@@ -462,11 +469,11 @@ fn tcp_split_preserves_tcp_options_and_rebuilds_lengths() {
             "TCP option bytes must survive rebuild"
         );
         assert_eq!(
-            usize::from(view.ipv4().total_len),
+            usize::from(view.ipv4().expect("IPv4").total_len),
             20 + 32 + expected_payload.len(),
             "total length must cover both headers with options and the segment payload"
         );
-        assert_eq!(output.bytes.len(), usize::from(view.ipv4().total_len));
+        assert_eq!(output.bytes.len(), view.len());
         assert_valid_checksums(&output.bytes);
     }
 }
@@ -482,7 +489,11 @@ fn tls_record_split_preserves_ip_and_tcp_options() {
         &TCP_TIMESTAMP_OPTIONS,
     );
     let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
-    assert_eq!(view.ipv4().header_len, 24, "fixture uses IHL 6");
+    assert_eq!(
+        view.ipv4().expect("IPv4").header_len,
+        24,
+        "fixture uses IHL 6"
+    );
     assert_eq!(
         view.tcp().expect("tcp segment").header.header_len,
         32,
@@ -513,7 +524,11 @@ fn tls_record_split_preserves_ip_and_tcp_options() {
     {
         let view = PacketView::parse(&output.bytes, &outbound_addr()).expect("output parses");
         let tcp = view.tcp().expect("output tcp");
-        assert_eq!(view.ipv4().header_len, 24, "IPv4 IHL must be preserved");
+        assert_eq!(
+            view.ipv4().expect("IPv4").header_len,
+            24,
+            "IPv4 IHL must be preserved"
+        );
         assert_eq!(
             &output.bytes[20..24],
             &IP_NOP_OPTIONS,
@@ -529,11 +544,11 @@ fn tls_record_split_preserves_ip_and_tcp_options() {
             "TCP option bytes must survive rebuild"
         );
         assert_eq!(
-            usize::from(view.ipv4().total_len),
+            usize::from(view.ipv4().expect("IPv4").total_len),
             24 + 32 + expected_payload.len(),
             "total length must cover both header option blocks and the segment payload"
         );
-        assert_eq!(output.bytes.len(), usize::from(view.ipv4().total_len));
+        assert_eq!(output.bytes.len(), view.len());
         assert_valid_checksums(&output.bytes);
     }
 }
@@ -767,7 +782,11 @@ fn fake_tls_preserves_ip_and_tcp_options() {
         &TCP_TIMESTAMP_OPTIONS,
     );
     let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
-    assert_eq!(view.ipv4().header_len, 24, "fixture has IPv4 options");
+    assert_eq!(
+        view.ipv4().expect("IPv4").header_len,
+        24,
+        "fixture has IPv4 options"
+    );
     assert_eq!(
         view.tcp().expect("tcp segment").header.header_len,
         32,
@@ -791,7 +810,11 @@ fn fake_tls_preserves_ip_and_tcp_options() {
     assert_valid_checksums(&fake.bytes);
 
     let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
-    assert_eq!(fake_view.ipv4().header_len, 24, "IPv4 IHL must survive");
+    assert_eq!(
+        fake_view.ipv4().expect("IPv4").header_len,
+        24,
+        "IPv4 IHL must survive"
+    );
     assert_eq!(
         &fake.bytes[20..24],
         &IP_NOP_OPTIONS,
@@ -819,11 +842,11 @@ fn fake_tls_preserves_ip_and_tcp_options() {
         "the fake ends immediately before the current segment"
     );
     assert_eq!(
-        usize::from(fake_view.ipv4().total_len),
+        usize::from(fake_view.ipv4().expect("IPv4").total_len),
         24 + 32 + fake_payload.len(),
         "fake total length must cover both header option blocks and the payload"
     );
-    assert_eq!(fake.bytes.len(), usize::from(fake_view.ipv4().total_len));
+    assert_eq!(fake.bytes.len(), fake_view.len());
     assert_eq!(fake_payload[0], 0x16);
     assert!(
         fake_payload
@@ -1057,10 +1080,10 @@ fn fake_tls_random_depends_on_the_original_packet() {
 #[test]
 fn fake_tls_ttl_cap_is_enforced() {
     let domain = DomainName::parse("example.com").expect("domain");
-    let accepted = FakeTlsProfile::new(domain.clone(), 8).expect("ttl 8 must be accepted");
-    assert_eq!(accepted.ttl(), 8);
+    let accepted = FakeTlsProfile::new(domain.clone(), 16).expect("ttl 16 must be accepted");
+    assert_eq!(accepted.ttl(), 16);
     assert_eq!(
-        FakeTlsProfile::new(domain, 9),
+        FakeTlsProfile::new(domain, 17),
         Err(ProfileError::TtlTooLarge)
     );
 }
@@ -1626,6 +1649,7 @@ fn ack_offset_is_signed_and_wraps() {
         PacketView::parse(&bytes, &outbound_addr())
             .expect("packet parses")
             .ipv4()
+            .expect("IPv4")
             .header_len,
     );
     let starting_ack = 5_u32;
@@ -1695,6 +1719,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             tcp_ts_offset: 0,
             tcp_seq_offset: None,
             tcp_flags_unset_ack: false,
+            template: FakeClientHelloTemplate::default(),
         }),
         Err(ProfileError::SplitConflict)
     );
@@ -1720,6 +1745,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             tcp_ts_offset: 0,
             tcp_seq_offset: None,
             tcp_flags_unset_ack: false,
+            template: FakeClientHelloTemplate::default(),
         }),
         Err(ProfileError::AckOffsetTooLarge)
     );
@@ -2134,6 +2160,7 @@ fn composite_fake_profile(sni: &str) -> FakeTlsProfile {
         tcp_ts_offset: 0,
         tcp_seq_offset: None,
         tcp_flags_unset_ack: false,
+        template: FakeClientHelloTemplate::default(),
     })
     .expect("valid fake step")
 }
@@ -2188,6 +2215,7 @@ fn composite_fake_and_split_is_byte_identical_to_tls_fake_sni() {
         tcp_ts_offset: 0,
         tcp_seq_offset: None,
         tcp_flags_unset_ack: false,
+        template: FakeClientHelloTemplate::default(),
     });
     let split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MID_SLD])
         .expect("pos")
@@ -2268,6 +2296,7 @@ fn composite_fake_only_matches_the_flat_fake() {
         tcp_ts_offset: 0,
         tcp_seq_offset: None,
         tcp_flags_unset_ack: false,
+        template: FakeClientHelloTemplate::default(),
     });
     let composite = composite_strategy(Some(composite_fake_profile("www.google.com")), None);
 
@@ -2525,6 +2554,7 @@ fn badsum_corrupts_only_the_fake_tcp_checksum() {
         PacketView::parse(fake, &outbound_addr())
             .expect("fake parses")
             .ipv4()
+            .expect("IPv4")
             .header_len,
     );
     assert_ne!(
@@ -2583,6 +2613,7 @@ fn badsum_uses_the_ipv4_header_length_with_options() {
         PacketView::parse(bad_bytes, &outbound_addr())
             .expect("fake parses")
             .ipv4()
+            .expect("IPv4")
             .header_len,
     );
     assert_eq!(header_len, 24, "the fixture carries IPv4 options");
@@ -2695,7 +2726,7 @@ fn apply_with_context_sets_resolved_ttl_on_fake_packets() {
         assert_eq!(plan.fake_packets.len(), 2);
         for fake in &plan.fake_packets {
             let parsed = PacketView::parse(&fake.bytes, &addr).expect("fake parses");
-            assert_eq!(parsed.ipv4().ttl, expected_ttl);
+            assert_eq!(parsed.ttl(), expected_ttl);
             assert_eq!(fake.bytes[8], expected_ttl);
             assert_valid_checksums(&fake.bytes);
         }
@@ -2773,7 +2804,7 @@ fn composite_apply_with_context_sets_resolved_ttl_on_fake_packets() {
         assert_eq!(resolved.fake_packets.len(), 2);
         for fake in &resolved.fake_packets {
             let parsed = PacketView::parse(&fake.bytes, &addr).expect("fake parses");
-            assert_eq!(parsed.ipv4().ttl, 32);
+            assert_eq!(parsed.ttl(), 32);
             assert_eq!(fake.bytes[8], 32);
             assert_valid_checksums(&fake.bytes);
         }
@@ -2799,7 +2830,7 @@ fn fake_tls_tcp_ts_offset_shifts_tsval_and_fails_open_when_missing() {
     let fake_bytes = &plan.fake_packets[0].bytes;
     let fake_view = PacketView::parse(fake_bytes, &addr).expect("fake parses");
     let fake_tcp = fake_view.tcp().expect("tcp");
-    let ip_len = usize::from(fake_view.ipv4().header_len);
+    let ip_len = fake_view.ip_header_len();
     let fake_opts = &fake_bytes[ip_len + 20..ip_len + usize::from(fake_tcp.header.header_len)];
     let ts = tcp_timestamp_option(fake_opts).expect("timestamp preserved");
     assert_eq!(ts.ts_val, 1u32.wrapping_add_signed(-5));
@@ -2821,7 +2852,7 @@ fn fake_tls_tcp_ts_offset_shifts_tsval_and_fails_open_when_missing() {
     let combo_bytes = &combo_plan.fake_packets[0].bytes;
     let combo_view = PacketView::parse(combo_bytes, &addr).expect("combo fake parses");
     let combo_tcp = combo_view.tcp().expect("tcp");
-    let combo_ip_len = usize::from(combo_view.ipv4().header_len);
+    let combo_ip_len = combo_view.ip_header_len();
     let combo_opts =
         &combo_bytes[combo_ip_len + 20..combo_ip_len + usize::from(combo_tcp.header.header_len)];
     assert_eq!(combo_opts[0], 8, "tcp_ts_up moves timestamp first");

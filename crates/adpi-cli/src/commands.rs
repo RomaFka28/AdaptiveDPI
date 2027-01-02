@@ -35,6 +35,7 @@ const REQUEST_ID: u64 = 1;
 pub const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub mod doctor;
+pub mod voice;
 
 /// Код выхода CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +223,8 @@ pub enum CliCommand {
         apply_mode: CalibrateApplyMode,
         /// Разрешить `--apply` для подтверждённых сервисов при частичном проходе (`partial`).
         allow_partial: bool,
+        /// Расширенный проход: проверять все доступные Phase-2 стратегии, включённые в службе.
+        extended: bool,
     },
     /// Применить конфигурацию через сервис.
     ConfigApply(String),
@@ -264,6 +267,11 @@ pub enum CliCommand {
     Shutdown,
     /// Read or change delayed autostart in Windows SCM.
     Autostart(Option<bool>),
+    /// Enable or disable the `[voice]` UDP contour in `service.toml`.
+    Voice {
+        /// True enables `[voice]`; false disables it.
+        enable: bool,
+    },
     /// Установить службу из portable package.
     Install,
     /// Запустить установленную службу.
@@ -281,6 +289,8 @@ pub enum CliCommand {
     UpdateSetup,
     /// Recover a local update interrupted before file changes.
     UpdateRecover,
+    /// Internal handoff: apply an already-staged release attempt.
+    UpdateApplyStaged(std::path::PathBuf),
     /// Manage AdaptiveDPI DIRECT rules inside a Clash Verge `.yaml` profile.
     Clash(clash::ClashAction),
     /// Patch a Clash Verge `.yaml` profile with local AdaptiveDPI `DIRECT` rules.
@@ -488,6 +498,13 @@ where
                 ))
             }
         }),
+        "voice" if rest.len() == 1 => CliCommand::Voice {
+            enable: match rest[0].as_str() {
+                "enable" => true,
+                "disable" => false,
+                _ => return Err(CliError::Usage("expected voice enable|disable".to_owned())),
+            },
+        },
         "install" if rest.is_empty() => CliCommand::Install,
         "start" if rest.is_empty() => CliCommand::Start,
         "stop" if rest.is_empty() => CliCommand::Stop,
@@ -496,6 +513,9 @@ where
         "update" if rest.len() == 1 && rest[0] == "--check" => CliCommand::Update { check: true },
         "update" if rest.len() == 1 && rest[0] == "--setup" => CliCommand::UpdateSetup,
         "update" if rest.len() == 1 && rest[0] == "--recover" => CliCommand::UpdateRecover,
+        "update" if rest.len() == 2 && rest[0] == "--apply-staged" => {
+            CliCommand::UpdateApplyStaged(std::path::PathBuf::from(&rest[1]))
+        }
         "clash" => parse_clash(rest)?,
         _ => {
             return Err(CliError::Usage(format!(
@@ -624,6 +644,7 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
     let mut domain: Option<String> = None;
     let mut apply_mode: Option<CalibrateApplyMode> = None;
     let mut allow_partial = false;
+    let mut extended = false;
     let mut index = 0_usize;
 
     while index < rest.len() {
@@ -697,6 +718,13 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
                 allow_partial = true;
                 index += 1;
             }
+            "--extended" => {
+                if extended {
+                    return Err(CliError::Usage("duplicate --extended flag".to_owned()));
+                }
+                extended = true;
+                index += 1;
+            }
             other => {
                 return Err(CliError::Usage(format!(
                     "unexpected calibrate argument: {other}"
@@ -716,6 +744,7 @@ fn parse_calibrate(rest: &[String]) -> Result<CliCommand, CliError> {
         domain,
         apply_mode: apply_mode.unwrap_or(CalibrateApplyMode::DryRun),
         allow_partial,
+        extended,
     })
 }
 
@@ -975,9 +1004,10 @@ pub fn render_help() -> String {
                              not necessarily a block
   diagnose <domain>          read-only DPI detector (DNS vs DoH, TCP/443, TLS/SNI)
   diagnose --suite           read-only DPI suite across control and key services
-  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply] [--allow-partial]
+  calibrate [--service youtube|discord|roblox|x|all] [--domain <host>] [--apply|--ask-apply] [--allow-partial] [--extended]
                              active strategy calibration via SetTestOverride; --apply updates domains.toml,
-                             --ask-apply prompts before applying discovered strategies
+                             --ask-apply prompts before applying discovered strategies,
+                             --extended probes the extended Phase-2 candidate pool enabled in the service
   clash patch <input.yaml> -o <output.yaml> [--domains <domains.toml>]
                              idempotently insert DIRECT rules for AdaptiveDPI domains at the top of rules:
 
@@ -996,6 +1026,7 @@ pub fn render_help() -> String {
 
 Service management (local; no IPC):
   autostart status|enable|disable [--json]  Manage delayed autostart (administrator)
+  voice enable|disable [--json]             Toggle [voice] UDP contour in service.toml (administrator)
   install                    run from the portable package directory containing
                              adpi-service.exe and service.toml/domains.toml/strategies.toml;
                              registers a demand-start service
@@ -1078,6 +1109,7 @@ impl Cli {
             CliCommand::LogTail(lines) => Command::LogTail { lines: *lines },
             CliCommand::Shutdown => Command::Shutdown,
             CliCommand::Autostart(_)
+            | CliCommand::Voice { .. }
             | CliCommand::Install
             | CliCommand::Start
             | CliCommand::Stop
@@ -1085,6 +1117,7 @@ impl Cli {
             | CliCommand::Update { .. }
             | CliCommand::UpdateSetup
             | CliCommand::UpdateRecover
+            | CliCommand::UpdateApplyStaged(_)
             | CliCommand::Clash(_)
             | CliCommand::ClashPatch { .. } => {
                 return Err(CliError::Usage("command has no IPC request".to_owned()))
@@ -1187,9 +1220,15 @@ pub fn run_with_streams_timeout(
         #[cfg(not(windows))]
         return platform_unavailable(cli.json);
     }
+    if let CliCommand::Voice { enable } = cli.command {
+        return voice::run(enable, cli.json);
+    }
     if matches!(
         &cli.command,
-        CliCommand::Update { .. } | CliCommand::UpdateSetup | CliCommand::UpdateRecover
+        CliCommand::Update { .. }
+            | CliCommand::UpdateSetup
+            | CliCommand::UpdateRecover
+            | CliCommand::UpdateApplyStaged(_)
     ) {
         #[cfg(windows)]
         {
@@ -1239,6 +1278,7 @@ pub fn run_with_streams_timeout(
         domain,
         apply_mode,
         allow_partial,
+        extended,
     } = &cli.command
     {
         if cli.json && *apply_mode == CalibrateApplyMode::Ask {
@@ -1284,6 +1324,7 @@ pub fn run_with_streams_timeout(
             &target,
             apply_mode,
             *allow_partial,
+            *extended,
             format,
             transport,
             budget,
@@ -1831,6 +1872,56 @@ fn render_log_tail(value: &Value, text: &mut String) {
     }
 }
 
+fn render_config_preview(value: &Value, text: &mut String) {
+    for key in [
+        "expected_version",
+        "changed",
+        "restart_required",
+        "invalidates_learned_state",
+    ] {
+        if let Some(field) = value.get(key) {
+            push_field(text, key, field);
+        }
+    }
+    if let Some(diff) = value.get("diff").and_then(Value::as_object) {
+        let mut any = false;
+        for key in [
+            "service_changes",
+            "strategies_added",
+            "strategies_removed",
+            "strategies_modified",
+            "domains_added",
+            "domains_removed",
+            "domains_modified",
+            "ip_rules_added",
+            "ip_rules_removed",
+            "ip_rules_modified",
+        ] {
+            if let Some(items) = diff.get(key).and_then(Value::as_array) {
+                if !items.is_empty() {
+                    any = true;
+                    let joined: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+                    text.push_str(&format!(
+                        "{key} ({}): {}\n",
+                        joined.len(),
+                        joined.join(", ")
+                    ));
+                }
+            }
+        }
+        if !any {
+            text.push_str("diff: no semantic changes\n");
+        }
+    }
+    if value
+        .get("invalidates_learned_state")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        text.push_str("note: applying this config invalidates learned state\n");
+    }
+}
+
 fn render_text(command: &CliCommand, value: &Value) -> String {
     let mut text = String::new();
     match command {
@@ -1848,6 +1939,7 @@ fn render_text(command: &CliCommand, value: &Value) -> String {
         }
         CliCommand::DomainsListSelection { .. } => render_selection_export(value, &mut text),
         CliCommand::LogTail(_) => render_log_tail(value, &mut text),
+        CliCommand::ConfigPreview(_) => render_config_preview(value, &mut text),
         CliCommand::Probe(_) => {
             for key in ["domain", "strategy", "reason"] {
                 if let Some(field) = value.get(key) {
@@ -2205,5 +2297,89 @@ mod render_tests {
         let mut text = String::new();
         render_status(&value, &mut text);
         assert!(!text.contains("dns_pin"), "{text}");
+    }
+
+    #[test]
+    fn config_preview_text_renders_empty_and_populated_diffs() {
+        use crate::commands::render_config_preview;
+        let empty = json!({
+            "expected_version": 2,
+            "changed": false,
+            "restart_required": false,
+            "invalidates_learned_state": false,
+            "diff": {
+                "service_changes": [],
+                "strategies_added": [],
+                "strategies_removed": [],
+                "strategies_modified": [],
+                "domains_added": [],
+                "domains_removed": [],
+                "domains_modified": [],
+                "ip_rules_added": [],
+                "ip_rules_removed": [],
+                "ip_rules_modified": [],
+            },
+        });
+        let mut empty_text = String::new();
+        render_config_preview(&empty, &mut empty_text);
+        assert!(empty_text.contains("expected_version: 2\n"), "{empty_text}");
+        assert!(empty_text.contains("changed: false\n"), "{empty_text}");
+        assert!(
+            empty_text.contains("invalidates_learned_state: false\n"),
+            "{empty_text}"
+        );
+        assert!(
+            empty_text.contains("diff: no semantic changes\n"),
+            "{empty_text}"
+        );
+        assert!(
+            !empty_text.contains("note: applying this config invalidates learned state"),
+            "{empty_text}"
+        );
+
+        let populated = json!({
+            "expected_version": 2,
+            "changed": true,
+            "restart_required": true,
+            "invalidates_learned_state": true,
+            "diff": {
+                "service_changes": ["filter.ipv6"],
+                "strategies_added": ["tls_multidisorder"],
+                "strategies_removed": [],
+                "strategies_modified": ["tls_split"],
+                "domains_added": ["youtube.com"],
+                "domains_removed": ["example.com"],
+                "domains_modified": [],
+                "ip_rules_added": ["198.51.100.0/24"],
+                "ip_rules_removed": ["192.0.2.0/24"],
+                "ip_rules_modified": [],
+            },
+        });
+        let mut populated_text = String::new();
+        render_config_preview(&populated, &mut populated_text);
+        assert!(
+            populated_text.contains("service_changes (1): filter.ipv6\n"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("strategies_added (1): tls_multidisorder\n"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("domains_added (1): youtube.com\n"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("ip_rules_removed (1): 192.0.2.0/24\n"),
+            "{populated_text}"
+        );
+        assert!(
+            !populated_text.contains("diff: no semantic changes"),
+            "{populated_text}"
+        );
+        assert!(
+            populated_text.contains("note: applying this config invalidates learned state\n"),
+            "{populated_text}"
+        );
     }
 }

@@ -186,6 +186,160 @@ pub fn send_doctor(client: &mut dyn IpcClient) -> Result<Response, IpcClientErro
     client.request(Command::Doctor)
 }
 
+/// Result of a single silent background poll over direct IPC (no `adpi-cli` spawn).
+#[derive(Debug)]
+pub struct DirectPollResult {
+    /// Parsed JSON payload from `Command::Status`.
+    pub status: Result<serde_json::Value, String>,
+    /// Optional parsed JSON payload from `DomainCommand::ListSelection`.
+    pub selection: Option<serde_json::Value>,
+}
+
+/// Fetches `Status` and (when healthy) the first page of `ListSelection` over an `IpcClient`.
+pub fn poll_status_and_selection(client: &mut dyn IpcClient) -> DirectPollResult {
+    let status = match fetch_status(client) {
+        Ok(response) => response
+            .result
+            .map_err(|err| format!("service error [{}]: {}", err.code, err.message)),
+        Err(err) => Err(err.to_string()),
+    };
+    let selection = if status.is_ok() {
+        fetch_selection(client, 0, adpi_ipc::proto::MAX_SELECTION_PAGE)
+            .ok()
+            .and_then(|response| response.result.ok())
+    } else {
+        None
+    };
+    DirectPollResult { status, selection }
+}
+
+/// Source for silent background `Status` + `ListSelection` polling.
+pub trait DirectIpcPoller: Send + Sync {
+    /// Runs one blocking IPC poll on a worker thread.
+    fn poll(&self) -> DirectPollResult;
+}
+
+/// Windows named-pipe transport backed by `adpi_win::WindowsPipeClient`.
+///
+/// Uses lazy connection and pins the server process to the SCM-recorded image
+/// path in session 0 (same security check as `adpi-cli`).
+#[cfg(windows)]
+pub struct WindowsDirectPipeTransport {
+    client: Option<adpi_win::WindowsPipeClient>,
+    closed: bool,
+}
+
+#[cfg(windows)]
+impl Default for WindowsDirectPipeTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+impl WindowsDirectPipeTransport {
+    /// Creates an unconnected direct pipe transport.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            client: None,
+            closed: false,
+        }
+    }
+
+    fn client(&mut self) -> Result<&mut adpi_win::WindowsPipeClient, ProtocolError> {
+        if self.closed {
+            return Err(ProtocolError::Closed);
+        }
+        if self.client.is_none() {
+            let sid = adpi_win::ipc_server::current_user_sid().map_err(|err| {
+                ProtocolError::Transport {
+                    class: "owner",
+                    message: err.to_string(),
+                }
+            })?;
+            let client = adpi_win::WindowsPipeClient::connect(&sid).map_err(|err| {
+                if err.is_missing_pipe() {
+                    ProtocolError::Closed
+                } else {
+                    ProtocolError::Transport {
+                        class: "win32",
+                        message: err.to_string(),
+                    }
+                }
+            })?;
+            let image = adpi_win::service_manager_windows::service_image_path().map_err(|err| {
+                ProtocolError::Transport {
+                    class: "server",
+                    message: format!("cannot read the service image path: {err}"),
+                }
+            })?;
+            client
+                .verify_server_process(&image, true)
+                .map_err(|err| ProtocolError::Transport {
+                    class: "server",
+                    message: err.to_string(),
+                })?;
+            self.client = Some(client);
+        }
+        self.client.as_mut().ok_or(ProtocolError::Closed)
+    }
+}
+
+#[cfg(windows)]
+impl IpcTransport for WindowsDirectPipeTransport {
+    fn send_frame(&mut self, frame: &[u8]) -> Result<(), ProtocolError> {
+        self.client()?
+            .send_frame(frame)
+            .map_err(|err| ProtocolError::Transport {
+                class: "win32",
+                message: err.to_string(),
+            })
+    }
+
+    fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError> {
+        self.client()?
+            .recv_frame()
+            .map_err(|err| ProtocolError::Transport {
+                class: "win32",
+                message: err.to_string(),
+            })
+    }
+
+    fn recv_frame_until(&mut self, deadline: Instant) -> Result<RecvFrame, ProtocolError> {
+        let client = self.client()?;
+        match client.recv_frame_until(deadline) {
+            Ok(frame) => Ok(frame),
+            Err(adpi_win::IpcServerError::Timeout { .. }) => Ok(RecvFrame::WouldBlock),
+            Err(err) => Err(ProtocolError::Transport {
+                class: "win32",
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        if let Some(mut client) = self.client.take() {
+            client.close();
+        }
+    }
+}
+
+/// Production direct-IPC poller connecting straight to the service named pipe.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsDirectPipePoller;
+
+#[cfg(windows)]
+impl DirectIpcPoller for WindowsDirectPipePoller {
+    fn poll(&self) -> DirectPollResult {
+        let mut client = TransportIpcClient::new(WindowsDirectPipeTransport::new())
+            .with_timeout(Duration::from_secs(2));
+        poll_status_and_selection(&mut client)
+    }
+}
+
 /// Target service selector for `adpi-cli calibrate --service <target>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CalibrateTarget {
@@ -270,6 +424,12 @@ pub enum CliAction {
     Diagnose,
     /// Run non-destructive calibration dry-run (`calibrate --service all --json`).
     Calibrate,
+    /// Apply calibrated strategies (`calibrate --service <target> --apply --json`).
+    CalibrateApply,
+    /// Add a custom domain (`domains add <domain>`).
+    DomainsAdd,
+    /// Remove a custom domain (`domains remove <domain>`).
+    DomainsRemove,
     /// Collect redacted doctor output for an issue (`doctor --issue`).
     DoctorIssue,
     /// Check whether a newer AdaptiveDPI release is available (`update --check --json`).
@@ -300,6 +460,9 @@ impl CliAction {
             Self::ClashRestoreFromBackup => &["clash", "restore", "--from-backup"],
             Self::Diagnose => &["diagnose", "--suite", "--json"],
             Self::Calibrate => &["calibrate", "--service", "all", "--json"],
+            Self::CalibrateApply => &["calibrate", "--service", "all", "--apply", "--json"],
+            Self::DomainsAdd => &["domains", "add"],
+            Self::DomainsRemove => &["domains", "remove"],
             Self::DoctorIssue => &["doctor", "--issue"],
             Self::UpdateCheck => &["update", "--check", "--json"],
             Self::UpdateApply => &["update", "--json"],
@@ -325,6 +488,9 @@ impl CliAction {
             Self::ClashRestore | Self::ClashRestoreFromBackup => "Откатить Clash Verge",
             Self::Diagnose => "Диагностика",
             Self::Calibrate => "Калибровка",
+            Self::CalibrateApply => "Применение стратегий",
+            Self::DomainsAdd => "Добавление домена",
+            Self::DomainsRemove => "Удаление домена",
             Self::DoctorIssue => "Отчёт для Issue",
             Self::UpdateCheck => "Проверка обновлений",
             Self::UpdateApply => "Обновление службы",
@@ -343,6 +509,7 @@ impl CliAction {
             Self::AutostartEnable => Some("autostart-enable"),
             Self::AutostartDisable => Some("autostart-disable"),
             Self::UpdateApply => Some("update"),
+            Self::CalibrateApply => Some("calibrate-apply-all"),
             Self::Status
             | Self::ListSelection
             | Self::AutostartStatus
@@ -352,25 +519,54 @@ impl CliAction {
             | Self::ClashRestoreFromBackup
             | Self::Diagnose
             | Self::Calibrate
+            | Self::DomainsAdd
+            | Self::DomainsRemove
             | Self::DoctorIssue
             | Self::UpdateCheck
             | Self::UpdateSetup => None,
         }
     }
 
+    /// Returns the fixed `--elevated-action` verb for privileged actions, taking the
+    /// calibration target into account for [`Self::CalibrateApply`].
+    #[must_use]
+    pub const fn elevated_verb_with_target(self, target: CalibrateTarget) -> Option<&'static str> {
+        if matches!(self, Self::CalibrateApply) {
+            return Some(match target {
+                CalibrateTarget::All => "calibrate-apply-all",
+                CalibrateTarget::YouTube => "calibrate-apply-youtube",
+                CalibrateTarget::Discord => "calibrate-apply-discord",
+                CalibrateTarget::Roblox => "calibrate-apply-roblox",
+                CalibrateTarget::X => "calibrate-apply-x",
+            });
+        }
+        self.elevated_verb()
+    }
+
+    /// Parses a fixed `--elevated-action` verb back into its allowlisted `(CliAction, CalibrateTarget)`.
+    #[must_use]
+    pub fn from_elevated_verb_with_target(verb: &str) -> Option<(Self, CalibrateTarget)> {
+        match verb {
+            "start" => Some((Self::StartService, CalibrateTarget::All)),
+            "stop" => Some((Self::StopService, CalibrateTarget::All)),
+            "pause" => Some((Self::Pause, CalibrateTarget::All)),
+            "resume" => Some((Self::Resume, CalibrateTarget::All)),
+            "autostart-enable" => Some((Self::AutostartEnable, CalibrateTarget::All)),
+            "autostart-disable" => Some((Self::AutostartDisable, CalibrateTarget::All)),
+            "update" => Some((Self::UpdateApply, CalibrateTarget::All)),
+            "calibrate-apply-all" => Some((Self::CalibrateApply, CalibrateTarget::All)),
+            "calibrate-apply-youtube" => Some((Self::CalibrateApply, CalibrateTarget::YouTube)),
+            "calibrate-apply-discord" => Some((Self::CalibrateApply, CalibrateTarget::Discord)),
+            "calibrate-apply-roblox" => Some((Self::CalibrateApply, CalibrateTarget::Roblox)),
+            "calibrate-apply-x" => Some((Self::CalibrateApply, CalibrateTarget::X)),
+            _ => None,
+        }
+    }
+
     /// Parses a fixed `--elevated-action` verb back into its allowlisted `CliAction`.
     #[must_use]
     pub fn from_elevated_verb(verb: &str) -> Option<Self> {
-        match verb {
-            "start" => Some(Self::StartService),
-            "stop" => Some(Self::StopService),
-            "pause" => Some(Self::Pause),
-            "resume" => Some(Self::Resume),
-            "autostart-enable" => Some(Self::AutostartEnable),
-            "autostart-disable" => Some(Self::AutostartDisable),
-            "update" => Some(Self::UpdateApply),
-            _ => None,
-        }
+        Self::from_elevated_verb_with_target(verb).map(|(action, _)| action)
     }
 
     /// Builds argv with optional `--profile <path>` appended for Clash actions.
@@ -402,6 +598,15 @@ impl CliAction {
                 "calibrate".to_owned(),
                 "--service".to_owned(),
                 calibrate_target.as_cli_value().to_owned(),
+                "--json".to_owned(),
+            ];
+        }
+        if self == Self::CalibrateApply {
+            return vec![
+                "calibrate".to_owned(),
+                "--service".to_owned(),
+                calibrate_target.as_cli_value().to_owned(),
+                "--apply".to_owned(),
                 "--json".to_owned(),
             ];
         }
@@ -475,20 +680,28 @@ pub fn output_requires_admin(output: &CliOutput) -> bool {
     false
 }
 
+/// Parses headless elevated helper CLI arguments (`--elevated-action <verb>`),
+/// preserving the allowlisted calibration target when applicable.
+pub fn parse_elevated_invocation(
+    args: &[String],
+) -> Result<Option<(CliAction, CalibrateTarget)>, String> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    if args.len() == 2 && args[0] == "--elevated-action" {
+        return CliAction::from_elevated_verb_with_target(&args[1])
+            .map(Some)
+            .ok_or_else(|| format!("unsupported elevated action: {}", args[1]));
+    }
+    Err("unexpected command-line arguments".to_owned())
+}
+
 /// Parses headless elevated helper CLI arguments (`--elevated-action <verb>`).
 ///
 /// Returns `Ok(None)` when invoked with no arguments (normal GUI launch).
 /// Rejects unknown flags, extra arguments, and non-allowlisted verbs.
 pub fn parse_elevated_action_args(args: &[String]) -> Result<Option<CliAction>, String> {
-    if args.is_empty() {
-        return Ok(None);
-    }
-    if args.len() == 2 && args[0] == "--elevated-action" {
-        return CliAction::from_elevated_verb(&args[1])
-            .map(Some)
-            .ok_or_else(|| format!("unsupported elevated action: {}", args[1]));
-    }
-    Err("unexpected command-line arguments".to_owned())
+    parse_elevated_invocation(args).map(|opt| opt.map(|(action, _)| action))
 }
 
 /// Maps the output of an elevated `adpi-cli` invocation into a compact, deterministic exit code.
@@ -807,8 +1020,9 @@ pub fn resolve_elevated_install_root(cli_exe: &Path) -> Option<PathBuf> {
 ///
 /// Resolves `adpi-cli.exe` strictly beside the current executable (never via `PATH`).
 #[must_use]
-pub fn run_elevated_helper(action: CliAction) -> i32 {
-    if action.elevated_verb().is_none() {
+/// Runs one allowlisted elevated action with an optional calibration target and returns a compact exit code.
+pub fn run_elevated_helper_with_target(action: CliAction, target: CalibrateTarget) -> i32 {
+    if action.elevated_verb_with_target(target).is_none() {
         return 2;
     }
     let exe_name = if cfg!(windows) {
@@ -826,7 +1040,7 @@ pub fn run_elevated_helper(action: CliAction) -> i32 {
         return 3;
     }
     let mut cmd = ProcessCommand::new(&cli_exe);
-    cmd.args(action.args())
+    cmd.args(action.args_with_options(None, target))
         .env_remove("ADPI_INSTALL_ROOT")
         .stdin(Stdio::null());
     if action == CliAction::UpdateApply {
@@ -1067,6 +1281,27 @@ pub trait CliRunner: Send {
     ) -> Result<CliOutput, String> {
         self.run_cancellable(action, profile_path, calibrate_target, cancel)
     }
+
+    /// Runs `adpi-cli diagnose <domain> --json` with cooperative cancellation.
+    fn run_diagnose_domain(&self, _domain: &str, cancel: &AtomicBool) -> Result<CliOutput, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Операция отменена пользователем".to_owned());
+        }
+        Err("проверка одного домена не поддерживается данным исполнителем".to_owned())
+    }
+
+    /// Runs `adpi-cli domains add/remove <domain>` for a validated user domain (`U02`).
+    fn run_user_domain(
+        &self,
+        _action: CliAction,
+        _domain: &str,
+        cancel: &AtomicBool,
+    ) -> Result<CliOutput, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Операция отменена пользователем".to_owned());
+        }
+        Err("управление своими доменами не поддерживается данным исполнителем".to_owned())
+    }
 }
 
 /// Production `CliRunner` that invokes `adpi-cli` directly via `std::process::Command`.
@@ -1150,10 +1385,55 @@ impl CliRunner for ProcessCliRunner {
             return Err("Операция отменена пользователем".to_owned());
         }
         let args = action.args_with_clash_services(profile_path, calibrate_target, clash_services);
+        self.run_raw_args(action, &args, cancel)
+    }
+
+    fn run_diagnose_domain(&self, domain: &str, cancel: &AtomicBool) -> Result<CliOutput, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Операция отменена пользователем".to_owned());
+        }
+        if domain.starts_with('-') || domain.parse::<std::net::IpAddr>().is_ok() {
+            return Err("недопустимый аргумент домена".to_owned());
+        }
+        let parsed =
+            adpi_model::DomainName::parse(domain).map_err(|_| "недопустимый домен".to_owned())?;
+        let clean = parsed.as_str();
+        if !clean.contains('.') {
+            return Err("недопустимый домен".to_owned());
+        }
+        let args = vec!["diagnose".to_owned(), clean.to_owned(), "--json".to_owned()];
+        self.run_raw_args(CliAction::Diagnose, &args, cancel)
+    }
+
+    fn run_user_domain(
+        &self,
+        action: CliAction,
+        domain: &str,
+        cancel: &AtomicBool,
+    ) -> Result<CliOutput, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Операция отменена пользователем".to_owned());
+        }
+        let sub = match action {
+            CliAction::DomainsAdd => "add",
+            CliAction::DomainsRemove => "remove",
+            _ => return Err("недопустимая операция доменов".to_owned()),
+        };
+        let clean = crate::state::GuiState::validate_user_domain(domain).map_err(str::to_owned)?;
+        let args = vec!["domains".to_owned(), sub.to_owned(), clean];
+        self.run_raw_args(action, &args, cancel)
+    }
+}
+
+impl ProcessCliRunner {
+    fn run_raw_args(
+        &self,
+        action: CliAction,
+        args: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<CliOutput, String> {
         let mut cmd = ProcessCommand::new(&self.executable);
-        cmd.args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.env_remove("ADPI_INSTALL_ROOT");
         if matches!(
             action,
@@ -1251,7 +1531,22 @@ impl CliRunner for ProcessCliRunner {
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         };
         if !output.success {
-            if let Some(verb) = action.elevated_verb() {
+            let elevated_verb = if action == CliAction::CalibrateApply {
+                args.windows(2)
+                    .find(|pair| pair[0] == "--service")
+                    .and_then(|pair| match pair[1].as_str() {
+                        "all" => Some(CalibrateTarget::All),
+                        "youtube" => Some(CalibrateTarget::YouTube),
+                        "discord" => Some(CalibrateTarget::Discord),
+                        "roblox" => Some(CalibrateTarget::Roblox),
+                        "x" => Some(CalibrateTarget::X),
+                        _ => None,
+                    })
+                    .and_then(|target| action.elevated_verb_with_target(target))
+            } else {
+                action.elevated_verb()
+            };
+            if let Some(verb) = elevated_verb {
                 if output_requires_admin(&output) && !cancel.load(Ordering::Relaxed) {
                     #[cfg(windows)]
                     return run_elevated_self_action(action, verb, cancel);
@@ -1374,7 +1669,10 @@ pub(crate) fn cli_action_timeout(action: CliAction) -> Option<Duration> {
         | CliAction::AutostartDisable
         | CliAction::UpdateCheck
         | CliAction::DoctorIssue => Some(Duration::from_secs(60)),
-        CliAction::Diagnose | CliAction::Calibrate => Some(Duration::from_secs(180)),
+        CliAction::Diagnose | CliAction::Calibrate | CliAction::CalibrateApply => {
+            Some(Duration::from_secs(180))
+        }
+        CliAction::DomainsAdd | CliAction::DomainsRemove => Some(Duration::from_secs(30)),
         CliAction::UpdateSetup => Some(Duration::from_secs(360)),
         CliAction::UpdateApply => None,
     }

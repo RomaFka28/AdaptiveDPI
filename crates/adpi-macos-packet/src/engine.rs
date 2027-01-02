@@ -22,8 +22,8 @@ use adpi_packet::{
     PacketView, IPV4_MIN_HEADER_LEN, TCP_FLAG_ACK, TCP_FLAG_PSH, UDP_MIN_HEADER_LEN,
 };
 use adpi_strategies::{
-    quic_fake, voice_fake, FakeTlsOptions, QuicFakeProfile, Strategy, StrategyProfile,
-    TransformPlan, VoiceFakeProfile,
+    quic_fake, voice_fake, FakeClientHelloTemplate, FakeTlsOptions, QuicFakeProfile, Strategy,
+    StrategyProfile, TransformPlan, VoiceFakeProfile,
 };
 
 /// Ordered Tier 1 adaptive TCP strategy candidates (proven `ttl>=8` first).
@@ -288,6 +288,7 @@ impl Tier1Adaptive {
                 tcp_ts_offset: 0,
                 tcp_seq_offset: None,
                 tcp_flags_unset_ack: false,
+                template: FakeClientHelloTemplate::default(),
             },
         )
         .ok()
@@ -320,6 +321,7 @@ impl Tier1Adaptive {
                 tcp_ts_offset: 0,
                 tcp_seq_offset: None,
                 tcp_flags_unset_ack: false,
+                template: FakeClientHelloTemplate::default(),
             },
         )
         .ok()
@@ -372,6 +374,7 @@ impl Tier1Adaptive {
                         tcp_ts_offset: 0,
                         tcp_seq_offset: None,
                         tcp_flags_unset_ack: false,
+                        template: FakeClientHelloTemplate::default(),
                     },
                 )
                 .ok()
@@ -1109,7 +1112,10 @@ pub fn transform_outbound_ipv4(
     let Ok(view) = PacketView::parse(effective, &addr) else {
         return (TransformPlan::direct(effective, &addr), ipv4_dst(effective));
     };
-    let dst = view.ipv4().dst;
+    let Some(ipv4) = view.ipv4() else {
+        return (TransformPlan::direct(effective, &addr), None);
+    };
+    let dst = ipv4.dst;
     let plan = if view.udp().is_some() && !matches!(strategy.profile, StrategyProfile::Direct) {
         transform_udp_outbound(&view)
     } else {

@@ -222,8 +222,8 @@ proptest! {
             let ip_header_len = usize::from(bytes[0] & 0x0f) * 4;
             let total_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
 
-            prop_assert_eq!(usize::from(view.ipv4().header_len), ip_header_len);
-            prop_assert_eq!(usize::from(view.ipv4().total_len), total_len);
+            prop_assert_eq!(usize::from(view.ipv4().unwrap().header_len), ip_header_len);
+            prop_assert_eq!(usize::from(view.ipv4().unwrap().total_len), total_len);
             prop_assert_eq!(view.len(), total_len);
             prop_assert!(ip_header_len <= total_len);
             prop_assert!(total_len <= bytes.len());

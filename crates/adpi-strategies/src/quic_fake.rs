@@ -262,7 +262,7 @@ pub(crate) fn wrap_udp_with_id(
     datagram: &[u8],
     id: Option<u16>,
 ) -> Option<Vec<u8>> {
-    let ipv4 = packet.ipv4();
+    let ipv4 = packet.ipv4()?;
     let udp_len = UDP_MIN_HEADER_LEN.checked_add(datagram.len())?;
     let udp_len_field = u16::try_from(udp_len).ok()?;
     let total_len = 20usize.checked_add(udp_len)?;

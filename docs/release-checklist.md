@@ -100,7 +100,7 @@ admin/live/loopback, soak).
 - [ ] fmt, clippy -D warnings, test и GNU build зелёные.
 - [ ] PowerShell-скрипты проверены: self-test валидатора, temp-repo тест
       provenance, fake-root тест rollback и static-тест release-blocked.txt.
-- [ ] Нет неизвестных Critical/Important findings (исполнители и независимые дельта-ревьюеры — Helium; финальный директорский гейт — Neon).
+- [ ] Нет открытых Critical/Important. Для каждого прохода зафиксированы среда, модель, уровень и сессия по [матрице Codex и Antigravity](development-workflow.md#2-roles-and-agent-architecture). Независимость ревью и обязательные гейты подтверждены.
 - [ ] README, docs/spec, CLI help и меню `adpi-setup` (`[8]`/`[9]`/`[S]` Настройки) соответствуют реализации (`diagnose --suite`, `calibrate [--apply|--ask-apply]`, ортогональные профили `strategies.toml`, включённый профиль `tls_fake_autottl` и логика `auto_ttl`).
 - [ ] Совместимость обновления до v1.1.1: прямой переход с v1.0.6 через `AdaptiveDPI-Setup.exe` с сохранением существующих TOML, переход с v1.1.0 через встроенный updater с включённым профилем `tls_fake_autottl`. Проверить `SCHEMA_VERSION = 1`, `PROTOCOL_VERSION = 2` и сохранение `strategy_candidates[0]` при обновлении через updater.
 
@@ -122,6 +122,7 @@ admin/live/loopback, soak).
       control-site A/B остаётся открытым.
 - [ ] Mock/replay suite подтверждает unknown/malformed direct и отсутствие UDP-мутаций.
 - [x] Согласованное WinDivert-окно выполнено с rollback (2026-12-01 и 2026-12-05).
+- [ ] Lifecycle-приёмка кандидата (Clean + Upgrade + перезагрузка + удаление) — живое окно на основной машине по `docs/quality/lifecycle-contract.md`. VM не используются (решение 2026-12-22).
 - [ ] Fail-open подтверждён на stop/kill/overflow/invalid config.
 - [ ] Soak/performance отчёт принят.
 

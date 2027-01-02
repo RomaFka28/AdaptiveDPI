@@ -1,8 +1,13 @@
 use serde_json::{json, Value};
 
-use super::apply::{has_applicable_winners, ApplySummary};
-use super::probe::{CalibrationCompleteness, ControlCheck, Stage2Verdict, TargetCalibration};
+use super::apply::{check_apply_blocked_reason, has_applicable_winners, ApplySummary};
+use super::probe::{
+    classify_paired_outcome, CalibrationCompleteness, ControlCheck, PairedOutcome, Stage2Verdict,
+    TargetCalibration,
+};
 use super::{CalibrateService, OutputFormat};
+
+const CALIBRATE_SCHEMA_VERSION: u32 = 1;
 
 /// Полный отчёт калибровки.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,11 +81,43 @@ fn application_counts(target: &TargetCalibration) -> (u32, u32) {
         match trial.stage2_verdict {
             Some(Stage2Verdict::Pass { .. }) => successes += 1,
             Some(Stage2Verdict::Fail { .. }) => {}
-            Some(Stage2Verdict::Inconclusive { .. }) | None => continue,
+            Some(Stage2Verdict::ReadLimitReached { .. } | Stage2Verdict::Inconclusive { .. })
+            | None => continue,
         }
         checks += 1;
     }
     (successes, checks)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ComparisonSummary {
+    pub(crate) improved: usize,
+    pub(crate) kept_ok: usize,
+    pub(crate) regressed: usize,
+    pub(crate) still_failed: usize,
+    pub(crate) direct_ok: usize,
+    pub(crate) skipped: usize,
+    pub(crate) apply_blocked_reason: Option<String>,
+}
+
+#[must_use]
+pub(crate) fn compute_comparison_summary(
+    control_ok: bool,
+    targets: &[TargetCalibration],
+) -> ComparisonSummary {
+    let mut summary = ComparisonSummary::default();
+    for target in targets {
+        match classify_paired_outcome(target) {
+            PairedOutcome::Improved => summary.improved += 1,
+            PairedOutcome::KeptOk => summary.kept_ok += 1,
+            PairedOutcome::Regressed => summary.regressed += 1,
+            PairedOutcome::StillFailed => summary.still_failed += 1,
+            PairedOutcome::DirectOk => summary.direct_ok += 1,
+            PairedOutcome::Skipped => summary.skipped += 1,
+        }
+    }
+    summary.apply_blocked_reason = check_apply_blocked_reason(control_ok, targets, false);
+    summary
 }
 
 /// Рендерит итоговый отчёт калибровки (русская таблица или JSON).
@@ -162,6 +199,11 @@ pub(crate) fn render_report(report: &CalibrationReport, format: OutputFormat) ->
                     .map_or_else(|| "-".to_owned(), |ms| format!("{ms} ms"));
                 let status_cell = if target.winner.as_deref() == Some(trial.strategy.as_str()) {
                     "кандидат (TLS)"
+                } else if matches!(
+                    trial.stage2_verdict,
+                    Some(Stage2Verdict::ReadLimitReached { .. })
+                ) {
+                    "Stage 2 лимит чтения"
                 } else if matches!(trial.stage2_verdict, Some(Stage2Verdict::Fail { .. })) {
                     "Stage 2 отказ"
                 } else if trial.total_successes() > 0 {
@@ -199,6 +241,19 @@ pub(crate) fn render_report(report: &CalibrationReport, format: OutputFormat) ->
         out.push_str(&format!("  Вывод: {}\n\n", target.note));
     }
 
+    let comparison = compute_comparison_summary(report.control.ok, &report.targets);
+    out.push_str(&format!(
+        "Сравнение с текущей конфигурацией: improved={}, kept_ok={}, regressed={}, still_failed={}, direct_ok={}, skipped={}\n",
+        comparison.improved,
+        comparison.kept_ok,
+        comparison.regressed,
+        comparison.still_failed,
+        comparison.direct_ok,
+        comparison.skipped,
+    ));
+    if let Some(reason) = &comparison.apply_blocked_reason {
+        out.push_str(&format!("Блокировка автоприменения: {reason}\n"));
+    }
     out.push_str(&format!("Итог: {}\n", describe_tally(&report.targets)));
     append_apply_summary(&mut out, &report.apply);
 
@@ -243,6 +298,9 @@ pub(super) fn append_apply_summary(out: &mut String, apply: &ApplySummary) {
     for note in &apply.notes {
         out.push_str(&format!("  Примечание: {note}\n"));
     }
+    if let Some(reason) = &apply.apply_blocked_reason {
+        out.push_str(&format!("  Причина блокировки: {reason}\n"));
+    }
     if let Some(err) = &apply.error {
         out.push_str(&format!("  Ошибка: {err}\n"));
     }
@@ -261,6 +319,7 @@ pub(super) fn apply_json(apply: &ApplySummary) -> Value {
         "updated_patterns": apply.updated_patterns,
         "added_patterns": apply.added_patterns,
         "notes": apply.notes,
+        "apply_blocked_reason": apply.apply_blocked_reason,
         "error": apply.error,
     })
 }
@@ -280,12 +339,20 @@ fn render_json(report: &CalibrationReport) -> String {
                         Stage2Verdict::Pass {
                             bytes_read,
                             content_length,
-                            reached_cap,
                         } => json!({
                             "status": "pass",
                             "bytes_read": bytes_read,
                             "content_length": content_length,
-                            "reached_cap": reached_cap,
+                        }),
+                        Stage2Verdict::ReadLimitReached {
+                            bytes_read,
+                            content_length,
+                            cap_bytes,
+                        } => json!({
+                            "status": "local_read_limit",
+                            "bytes_read": bytes_read,
+                            "cap_bytes": cap_bytes,
+                            "content_length": content_length,
                         }),
                         Stage2Verdict::Fail {
                             bytes_read,
@@ -304,6 +371,7 @@ fn render_json(report: &CalibrationReport) -> String {
                     });
                     json!({
                         "strategy": trial.strategy,
+                        "baseline_trial": trial.baseline_trial,
                         "initial_successes": trial.initial_successes,
                         "initial_attempts": trial.initial_attempts,
                         "recheck_successes": trial.recheck_successes,
@@ -359,13 +427,17 @@ fn render_json(report: &CalibrationReport) -> String {
                 "stage2_schannel_inconclusive": target.stage2_schannel_inconclusive,
                 "winner": target.winner,
                 "winner_median_ms": target.winner_median_ms,
+                "current_configured": target.current_configured,
+                "paired_outcome": classify_paired_outcome(target).as_str(),
                 "note": target.note,
                 "trials": trials,
             })
         })
         .collect();
 
+    let comparison = compute_comparison_summary(report.control.ok, &report.targets);
     json!({
+        "schema_version": CALIBRATE_SCHEMA_VERSION,
         "control": {
             "domain": report.control.domain,
             "ok": report.control.ok,
@@ -375,6 +447,15 @@ fn render_json(report: &CalibrationReport) -> String {
         },
         "enabled_strategies": report.enabled_strategies,
         "tally": describe_tally(&report.targets),
+        "comparison": {
+            "improved": comparison.improved,
+            "kept_ok": comparison.kept_ok,
+            "regressed": comparison.regressed,
+            "still_failed": comparison.still_failed,
+            "direct_ok": comparison.direct_ok,
+            "skipped": comparison.skipped,
+            "apply_blocked_reason": comparison.apply_blocked_reason,
+        },
         "targets": targets,
         "apply": apply_json(&report.apply),
     })

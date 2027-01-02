@@ -17,6 +17,9 @@ const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 /// Идентификатор расширения server_name.
 const EXTENSION_SERVER_NAME: u16 = 0;
 
+/// Идентификатор расширения Encrypted Client Hello (ECH, RFC 9849 draft / 0xfe0d).
+const EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
+
 /// NameType «host_name» внутри расширения server_name.
 const NAME_TYPE_HOST_NAME: u8 = 0;
 
@@ -85,6 +88,8 @@ pub struct ClientHelloInfo {
     pub session_id_len: usize,
     /// Полная длина TLS-записи вместе с пятибайтовым заголовком.
     pub record_len: usize,
+    /// True, если ClientHello содержит расширение Encrypted Client Hello (`0xfe0d`).
+    pub has_ech: bool,
 }
 
 /// Разбирает ClientHello и возвращает смещения его полей.
@@ -168,7 +173,7 @@ pub fn extract_sni_from_partial_handshake(message: &[u8]) -> Option<&str> {
     let declared_extensions = usize::from(hello.u16().ok()?);
     let available = declared_extensions.min(hello.remaining());
     let extensions = hello.take(available).ok()?;
-    let (_, name_offset, name_len) = parse_extensions_for_host(extensions).ok()?;
+    let (_, name_offset, name_len, _) = parse_extensions_for_host(extensions).ok()?;
     core::str::from_utf8(extensions.get(name_offset..name_offset.checked_add(name_len)?)?).ok()
 }
 
@@ -319,7 +324,8 @@ fn parse_client_hello_message(
     let extensions_offset = body_offset + hello.position();
     let extensions = hello.take(extensions_len)?;
 
-    let (sni_ext_relative, host_relative, host_name_len) = parse_extensions_for_host(extensions)?;
+    let (sni_ext_relative, host_relative, host_name_len, has_ech) =
+        parse_extensions_for_host(extensions)?;
     let sni_ext_offset = extensions_offset + sni_ext_relative;
     let host_name_offset = extensions_offset + host_relative;
     Ok((
@@ -333,29 +339,47 @@ fn parse_client_hello_message(
             session_id_offset,
             session_id_len,
             record_len: body_offset + body.len(),
+            has_ech,
         },
     ))
 }
 
 /// Идёт по расширениям и возвращает смещение данных расширения `server_name`
 /// вместе со смещением и длиной первого `host_name` относительно начала блока
-/// расширений.
-fn parse_extensions_for_host(extensions: &[u8]) -> Result<(usize, usize, usize), TlsError> {
+/// расширений, а также признак наличия расширения Encrypted Client Hello.
+fn parse_extensions_for_host(extensions: &[u8]) -> Result<(usize, usize, usize, bool), TlsError> {
     let mut cursor = Cursor::new(extensions);
+    let mut sni: Option<(usize, usize, usize)> = None;
+    let mut has_ech = false;
 
     while cursor.remaining() > 0 {
-        let extension_type = cursor.u16()?;
-        let extension_len = usize::from(cursor.u16()?);
+        let extension_type = match cursor.u16() {
+            Ok(value) => value,
+            Err(_) if sni.is_some() => break,
+            Err(err) => return Err(err),
+        };
+        let extension_len = match cursor.u16() {
+            Ok(value) => usize::from(value),
+            Err(_) if sni.is_some() => break,
+            Err(err) => return Err(err),
+        };
         let data_offset = cursor.position();
-        let data = cursor.take(extension_len)?;
+        let data = match cursor.take(extension_len) {
+            Ok(slice) => slice,
+            Err(_) if sni.is_some() => break,
+            Err(err) => return Err(err),
+        };
 
-        if extension_type == EXTENSION_SERVER_NAME {
+        if extension_type == EXT_ENCRYPTED_CLIENT_HELLO {
+            has_ech = true;
+        } else if extension_type == EXTENSION_SERVER_NAME && sni.is_none() {
             let (name_offset, name_len) = parse_server_name(data, data_offset)?;
-            return Ok((data_offset, name_offset, name_len));
+            sni = Some((data_offset, name_offset, name_len));
         }
     }
 
-    Err(TlsError::NoServerName)
+    let (data_offset, name_offset, name_len) = sni.ok_or(TlsError::NoServerName)?;
+    Ok((data_offset, name_offset, name_len, has_ech))
 }
 
 /// Разбирает ServerNameList и возвращает первый host_name вместе со смещением
@@ -613,5 +637,98 @@ mod tests {
 
         let not_tls = [0x47_u8, 0x45, 0x54, 0x20];
         assert_eq!(client_hello_info(&not_tls), Err(TlsError::Truncated));
+    }
+
+    /// Builds a ClientHello with explicit raw extensions.
+    fn synthetic_client_hello_with_extensions(extensions: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x5a; CLIENT_RANDOM_LEN]);
+        body.push(0); // session id len
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+        body.extend_from_slice(&[0x01, 0x00]); // compression methods
+        body.extend_from_slice(
+            &u16::try_from(extensions.len())
+                .expect("extensions fit")
+                .to_be_bytes(),
+        );
+        body.extend_from_slice(extensions);
+
+        let handshake_len = u32::try_from(body.len()).expect("handshake fits");
+        let mut handshake = vec![HANDSHAKE_CLIENT_HELLO];
+        handshake.extend_from_slice(&handshake_len.to_be_bytes()[1..]);
+        handshake.extend_from_slice(&body);
+
+        let mut record = vec![TLS_CONTENT_TYPE_HANDSHAKE, 3, 1];
+        record.extend_from_slice(
+            &u16::try_from(handshake.len())
+                .expect("record fits")
+                .to_be_bytes(),
+        );
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    fn sni_extension(sni: &str) -> Vec<u8> {
+        let name = sni.as_bytes();
+        let list_len = 1 + 2 + name.len();
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&EXTENSION_SERVER_NAME.to_be_bytes());
+        ext.extend_from_slice(&u16::try_from(2 + list_len).expect("fits").to_be_bytes());
+        ext.extend_from_slice(&u16::try_from(list_len).expect("fits").to_be_bytes());
+        ext.push(NAME_TYPE_HOST_NAME);
+        ext.extend_from_slice(&u16::try_from(name.len()).expect("fits").to_be_bytes());
+        ext.extend_from_slice(name);
+        ext
+    }
+
+    fn ech_extension() -> Vec<u8> {
+        // Minimal 0xfe0d extension header + 4-byte placeholder payload.
+        vec![0xfe, 0x0d, 0x00, 0x04, 0x00, 0x01, 0x02, 0x03]
+    }
+
+    #[test]
+    fn client_hello_info_detects_ech_before_after_and_absent() {
+        let absent = synthetic_client_hello("example.com", &[]);
+        let info = client_hello_info(&absent).expect("valid ClientHello");
+        assert!(!info.has_ech);
+
+        let mut before = ech_extension();
+        before.extend_from_slice(&sni_extension("outer.example.com"));
+        let before_record = synthetic_client_hello_with_extensions(&before);
+        let info =
+            client_hello_info(&before_record).expect("valid ClientHello with ECH before SNI");
+        assert!(info.has_ech);
+        assert_eq!(extract_sni(&before_record), Ok("outer.example.com"));
+
+        let mut after = sni_extension("outer.example.com");
+        after.extend_from_slice(&ech_extension());
+        let after_record = synthetic_client_hello_with_extensions(&after);
+        let info = client_hello_info(&after_record).expect("valid ClientHello with ECH after SNI");
+        assert!(info.has_ech);
+        assert_eq!(extract_sni(&after_record), Ok("outer.example.com"));
+    }
+
+    #[test]
+    fn extract_sni_still_fails_when_ech_present_without_sni() {
+        let only_ech = synthetic_client_hello_with_extensions(&ech_extension());
+        assert_eq!(extract_sni(&only_ech), Err(TlsError::NoServerName));
+        assert_eq!(client_hello_info(&only_ech), Err(TlsError::NoServerName));
+    }
+
+    #[test]
+    fn truncated_extension_after_sni_is_bounds_safe() {
+        let mut ext = sni_extension("outer.example.com");
+        // Declared length 10, only 2 bytes present.
+        ext.extend_from_slice(&[0xfe, 0x0d, 0x00, 0x0a, 0x01, 0x02]);
+        let record = synthetic_client_hello_with_extensions(&ext);
+        let info = client_hello_info(&record).expect("SNI already parsed before truncation");
+        assert!(!info.has_ech);
+        assert_eq!(extract_sni(&record), Ok("outer.example.com"));
+
+        let mut ext_before_sni = vec![0xfe, 0x0d, 0x00, 0x0a, 0x01, 0x02];
+        ext_before_sni.extend_from_slice(&sni_extension("outer.example.com"));
+        let record = synthetic_client_hello_with_extensions(&ext_before_sni);
+        assert_eq!(client_hello_info(&record), Err(TlsError::Truncated));
     }
 }

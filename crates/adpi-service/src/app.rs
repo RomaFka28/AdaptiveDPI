@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -82,29 +82,41 @@ impl Authority {
 }
 
 /// Возвращает true для команд, меняющих состояние или конфигурацию.
+///
+/// Реализовано как строгий allowlist read-only команд с исчерпывающим `match`
+/// без wildcard-ветки: любая новая IPC-команда должна быть явно классифицирована.
 #[must_use]
 pub fn command_requires_admin(command: &Command) -> bool {
-    matches!(
-        command,
+    match command {
+        // Strict read-only allowlist.
+        Command::Status
+        | Command::Doctor
+        | Command::Config(ConfigCommand::Validate)
+        | Command::Domains(DomainCommand::List | DomainCommand::ListSelection { .. })
+        | Command::LogTail { .. }
+        | Command::Probe(_) => false,
+
+        // Everything else mutates state, configuration, or active sessions.
         Command::Config(
             ConfigCommand::Apply(_)
-                | ConfigCommand::ApplyChecked { .. }
-                | ConfigCommand::ApplyInCalibration { .. }
-                | ConfigCommand::Preview(_)
-        ) | Command::Domains(DomainCommand::Add(_) | DomainCommand::Remove(_))
-            | Command::Pause
-            | Command::Resume
-            | Command::AutoSwitch { .. }
-            | Command::SetTestOverride { .. }
-            | Command::ClearTestOverride
-            | Command::SetLeasedTestOverride { .. }
-            | Command::ClearLeasedTestOverride { .. }
-            | Command::BeginCalibration
-            | Command::CheckCalibration { .. }
-            | Command::EndCalibration { .. }
-            | Command::SetSessionTestOverride { .. }
-            | Command::Shutdown
-    )
+            | ConfigCommand::ApplyChecked { .. }
+            | ConfigCommand::ApplyInCalibration { .. }
+            | ConfigCommand::Preview(_),
+        )
+        | Command::Domains(DomainCommand::Add(_) | DomainCommand::Remove(_))
+        | Command::Pause
+        | Command::Resume
+        | Command::AutoSwitch { .. }
+        | Command::SetTestOverride { .. }
+        | Command::ClearTestOverride
+        | Command::SetLeasedTestOverride { .. }
+        | Command::ClearLeasedTestOverride { .. }
+        | Command::BeginCalibration
+        | Command::CheckCalibration { .. }
+        | Command::EndCalibration { .. }
+        | Command::SetSessionTestOverride { .. }
+        | Command::Shutdown => true,
+    }
 }
 
 /// Порт maintenance-переходов через SCM loop.
@@ -374,6 +386,7 @@ fn domain_selection_view(
         last_switch_reason: domain
             .last_switch_reason
             .map(|reason| reason.label().to_owned()),
+        name_source: domain.name_source.map(str::to_owned),
         switches: domain.switches,
         probe_attempts: domain.probe_attempts,
         probe_budget_remaining: domain.probe_budget_remaining,
@@ -393,6 +406,14 @@ fn domain_selection_view(
             budget_remaining: would.budget_remaining,
             age_seconds: now.saturating_sub(would.at).as_secs(),
         }),
+        switch_hold_reason: domain.switch_hold_reason.map(|hold| SwitchHoldReasonView {
+            reason: hold.label().to_owned(),
+            remaining_secs: hold.remaining_secs(),
+        }),
+        switch_budget_remaining: domain.switch_budget_remaining,
+        dwell_remaining_secs: domain.dwell_remaining_secs,
+        success_guard_active: domain.success_guard_active,
+        sweep_backoff_remaining_secs: domain.sweep_backoff_remaining_secs,
         strategies: domain
             .strategies
             .into_iter()
@@ -1037,7 +1058,8 @@ mod views;
 use views::{BoundedList, ExportRow};
 pub use views::{
     DomainSelectionView, DomainTrafficView, QuarantinedStrategyView, SelectionView,
-    StrategySelectionView, TrafficLossView, WouldSwitchView, SELECTION_EXPORT_MAX_BYTES,
+    StrategySelectionView, SwitchHoldReasonView, TrafficLossView, WouldSwitchView,
+    SELECTION_EXPORT_MAX_BYTES,
 };
 
 /// Единый fatal predicate для status, startup и stop.
@@ -1101,6 +1123,7 @@ pub struct ServiceApp {
     started: Instant,
     pipe: Option<String>,
     ipc_requests: AtomicUsize,
+    state_seq: AtomicU64,
     metrics: LocalMetrics,
 }
 
@@ -1110,6 +1133,16 @@ enum PauseOrigin {
     None,
     Manual,
     VpnAuto,
+}
+
+impl PauseOrigin {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Manual => "manual",
+            Self::VpnAuto => "vpn_auto",
+        }
+    }
 }
 
 /// Tracks a VPN-initiated SCM transition while `control.pause()`/`resume()` runs.
@@ -1371,6 +1404,7 @@ impl ServiceApp {
             started: Instant::now(),
             pipe,
             ipc_requests: AtomicUsize::new(0),
+            state_seq: AtomicU64::new(0),
             metrics: LocalMetrics::new(),
         }
     }
@@ -1524,6 +1558,7 @@ impl ServiceApp {
         if let Some(old) = old {
             old.status.close();
         }
+        self.bump_state_seq();
         Ok(())
     }
 
@@ -1600,6 +1635,7 @@ impl ServiceApp {
         if let Some(old) = old {
             old.status.close();
         }
+        self.bump_state_seq();
         Ok(())
     }
 
@@ -1847,6 +1883,7 @@ impl ServiceApp {
             ));
         }
         lock(&self.host).start()?;
+        self.bump_state_seq();
         self.record("service started");
         Ok(())
     }
@@ -1862,6 +1899,7 @@ impl ServiceApp {
         self.invalidate_calibration(&mut session);
         let fatal = self.stop_data_path();
         let stopped = lock(&self.host).stop();
+        self.bump_state_seq();
         if let Some(message) = fatal {
             self.record(format!("data path fatal: {message}"));
             return Err(ServiceError::Control(message));
@@ -1877,6 +1915,7 @@ impl ServiceApp {
         self.invalidate_calibration(&mut session);
         let fatal = self.stop_data_path();
         let stopped = lock(&self.host).shutdown();
+        self.bump_state_seq();
         self.shutdown.request();
         if let Some(message) = fatal {
             self.record(format!("data path fatal: {message}"));
@@ -1900,6 +1939,7 @@ impl ServiceApp {
         let auto = state.origin == PauseOrigin::VpnAuto;
         drop(state);
         lock(&self.vpn_status).auto_paused = auto;
+        self.bump_state_seq();
         Ok(())
     }
 
@@ -1925,6 +1965,7 @@ impl ServiceApp {
         state.pending = PendingTransition::None;
         drop(state);
         lock(&self.vpn_status).auto_paused = false;
+        self.bump_state_seq();
         Ok(())
     }
 
@@ -1996,6 +2037,7 @@ impl ServiceApp {
                             };
                             if auto_paused {
                                 lock(&self.vpn_status).auto_paused = true;
+                                self.bump_state_seq();
                                 self.record(
                                     "vpn auto-pause enabled: full-tunnel VPN owns default route",
                                 );
@@ -2018,6 +2060,7 @@ impl ServiceApp {
                         state.pending = PendingTransition::None;
                         drop(state);
                         lock(&self.vpn_status).auto_paused = true;
+                        self.bump_state_seq();
                         self.record("vpn auto-pause enabled: full-tunnel VPN owns default route");
                     }
                     Err(error) => {
@@ -2050,6 +2093,7 @@ impl ServiceApp {
                         state.pending = PendingTransition::None;
                         drop(state);
                         lock(&self.vpn_status).auto_paused = false;
+                        self.bump_state_seq();
                         self.record("vpn auto-pause cleared: service resumed");
                     }
                     Err(error) => {
@@ -2069,6 +2113,7 @@ impl ServiceApp {
                     state.pending = PendingTransition::None;
                     drop(state);
                     lock(&self.vpn_status).auto_paused = false;
+                    self.bump_state_seq();
                     self.record("vpn auto-pause cleared: service resumed");
                 }
                 Err(error) => {
@@ -2413,6 +2458,50 @@ impl ServiceApp {
         }
     }
 
+    fn bump_state_seq(&self) {
+        self.state_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn driver_handle_state(&self, paused: bool) -> &'static str {
+        let (status, fatal_latched, loader_released, control_only) = {
+            let guard = lock(&self.data_path);
+            let Some(attached) = guard.as_ref() else {
+                return "not_loaded";
+            };
+            (
+                Arc::clone(&attached.status),
+                attached.fatal,
+                attached.loader_released,
+                attached.control_only,
+            )
+        };
+        if control_only && !fatal_latched {
+            return "not_loaded";
+        }
+        let outcome = status.close_outcome();
+        let fatal = fatal_latched
+            || data_path_fatal(status.as_ref())
+            || outcome.is_some_and(|o| o.is_failed());
+        if loader_released {
+            return "released";
+        }
+        if fatal {
+            return "failed_leaked";
+        }
+        if outcome.is_some() {
+            return "released";
+        }
+        if status.is_open() {
+            if status.is_paused() || paused {
+                "open_paused_direct"
+            } else {
+                "open_active"
+            }
+        } else {
+            "not_loaded"
+        }
+    }
+
     fn status_json(&self) -> Value {
         let paused;
         let state = {
@@ -2420,6 +2509,9 @@ impl ServiceApp {
             paused = host.state() == ServiceState::Paused;
             state_name(host.state())
         };
+        let pause_origin = lock(&self.pause_state).origin.label();
+        let driver_handle = self.driver_handle_state(paused);
+        let state_seq = self.state_seq.load(Ordering::Acquire);
         let store_version = self.current_store_version();
         let report = self.pipeline_report_with_version(store_version);
         let skipped_rules = BoundedList::skipped_rules(report.skipped_rules);
@@ -2432,8 +2524,15 @@ impl ServiceApp {
             "version": env!("CARGO_PKG_VERSION"),
             "state": state,
             "paused": paused,
+            "pause_origin": pause_origin,
+            "driver_handle": driver_handle,
+            "state_seq": state_seq,
             "uptime_secs": self.started.elapsed().as_secs(),
             "domains": lock(&self.domains).len(),
+            "voice_enabled": self
+                .config_store
+                .as_ref()
+                .map(|store| store.current().service.voice.enabled),
             "ipc_requests": self.ipc_requests.load(Ordering::Relaxed),
             "pipe": self.pipe,
             "windivert": report.windivert,
@@ -2952,11 +3051,21 @@ impl App for ServiceApp {
                 }) || lock(&self.started_dns_pin)
                     .as_ref()
                     .is_some_and(|started| *started != DnsPinSignature::of(&candidate));
+                let diff = adpi_config::diff_bundles(&store.current(), &candidate);
+                let changed = *store.current() != candidate;
+                // `ConfigStore::apply_prepared` calls `activate(..., persist_initial: false)`,
+                // so an unchanged candidate is always a no-op and never rewrites `active.toml`
+                // or changes the learned-state fingerprint. Comparing `cached_fingerprint`
+                // (which hashes `active.toml` after an apply) against raw source files produces
+                // false positives for unchanged configs.
+                let invalidates_learned_state = changed || diff.invalidates_learned_state;
                 Ok(json!({
                     "expected_version": config_version(store.as_ref()),
-                    "changed": *store.current() != candidate,
+                    "changed": changed,
                     "restart_required": restart_required,
                     "warnings": warnings,
+                    "diff": diff,
+                    "invalidates_learned_state": invalidates_learned_state,
                 }))
             }
             ConfigCommand::Apply(_)
@@ -3264,6 +3373,7 @@ impl App for ServiceApp {
                 state.pending = PendingTransition::None;
                 drop(state);
                 lock(&self.vpn_status).auto_paused = false;
+                self.bump_state_seq();
                 let mut session = lock(&self.calibration_session);
                 self.invalidate_calibration(&mut session);
                 if let Some(status) = self.attached_status() {
@@ -3293,6 +3403,7 @@ impl App for ServiceApp {
                 state.pending = PendingTransition::None;
                 drop(state);
                 lock(&self.vpn_status).auto_paused = false;
+                self.bump_state_seq();
             }
             None => self.service_resume().map_err(Self::lifecycle_error)?,
         }

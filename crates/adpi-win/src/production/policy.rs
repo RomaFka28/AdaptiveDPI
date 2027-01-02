@@ -196,6 +196,8 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
     let mut split: Option<TlsRecordSplitProfile> = None;
     let mut hostfakesplit: Option<adpi_strategies::HostFakeSplitProfile> = None;
     let mut syndata: Option<adpi_strategies::SynDataProfile> = None;
+    let mut udplen: Option<adpi_strategies::UdpLenProfile> = None;
+    let mut ipfrag: Option<adpi_strategies::IpFragProfile> = None;
     for (index, step) in steps.iter().enumerate() {
         let params = ParameterSet::step(config, step, index);
         reject_unknown_step_parameters(&params, step.kind.as_str())?;
@@ -204,9 +206,13 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
                 if fake.is_some() {
                     return Err(duplicate_step(&params));
                 }
-                if hostfakesplit.is_some() || syndata.is_some() {
+                if hostfakesplit.is_some()
+                    || syndata.is_some()
+                    || udplen.is_some()
+                    || ipfrag.is_some()
+                {
                     return Err(policy_error(format!(
-                        "{} cannot combine fake with hostfakesplit or syndata",
+                        "{} cannot combine fake with hostfakesplit, syndata, udplen or ipfrag",
                         params.owner
                     )));
                 }
@@ -216,9 +222,13 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
                 if split.is_some() {
                     return Err(duplicate_step(&params));
                 }
-                if hostfakesplit.is_some() || syndata.is_some() {
+                if hostfakesplit.is_some()
+                    || syndata.is_some()
+                    || udplen.is_some()
+                    || ipfrag.is_some()
+                {
                     return Err(policy_error(format!(
-                        "{} cannot combine split with hostfakesplit or syndata",
+                        "{} cannot combine split with hostfakesplit, syndata, udplen or ipfrag",
                         params.owner
                     )));
                 }
@@ -228,9 +238,14 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
                 if hostfakesplit.is_some() {
                     return Err(duplicate_step(&params));
                 }
-                if split.is_some() || fake.is_some() || syndata.is_some() {
+                if split.is_some()
+                    || fake.is_some()
+                    || syndata.is_some()
+                    || udplen.is_some()
+                    || ipfrag.is_some()
+                {
                     return Err(policy_error(format!(
-                        "{} cannot combine hostfakesplit with split, fake or syndata steps",
+                        "{} cannot combine hostfakesplit with other steps",
                         params.owner
                     )));
                 }
@@ -240,7 +255,12 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
                 if syndata.is_some() {
                     return Err(duplicate_step(&params));
                 }
-                if split.is_some() || fake.is_some() || hostfakesplit.is_some() {
+                if split.is_some()
+                    || fake.is_some()
+                    || hostfakesplit.is_some()
+                    || udplen.is_some()
+                    || ipfrag.is_some()
+                {
                     return Err(policy_error(format!(
                         "{} cannot combine syndata with other steps",
                         params.owner
@@ -248,9 +268,65 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
                 }
                 syndata = Some(build_syndata_step(config, &params)?);
             }
+            "udplen" => {
+                if udplen.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                if split.is_some()
+                    || fake.is_some()
+                    || hostfakesplit.is_some()
+                    || syndata.is_some()
+                    || ipfrag.is_some()
+                {
+                    return Err(policy_error(format!(
+                        "{} cannot combine udplen with other steps",
+                        params.owner
+                    )));
+                }
+                let increment = usize_parameter(&params, "increment")?;
+                let profile =
+                    if let Some(max_mtu) = optional_integer_parameter(&params, "max_mtu")? {
+                        let max_mtu = usize::try_from(max_mtu).map_err(|_| {
+                            policy_error(format!("{} max_mtu is invalid", params.owner))
+                        })?;
+                        adpi_strategies::UdpLenProfile::with_max_mtu(increment, max_mtu)
+                    } else {
+                        adpi_strategies::UdpLenProfile::new(increment)
+                    }
+                    .map_err(|error| profile_error(&params.owner, error))?;
+                udplen = Some(profile);
+            }
+            "ipfrag" => {
+                if ipfrag.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                if split.is_some()
+                    || fake.is_some()
+                    || hostfakesplit.is_some()
+                    || syndata.is_some()
+                    || udplen.is_some()
+                {
+                    return Err(policy_error(format!(
+                        "{} cannot combine ipfrag with other steps",
+                        params.owner
+                    )));
+                }
+                let pos_tcp = optional_integer_parameter(&params, "pos_tcp")?
+                    .map(usize::try_from)
+                    .transpose()
+                    .map_err(|_| policy_error(format!("{} pos_tcp is invalid", params.owner)))?;
+                let pos_udp = optional_integer_parameter(&params, "pos_udp")?
+                    .map(usize::try_from)
+                    .transpose()
+                    .map_err(|_| policy_error(format!("{} pos_udp is invalid", params.owner)))?;
+                let disorder = optional_boolean_parameter(&params, "disorder")?;
+                let profile = adpi_strategies::IpFragProfile::new(pos_tcp, pos_udp, disorder)
+                    .map_err(|error| profile_error(&params.owner, error))?;
+                ipfrag = Some(profile);
+            }
             other => {
                 return Err(policy_error(format!(
-                    "{} has unknown step kind {other:?}; expected fake, split, hostfakesplit or syndata",
+                    "{} has unknown step kind {other:?}; expected fake, split, hostfakesplit, syndata, udplen or ipfrag",
                     params.owner
                 )));
             }
@@ -267,6 +343,18 @@ pub(super) fn build_composite_strategy(config: &StrategyConfig) -> Result<Strate
         return Ok(Strategy::new(
             config.id.clone(),
             StrategyProfile::SynData(syn),
+        ));
+    }
+    if let Some(profile) = udplen {
+        return Ok(Strategy::new(
+            config.id.clone(),
+            StrategyProfile::UdpLen(profile),
+        ));
+    }
+    if let Some(profile) = ipfrag {
+        return Ok(Strategy::new(
+            config.id.clone(),
+            StrategyProfile::IpFrag(profile),
         ));
     }
 
@@ -358,6 +446,7 @@ pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfil
         })
         .transpose()?;
     let tcp_flags_unset_ack = optional_boolean_parameter(params, "tcp_flags_unset_ack")?;
+    let template = fake_template_parameter(params)?;
     FakeTlsProfile::with_options(FakeTlsOptions {
         sni: host,
         ttl: u8_parameter(params, "ttl")?,
@@ -379,6 +468,7 @@ pub(super) fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfil
         tcp_ts_offset,
         tcp_seq_offset,
         tcp_flags_unset_ack,
+        template,
     })
     .map_err(|error| profile_error(&params.owner, error))
 }
@@ -713,9 +803,30 @@ pub(super) fn build_fake_tls_strategy(
         tcp_ts_offset,
         tcp_seq_offset,
         tcp_flags_unset_ack,
+        template: fake_template_parameter(params)?,
     };
     Strategy::fake_tls_with_options(id, options)
         .map_err(|error| profile_error(&params.owner, error))
+}
+
+fn fake_template_parameter(
+    params: &ParameterSet<'_>,
+) -> Result<adpi_strategies::FakeClientHelloTemplate, DataPathError> {
+    let Some(value) = params.parameters.get("fake_template") else {
+        return Ok(adpi_strategies::FakeClientHelloTemplate::default());
+    };
+    let name = value.as_str().ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter fake_template must be a string",
+            params.owner
+        ))
+    })?;
+    adpi_strategies::FakeClientHelloTemplate::from_name(name).ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter fake_template has unknown value '{name}'",
+            params.owner
+        ))
+    })
 }
 
 /// Rejects a profile that names both split forms before either is used.
@@ -1156,7 +1267,10 @@ pub(super) fn build_rule_index(
                 index.insert_suffix_group(apex.clone(), group, enabled);
             }
             if rule.no_direct {
-                index.mark_no_direct_suffix(apex);
+                index.mark_no_direct_suffix(apex.clone());
+            }
+            if let Some(action) = rule.quic_action {
+                index.set_quic_action_suffix(apex, map_quic_action(action));
             }
         } else if rule.pattern.contains('/') {
             if !rule.exclusions.is_empty() {
@@ -1182,7 +1296,7 @@ pub(super) fn build_rule_index(
                 continue;
             }
             index.insert_ipv4(cidr, enabled);
-        } else if rule.group.is_some() || rule.no_direct {
+        } else if rule.group.is_some() || rule.no_direct || rule.quic_action.is_some() {
             let Some(domain) = exact_domain(&rule.pattern) else {
                 continue;
             };
@@ -1198,7 +1312,10 @@ pub(super) fn build_rule_index(
                 index.insert_exact_group(domain.clone(), group, enabled);
             }
             if rule.no_direct {
-                index.mark_no_direct_exact(domain);
+                index.mark_no_direct_exact(domain.clone());
+            }
+            if let Some(action) = rule.quic_action {
+                index.set_quic_action_exact(domain, map_quic_action(action));
             }
         }
     }
@@ -1251,17 +1368,21 @@ pub(super) fn build_rule_index(
 /// TTL/repeats must fit the profile ranges. Validation rejects the same cases
 /// earlier with a precise diagnostic; this builder is the runtime fail-closed
 /// backstop for a bundle assembled without validation.
+fn map_quic_action(mode: QuicMode) -> QuicAction {
+    match mode {
+        QuicMode::Fake => QuicAction::Fake,
+        QuicMode::Drop => QuicAction::Drop,
+        QuicMode::IcmpUnreachable => QuicAction::IcmpUnreachable,
+    }
+}
+
 pub(super) fn build_quic_policy(
     service: &ServiceConfig,
     candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
     rule_index: &RuleIndex,
 ) -> Option<QuicPipelineConfig> {
     let quic_active = quic_capture_enabled(service);
-    let quic_action = match service.quic.mode {
-        QuicMode::Fake => QuicAction::Fake,
-        QuicMode::Drop => QuicAction::Drop,
-        QuicMode::IcmpUnreachable => QuicAction::IcmpUnreachable,
-    };
+    let quic_action = map_quic_action(service.quic.mode);
     let quic_fake = if quic_active && quic_action == QuicAction::Fake {
         service.quic.fake.as_ref().and_then(|config| {
             let host = DomainName::parse(&config.fake_host).ok()?;
@@ -1309,6 +1430,11 @@ pub(super) fn build_quic_policy(
             0
         },
         voice,
+        udplen_increment: if voice_capture_enabled(service) {
+            service.voice.udplen_increment
+        } else {
+            None
+        },
     })
 }
 
@@ -1596,6 +1722,7 @@ cooldown_seconds = 60
                 exclusions: vec!["excluded.discord.media".to_owned()],
                 group: Some("discord.media".to_owned()),
                 no_direct: true,
+                quic_action: None,
             },
             DomainRule {
                 pattern: "api.example.com".to_owned(),
@@ -1604,6 +1731,7 @@ cooldown_seconds = 60
                 exclusions: Vec::new(),
                 group: Some("example-zone".to_owned()),
                 no_direct: true,
+                quic_action: None,
             },
         ];
 

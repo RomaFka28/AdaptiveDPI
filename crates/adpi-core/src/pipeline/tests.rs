@@ -680,7 +680,7 @@ fn mlkem_grease_ech_client_hello(sni: &str) -> Vec<u8> {
 
 fn assert_packet_checksums(bytes: &[u8], addr: &PacketAddr, expect_bad_tcp_checksum: bool) {
     let view = PacketView::parse(bytes, addr).expect("emitted packet parses");
-    let ipv4 = view.ipv4();
+    let ipv4 = view.ipv4().expect("IPv4 header");
     assert_eq!(
         usize::from(ipv4.total_len),
         bytes.len(),
@@ -731,8 +731,8 @@ fn has_tcp_md5_option(options: &[u8]) -> bool {
 #[test]
 fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
     use adpi_strategies::{
-        ApplyContext, AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile,
-        TlsRecordSplitProfile, TlsSplitPosition,
+        ApplyContext, AutoTtl, CompositeProfile, FakeClientHelloTemplate, FakeTlsOptions,
+        FakeTlsProfile, TlsRecordSplitProfile, TlsSplitPosition,
     };
 
     let hello = mlkem_grease_ech_client_hello(generate::ALLOWED_HOST);
@@ -778,6 +778,7 @@ fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
         tcp_ts_offset: 0,
         tcp_seq_offset: None,
         tcp_flags_unset_ack: false,
+        template: FakeClientHelloTemplate::default(),
     };
     let sni_midsld_split = |disorder: bool| {
         TlsRecordSplitProfile::with_positions(vec![
@@ -938,7 +939,7 @@ fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
                     let fake_view =
                         PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
                     assert_eq!(
-                        fake_view.ipv4().ttl,
+                        fake_view.ttl(),
                         10,
                         "{name}: auto_ttl(12, delta=2) == 10 (distinct from base ttl=8)"
                     );
@@ -946,7 +947,7 @@ fn mlkem_grease_ech_segmented_client_hello_all_composite_profiles() {
                 if name == "tls_fake_md5" {
                     let fake_view =
                         PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
-                    let tcp_start = usize::from(fake_view.ipv4().header_len);
+                    let tcp_start = fake_view.ip_header_len();
                     let tcp_header_len =
                         usize::from(fake_view.tcp().expect("fake is TCP").header.header_len);
                     let tcp_options = &fake.bytes[tcp_start + 20..tcp_start + tcp_header_len];
@@ -2632,7 +2633,7 @@ fn syndata_applies_only_to_pure_syn_via_peek_strategy_and_fails_open_when_disabl
     assert_eq!(pipeline.sink().sent().len(), 1);
     let sent = &pipeline.sink().sent()[0];
     let out_view = PacketView::parse(sent.bytes(), &sent.addr).expect("parse rebuilt syn");
-    let ip_len = usize::from(out_view.ipv4().header_len);
+    let ip_len = out_view.ip_header_len();
     assert_eq!(
         u16::from_be_bytes([sent.bytes()[10], sent.bytes()[11]]),
         adpi_packet::ipv4_header_checksum(sent.bytes()).expect("ipv4 csum")
@@ -2702,6 +2703,7 @@ fn voice_fake_pre_junk_pipeline_emits_burst_with_and_without_delay() {
                 allowlist: crate::rules::RuleCandidates::default(),
                 fragment_bytes: 0,
                 voice: Some(profile),
+                udplen_increment: None,
             }),
             ..PipelineConfig::default()
         };
@@ -2731,9 +2733,9 @@ fn voice_fake_pre_junk_pipeline_emits_burst_with_and_without_delay() {
 #[test]
 fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
     use adpi_strategies::{
-        CompositeProfile, FakeTlsOptions, FakeTlsProfile, HostFakeSplitOptions,
-        HostFakeSplitProfile, SeqOvlPattern, SynDataProfile, TlsRecordSplitProfile,
-        TlsSplitPosition,
+        CompositeProfile, FakeClientHelloTemplate, FakeTlsOptions, FakeTlsProfile,
+        HostFakeSplitOptions, HostFakeSplitProfile, SeqOvlPattern, SynDataProfile,
+        TlsRecordSplitProfile, TlsSplitPosition,
     };
 
     let hello = mlkem_grease_ech_client_hello(generate::ALLOWED_HOST);
@@ -2786,6 +2788,7 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
                         tcp_ts_offset: -600_000,
                         tcp_seq_offset: None,
                         tcp_flags_unset_ack: false,
+                        template: FakeClientHelloTemplate::default(),
                     })
                     .expect("fake ts"),
                 ),
@@ -2832,8 +2835,8 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
         injector_hops: None,
     };
 
-    // 1. tls_hostfakesplit: held_release_plan_with_context fails open (None, per T2.1);
-    //    on full reassembled >1460B ClientHello, apply() emits MD5 fake + disordered outputs.
+    // 1. tls_hostfakesplit: held_release_plan_with_context now transforms the
+    //    reassembled >1460B ClientHello via held_synthetic_plan, emitting MD5 fake + disordered outputs.
     {
         let flow = key_with_client_port(43_000);
         let mut pipeline = empty_pipeline();
@@ -2844,12 +2847,11 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
             &[&hello[..first_cut], &hello[first_cut..]],
             &[0x10, 0x18],
         );
-        assert!(
-            pipeline
-                .held_release_plan_with_context(&flow, &hfs, DEFAULT_MSS, ctx)
-                .is_none(),
-            "tls_hostfakesplit currently fails open in held_release_plan_with_context"
-        );
+        let (held_plan, held_tail) = pipeline
+            .held_release_plan_with_context(&flow, &hfs, DEFAULT_MSS, ctx)
+            .expect("tls_hostfakesplit transforms held ClientHello");
+        assert_eq!(held_tail, 0);
+        assert!(held_plan.outputs.iter().any(|o| o.impostor));
 
         let full_pkt = generate::tcp_packet(TLS_PORT, origin, 0x18, &hello);
         let full_view = PacketView::parse(&full_pkt.bytes, &addr).expect("parse full hello");
@@ -2868,7 +2870,7 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
             assert_eq!(fake.kind, OutPacketKind::Fake);
             assert_packet_checksums(&fake.bytes, &fake.address, false);
             let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
-            let ip_len = usize::from(fake_view.ipv4().header_len);
+            let ip_len = fake_view.ip_header_len();
             let tcp_len = usize::from(fake_view.tcp().expect("tcp").header.header_len);
             assert!(
                 has_tcp_md5_option(&fake.bytes[ip_len + 20..ip_len + tcp_len]),
@@ -2953,7 +2955,7 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
             assert_eq!(fake.kind, OutPacketKind::Fake);
             assert_packet_checksums(&fake.bytes, &fake.address, false);
             let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
-            let ip_len = usize::from(fake_view.ipv4().header_len);
+            let ip_len = fake_view.ip_header_len();
             let tcp_len = usize::from(fake_view.tcp().expect("tcp").header.header_len);
             let opts = &fake.bytes[ip_len + 20..ip_len + tcp_len];
             assert!(
@@ -3004,8 +3006,8 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
         assert_eq!(wire, hello);
     }
 
-    // 3. tls_seqovl_681: held_release_plan_with_context fails open (None, non-Real seqovl_pattern);
-    //    on full reassembled >1460B ClientHello, apply() emits disordered 681B-overlap segments.
+    // 3. tls_seqovl_681: held_release_plan_with_context now transforms the
+    //    reassembled >1460B ClientHello via held_synthetic_plan, emitting disordered 681B-overlap segments.
     {
         let flow = key_with_client_port(43_002);
         let mut pipeline = empty_pipeline();
@@ -3016,12 +3018,11 @@ fn mlkem_grease_ech_segmented_client_hello_phase2_opt_in_profiles() {
             &[&hello[..first_cut], &hello[first_cut..]],
             &[0x10, 0x18],
         );
-        assert!(
-            pipeline
-                .held_release_plan_with_context(&flow, &seqovl_681, DEFAULT_MSS, ctx)
-                .is_none(),
-            "tls_seqovl_681 (SeqOvlPattern::Google) currently fails open in held_release_plan_with_context"
-        );
+        let (held_plan, held_tail) = pipeline
+            .held_release_plan_with_context(&flow, &seqovl_681, DEFAULT_MSS, ctx)
+            .expect("tls_seqovl_681 transforms held ClientHello");
+        assert_eq!(held_tail, 0);
+        assert!(held_plan.outputs.len() >= 2);
 
         let full_pkt = generate::tcp_packet(TLS_PORT, origin, 0x18, &hello);
         let full_view = PacketView::parse(&full_pkt.bytes, &addr).expect("parse full hello");

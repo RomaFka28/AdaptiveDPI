@@ -52,13 +52,17 @@ use adpi_model::{
 };
 use adpi_packet::{
     build_icmp_port_unreachable, fix_ipv4_checksum, fix_tcp_checksum, fnv1a64,
-    fragment_udp_datagram,
-    quic::{parse_quic_initial, QuicCryptoFragment, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1},
-    tls::{
-        client_hello_record_len, extract_sni_from_partial_handshake, TLS_CONTENT_TYPE_HANDSHAKE,
+    fragment_udp_datagram, pad_udp_datagram,
+    quic::{
+        is_quic_initial_header, parse_quic_initial, QuicCryptoFragment,
+        QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1, QUIC_VERSION_2,
     },
-    PacketView, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
-    TCP_MIN_HEADER_LEN,
+    tls::{
+        client_hello_info, client_hello_record_len, extract_sni_from_partial_handshake,
+        TLS_CONTENT_TYPE_HANDSHAKE,
+    },
+    PacketView, DEFAULT_IPV4_MTU, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
+    TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
 };
 use adpi_strategies::{
     mss::limit_plan, quic_fake, voice_fake, wssize, ApplyContext, OutPacket, OutPacketKind,
@@ -616,6 +620,8 @@ pub const METRIC_UDP_NO_SNI: &str = "pipeline.udp.no_sni";
 pub const METRIC_UDP_NOT_ALLOWED: &str = "pipeline.udp.not_allowed";
 /// Allowlisted Initials for which no fake datagram could be built.
 pub const METRIC_UDP_FAKE_EMPTY: &str = "pipeline.udp.fake_empty";
+/// TLS ClientHello messages carrying the Encrypted Client Hello (`0xfe0d`) extension.
+pub const METRIC_TLS_ECH_SEEN: &str = "tls_ech_seen";
 /// Initials whose SNI was assembled from several CRYPTO datagrams.
 pub const METRIC_UDP_REASSEMBLED: &str = "pipeline.udp.reassembled";
 /// Initials replaced on the wire by two IPv4 fragments; a split that cannot be
@@ -1404,6 +1410,14 @@ where
         &mut self.traffic
     }
 
+    /// Debug builds only: returns active UDP silence tracking entries for tests.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn udp_silence_flow_count(&self) -> usize {
+        self.udp_silence_flows.len()
+    }
+
     /// Возвращает controller для обновления кандидатов и диагностики.
     #[must_use]
     pub fn controller_mut(&mut self) -> &mut Policy {
@@ -2132,7 +2146,13 @@ where
             StrategyProfile::TcpSplit(profile) => (vec![profile.split_at()], false, 0, Vec::new()),
             StrategyProfile::TlsRecordSplit(profile) => {
                 if profile.seqovl_pattern() != adpi_strategies::SeqOvlPattern::Real {
-                    return None;
+                    let (plan, tail_bytes) =
+                        held_synthetic_plan(strategy, held, state.origin, expected, mss, ctx)?;
+                    let plan = match strategy.window_size {
+                        Some(window) => wssize::clamp_plan(plan, window),
+                        None => plan,
+                    };
+                    return Some((plan, tail_bytes));
                 }
                 (
                     profile.boundaries(first)?,
@@ -2152,7 +2172,13 @@ where
                     .split()
                     .is_some_and(|s| s.seqovl_pattern() != adpi_strategies::SeqOvlPattern::Real)
                 {
-                    return None;
+                    let (plan, tail_bytes) =
+                        held_synthetic_plan(strategy, held, state.origin, expected, mss, ctx)?;
+                    let plan = match strategy.window_size {
+                        Some(window) => wssize::clamp_plan(plan, window),
+                        None => plan,
+                    };
+                    return Some((plan, tail_bytes));
                 }
                 let fakes = if profile.fake().is_some() {
                     held_fake_packets(strategy, held, state.origin, expected, ctx)?
@@ -2162,8 +2188,16 @@ where
                 let (boundaries, disorder, seqovl) = held_split_parameters(profile.split(), first);
                 (boundaries, disorder, seqovl, fakes)
             }
+            StrategyProfile::HostFakeSplit(_) => {
+                let (plan, tail_bytes) =
+                    held_synthetic_plan(strategy, held, state.origin, expected, mss, ctx)?;
+                let plan = match strategy.window_size {
+                    Some(window) => wssize::clamp_plan(plan, window),
+                    None => plan,
+                };
+                return Some((plan, tail_bytes));
+            }
             StrategyProfile::Direct
-            | StrategyProfile::HostFakeSplit(_)
             | StrategyProfile::IpFrag(_)
             | StrategyProfile::UdpLen(_)
             | StrategyProfile::SynData(_) => {
@@ -2543,6 +2577,9 @@ where
         // packets and the original is delivered exactly once after them, unless
         // `fragment_bytes` replaces it with two IPv4 fragments.
         if let Some(datagram) = view.udp() {
+            if view.is_ipv6() {
+                return self.forward(packet);
+            }
             if packet.addr.direction == PacketDirection::Outbound {
                 let flow_key = view.flow_key();
                 let proto_class = classify_udp_payload(datagram.header.dst_port, datagram.payload);
@@ -2594,7 +2631,12 @@ where
                                 || voice_fake::is_discovery_payload(datagram.payload))
                         {
                             let fakes = voice_fake::fake_datagrams(&view, profile);
-                            return self.process_voice(packet, fakes, profile.delay_ms());
+                            return self.process_voice(
+                                packet,
+                                fakes,
+                                profile.delay_ms(),
+                                config.udplen_increment,
+                            );
                         }
                     }
                 }
@@ -2644,7 +2686,7 @@ where
             }
             let evidence = inbound_evidence(&view);
             let mss = view.tcp_mss();
-            let ttl = view.ipv4().ttl;
+            let ttl = view.ttl();
             let server_hello_total =
                 looks_like_server_hello(payload).then(|| server_hello_record_total(payload));
             let alert = is_tls_alert(payload);
@@ -3022,14 +3064,17 @@ where
             && payload.is_empty()
         {
             let cached_domain = self.clock_wall_ms().and_then(|now_ms| {
-                classify_by_ip_at(&self.resolver, IpAddr::V4(view.ipv4().dst), now_ms)
+                classify_by_ip_at(&self.resolver, view.ip().dst(), now_ms)
                     .domain()
                     .cloned()
             });
-            let peeked = catch_unwind(AssertUnwindSafe(|| {
-                self.controller
-                    .peek_strategy(cached_domain.as_ref(), view.ipv4().dst, started)
-            }));
+            let peeked = match view.ipv4() {
+                Some(ipv4) => catch_unwind(AssertUnwindSafe(|| {
+                    self.controller
+                        .peek_strategy(cached_domain.as_ref(), ipv4.dst, started)
+                })),
+                None => Ok(None),
+            };
             if let Ok(Some(strategy_id)) = peeked {
                 if let Some(strategy) = self.config.strategy(&strategy_id).cloned() {
                     if matches!(strategy.profile, StrategyProfile::SynData(_)) {
@@ -3135,14 +3180,34 @@ where
 
         let mut update = FlowUpdate::Unchanged;
         if held_complete {
+            if key.dst_port == TLS_PORT
+                && !classified
+                && self
+                    .segmented_client_hellos
+                    .get(&key)
+                    .and_then(|state| state.held.as_ref())
+                    .and_then(|held| client_hello_info(&held.payload).ok())
+                    .is_some_and(|info| info.has_ech)
+            {
+                self.increment_id(CounterId::TlsEchSeen, 1);
+            }
             let segments = self.held_segments(&key);
             if let Some(entry) = self.flows.entry_mut(&key, started) {
                 for (segment_seq, segment_payload) in segments {
                     update = entry.observe_segment(segment_seq, &segment_payload);
                 }
             }
-        } else if let Some(entry) = self.flows.entry_mut(&key, started) {
-            update = entry.observe_segment(seq, payload);
+        } else {
+            if key.dst_port == TLS_PORT && !classified && !payload.is_empty() {
+                if let Ok(info) = client_hello_info(payload) {
+                    if info.has_ech {
+                        self.increment_id(CounterId::TlsEchSeen, 1);
+                    }
+                }
+            }
+            if let Some(entry) = self.flows.entry_mut(&key, started) {
+                update = entry.observe_segment(seq, payload);
+            }
         }
 
         if !held_complete {
@@ -3180,7 +3245,7 @@ where
             // пакет уходит direct. 0 вместо времени означал бы «очень старая
             // запись» и мог бы привести к чужому домену.
             if let Some(now_ms) = self.clock_wall_ms() {
-                let cached = classify_by_ip_at(&self.resolver, IpAddr::V4(view.ipv4().dst), now_ms);
+                let cached = classify_by_ip_at(&self.resolver, view.ip().dst(), now_ms);
                 if cached.is_known() {
                     domain = cached.domain().cloned();
                     update = self.flows.update(key, started, cached);
@@ -3195,25 +3260,34 @@ where
         // the CIDR index; the pipeline only passes the destination address and
         // never holds a copy of the rule list.
         let mut ip_decision = None;
+        let dst_ipv4 = view.ipv4().map(|header| header.dst);
         if domain.is_none()
             && resolver_eligible
             && !payload.is_empty()
             && !incomplete
             && !non_domain
         {
-            self.note_ip_verdicts(view.ipv4().dst, started);
-            match catch_unwind(AssertUnwindSafe(|| {
-                self.controller.decide_ip(&key, view.ipv4().dst, started)
-            })) {
-                Ok(decision) => ip_decision = decision,
-                Err(_) => {
-                    // Same contract as the domain decide_at panic: release the
-                    // pin, drop the pending handshake, forward the original and
-                    // record the policy_panic decision. The key is known from
-                    // the destination even though the decision never returned.
-                    let rule_key = RuleKey::ipv4(view.ipv4().dst);
-                    let domain = rule_key.display_domain();
-                    return self.fail_open_direct(&key, &domain, None, REASON_POLICY_PANIC, packet);
+            if let Some(dst) = dst_ipv4 {
+                self.note_ip_verdicts(dst, started);
+                match catch_unwind(AssertUnwindSafe(|| {
+                    self.controller.decide_ip(&key, dst, started)
+                })) {
+                    Ok(decision) => ip_decision = decision,
+                    Err(_) => {
+                        // Same contract as the domain decide_at panic: release the
+                        // pin, drop the pending handshake, forward the original and
+                        // record the policy_panic decision. The key is known from
+                        // the destination even though the decision never returned.
+                        let rule_key = RuleKey::ipv4(dst);
+                        let domain = rule_key.display_domain();
+                        return self.fail_open_direct(
+                            &key,
+                            &domain,
+                            None,
+                            REASON_POLICY_PANIC,
+                            packet,
+                        );
+                    }
                 }
             }
         }
@@ -3227,7 +3301,17 @@ where
                 // but a custom controller can still name a different address.
                 // Never trust the returned key for state or audit: a mismatch
                 // is a policy contract violation and must fail open.
-                let destination = RuleKey::ipv4(view.ipv4().dst);
+                let Some(dst) = dst_ipv4 else {
+                    let domain = ip_decision.key().display_domain();
+                    return self.fail_open_direct(
+                        &key,
+                        &domain,
+                        None,
+                        REASON_POLICY_KEY_MISMATCH,
+                        packet,
+                    );
+                };
+                let destination = RuleKey::ipv4(dst);
                 if ip_decision.key() != &destination {
                     let domain = destination.display_domain();
                     return self.fail_open_direct(
@@ -3327,6 +3411,7 @@ where
         if let IpAddr::V4(ip) = key.dst_ip {
             self.note_ip_verdicts(ip, started);
         }
+        let is_ip_decision = ip_decision.is_some();
         let decision = match ip_decision {
             Some(decision) => decision,
             None => match catch_unwind(AssertUnwindSafe(|| {
@@ -3338,6 +3423,16 @@ where
                 }
             },
         };
+        if !is_ip_decision {
+            if let Some(evidence) = self
+                .flows
+                .lookup(&key, started)
+                .and_then(FlowEntry::classification)
+                .map(|classification| classification.evidence)
+            {
+                self.controller.note_domain_evidence(&domain, evidence);
+            }
+        }
         let is_probe = matches!(decision, Decision::Probe(_));
         let strategy_id = match decision {
             Decision::Direct | Decision::Quarantine(_) => {
@@ -3855,18 +3950,41 @@ where
         packet: PacketRecord,
         fakes: Vec<OutPacket>,
         delay_ms: u16,
+        udplen_increment: Option<usize>,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         self.increment_id(CounterId::UdpCaptured, 1);
         if fakes.is_empty() {
             self.increment_id(CounterId::UdpFailOpen, 1);
-            return self.forward(packet);
+            return self.forward_voice_packet(packet, udplen_increment);
         }
         if !matches!(self.deliver_udp_fakes(&fakes), UdpFakeDelivery::All) {
-            return self.forward(packet);
+            return self.forward_voice_packet(packet, udplen_increment);
         }
         if delay_ms > 0 {
             let clamped = delay_ms.min(voice_fake::VoiceFakeProfile::MAX_DELAY_MS);
             std::thread::sleep(Duration::from_millis(u64::from(clamped)));
+        }
+        self.forward_voice_packet(packet, udplen_increment)
+    }
+
+    fn forward_voice_packet(
+        &mut self,
+        packet: PacketRecord,
+        udplen_increment: Option<usize>,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        if let Some(increment) = udplen_increment {
+            if let Some(padded) = pad_udp_datagram(&packet.bytes, increment, DEFAULT_IPV4_MTU) {
+                let padded_record = PacketRecord::new(padded, packet.addr);
+                if self
+                    .deliver_parts(&padded_record.bytes, &packet.addr)
+                    .is_ok()
+                {
+                    self.increment_id(CounterId::UdpTransformed, 1);
+                    return Ok(PipelineStep::Forwarded(padded_record));
+                }
+                self.increment_id(CounterId::SinkErrors, 1);
+                self.increment_id(CounterId::UdpFailOpen, 1);
+            }
         }
         self.forward(packet)
     }
@@ -3922,9 +4040,12 @@ where
         payload: &[u8],
         now: Duration,
     ) -> QuicOutcome {
-        if payload.len() < QUIC_INITIAL_MIN_DATAGRAM_LEN
-            || (payload[0] & 0xf0) != 0xc0
-            || payload[1..5] != QUIC_VERSION_1.to_be_bytes()
+        if payload.len() < QUIC_INITIAL_MIN_DATAGRAM_LEN {
+            return QuicOutcome::simple(QuicKind::NotInitial);
+        }
+        let version = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+        if (version != QUIC_VERSION_1 && version != QUIC_VERSION_2)
+            || !is_quic_initial_header(payload[0], version)
         {
             return QuicOutcome::simple(QuicKind::NotInitial);
         }
@@ -4056,7 +4177,11 @@ where
         if config.allowlist.candidates_for(&domain).is_none() {
             return QuicOutcome::simple(QuicKind::NotAllowed);
         }
-        match config.action {
+        let effective_action = config
+            .allowlist
+            .quic_action_for(&domain)
+            .unwrap_or(config.action);
+        match effective_action {
             crate::decision::QuicAction::Drop => return QuicOutcome::simple(QuicKind::Drop),
             crate::decision::QuicAction::IcmpUnreachable => {
                 return QuicOutcome::simple(QuicKind::IcmpUnreachable);
@@ -4761,9 +4886,9 @@ where
 
 mod helpers;
 use helpers::{
-    held_fake_packets, held_release_plan, held_split_parameters, inbound_evidence,
-    is_client_certificate_alert, is_tls_alert, looks_like_server_hello, output_address,
-    packet_from_output, server_hello_record_total, split_final_tcp_fragment,
+    held_fake_packets, held_release_plan, held_split_parameters, held_synthetic_plan,
+    inbound_evidence, is_client_certificate_alert, is_tls_alert, looks_like_server_hello,
+    output_address, packet_from_output, server_hello_record_total, split_final_tcp_fragment,
 };
 
 /// Безопасная политика по умолчанию: весь трафик идёт direct.
@@ -5183,7 +5308,9 @@ mod t2_auto_ttl_and_wssize_tests {
     use crate::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
     use adpi_model::{DomainName, Protocol};
     use adpi_packet::tcp_checksum;
-    use adpi_strategies::{AutoTtl, CompositeProfile, FakeTlsOptions, FakeTlsProfile};
+    use adpi_strategies::{
+        AutoTtl, CompositeProfile, FakeClientHelloTemplate, FakeTlsOptions, FakeTlsProfile,
+    };
     use std::net::Ipv4Addr;
 
     use super::tests::generate;
@@ -5246,6 +5373,7 @@ mod t2_auto_ttl_and_wssize_tests {
             tcp_ts_offset: 0,
             tcp_seq_offset: None,
             tcp_flags_unset_ack: false,
+            template: FakeClientHelloTemplate::default(),
         }
     }
 
@@ -5303,7 +5431,7 @@ mod t2_auto_ttl_and_wssize_tests {
             PacketView::parse(&plan.fake_packets[0].bytes, &plan.fake_packets[0].address)
                 .expect("fake parses");
         assert_eq!(
-            fake_view.ipv4().ttl,
+            fake_view.ttl(),
             8,
             "auto_ttl with 10 server_hops and delta=2 must emit TTL=8 instead of fallback 3"
         );
@@ -5384,7 +5512,7 @@ mod t2_auto_ttl_and_wssize_tests {
                         let fake_view = PacketView::parse(&fakes[0].bytes, &fakes[0].address)
                             .expect("fake parses");
                         assert_eq!(
-                            fake_view.ipv4().ttl,
+                            fake_view.ttl(),
                             8,
                             "cold flow must use SYN-ACK hint hops before TcpObservation::Hello"
                         );
@@ -5472,10 +5600,14 @@ mod t2_auto_ttl_and_wssize_tests {
             StrategyId::new("tls_split_pat"),
             StrategyProfile::TlsRecordSplit(pattern_split.clone()),
         );
-        assert!(
-            pipeline.held_release_plan(&flow, &flat, 1460).is_none(),
-            "flat TlsRecordSplit with non-Real seqovl_pattern must fail open on held release"
-        );
+        // Проверка `boundaries[0] < seqovl` выполняется только для
+        // `SeqOvlPattern::Real`; профили с decoy-паттерном (`Google`) строят
+        // план выпуска через `held_synthetic_plan`.
+        let (flat_plan, flat_tail) = pipeline
+            .held_release_plan(&flow, &flat, 1460)
+            .expect("flat TlsRecordSplit with non-Real seqovl_pattern builds held release plan");
+        assert_eq!(flat_tail, 0);
+        assert!(flat_plan.outputs.len() >= 2);
 
         let composite = Strategy::new(
             StrategyId::new("comp_pat"),
@@ -5483,12 +5615,11 @@ mod t2_auto_ttl_and_wssize_tests {
                 CompositeProfile::new(None, Some(pattern_split)).expect("valid composite"),
             ),
         );
-        assert!(
-            pipeline
-                .held_release_plan(&flow, &composite, 1460)
-                .is_none(),
-            "Composite with non-Real seqovl_pattern must fail open on held release"
-        );
+        let (composite_plan, composite_tail) = pipeline
+            .held_release_plan(&flow, &composite, 1460)
+            .expect("Composite with non-Real seqovl_pattern builds held release plan");
+        assert_eq!(composite_tail, 0);
+        assert!(composite_plan.outputs.len() >= 2);
     }
 }
 
@@ -5875,5 +6006,195 @@ mod test_override_pipeline_tests {
             pipeline.controller().pinned_strategy(&normal_flow),
             Some(primary_id)
         );
+    }
+
+    #[test]
+    fn pipeline_counts_tls_ech_seen_without_bypassing_strategy_and_records_name_source() {
+        let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+        let primary_id = StrategyId::new("split_primary");
+        let primary = Strategy::tls_record_split(primary_id.clone(), 24).expect("primary profile");
+
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain.clone(), vec![primary_id.clone()]);
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        runtime.set_auto_switch(true);
+        let controller =
+            SelectorController::with_runtime(SelectionPolicy::default(), candidates, runtime);
+        let clock = FakeClock::new();
+        let metrics = FakeMetrics::new();
+        let config = PipelineConfig {
+            strategies: vec![primary].into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            clock,
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(controller);
+
+        let port = 42_301_u16;
+        let syn = with_source_port(generate::tcp_packet(TLS_PORT, 100, TCP_FLAG_SYN, b""), port);
+        let synack = inbound_tcp_with_ttl(port, 1, TCP_FLAG_SYN | TCP_FLAG_ACK, 54);
+
+        // Build a valid TLS ClientHello with SNI followed by ECH (0xfe0d).
+        let name = generate::ALLOWED_HOST.as_bytes();
+        let list_len = 1 + 2 + name.len();
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0_u16.to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(2 + list_len).expect("fits").to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(list_len).expect("fits").to_be_bytes());
+        extensions.push(0);
+        extensions.extend_from_slice(&u16::try_from(name.len()).expect("fits").to_be_bytes());
+        extensions.extend_from_slice(name);
+        extensions.extend_from_slice(&[0xfe, 0x0d, 0x00, 0x04, 0x00, 0x01, 0x02, 0x03]);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x5a; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        body.extend_from_slice(&u16::try_from(extensions.len()).expect("fits").to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let hs_len = u32::try_from(body.len()).expect("fits");
+        let mut tls_payload = vec![adpi_packet::tls::TLS_CONTENT_TYPE_HANDSHAKE, 3, 1];
+        tls_payload.extend_from_slice(&u16::try_from(4 + body.len()).expect("fits").to_be_bytes());
+        tls_payload.push(1);
+        tls_payload.extend_from_slice(&hs_len.to_be_bytes()[1..]);
+        tls_payload.extend_from_slice(&body);
+
+        let hello = with_source_port(
+            generate::tcp_packet(
+                TLS_PORT,
+                101,
+                adpi_packet::TCP_FLAG_PSH | TCP_FLAG_ACK,
+                &tls_payload,
+            ),
+            port,
+        );
+
+        assert!(matches!(
+            pipeline.process(syn).expect("SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(synack).expect("SYN-ACK"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(hello).expect("ECH ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+        assert_eq!(metrics.counter(crate::CounterId::TlsEchSeen.name()), 1);
+        let status = pipeline.controller().selection_status();
+        assert_eq!(status.domains.len(), 1);
+        assert_eq!(status.domains[0].active_strategy, Some(primary_id));
+        assert_eq!(status.domains[0].name_source, Some("tls_sni"));
+    }
+
+    #[test]
+    fn pipeline_counts_tls_ech_seen_for_reassembled_client_hello() {
+        let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+        let primary_id = StrategyId::new("split_primary");
+        let primary = Strategy::tls_record_split(primary_id.clone(), 24).expect("primary profile");
+
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain.clone(), vec![primary_id.clone()]);
+
+        let runtime = Arc::new(SelectionRuntime::new());
+        runtime.set_auto_switch(true);
+        let controller =
+            SelectorController::with_runtime(SelectionPolicy::default(), candidates, runtime);
+        let clock = FakeClock::new();
+        let metrics = FakeMetrics::new();
+        let config = PipelineConfig {
+            strategies: vec![primary].into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            clock,
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(controller);
+
+        let port = 42_302_u16;
+        let syn = with_source_port(generate::tcp_packet(TLS_PORT, 100, TCP_FLAG_SYN, b""), port);
+        let synack = inbound_tcp_with_ttl(port, 1, TCP_FLAG_SYN | TCP_FLAG_ACK, 54);
+
+        // Build a valid TLS ClientHello with SNI followed by ECH (0xfe0d).
+        let name = generate::ALLOWED_HOST.as_bytes();
+        let list_len = 1 + 2 + name.len();
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0_u16.to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(2 + list_len).expect("fits").to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(list_len).expect("fits").to_be_bytes());
+        extensions.push(0);
+        extensions.extend_from_slice(&u16::try_from(name.len()).expect("fits").to_be_bytes());
+        extensions.extend_from_slice(name);
+        extensions.extend_from_slice(&[0xfe, 0x0d, 0x00, 0x04, 0x00, 0x01, 0x02, 0x03]);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x5a; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        body.extend_from_slice(&u16::try_from(extensions.len()).expect("fits").to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let hs_len = u32::try_from(body.len()).expect("fits");
+        let mut tls_payload = vec![adpi_packet::tls::TLS_CONTENT_TYPE_HANDSHAKE, 3, 1];
+        tls_payload.extend_from_slice(&u16::try_from(4 + body.len()).expect("fits").to_be_bytes());
+        tls_payload.push(1);
+        tls_payload.extend_from_slice(&hs_len.to_be_bytes()[1..]);
+        tls_payload.extend_from_slice(&body);
+
+        let cut = tls_payload.len() / 2;
+        let cut_u32 = u32::try_from(cut).expect("cut fits in u32");
+        let seg1 = with_source_port(
+            generate::tcp_packet(TLS_PORT, 101, 0x10, &tls_payload[..cut]),
+            port,
+        );
+        let seg2 = with_source_port(
+            generate::tcp_packet(
+                TLS_PORT,
+                101 + cut_u32,
+                adpi_packet::TCP_FLAG_PSH | TCP_FLAG_ACK,
+                &tls_payload[cut..],
+            ),
+            port,
+        );
+
+        assert!(matches!(
+            pipeline.process(syn).expect("SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(synack).expect("SYN-ACK"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.process(seg1).expect("ECH ClientHello segment 1"),
+            PipelineStep::Held
+        ));
+        assert!(matches!(
+            pipeline.process(seg2).expect("ECH ClientHello segment 2"),
+            PipelineStep::Held
+        ));
+        assert_eq!(metrics.counter(crate::CounterId::TlsEchSeen.name()), 1);
+        let status = pipeline.controller().selection_status();
+        assert_eq!(status.domains.len(), 1);
+        assert_eq!(status.domains[0].active_strategy, Some(primary_id));
+        assert_eq!(status.domains[0].name_source, Some("tls_sni_reassembled"));
     }
 }

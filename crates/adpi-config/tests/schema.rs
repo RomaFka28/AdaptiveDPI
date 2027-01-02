@@ -1448,8 +1448,13 @@ fn invalid_strategy_parameter_types_and_ranges_are_rejected() {
         ("tls_fake_sni", "fake_host = 7\nttl = 3\n", "fake_host"),
         (
             "tls_fake_sni",
-            "fake_host = \"example.org\"\nttl = 9\n",
+            "fake_host = \"example.org\"\nttl = 17\n",
             "ttl",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 8\nfake_template = \"unknown\"\n",
+            "fake_template",
         ),
         ("http_host_split", "split_offset = 70000\n", "split_offset"),
         (
@@ -3351,4 +3356,132 @@ group = "{bad}"
         let err = validate_bundle(&parse(SERVICE, &bad_domains, STRATEGIES)).unwrap_err();
         assert_issue(&err, ValidationCode::InvalidPattern, "domains[0].group");
     }
+}
+
+#[test]
+fn quic_action_udplen_and_ipfrag_parse_validate_and_omit_when_absent() {
+    let domains_with_quic_action = r#"
+version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+quic_action = "drop"
+
+[[rules]]
+pattern = "example.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let bundle = parse(SERVICE, domains_with_quic_action, STRATEGIES);
+    validate_bundle(&bundle).expect("valid per-domain quic_action");
+    assert_eq!(
+        bundle.domains[0].quic_action,
+        Some(adpi_config::QuicAction::Drop)
+    );
+    assert_eq!(bundle.domains[1].quic_action, None);
+
+    // Absent quic_action must not appear in serialized TOML.
+    let serialized = toml::to_string(&bundle.domains[1]).expect("serialize rule");
+    assert!(!serialized.contains("quic_action"), "{serialized}");
+
+    // Exclude rule with quic_action is rejected.
+    let bad_exclude = r#"
+version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "excluded.example"
+action = "exclude"
+quic_action = "drop"
+"#;
+    let err = validate_bundle(&parse(SERVICE, bad_exclude, STRATEGIES)).unwrap_err();
+    assert_issue(
+        &err,
+        ValidationCode::InvalidPattern,
+        "domains[1].quic_action",
+    );
+
+    // VoiceConfig udplen_increment validation and omission when None.
+    let default_service = toml::to_string(&adpi_config::ServiceConfig::default()).unwrap();
+    assert!(!default_service.contains("udplen_increment"));
+    let voice_base = SERVICE.replace("udp = false", "udp = true");
+    let voice_ok = format!(
+        "{voice_base}\n[voice]\nenabled = true\nudplen_increment = 8\n\n[voice.fake]\nttl = 0\nrepeats = 2\n"
+    );
+    let voice_bundle = bundle_with_service(&voice_ok);
+    assert_eq!(voice_bundle.service.voice.udplen_increment, Some(8));
+    let voice_bad = format!(
+        "{voice_base}\n[voice]\nenabled = true\nudplen_increment = 1\n\n[voice.fake]\nttl = 0\nrepeats = 2\n"
+    );
+    let err = validate_bundle(&bundle_with_service(&voice_bad)).unwrap_err();
+    assert_issue(
+        &err,
+        ValidationCode::InvalidVoiceConfig,
+        "service.voice.udplen_increment",
+    );
+
+    // udplen and ipfrag steps validate properly.
+    let strategies_with_udp = r#"
+version = 1
+
+[[strategies]]
+id = "udp_pad"
+enabled = true
+risk = "low"
+cost = 1
+
+[[strategies.steps]]
+kind = "udplen"
+increment = 8
+max_mtu = 1400
+
+[[strategies]]
+id = "ip_frag"
+enabled = true
+risk = "low"
+cost = 1
+
+[[strategies.steps]]
+kind = "ipfrag"
+pos_tcp = 32
+pos_udp = 8
+disorder = true
+"#;
+    let udp_domains = r#"
+version = 1
+
+[[rules]]
+pattern = "example.com"
+action = "allow"
+strategy_candidates = ["udp_pad", "ip_frag"]
+"#;
+    validate_bundle(&parse(SERVICE, udp_domains, strategies_with_udp))
+        .expect("udplen and ipfrag steps validate");
+
+    // ipfrag without pos_tcp/pos_udp is rejected.
+    let bad_ipfrag = r#"
+version = 1
+
+[[strategies]]
+id = "ip_frag"
+enabled = true
+risk = "low"
+cost = 1
+
+[[strategies.steps]]
+kind = "ipfrag"
+disorder = true
+"#;
+    let err = validate_bundle(&parse(SERVICE, udp_domains, bad_ipfrag)).unwrap_err();
+    assert_issue(
+        &err,
+        ValidationCode::InvalidStrategySteps,
+        "strategies[0].steps",
+    );
 }

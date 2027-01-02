@@ -8,12 +8,11 @@ use serde_json::Value;
 use crate::ipc_client::{CalibrateTarget, CliAction};
 use crate::model::{
     build_ladder, build_pills, build_verdict_board, parse_autostart_status, parse_clash_status,
-    parse_selection_entries, parse_status_snapshot, parse_update_check, ClashServiceSelection,
-    ClashSnapshot, GuiMode, LadderEntry, NavTab, SelectionEntry, ServiceSnapshot, StatusPill,
-    UpdateCheckSnapshot, VerdictEntry, GUI_VERSION,
+    parse_selection_entries, parse_status_snapshot, parse_update_check, ActionSlot,
+    CalibrationComparison, ClashServiceSelection, ClashSnapshot, GuiMode, LadderEntry, NavTab,
+    SelectionEntry, ServiceSnapshot, StatusPill, UpdateCheckSnapshot, VerdictEntry, GUI_VERSION,
 };
 use crate::redact::redact_secrets;
-use crate::tray::{TrayState, TrayStatusKind};
 
 /// All mutable view state for the AdaptiveDPI desktop GUI.
 #[derive(Clone, Debug)]
@@ -26,6 +25,8 @@ pub struct GuiState {
     pub expert_only_active: bool,
     /// Whether the last IPC `status` call succeeded.
     pub service_available: bool,
+    /// Timestamp of the last successful `status` snapshot (`B07`).
+    pub last_snapshot_at: Option<Instant>,
     /// Last IPC or action error message (redacted).
     pub last_error: Option<String>,
     /// Latest parsed service status snapshot.
@@ -46,6 +47,8 @@ pub struct GuiState {
     pub verdicts: Vec<VerdictEntry>,
     /// Derived strategy Ladder rows for Expert mode.
     pub ladder: Vec<LadderEntry>,
+    /// Logical UI section that owns the latest action feedback banner.
+    pub last_action_slot: Option<ActionSlot>,
     /// Human-readable label of the most recent user action.
     pub last_action_label: Option<String>,
     /// Short user-friendly summary of the most recent action output (redacted).
@@ -64,14 +67,28 @@ pub struct GuiState {
     pub clash_services_edited: bool,
     /// Selected service target for calibration.
     pub calibrate_target: CalibrateTarget,
+    /// Latest parsed calibration before->after comparison (`B04` + `B06`).
+    pub last_calibrate_comparison: Option<CalibrationComparison>,
+    /// Target of the last completed calibration run (used by Apply button).
+    pub last_calibrate_target: Option<CalibrateTarget>,
+    /// Currently expanded domain row in the Expert Verdict Board (`B05`).
+    pub expanded_verdict_domain: Option<String>,
+    /// User-entered domain for custom domain add/remove in Settings (`U02`).
+    pub user_domain_input: String,
+    /// Validation error message for `user_domain_input`.
+    pub user_domain_error: Option<String>,
     /// Timestamp when the active background action started (for elapsed timer).
     pub action_started_at: Option<Instant>,
     /// True after "Скопировать отчёт для Issue" writes to clipboard.
     pub issue_report_copied: bool,
+    /// When `Some`, shows the Issue report preview modal with the exact text to copy.
+    pub issue_report_preview: Option<String>,
+    /// User-entered domain for quick single-domain diagnostics on the Overview tab.
+    pub diagnose_domain_input: String,
+    /// Validation error message for `diagnose_domain_input`.
+    pub diagnose_domain_error: Option<String>,
     /// True while a background command is in flight.
     pub busy: bool,
-    /// Synchronized tray state snapshot.
-    pub tray: TrayState,
 }
 
 impl Default for GuiState {
@@ -81,6 +98,7 @@ impl Default for GuiState {
             active_tab: NavTab::Overview,
             expert_only_active: true,
             service_available: false,
+            last_snapshot_at: None,
             last_error: None,
             snapshot: ServiceSnapshot::default(),
             clash: ClashSnapshot::default(),
@@ -91,6 +109,7 @@ impl Default for GuiState {
             selection: Vec::new(),
             verdicts: Vec::new(),
             ladder: Vec::new(),
+            last_action_slot: None,
             last_action_label: None,
             last_action_summary: None,
             last_action_output: None,
@@ -100,10 +119,17 @@ impl Default for GuiState {
             clash_services: ClashServiceSelection::default(),
             clash_services_edited: false,
             calibrate_target: CalibrateTarget::YouTube,
+            last_calibrate_comparison: None,
+            last_calibrate_target: None,
+            expanded_verdict_domain: None,
+            user_domain_input: String::new(),
+            user_domain_error: None,
             action_started_at: None,
             issue_report_copied: false,
+            issue_report_preview: None,
+            diagnose_domain_input: String::new(),
+            diagnose_domain_error: None,
             busy: false,
-            tray: TrayState::default(),
         };
         state.refresh_derived();
         state
@@ -143,17 +169,65 @@ impl GuiState {
         build_pills(&self.snapshot, &self.clash, self.service_available)
     }
 
-    /// Returns a clear status headline for the Simple mode screen.
+    /// Returns `true` when the service is auto-paused due to a detected full-tunnel VPN (`B07`).
     #[must_use]
-    pub const fn service_status_headline(&self) -> &'static str {
+    pub fn is_vpn_auto_paused(&self) -> bool {
+        self.service_available
+            && self.snapshot.paused
+            && (self.snapshot.pause_origin.as_deref() == Some("vpn_auto")
+                || self.snapshot.vpn_auto_paused)
+    }
+
+    /// Returns `true` when WinDivert or the pipeline reported a fatal/leaked failure (`B07`).
+    #[must_use]
+    pub fn is_windivert_failed(&self) -> bool {
+        self.service_available
+            && (self.snapshot.fatal.is_some()
+                || self.snapshot.driver_handle.as_deref() == Some("failed_leaked")
+                || self.snapshot.windivert.as_deref().is_some_and(|w| {
+                    w.eq_ignore_ascii_case("failed") || w.eq_ignore_ascii_case("error")
+                }))
+    }
+
+    /// Returns `true` when the latest error indicates the service is not installed.
+    #[must_use]
+    pub fn is_service_not_installed(&self) -> bool {
+        if self.service_available {
+            return false;
+        }
+        self.last_error.as_deref().is_some_and(|err| {
+            let lower = err.to_ascii_lowercase();
+            lower.contains("not installed")
+                || lower.contains("не установлен")
+                || lower.contains("1060")
+                || lower.contains("does not exist as an installed service")
+        })
+    }
+
+    /// Returns the age of the last successful status snapshot in whole seconds (`B07`).
+    #[must_use]
+    pub fn snapshot_age_secs(&self, now: Instant) -> Option<u64> {
+        self.last_snapshot_at
+            .map(|at| now.saturating_duration_since(at).as_secs())
+    }
+
+    /// Returns a clear status headline for the Simple mode screen (`B07`).
+    #[must_use]
+    pub fn service_status_headline(&self) -> &'static str {
         if !self.service_available {
-            "Служба недоступна"
-        } else if self.snapshot.fatal.is_some() {
-            "Ошибка pipeline"
+            if self.is_service_not_installed() {
+                "Не установлена"
+            } else {
+                "Служба не запущена"
+            }
+        } else if self.is_windivert_failed() {
+            "Отказ WinDivert"
+        } else if self.is_vpn_auto_paused() {
+            "Автопауза (обнаружен VPN)"
         } else if self.snapshot.paused {
-            "Служба на паузе"
+            "Пауза вручную"
         } else {
-            "Защита активна"
+            "Работает"
         }
     }
 
@@ -194,6 +268,7 @@ impl GuiState {
     /// Applies a raw JSON `status` payload.
     pub fn apply_status_json(&mut self, value: &Value) {
         self.service_available = true;
+        self.last_snapshot_at = Some(Instant::now());
         self.last_error = None;
         self.snapshot = parse_status_snapshot(value);
         self.refresh_derived();
@@ -286,6 +361,16 @@ impl GuiState {
         self.apply_action_result_with_summary(label, None, output);
     }
 
+    /// Records the redacted result of a user-initiated action tagged with its target [`ActionSlot`].
+    pub fn apply_action_result_in_slot(
+        &mut self,
+        slot: ActionSlot,
+        label: impl Into<String>,
+        output: impl Into<String>,
+    ) {
+        self.apply_action_result_with_summary_in_slot(slot, label, None, output);
+    }
+
     /// Records the redacted result and optional user-friendly summary of a user-initiated action.
     pub fn apply_action_result_with_summary(
         &mut self,
@@ -293,6 +378,22 @@ impl GuiState {
         summary: Option<String>,
         output: impl Into<String>,
     ) {
+        self.last_action_slot = None;
+        self.last_action_label = Some(label.into());
+        self.last_action_summary = summary.map(|s| redact_secrets(&s));
+        self.last_action_output = Some(redact_secrets(&output.into()));
+        self.issue_report_copied = false;
+    }
+
+    /// Records the redacted result, optional summary, and owning [`ActionSlot`].
+    pub fn apply_action_result_with_summary_in_slot(
+        &mut self,
+        slot: ActionSlot,
+        label: impl Into<String>,
+        summary: Option<String>,
+        output: impl Into<String>,
+    ) {
+        self.last_action_slot = Some(slot);
         self.last_action_label = Some(label.into());
         self.last_action_summary = summary.map(|s| redact_secrets(&s));
         self.last_action_output = Some(redact_secrets(&output.into()));
@@ -310,32 +411,91 @@ impl GuiState {
         }
     }
 
-    /// Recomputes Verdict Board, Ladder, and TrayState from current snapshot and selection.
+    /// Validates a user-entered domain name for single-domain `adpi-cli diagnose <domain> --json`.
+    ///
+    /// Uses `adpi_model::DomainName::parse`, rejects leading `-`, IP literals, and single-label hosts.
+    pub fn validate_diagnose_domain(raw: &str) -> Result<String, &'static str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Введите домен (например, youtube.com)");
+        }
+        if trimmed.starts_with('-') {
+            return Err("Домен не может начинаться с '-'");
+        }
+        if trimmed.contains(char::is_whitespace) {
+            return Err("Домен не должен содержать пробелы");
+        }
+        if trimmed.contains("://")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.contains('@')
+        {
+            return Err("Укажите только домен без схемы http://, учётных данных и пути");
+        }
+        if trimmed.parse::<std::net::IpAddr>().is_ok() {
+            return Err("Укажите доменное имя, а не IP-адрес");
+        }
+        let parsed =
+            adpi_model::DomainName::parse(trimmed).map_err(|_| "Некорректный формат домена")?;
+        let domain = parsed.as_str();
+        if !domain.contains('.') {
+            return Err("Некорректный формат домена");
+        }
+        Ok(domain.to_owned())
+    }
+
+    /// Validates a user-entered custom domain name for `adpi-cli domains add/remove`.
+    ///
+    /// Uses `adpi_model::DomainName::parse`, rejects leading `-`, IP literals (including
+    /// trailing-dot IPv4 like `"1.1.1.1."`), URL syntax, and single-label hosts.
+    pub fn validate_user_domain(raw: &str) -> Result<String, &'static str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Введите домен (например, example.com)");
+        }
+        if trimmed.starts_with('-') {
+            return Err("Домен не может начинаться с '-'");
+        }
+        if trimmed.contains(char::is_whitespace) {
+            return Err("Домен не должен содержать пробелы");
+        }
+        if trimmed.contains("://")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.contains('@')
+        {
+            return Err("Укажите только домен без схемы http://, учётных данных и пути");
+        }
+        let no_trailing_dot = trimmed.trim_end_matches('.');
+        if trimmed.parse::<std::net::IpAddr>().is_ok()
+            || no_trailing_dot.parse::<std::net::IpAddr>().is_ok()
+        {
+            return Err("Укажите доменное имя, а не IP-адрес");
+        }
+        let parsed =
+            adpi_model::DomainName::parse(trimmed).map_err(|_| "Некорректный формат домена")?;
+        let domain = parsed.as_str();
+        if domain.parse::<std::net::IpAddr>().is_ok()
+            || domain
+                .trim_end_matches('.')
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+        {
+            return Err("Укажите доменное имя, а не IP-адрес");
+        }
+        if !domain.contains('.') {
+            return Err("Некорректный формат домена");
+        }
+        Ok(domain.to_owned())
+    }
+
+    /// Recomputes Verdict Board and Ladder from current snapshot and selection.
     pub fn refresh_derived(&mut self) {
         self.verdicts = build_verdict_board(&self.snapshot, &self.selection);
         self.ladder = build_ladder(&self.verdicts);
-
-        let (status, tooltip) = if !self.service_available {
-            (
-                TrayStatusKind::Offline,
-                "AdaptiveDPI: service unavailable".to_owned(),
-            )
-        } else if self.snapshot.fatal.is_some() {
-            (
-                TrayStatusKind::Offline,
-                "AdaptiveDPI: pipeline fault".to_owned(),
-            )
-        } else if self.snapshot.paused {
-            (TrayStatusKind::Paused, "AdaptiveDPI: paused".to_owned())
-        } else {
-            (TrayStatusKind::Active, "AdaptiveDPI: active".to_owned())
-        };
-
-        self.tray = TrayState {
-            status,
-            tooltip,
-            is_paused: self.snapshot.paused,
-            window_visible: self.tray.window_visible,
-        };
     }
 }

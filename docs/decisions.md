@@ -8,7 +8,7 @@
 - **Автозапуск:** новая установка использует demand start. Администратор может включить отложенный автозапуск командой `adpi-cli autostart enable` и вернуть demand start командой `adpi-cli autostart disable`. Режим хранится в SCM и сохраняется при переустановке. `limits.start_mode = "demand"` сохраняется для отката к v1.1.1.
 - **Протоколы MVP:** только IPv4 TCP 80/443. UDP, QUIC и IPv6 исключены. _(Заменено записью 2026-12-02: QUIC стал opt-in контуром.)_
 - **Live-проверки:** browser MCP для доступности сайтов. Это не заменяет packet/driver tests.
-- **VM:** изолированной VM сейчас нет. Реальный WinDivert на основной машине — только отдельное согласованное окно с rollback.
+- **VM:** изолированной VM сейчас нет. Реальный WinDivert на основной машине — только отдельное согласованное окно с rollback. _(Заменено записью 2026-12-22: VM не используются.)_
 - **Драйвер:** только официальный подписанный WinDivert, без собственного драйвера.
 - **Обновления:** автоматические через GitHub Releases; versioned strategies/config assets; проверка checksum/attestation и rollback; произвольный код в обновлениях запрещён. WinDivert auto-updater не обновляет.
 - **Лицензия:** MIT для собственного кода.
@@ -77,4 +77,8 @@
 ## 2026-12-19
 
 - **Фазы 1–3 (post-v1.1.1):** добавлены управление автозапуском `adpi-cli autostart status|enable|disable`, сохраняемый `domains.user.toml` с offline fallback для `config apply` в `%ProgramData%\AdaptiveDPI`, Stage 2 16 КБ TSPU-проба в `calibrate` (fail-open для WinHTTP; редиректы, короткие не-2xx и пустые тела — `inconclusive`), детектор `ipv6_bypass_leak` с расширенным `ConflictReport` и проверкой `BFE`, DoH IP bootstrap (`1.1.1.1` / `1.0.0.1`) с сохранением пустого `NOERROR`, подменю `[S] Настройки` в `adpi-setup` с жёстким соблюдением 4-стороннего инварианта `[filter]`/`[voice]` и регрессионный тест многосегментного TLS 1.3 `ClientHello` (`X25519MLKEM768` + `GREASE ECH`) на всех композитных профилях. `SCHEMA_VERSION = 1` и `PROTOCOL_VERSION = 2` сохранены.
-- **Политика ролей агентов:** роли `Hydrogen` и `Carbon` выведены из эксплуатации и заменены на `Helium` (исполнители и независимые дельта-ревьюеры: `Gemini Helium (Medium)` / `Gemini Helium (High)`) и `Neon` (оркестратор и директорский гейт: `Gemini Neon (High)`).
+- **Политика ролей агентов.** Назначения Hydrogen и Carbon от 2026-12-14 заменены двумя профилями. Для Codex и Antigravity действует [матрица ролей](development-workflow.md#2-roles-and-agent-architecture). Исполнитель и автор исправления не проверяют собственные изменения даже при переходе между средами.
+
+## 2026-12-22
+
+- **VM не используются.** Проверки жизненного цикла установщика (Clean, Upgrade, перезагрузка, удаление, NEG) выполняются только вживую на основной машине в согласованном окне по `docs/testing/maintenance-window.md`. Hyper-V-оркестратор `tools/lifecycle` сохранён, но не применяется. Заменяет пункт «VM» от 2026-11-28 выше.

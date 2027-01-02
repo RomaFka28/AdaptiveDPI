@@ -71,7 +71,7 @@ sh macos/scripts/uninstall.sh              # dry-run (по умолчанию)
 sh macos/scripts/uninstall.sh --apply      # удалить только app и LaunchAgent, сохранить конфиг
 ```
 
-`build-app.sh` собирает неподписанный `target/mac-app/AdaptiveDPI.app` без активации системного расширения. Подписанный `.systemextension`, `.dmg` и нотариализация остаются заблокированы до настройки Apple Developer Team и provisioning profiles.
+`build-app.sh` собирает неподписанный `target/mac-app/AdaptiveDPI.app` без активации системного расширения. В GitHub Actions сборка и тесты (`swift test`) выполняются бесплатно в неподписанном режиме на раннере `macos-15` (без $99 Apple Developer Program; на Mac запуск выполняется после `xattr -dr com.apple.quarantine AdaptiveDPI.app`). Подписанный `.systemextension`, `.dmg` и нотариализация остаются заблокированы до настройки Apple Developer Team и provisioning profiles.
 
 ## Уровень 1 (`adpi-macos-packet`: `utun` + `IP_HDRINCL`)
 

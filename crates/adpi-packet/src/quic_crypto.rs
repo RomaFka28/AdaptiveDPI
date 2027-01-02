@@ -22,6 +22,12 @@ pub const QUIC_V1_INITIAL_SALT: [u8; 20] = [
     0xcc, 0xbb, 0x7f, 0x0a,
 ];
 
+/// RFC 9369 v2 Initial salt.
+pub const QUIC_V2_INITIAL_SALT: [u8; 20] = [
+    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
+    0xf9, 0xbd, 0x2e, 0xd9,
+];
+
 /// AES S-box.
 const AES_SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -496,12 +502,18 @@ impl core::fmt::Debug for QuicPacketKeys {
 }
 
 impl QuicPacketKeys {
-    /// Derives the key, IV and header-protection key from an Initial secret.
-    fn from_secret(secret: &[u8; 32]) -> Self {
+    /// Derives the key, IV and header-protection key from an Initial secret
+    /// using RFC 9001 (v1) or RFC 9369 (v2) HKDF labels.
+    fn from_secret_for_version(secret: &[u8; 32], is_v2: bool) -> Self {
+        let (key_label, iv_label, hp_label): (&[u8], &[u8], &[u8]) = if is_v2 {
+            (b"quicv2 key", b"quicv2 iv", b"quicv2 hp")
+        } else {
+            (b"quic key", b"quic iv", b"quic hp")
+        };
         Self {
-            key: fixed(&hkdf_expand_label(secret, b"quic key", b"", 16)),
-            iv: fixed(&hkdf_expand_label(secret, b"quic iv", b"", 12)),
-            hp: fixed(&hkdf_expand_label(secret, b"quic hp", b"", 16)),
+            key: fixed(&hkdf_expand_label(secret, key_label, b"", 16)),
+            iv: fixed(&hkdf_expand_label(secret, iv_label, b"", 12)),
+            hp: fixed(&hkdf_expand_label(secret, hp_label, b"", 16)),
         }
     }
 }
@@ -513,7 +525,15 @@ impl QuicPacketKeys {
 #[must_use]
 pub fn quic_v1_client_initial_keys(destination_connection_id: &[u8]) -> QuicPacketKeys {
     let initial_secret = hkdf_sha256_extract(&QUIC_V1_INITIAL_SALT, destination_connection_id);
-    derive_initial_keys(&initial_secret, b"client in")
+    derive_initial_keys(&initial_secret, b"client in", false)
+}
+
+/// Derives the QUIC v2 client Initial keys from a destination connection ID
+/// (RFC 9369).
+#[must_use]
+pub fn quic_v2_client_initial_keys(destination_connection_id: &[u8]) -> QuicPacketKeys {
+    let initial_secret = hkdf_sha256_extract(&QUIC_V2_INITIAL_SALT, destination_connection_id);
+    derive_initial_keys(&initial_secret, b"client in", true)
 }
 
 /// Derives the QUIC v1 client and server Initial keys from a destination
@@ -525,14 +545,27 @@ pub fn quic_v1_client_initial_keys(destination_connection_id: &[u8]) -> QuicPack
 pub fn quic_v1_initial_keys(destination_connection_id: &[u8]) -> (QuicPacketKeys, QuicPacketKeys) {
     let initial_secret = hkdf_sha256_extract(&QUIC_V1_INITIAL_SALT, destination_connection_id);
     (
-        derive_initial_keys(&initial_secret, b"client in"),
-        derive_initial_keys(&initial_secret, b"server in"),
+        derive_initial_keys(&initial_secret, b"client in", false),
+        derive_initial_keys(&initial_secret, b"server in", false),
     )
 }
 
-fn derive_initial_keys(initial_secret: &[u8; 32], label: &[u8]) -> QuicPacketKeys {
+/// Derives the QUIC v2 client and server Initial keys from a destination
+/// connection ID (RFC 9369).
+///
+/// Returns `(client_keys, server_keys)`.
+#[must_use]
+pub fn quic_v2_initial_keys(destination_connection_id: &[u8]) -> (QuicPacketKeys, QuicPacketKeys) {
+    let initial_secret = hkdf_sha256_extract(&QUIC_V2_INITIAL_SALT, destination_connection_id);
+    (
+        derive_initial_keys(&initial_secret, b"client in", true),
+        derive_initial_keys(&initial_secret, b"server in", true),
+    )
+}
+
+fn derive_initial_keys(initial_secret: &[u8; 32], label: &[u8], is_v2: bool) -> QuicPacketKeys {
     let secret = fixed::<32>(&hkdf_expand_label(initial_secret, label, b"", 32));
-    QuicPacketKeys::from_secret(&secret)
+    QuicPacketKeys::from_secret_for_version(&secret, is_v2)
 }
 
 /// Derives the AES-GCM nonce for a packet number: `iv XOR packet_number`.

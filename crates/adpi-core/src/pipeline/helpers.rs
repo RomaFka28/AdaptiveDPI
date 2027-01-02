@@ -161,20 +161,32 @@ pub(super) fn rebuild_tcp_payload(
     keep_options: bool,
 ) -> Option<Vec<u8>> {
     let tcp = packet.tcp()?;
-    let ip_header_len = usize::from(packet.ipv4().header_len);
+    let is_ipv6 = packet.is_ipv6();
+    let ip_header_len = packet.ip_header_len();
     let full_header_len = usize::from(tcp.header.header_len);
     let tcp_header_len = if keep_options {
         full_header_len
     } else {
         TCP_MIN_HEADER_LEN
     };
-    let total_len = u16::try_from(ip_header_len + tcp_header_len + payload.len()).ok()?;
+    let total_len = ip_header_len
+        .checked_add(tcp_header_len)?
+        .checked_add(payload.len())?;
+    let ip_len_field = if is_ipv6 {
+        u16::try_from(total_len.checked_sub(adpi_packet::IPV6_HEADER_LEN)?).ok()?
+    } else {
+        u16::try_from(total_len).ok()?
+    };
     let tcp_start = ip_header_len;
     let tcp_end = tcp_start.checked_add(tcp_header_len)?;
 
-    let mut rebuilt = Vec::with_capacity(usize::from(total_len));
+    let mut rebuilt = Vec::with_capacity(total_len);
     rebuilt.extend_from_slice(packet.bytes().get(..ip_header_len)?);
-    rebuilt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    if is_ipv6 {
+        rebuilt[4..6].copy_from_slice(&ip_len_field.to_be_bytes());
+    } else {
+        rebuilt[2..4].copy_from_slice(&ip_len_field.to_be_bytes());
+    }
     rebuilt.extend_from_slice(packet.bytes().get(tcp_start..tcp_end)?);
     if !keep_options {
         rebuilt[tcp_start + 12] = (rebuilt[tcp_start + 12] & 0x0f) | (5 << 4);
@@ -184,7 +196,9 @@ pub(super) fn rebuild_tcp_payload(
     rebuilt[tcp_start + 16..tcp_start + 18].copy_from_slice(&[0, 0]);
     rebuilt.extend_from_slice(payload);
 
-    fix_ipv4_checksum(&mut rebuilt).ok()?;
+    if !is_ipv6 {
+        fix_ipv4_checksum(&mut rebuilt).ok()?;
+    }
     fix_tcp_checksum(&mut rebuilt).ok()?;
     Some(rebuilt)
 }
@@ -296,6 +310,102 @@ pub(super) fn held_release_plan(
         },
         tail_bytes,
     ))
+}
+
+/// Возвращает план выпуска для стратегий, чьи выходные пакеты нельзя
+/// свести к простому `(boundaries, disorder, seqovl, fakes)` по захваченным
+/// сегментам: `HostFakeSplit` (подделки вплетены в `outputs`) и
+/// `TlsRecordSplit`/`Composite` с `seqovl_pattern != Real`.
+///
+/// Применяет стратегию к синтетическому пакету с полной пересобранной 1-й
+/// TLS-записью `first = held.payload[..expected_len]`, сохраняет PSH только на
+/// последнем реальном куске (или на хвосте при его наличии), добавляет
+/// неизменный хвост и режет результат по `mss`. Если стратегия ушла в
+/// fail-open (Direct без подделок), возвращает `None`.
+pub(super) fn held_synthetic_plan(
+    strategy: &Strategy,
+    held: &HeldClientHello,
+    origin: u32,
+    expected_len: usize,
+    mss: usize,
+    ctx: ApplyContext,
+) -> Option<(TransformPlan, usize)> {
+    let first = held.segments.first()?;
+    let last_flags = held.segments.last()?.flags;
+    let has_tail = held.payload.len() > expected_len;
+    let synthetic_flags = if !has_tail && (last_flags & TCP_FLAG_PSH != 0) {
+        first.flags | TCP_FLAG_PSH
+    } else {
+        first.flags & !TCP_FLAG_PSH
+    };
+    let view = PacketView::parse(&first.packet.bytes, &first.packet.addr).ok()?;
+    let payload = held.payload.get(..expected_len)?;
+    let bytes = rebuild_tcp_payload(&view, origin, synthetic_flags, payload, true)?;
+    let packet = PacketRecord::new(bytes, first.packet.addr);
+    let synth_view = PacketView::parse(&packet.bytes, &packet.addr).ok()?;
+    let plan = catch_unwind(AssertUnwindSafe(|| {
+        strategy.apply_with_context(&synth_view, ctx)
+    }))
+    .ok()?;
+    let transformed = plan.outputs.len() > 1
+        || !plan.fake_packets.is_empty()
+        || plan
+            .outputs
+            .first()
+            .is_some_and(|output| output.kind != OutPacketKind::Original);
+    if !transformed || plan.outputs.is_empty() {
+        return None;
+    }
+    let mut outputs = plan.outputs;
+    let tail_bytes = append_held_tail(held, origin, expected_len, &mut outputs)?;
+    let original = first.packet.clone();
+    // Режем каждый выход по `mss` отдельно: при `disorder = true` логически
+    // последний сегмент с `TCP_FLAG_PSH` оказывается в `outputs[0]`, а общий
+    // `limit_plan` сохранял бы `PSH` только на последнем элементе вектора.
+    let mut limited_outputs = Vec::with_capacity(outputs.len());
+    let mut total_pieces = 0_usize;
+    for output in outputs {
+        let single = adpi_strategies::mss::limit_plan(
+            TransformPlan {
+                original: original.clone(),
+                outputs: vec![output],
+                fake_packets: Vec::new(),
+                seq_delta: 0,
+            },
+            mss,
+        )?;
+        total_pieces = total_pieces.checked_add(single.outputs.len())?;
+        if total_pieces > adpi_strategies::mss::MAX_PLAN_OUTPUTS {
+            return None;
+        }
+        limited_outputs.extend(single.outputs);
+    }
+    let limited_fakes = if plan.fake_packets.is_empty() {
+        Vec::new()
+    } else {
+        let fakes = adpi_strategies::mss::limit_plan(
+            TransformPlan {
+                original: original.clone(),
+                outputs: Vec::new(),
+                fake_packets: plan.fake_packets,
+                seq_delta: 0,
+            },
+            mss,
+        )?
+        .fake_packets;
+        total_pieces = total_pieces.checked_add(fakes.len())?;
+        if total_pieces > adpi_strategies::mss::MAX_PLAN_OUTPUTS {
+            return None;
+        }
+        fakes
+    };
+    let plan = TransformPlan {
+        original,
+        outputs: limited_outputs,
+        fake_packets: limited_fakes,
+        seq_delta: plan.seq_delta,
+    };
+    Some((plan, tail_bytes))
 }
 
 /// Возвращает подделки fake-шага для собранного ClientHello.

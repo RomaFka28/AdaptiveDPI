@@ -30,6 +30,9 @@ pub struct DomainSelectionView {
     pub active_strategy: Option<String>,
     /// Machine label of the last adaptive switch reason.
     pub last_switch_reason: Option<String>,
+    /// Source of the domain name classification (e.g. `"tls_sni"`), omitted
+    /// from JSON when absent.
+    pub name_source: Option<String>,
     /// Number of real adaptive switches for this domain state.
     pub switches: u64,
     /// Probes charged against the rolling budget in the current window.
@@ -42,6 +45,16 @@ pub struct DomainSelectionView {
     pub last_probe_outcome: String,
     /// What a real verdict/breaker-driven switch would do, shadow only.
     pub would_switch: Option<WouldSwitchView>,
+    /// Reason the selector is holding the current strategy instead of switching.
+    pub switch_hold_reason: Option<SwitchHoldReasonView>,
+    /// Switch budget remaining in the current rolling window.
+    pub switch_budget_remaining: u32,
+    /// Minimum dwell time remaining in whole seconds.
+    pub dwell_remaining_secs: u64,
+    /// True while the fresh-success guard suppresses passive failover.
+    pub success_guard_active: bool,
+    /// Exponential sweep backoff remaining in whole seconds.
+    pub sweep_backoff_remaining_secs: u64,
     /// Per-strategy handshake counters, bounded by the core snapshot.
     pub strategies: Vec<StrategySelectionView>,
     /// True when the per-domain strategy list was truncated.
@@ -84,6 +97,11 @@ impl ExportRow {
                 "quarantined": [],
                 "last_probe_outcome": "none",
                 "would_switch": null,
+                "switch_hold_reason": null,
+                "switch_budget_remaining": 0,
+                "dwell_remaining_secs": 0,
+                "success_guard_active": false,
+                "sweep_backoff_remaining_secs": 0,
                 "strategies": [],
                 "strategies_truncated": false,
                 "traffic": null,
@@ -132,6 +150,15 @@ pub struct WouldSwitchView {
     pub age_seconds: u64,
 }
 
+/// Reason why the current strategy is held instead of switching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchHoldReasonView {
+    /// Machine label of the hold reason.
+    pub reason: String,
+    /// Remaining seconds when the hold is time-bounded (e.g. `dwell_active`).
+    pub remaining_secs: Option<u64>,
+}
+
 /// Handshake counters for one strategy of one domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StrategySelectionView {
@@ -150,7 +177,7 @@ pub struct StrategySelectionView {
 impl DomainSelectionView {
     /// Renders this row as the stable status/export JSON shape.
     pub(super) fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "domain": self.domain,
             "ipv4": self.ipv4,
             "active_strategy": self.active_strategy,
@@ -174,6 +201,14 @@ impl DomainSelectionView {
                 "budget_remaining": would.budget_remaining,
                 "age_seconds": would.age_seconds,
             })),
+            "switch_hold_reason": self.switch_hold_reason.as_ref().map(|hold| json!({
+                "reason": hold.reason,
+                "remaining_secs": hold.remaining_secs,
+            })),
+            "switch_budget_remaining": self.switch_budget_remaining,
+            "dwell_remaining_secs": self.dwell_remaining_secs,
+            "success_guard_active": self.success_guard_active,
+            "sweep_backoff_remaining_secs": self.sweep_backoff_remaining_secs,
             "strategies": self
                 .strategies
                 .iter()
@@ -199,7 +234,11 @@ impl DomainSelectionView {
                 .iter()
                 .map(|loss| json!({ "reason": loss.reason, "count": loss.count }))
                 .collect::<Vec<_>>(),
-        })
+        });
+        if let Some(name_source) = &self.name_source {
+            value["name_source"] = json!(name_source);
+        }
+        value
     }
 }
 
@@ -241,6 +280,7 @@ impl SelectionView {
                 + domain.ipv4.as_deref().map_or(0, str::len)
                 + domain.active_strategy.as_deref().map_or(0, str::len)
                 + domain.last_switch_reason.as_deref().map_or(0, str::len)
+                + domain.name_source.as_deref().map_or(0, |s| s.len() + 20)
                 + domain.last_probe_outcome.len()
                 + domain
                     .quarantined
@@ -252,6 +292,10 @@ impl SelectionView {
                     // 64 байта недооценивали вклад строки в 16 КиБ бюджет.
                     would.candidate.len() + would.reason.len() + would.evidence.len() + 192
                 })
+                + domain
+                    .switch_hold_reason
+                    .as_ref()
+                    .map_or(0, |hold| hold.reason.len() + 64)
                 + domain
                     .strategies
                     .iter()

@@ -70,7 +70,10 @@ use crate::traits::{
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
 };
-use crate::domain_state::{DomainState, ProbeOwnership, RankPrior, WouldSwitch, WouldSwitchReason};
+use crate::classify::ClassificationEvidence;
+use crate::domain_state::{
+    DomainState, ProbeOwnership, RankPrior, SwitchHoldReason, WouldSwitch, WouldSwitchReason,
+};
 use crate::learned::{
     LearnedApplyReport, LearnedSeed, RankObservation, RankSnapshot, LEARNED_CLOCK_SKEW,
 };
@@ -205,6 +208,8 @@ pub struct DomainSelection {
     pub active_strategy: Option<StrategyId>,
     /// Причина последней настоящей смены стратегии.
     pub last_switch_reason: Option<SwitchReason>,
+    /// Источник классификации имени домена (`ClassificationEvidence::label()`).
+    pub name_source: Option<&'static str>,
     /// Число настоящих смен стратегии за всё время жизни состояния.
     pub switches: u64,
     /// Число проб, израсходованных в текущем rolling-окне.
@@ -219,6 +224,16 @@ pub struct DomainSelection {
     ///
     /// Shadow-измерение: решение по пакетам остаётся прежним.
     pub would_switch: Option<WouldSwitch>,
+    /// Причина удержания текущей стратегии, рассчитанная при публикации снимка.
+    pub switch_hold_reason: Option<SwitchHoldReason>,
+    /// Остаток часового бюджета переключений домена на момент снимка.
+    pub switch_budget_remaining: u32,
+    /// Остаток minimum dwell time в целых секундах на момент снимка.
+    pub dwell_remaining_secs: u64,
+    /// Активна ли защита свежего успеха (`success_guard`).
+    pub success_guard_active: bool,
+    /// Остаток экспоненциального backoff свипа в целых секундах.
+    pub sweep_backoff_remaining_secs: u64,
     /// Накопленные счётчики по кандидатам, отсортированные по strategy id.
     pub strategies: Vec<StrategySelection>,
     /// True, когда список strategies ограничен для status.
@@ -1181,17 +1196,34 @@ impl Selector {
                 .map(|(key, state)| {
                     let (strategies, strategies_truncated) =
                         state.strategy_metrics(SELECTION_STATUS_MAX_STRATEGIES);
+                    let last_ip = state.last_ip();
+                    let ip_blocked = last_ip.is_some_and(|ip| self.ip_blocked(ip, now));
+                    let switch_hold_reason = state.switch_hold_reason(
+                        state.candidates(),
+                        &self.policy,
+                        last_ip,
+                        ip_blocked,
+                        now,
+                    );
                     DomainSelection {
                         domain: key.display_domain(),
                         ipv4: key.as_ipv4(),
                         active_strategy: state.current().cloned(),
                         last_switch_reason: state.last_switch_reason(),
+                        name_source: state.last_evidence().map(ClassificationEvidence::label),
                         switches: state.switches(),
                         probe_attempts: state.probe_attempts(now),
                         probe_budget_remaining: state.probe_budget_remaining(now),
                         quarantined: state.quarantined(now),
                         last_probe_outcome: state.last_probe_outcome(),
                         would_switch: state.would_switch.clone(),
+                        switch_hold_reason,
+                        switch_budget_remaining: state.switch_budget().remaining(now),
+                        dwell_remaining_secs: state.dwell_remaining_secs(&self.policy, now),
+                        success_guard_active: state.success_guard_active(now),
+                        sweep_backoff_remaining_secs: state
+                            .sweep_backoff_remaining(now)
+                            .map_or(0, |d| d.as_secs()),
                         strategies,
                         strategies_truncated,
                         traffic: DomainTraffic::default(),
@@ -1449,6 +1481,21 @@ impl Selector {
         self.domains
             .get_mut(&key)
             .expect("domain state exists after ensure_key")
+    }
+
+    /// Records the classification evidence observed for an existing rule key.
+    ///
+    /// Returns `true` when the stored evidence changed and bumps the status
+    /// generation so the published snapshot refreshes.
+    pub fn note_evidence(&mut self, key: &RuleKey, evidence: ClassificationEvidence) -> bool {
+        let Some(state) = self.domains.get_mut(key) else {
+            return false;
+        };
+        if state.note_evidence(evidence) {
+            self.bump_status_generation();
+            return true;
+        }
+        false
     }
 
     /// Принимает решение по пакету потока.
@@ -2896,6 +2943,27 @@ impl Controller for SelectorController {
 
     fn observe(&self, _event: &AuditEvent) {}
 
+    fn note_domain_evidence(&mut self, domain: &DomainName, evidence: ClassificationEvidence) {
+        let key = {
+            let table = self
+                .candidates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if table.candidates_for(domain).is_none() {
+                return;
+            }
+            table.rule_key_for(domain)
+        };
+        let changed = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_evidence(&key, evidence);
+        if changed {
+            self.publish_selection_status(false);
+        }
+    }
+
     fn network_changed(&mut self) {
         self.selector
             .lock()
@@ -4292,5 +4360,29 @@ mod tests {
 
         selector.network_changed();
         assert!(!selector.is_plan_wide_penalized(&strategy));
+    }
+
+    #[test]
+    fn selection_status_exposes_name_source_from_evidence() {
+        let policy = SelectionPolicy::default();
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        let strategy = StrategyId::new("split_test");
+        let now = Duration::from_secs(10);
+
+        selector.ensure_domain(&domain, &[strategy], now);
+        let initial = selector.selection_status(false);
+        assert_eq!(initial.domains.len(), 1);
+        assert_eq!(initial.domains[0].name_source, None);
+
+        assert!(selector.note_evidence(&key, crate::ClassificationEvidence::TlsSni));
+        assert!(!selector.note_evidence(&key, crate::ClassificationEvidence::TlsSni));
+        let after_sni = selector.selection_status(false);
+        assert_eq!(after_sni.domains[0].name_source, Some("tls_sni"));
+
+        assert!(selector.note_evidence(&key, crate::ClassificationEvidence::HttpHost));
+        let after_http = selector.selection_status(false);
+        assert_eq!(after_http.domains[0].name_source, Some("http_host"));
     }
 }

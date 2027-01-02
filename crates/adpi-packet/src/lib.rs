@@ -34,7 +34,8 @@ pub mod udp;
 pub mod view;
 
 pub use checksum::{
-    checksum16, fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum, sum16, tcp_checksum,
+    checksum16, fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum, ipv6_tcp_checksum,
+    ipv6_udp_checksum, sum16, tcp_checksum,
 };
 pub use dns::{
     build_a_response, parse_a_response, parse_query, DnsQuery, DNS_CLASS_IN, DNS_HEADER_LEN,
@@ -46,14 +47,19 @@ pub use icmp::{
     build_icmp_port_unreachable, ICMP_CODE_PORT_UNREACHABLE, ICMP_HEADER_LEN,
     ICMP_TYPE_DEST_UNREACHABLE, IPPROTO_ICMP,
 };
-pub use ip::{Ipv4Header, IPPROTO_TCP, IPPROTO_UDP, IPV4_MIN_HEADER_LEN};
+pub use ip::{
+    IpHeader, Ipv4Header, Ipv6Header, IPPROTO_AH, IPPROTO_DSTOPT, IPPROTO_ESP, IPPROTO_FRAGMENT,
+    IPPROTO_HOPOPT, IPPROTO_ROUTING, IPPROTO_TCP, IPPROTO_UDP, IPV4_MIN_HEADER_LEN,
+    IPV6_HEADER_LEN,
+};
 pub use ipfrag::{
     fragment_tcp_segment, fragment_udp_datagram, valid_fragment_bytes, valid_tcp_fragment_bytes,
     Ipv4FragmentPair, IPV4_FRAGMENT_MAX_BYTES, IPV4_FRAGMENT_MIN_BYTES,
     IPV4_TCP_FRAGMENT_MIN_BYTES,
 };
 pub use quic::{
-    parse_quic_initial, QuicError, QuicInitial, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1,
+    is_quic_initial_header, parse_quic_initial, QuicError, QuicInitial,
+    QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1, QUIC_VERSION_2,
 };
 pub use tcp::{
     rewrite_tcp_timestamp, tcp_timestamp_option, TcpHeader, TcpSegment, TcpTimestamp, TCP_FLAG_ACK,

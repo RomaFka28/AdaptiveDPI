@@ -76,6 +76,9 @@ pub mod service_manager;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod service_manager_windows;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod single_instance;
 pub mod update_lock;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -152,6 +155,8 @@ pub use service_manager::{
     Scm, ServiceControl, ServiceControlError, ServiceState, SERVICE_POLL_INTERVAL,
     SERVICE_WAIT_TIMEOUT,
 };
+#[cfg(windows)]
+pub use single_instance::SingleInstanceGuard;
 #[cfg(windows)]
 pub use update_support::{
     https_get, verify_p256_sha256_hex, HttpsResponse, UpdateSupportError, HTTPS_TOTAL_DEADLINE,

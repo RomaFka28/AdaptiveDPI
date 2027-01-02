@@ -1,4 +1,4 @@
-//! `eframe::App` shell coordinating background `adpi-cli` calls and UI rendering.
+//! Application shell coordinating background `adpi-cli` calls and Silk UI rendering.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -6,23 +6,22 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
+use egui;
 use serde_json::Value;
 
 use crate::ipc_client::{
     cleanup_stale_downloaded_setups, launch_downloaded_setup, launch_installed_uninstaller,
     open_releases_page, open_settings_folder, pick_yaml_file_dialog, reveal_file_in_explorer,
-    CliAction, CliRunner, ProcessCliRunner,
+    CliAction, CliRunner, DirectIpcPoller, ProcessCliRunner,
 };
 use crate::model::{
     default_clash_profiles_dir, discover_clash_profiles, format_calibrate_summary,
     format_clash_action_summary, format_clash_status_summary, format_cli_error,
-    format_diagnose_summary, format_update_apply_summary, parse_setup_update_result, NavTab,
-    SetupUpdateResult,
+    format_diagnose_summary, format_update_apply_summary, parse_calibrate_comparison,
+    parse_setup_update_result, ActionSlot, NavTab, SetupUpdateResult,
 };
 use crate::redact::format_issue_report;
 use crate::state::GuiState;
-use crate::tray::{NoopTrayController, TrayController};
 use crate::views::{self, UiAction};
 
 enum WorkerEvent {
@@ -36,6 +35,9 @@ enum WorkerEvent {
         action: CliAction,
         result: Result<String, String>,
     },
+    SingleDiagnoseDone {
+        result: Result<String, String>,
+    },
     FilePicked(Result<Option<String>, String>),
 }
 
@@ -43,44 +45,80 @@ struct SilentRefreshEvent {
     status: Result<Value, String>,
     selection: Option<Value>,
     autostart: Option<Value>,
+    from_direct_ipc: bool,
 }
 
 const AUTO_POLL_INTERVAL: Duration = Duration::from_secs(8);
 const TAB_REFRESH_DEBOUNCE: Duration = Duration::from_secs(3);
+const AUTOSTART_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 
-/// Top-level `eframe` application struct for AdaptiveDPI.
+struct Toast {
+    message: String,
+    color: egui::Color32,
+    created_at: Instant,
+    duration: Duration,
+}
+
+/// Top-level application struct for AdaptiveDPI Silk GUI.
 pub struct AdaptiveDpiApp {
     state: GuiState,
     runner: Arc<dyn CliRunner + Sync>,
-    tray: Box<dyn TrayController>,
+    direct_poller: Option<Arc<dyn DirectIpcPoller>>,
     rx: Option<Receiver<WorkerEvent>>,
     silent_rx: Option<Receiver<SilentRefreshEvent>>,
+    autostart_rx: Option<Receiver<Option<Value>>>,
     update_check_rx: Option<Receiver<Result<String, String>>>,
     cancel_flag: Option<Arc<AtomicBool>>,
     auto_poll_enabled: bool,
     last_refresh_at: Option<Instant>,
+    last_autostart_refresh_at: Option<Instant>,
     pending_close: bool,
+    aurora_phase: f32,
+    last_frame_at: Instant,
+    last_aurora_step: Instant,
+    last_input_at: Instant,
+    aurora_motion: bool,
+    sidebar_open: bool,
+    toast: Option<Toast>,
+    manual_refresh_pending: bool,
 }
 
 impl AdaptiveDpiApp {
-    /// Creates the live GUI application using `ProcessCliRunner` and `NoopTrayController`.
+    /// Creates the live GUI application using `ProcessCliRunner` and direct named-pipe polling
+    /// on Windows.
     /// Leaves `clash_profile_path` empty so `adpi-cli` auto-discovers the active `current:` profile.
     #[must_use]
     pub fn new_live() -> Self {
         cleanup_stale_downloaded_setups();
         let mut state = GuiState::new();
         state.detected_clash_profiles = discover_clash_profiles();
+        #[cfg(windows)]
+        let direct_poller: Option<Arc<dyn DirectIpcPoller>> =
+            Some(Arc::new(crate::ipc_client::WindowsDirectPipePoller));
+        #[cfg(not(windows))]
+        let direct_poller: Option<Arc<dyn DirectIpcPoller>> = None;
+        let now = Instant::now();
         let mut app = Self {
             state,
             runner: Arc::new(ProcessCliRunner::discover()),
-            tray: Box::new(NoopTrayController::new()),
+            direct_poller,
             rx: None,
             silent_rx: None,
+            autostart_rx: None,
             update_check_rx: None,
             cancel_flag: None,
             auto_poll_enabled: true,
             last_refresh_at: None,
+            last_autostart_refresh_at: None,
             pending_close: false,
+            aurora_phase: 0.0,
+            last_frame_at: now,
+            last_aurora_step: now,
+            last_input_at: now,
+            aurora_motion: true,
+            sidebar_open: true,
+            toast: None,
+            manual_refresh_pending: false,
         };
         app.start_refresh();
         app.start_background_update_check();
@@ -90,17 +128,124 @@ impl AdaptiveDpiApp {
     /// Creates the GUI application with a custom runner (useful for integration testing).
     #[must_use]
     pub fn with_runner(runner: Arc<dyn CliRunner + Sync>) -> Self {
+        let now = Instant::now();
         Self {
             state: GuiState::new(),
             runner,
-            tray: Box::new(NoopTrayController::new()),
+            direct_poller: None,
             rx: None,
             silent_rx: None,
+            autostart_rx: None,
             update_check_rx: None,
             cancel_flag: None,
             auto_poll_enabled: false,
             last_refresh_at: None,
+            last_autostart_refresh_at: None,
             pending_close: false,
+            aurora_phase: 0.0,
+            last_frame_at: now,
+            last_aurora_step: now,
+            last_input_at: now,
+            aurora_motion: true,
+            sidebar_open: true,
+            toast: None,
+            manual_refresh_pending: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_runner_and_poller(
+        runner: Arc<dyn CliRunner + Sync>,
+        poller: Arc<dyn DirectIpcPoller>,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            state: GuiState::new(),
+            runner,
+            direct_poller: Some(poller),
+            rx: None,
+            silent_rx: None,
+            autostart_rx: None,
+            update_check_rx: None,
+            cancel_flag: None,
+            auto_poll_enabled: false,
+            last_refresh_at: None,
+            last_autostart_refresh_at: None,
+            pending_close: false,
+            aurora_phase: 0.0,
+            last_frame_at: now,
+            last_aurora_step: now,
+            last_input_at: now,
+            aurora_motion: true,
+            sidebar_open: true,
+            toast: None,
+            manual_refresh_pending: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_auto_poll_enabled(&mut self, enabled: bool) {
+        self.auto_poll_enabled = enabled;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_silent_refresh(&self) -> bool {
+        self.silent_rx.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_autostart_refresh(&self) -> bool {
+        self.autostart_rx.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_autostart_rx(&mut self, rx: Receiver<Option<Value>>) {
+        self.autostart_rx = Some(rx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_close(&self) -> bool {
+        self.pending_close
+    }
+
+    /// Closes the active confirmation modal or Issue report preview when `Escape` is pressed.
+    pub(crate) fn handle_escape_key(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.state.issue_report_preview.is_some() {
+                self.state.issue_report_preview = None;
+            } else if self.state.confirm_uninstall {
+                self.state.confirm_uninstall = false;
+            }
+        }
+    }
+
+    /// Runs silent auto-polling when due and returns the requested repaint interval, if any.
+    /// Pauses polling while the window viewport is minimized.
+    pub(crate) fn poll_if_due(&mut self, ctx: &egui::Context) -> Option<Duration> {
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        if self.state.busy {
+            Some(Duration::from_millis(100))
+        } else if self.silent_rx.is_some()
+            || self.autostart_rx.is_some()
+            || self.update_check_rx.is_some()
+        {
+            Some(Duration::from_millis(150))
+        } else if !minimized
+            && self.auto_poll_enabled
+            && matches!(self.state.active_tab, NavTab::Overview | NavTab::Expert)
+        {
+            let elapsed = self
+                .last_refresh_at
+                .map_or(AUTO_POLL_INTERVAL, |t| t.elapsed());
+            if elapsed >= AUTO_POLL_INTERVAL {
+                self.start_silent_refresh();
+                Some(Duration::from_millis(200))
+            } else {
+                let remaining = AUTO_POLL_INTERVAL.saturating_sub(elapsed);
+                Some(remaining.min(Duration::from_secs(2)))
+            }
+        } else {
+            None
         }
     }
 
@@ -125,6 +270,7 @@ impl AdaptiveDpiApp {
         self.state.action_started_at = Some(Instant::now());
         self.cancel_flag = None;
         self.silent_rx = None;
+        self.autostart_rx = None;
         let runner = Arc::clone(&self.runner);
         let profile = optional_profile(&self.state.clash_profile_path);
         let (tx, rx) = mpsc::channel();
@@ -151,6 +297,50 @@ impl AdaptiveDpiApp {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn state_mut(&mut self) -> &mut GuiState {
+        &mut self.state
+    }
+
+    fn start_diagnose_domain(&mut self, domain: String) {
+        if self.state.busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.state.busy = true;
+        self.state.active_action = Some(format!("Проверка домена {domain}"));
+        self.state.action_started_at = Some(Instant::now());
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        self.silent_rx = None;
+        self.autostart_rx = None;
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let result = match runner.run_diagnose_domain(&domain, &cancel) {
+                Ok(output) if output.success => {
+                    let body = if output.stdout.trim().is_empty() {
+                        "OK".to_owned()
+                    } else {
+                        output.stdout
+                    };
+                    Ok(body)
+                }
+                Ok(output) => {
+                    let msg = if output.stderr.trim().is_empty() {
+                        output.stdout
+                    } else {
+                        output.stderr
+                    };
+                    Err(format_cli_error(&msg))
+                }
+                Err(err) => Err(format_cli_error(&err)),
+            };
+            let _ = tx.send(WorkerEvent::SingleDiagnoseDone { result });
+        });
+    }
+
     fn start_action(&mut self, action: CliAction) {
         if self.state.busy {
             return;
@@ -161,6 +351,7 @@ impl AdaptiveDpiApp {
         self.state.action_started_at = Some(Instant::now());
         self.cancel_flag = Some(Arc::clone(&cancel));
         self.silent_rx = None;
+        self.autostart_rx = None;
         if matches!(
             action,
             CliAction::UpdateCheck | CliAction::UpdateApply | CliAction::UpdateSetup
@@ -208,6 +399,36 @@ impl AdaptiveDpiApp {
         });
     }
 
+    fn start_user_domain_action(&mut self, action: CliAction, domain: String) {
+        if self.state.busy {
+            return;
+        }
+        self.state.busy = true;
+        self.state.active_action = Some(action.label().to_owned());
+        self.state.action_started_at = Some(Instant::now());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            let result = match runner.run_user_domain(action, &domain, &cancel) {
+                Ok(output) if output.success => Ok(output.stdout),
+                Ok(output) => {
+                    let msg = if output.stderr.trim().is_empty() {
+                        output.stdout
+                    } else {
+                        output.stderr
+                    };
+                    Err(format_cli_error(&msg))
+                }
+                Err(err) => Err(format_cli_error(&err)),
+            };
+            let _ = tx.send(WorkerEvent::ActionDone { action, result });
+        });
+    }
+
     fn start_file_picker(&mut self) {
         if self.state.busy {
             return;
@@ -239,15 +460,29 @@ impl AdaptiveDpiApp {
         }
     }
 
-    /// Starts a non-blocking background refresh (`Status`, `ListSelection`, `AutostartStatus`)
-    /// without setting `state.busy` or showing the busy banner.
+    /// Starts a non-blocking background refresh without setting `state.busy` or showing the busy banner.
+    ///
+    /// When a `DirectIpcPoller` is configured (live Windows builds), polls `Status` and
+    /// `ListSelection` directly over the named pipe without spawning `adpi-cli.exe`.
     pub fn start_silent_refresh(&mut self) {
         if self.state.busy || self.silent_rx.is_some() {
             return;
         }
-        let runner = Arc::clone(&self.runner);
         let (tx, rx) = mpsc::channel();
         self.silent_rx = Some(rx);
+        if let Some(poller) = self.direct_poller.clone() {
+            thread::spawn(move || {
+                let result = poller.poll();
+                let _ = tx.send(SilentRefreshEvent {
+                    status: result.status,
+                    selection: result.selection,
+                    autostart: None,
+                    from_direct_ipc: true,
+                });
+            });
+            return;
+        }
+        let runner = Arc::clone(&self.runner);
         thread::spawn(move || {
             let status = run_json(runner.as_ref(), CliAction::Status, None);
             let selection = if status.is_ok() {
@@ -260,7 +495,21 @@ impl AdaptiveDpiApp {
                 status,
                 selection,
                 autostart,
+                from_direct_ipc: false,
             });
+        });
+    }
+
+    fn start_autostart_refresh(&mut self) {
+        if self.state.busy || self.autostart_rx.is_some() {
+            return;
+        }
+        let runner = Arc::clone(&self.runner);
+        let (tx, rx) = mpsc::channel();
+        self.autostart_rx = Some(rx);
+        thread::spawn(move || {
+            let autostart = run_json(runner.as_ref(), CliAction::AutostartStatus, None).ok();
+            let _ = tx.send(autostart);
         });
     }
 
@@ -304,11 +553,11 @@ impl AdaptiveDpiApp {
                         }
                         if let Some(auto_val) = event.autostart {
                             self.state.apply_autostart_status_json(&auto_val);
-                        } else {
+                            self.last_autostart_refresh_at = Some(Instant::now());
+                        } else if !event.from_direct_ipc {
                             self.state.autostart_enabled = None;
                             self.state.autostart_start_mode = None;
                         }
-                        self.tray.update(&self.state.tray);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -316,6 +565,27 @@ impl AdaptiveDpiApp {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.last_refresh_at = Some(Instant::now());
+                }
+            }
+        }
+        if let Some(rx) = self.autostart_rx.take() {
+            match rx.try_recv() {
+                Ok(auto_val) => {
+                    if !self.state.busy {
+                        self.last_autostart_refresh_at = Some(Instant::now());
+                        if let Some(val) = auto_val {
+                            self.state.apply_autostart_status_json(&val);
+                        } else {
+                            self.state.autostart_enabled = None;
+                            self.state.autostart_start_mode = None;
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.autostart_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.last_autostart_refresh_at = Some(Instant::now());
                 }
             }
         }
@@ -365,11 +635,15 @@ impl AdaptiveDpiApp {
                     }
                     if let Some(auto_val) = autostart {
                         self.state.apply_autostart_status_json(&auto_val);
+                        self.last_autostart_refresh_at = Some(Instant::now());
                     } else {
                         self.state.autostart_enabled = None;
                         self.state.autostart_start_mode = None;
                     }
-                    self.tray.update(&self.state.tray);
+                    if self.manual_refresh_pending {
+                        self.manual_refresh_pending = false;
+                        self.show_toast("Статус обновлён", crate::theme::ACCENT_GREEN);
+                    }
                 }
                 Ok(WorkerEvent::ActionDone { action, result }) => {
                     self.state.busy = false;
@@ -429,11 +703,11 @@ impl AdaptiveDpiApp {
                                             ))
                                         }
                                         Err(err) => {
-                                            self.state.apply_action_result(
+                                            self.state.apply_action_result_in_slot(
+                                                ActionSlot::Settings,
                                                 "Загрузка обновления (ошибка)",
                                                 err,
                                             );
-                                            self.tray.update(&self.state.tray);
                                             return;
                                         }
                                     },
@@ -443,7 +717,26 @@ impl AdaptiveDpiApp {
                                     None => None,
                                 },
                                 CliAction::Diagnose => format_diagnose_summary(&out),
-                                CliAction::Calibrate => format_calibrate_summary(&out),
+                                CliAction::Calibrate => {
+                                    self.state.last_calibrate_comparison =
+                                        parse_calibrate_comparison(&out);
+                                    self.state.last_calibrate_target =
+                                        Some(self.state.calibrate_target);
+                                    format_calibrate_summary(&out)
+                                }
+                                CliAction::CalibrateApply => {
+                                    self.state.last_calibrate_comparison =
+                                        parse_calibrate_comparison(&out);
+                                    format_calibrate_summary(&out)
+                                }
+                                CliAction::DomainsAdd => {
+                                    self.state.user_domain_input.clear();
+                                    Some("Пользовательский домен добавлен.".to_owned())
+                                }
+                                CliAction::DomainsRemove => {
+                                    self.state.user_domain_input.clear();
+                                    Some("Пользовательский домен удалён.".to_owned())
+                                }
                                 CliAction::ClashStatus => format_clash_status_summary(&out),
                                 CliAction::ClashSetup => format_clash_action_summary(false, &out),
                                 CliAction::ClashRestore | CliAction::ClashRestoreFromBackup => {
@@ -451,17 +744,100 @@ impl AdaptiveDpiApp {
                                 }
                                 _ => None,
                             };
-                            self.state.apply_action_result_with_summary(
+                            self.state.apply_action_result_with_summary_in_slot(
+                                action_slot_for_cli(action),
                                 action.label(),
                                 summary,
                                 out,
                             );
+                            let toast_info = match action {
+                                CliAction::Pause => Some((
+                                    "Защита приостановлена".to_owned(),
+                                    crate::theme::ACCENT_AMBER,
+                                )),
+                                CliAction::Resume => Some((
+                                    "Защита возобновлена".to_owned(),
+                                    crate::theme::ACCENT_GREEN,
+                                )),
+                                CliAction::StartService => {
+                                    Some(("Служба запущена".to_owned(), crate::theme::ACCENT_GREEN))
+                                }
+                                CliAction::StopService => Some((
+                                    "Служба остановлена".to_owned(),
+                                    crate::theme::ACCENT_RED,
+                                )),
+                                CliAction::AutostartEnable => Some((
+                                    "Автозапуск включён".to_owned(),
+                                    crate::theme::ACCENT_GREEN,
+                                )),
+                                CliAction::AutostartDisable => Some((
+                                    "Автозапуск выключен".to_owned(),
+                                    crate::theme::ACCENT_AMBER,
+                                )),
+                                CliAction::UpdateCheck => {
+                                    if let Some(ver) = self.state.available_update_version() {
+                                        Some((
+                                            format!("Доступно обновление v{ver}!"),
+                                            crate::theme::ACCENT_GREEN,
+                                        ))
+                                    } else {
+                                        Some((
+                                            "У вас установлена актуальная версия!".to_owned(),
+                                            crate::theme::ACCENT_GREEN,
+                                        ))
+                                    }
+                                }
+                                CliAction::ClashSetup => Some((
+                                    "Clash Verge настроен".to_owned(),
+                                    crate::theme::ACCENT_GREEN,
+                                )),
+                                CliAction::ClashRestore | CliAction::ClashRestoreFromBackup => {
+                                    Some((
+                                        "Настройки Clash Verge восстановлены".to_owned(),
+                                        crate::theme::ACCENT_AMBER,
+                                    ))
+                                }
+                                CliAction::ClashStatus => Some((
+                                    "Статус Clash Verge обновлён".to_owned(),
+                                    crate::theme::ACCENT_GREEN,
+                                )),
+                                CliAction::DomainsAdd => {
+                                    Some(("Домен добавлен".to_owned(), crate::theme::ACCENT_GREEN))
+                                }
+                                CliAction::DomainsRemove => {
+                                    Some(("Домен удалён".to_owned(), crate::theme::ACCENT_AMBER))
+                                }
+                                _ => None,
+                            };
+                            if let Some((msg, col)) = toast_info {
+                                self.show_toast(msg, col);
+                            }
                         }
-                        Err(err) => self
-                            .state
-                            .apply_action_result(format!("{} (ошибка)", action.label()), err),
+                        Err(err) => {
+                            let message = if matches!(
+                                action,
+                                CliAction::DomainsAdd | CliAction::DomainsRemove
+                            ) && is_admin_required_error(&err)
+                            {
+                                format!(
+                                    "Для добавления или удаления своих доменов нужны права администратора (или меню adpi-setup [S]).\n{err}"
+                                )
+                            } else {
+                                err
+                            };
+                            let toast_msg = message
+                                .lines()
+                                .next()
+                                .unwrap_or("Ошибка операции")
+                                .to_owned();
+                            self.show_toast(toast_msg, crate::theme::ACCENT_RED);
+                            self.state.apply_action_result_in_slot(
+                                action_slot_for_cli(action),
+                                format!("{} (ошибка)", action.label()),
+                                message,
+                            );
+                        }
                     }
-                    self.tray.update(&self.state.tray);
                     if action == CliAction::StartService && action_ok {
                         self.start_refresh_with_status_retries(6);
                     } else if matches!(
@@ -473,6 +849,9 @@ impl AdaptiveDpiApp {
                             | CliAction::AutostartEnable
                             | CliAction::AutostartDisable
                             | CliAction::UpdateApply
+                            | CliAction::CalibrateApply
+                            | CliAction::DomainsAdd
+                            | CliAction::DomainsRemove
                             | CliAction::ClashSetup
                             | CliAction::ClashRestore
                             | CliAction::ClashRestoreFromBackup
@@ -481,6 +860,29 @@ impl AdaptiveDpiApp {
                     }
                     if action == CliAction::UpdateApply && action_ok {
                         self.start_background_update_check();
+                    }
+                }
+                Ok(WorkerEvent::SingleDiagnoseDone { result }) => {
+                    self.state.busy = false;
+                    self.state.active_action = None;
+                    self.state.action_started_at = None;
+                    self.cancel_flag = None;
+                    keep = None;
+                    match result {
+                        Ok(out) => {
+                            let summary = format_diagnose_summary(&out);
+                            self.state.apply_action_result_with_summary_in_slot(
+                                ActionSlot::Overview,
+                                "Проверка домена",
+                                summary,
+                                out,
+                            );
+                        }
+                        Err(err) => self.state.apply_action_result_in_slot(
+                            ActionSlot::Overview,
+                            "Проверка домена (ошибка)",
+                            err,
+                        ),
                     }
                 }
                 Ok(WorkerEvent::FilePicked(result)) => {
@@ -495,7 +897,8 @@ impl AdaptiveDpiApp {
                             self.state.clash = Default::default();
                             self.state.clash_services = Default::default();
                             self.state.clash_services_edited = false;
-                            self.state.apply_action_result_with_summary(
+                            self.state.apply_action_result_with_summary_in_slot(
+                                ActionSlot::Clash,
                                 "Профиль Clash Verge выбран",
                                 Some(format!(
                                     "Выбран файл: {path}\nНажмите «Добавить правила в файл», чтобы настроить группу AdaptiveDPI."
@@ -505,7 +908,11 @@ impl AdaptiveDpiApp {
                             self.start_refresh();
                         }
                         Ok(None) => {}
-                        Err(err) => self.state.apply_action_result("Выбор файла (ошибка)", err),
+                        Err(err) => self.state.apply_action_result_in_slot(
+                            ActionSlot::Clash,
+                            "Выбор файла (ошибка)",
+                            err,
+                        ),
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -551,14 +958,20 @@ impl AdaptiveDpiApp {
             }
             UiAction::OpenReleasesPage => {
                 if let Err(err) = open_releases_page() {
-                    self.state
-                        .apply_action_result("Страница релизов (ошибка)", err);
+                    self.state.apply_action_result_in_slot(
+                        ActionSlot::Settings,
+                        "Страница релизов (ошибка)",
+                        err,
+                    );
                 }
             }
             UiAction::OpenSettingsFolder => {
                 if let Err(err) = open_settings_folder() {
-                    self.state
-                        .apply_action_result("Папка настроек (ошибка)", err);
+                    self.state.apply_action_result_in_slot(
+                        ActionSlot::Settings,
+                        "Папка настроек (ошибка)",
+                        err,
+                    );
                 }
             }
             UiAction::UninstallApp => match launch_installed_uninstaller() {
@@ -568,11 +981,17 @@ impl AdaptiveDpiApp {
                 }
                 Err(err) => {
                     self.state.confirm_uninstall = false;
-                    self.state
-                        .apply_action_result("Удаление AdaptiveDPI (ошибка)", err);
+                    self.state.apply_action_result_in_slot(
+                        ActionSlot::Settings,
+                        "Удаление AdaptiveDPI (ошибка)",
+                        err,
+                    );
                 }
             },
-            UiAction::Refresh => self.start_refresh(),
+            UiAction::Refresh => {
+                self.manual_refresh_pending = true;
+                self.start_refresh();
+            }
             UiAction::SelectTab(tab) => {
                 self.state.set_tab(tab);
                 if matches!(tab, NavTab::Overview | NavTab::Expert)
@@ -584,6 +1003,14 @@ impl AdaptiveDpiApp {
                 {
                     self.start_silent_refresh();
                 }
+                if matches!(tab, NavTab::Overview | NavTab::Settings)
+                    && self.direct_poller.is_some()
+                    && self
+                        .last_autostart_refresh_at
+                        .is_none_or(|t| t.elapsed() >= AUTOSTART_REFRESH_INTERVAL)
+                {
+                    self.start_autostart_refresh();
+                }
             }
             UiAction::PickClashProfile => self.start_file_picker(),
             UiAction::RevealClashProfile => {
@@ -593,8 +1020,11 @@ impl AdaptiveDpiApp {
                     .unwrap_or("")
                     .to_owned();
                 if let Err(err) = reveal_file_in_explorer(&target) {
-                    self.state
-                        .apply_action_result("Показать в папке (ошибка)", err);
+                    self.state.apply_action_result_in_slot(
+                        ActionSlot::Clash,
+                        "Показать в папке (ошибка)",
+                        err,
+                    );
                 }
             }
             UiAction::CancelAction => self.cancel_active_action(),
@@ -610,91 +1040,240 @@ impl AdaptiveDpiApp {
                 self.start_action(restore_action);
             }
             UiAction::Diagnose => self.start_action(CliAction::Diagnose),
-            UiAction::Calibrate => self.start_action(CliAction::Calibrate),
+            UiAction::DiagnoseSingleDomain => {
+                match GuiState::validate_diagnose_domain(&self.state.diagnose_domain_input) {
+                    Ok(domain) => {
+                        self.state.diagnose_domain_error = None;
+                        self.state.diagnose_domain_input.clone_from(&domain);
+                        self.start_diagnose_domain(domain);
+                    }
+                    Err(msg) => {
+                        self.state.diagnose_domain_error = Some(msg.to_owned());
+                    }
+                }
+            }
+            UiAction::Calibrate => {
+                self.state.last_calibrate_comparison = None;
+                self.start_action(CliAction::Calibrate);
+            }
+            UiAction::CalibrateApply => {
+                if let Some(comp) = &self.state.last_calibrate_comparison {
+                    if !comp.can_apply() {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+                if let Some(target) = self.state.last_calibrate_target {
+                    self.state.calibrate_target = target;
+                }
+                self.start_action(CliAction::CalibrateApply);
+            }
+            UiAction::AddUserDomain => {
+                match GuiState::validate_user_domain(&self.state.user_domain_input) {
+                    Ok(domain) => {
+                        self.state.user_domain_error = None;
+                        self.state.user_domain_input.clone_from(&domain);
+                        self.start_user_domain_action(CliAction::DomainsAdd, domain);
+                    }
+                    Err(msg) => {
+                        self.state.user_domain_error = Some(msg.to_owned());
+                    }
+                }
+            }
+            UiAction::RemoveUserDomain => {
+                match GuiState::validate_user_domain(&self.state.user_domain_input) {
+                    Ok(domain) => {
+                        self.state.user_domain_error = None;
+                        self.state.user_domain_input.clone_from(&domain);
+                        self.start_user_domain_action(CliAction::DomainsRemove, domain);
+                    }
+                    Err(msg) => {
+                        self.state.user_domain_error = Some(msg.to_owned());
+                    }
+                }
+            }
             UiAction::CopyIssueReport => {
                 let report = format_issue_report(&self.state);
                 ctx.copy_text(report);
                 self.state.issue_report_copied = true;
+                self.state.issue_report_preview = None;
+                let mood = backdrop_mood(&self.state);
+                self.show_toast(
+                    "Отчёт скопирован в буфер обмена!",
+                    crate::theme::mood_accent(mood),
+                );
+            }
+            UiAction::ConfirmCopyIssueReport => {
+                if let Some(report) = self.state.issue_report_preview.take() {
+                    ctx.copy_text(report);
+                    self.state.issue_report_copied = true;
+                }
+            }
+            UiAction::CancelIssueReportPreview => {
+                self.state.issue_report_preview = None;
             }
         }
     }
 }
 
-impl eframe::App for AdaptiveDpiApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Rgba::TRANSPARENT.to_array()
+pub(crate) fn backdrop_mood(state: &GuiState) -> crate::theme::BackdropMood {
+    if !state.service_available || state.is_windivert_failed() {
+        crate::theme::BackdropMood::Offline
+    } else if state.snapshot.paused {
+        crate::theme::BackdropMood::Paused
+    } else {
+        crate::theme::BackdropMood::Active
+    }
+}
+
+fn is_admin_required_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("access_denied")
+        || lower.contains("admin_required")
+        || lower.contains("requires_admin")
+        || lower.contains("administrator")
+        || lower.contains("права администратора")
+        || lower.contains("отказано в доступе")
+        || lower.contains("os error 5")
+}
+
+fn aurora_background_speed(idle_secs: f32) -> f32 {
+    if idle_secs >= 8.0_f32 {
+        return 0.0_f32;
+    }
+    let fade = ((idle_secs - 4.0_f32) / 4.0_f32).clamp(0.0_f32, 1.0_f32);
+    1.0_f32 - fade * fade * (3.0_f32 - 2.0_f32 * fade)
+}
+
+impl AdaptiveDpiApp {
+    /// Shows a sleek bottom-center phone-style notification toast.
+    pub fn show_toast(&mut self, message: impl Into<String>, color: egui::Color32) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            color,
+            created_at: Instant::now(),
+            duration: Duration::from_millis(3150),
+        });
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Returns the currently visible toast message, if any.
+    #[cfg(test)]
+    pub(crate) fn active_toast_message(&self) -> Option<&str> {
+        self.toast.as_ref().map(|t| t.message.as_str())
+    }
+
+    /// Renders one frame of the Silk GUI and returns the aurora shader parameters
+    /// `[phase, brightness, tone, mica_alpha]`.
+    pub fn render_frame(&mut self, ctx: &egui::Context) -> [f32; 4] {
         self.drain_events();
         if self.pending_close {
             self.pending_close = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
+            return [self.aurora_phase, 1.0, 0.0, 1.0];
         }
-        if self.state.busy {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.silent_rx.is_some() || self.update_check_rx.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(150));
-        } else if self.auto_poll_enabled
-            && matches!(self.state.active_tab, NavTab::Overview | NavTab::Expert)
-        {
-            let elapsed = self
-                .last_refresh_at
-                .map_or(AUTO_POLL_INTERVAL, |t| t.elapsed());
-            if elapsed >= AUTO_POLL_INTERVAL {
-                self.start_silent_refresh();
-                ctx.request_repaint_after(Duration::from_millis(200));
-            } else {
-                let remaining = AUTO_POLL_INTERVAL.saturating_sub(elapsed);
-                ctx.request_repaint_after(remaining.min(Duration::from_secs(2)));
-            }
+        self.handle_escape_key(ctx);
+        if let Some(delay) = self.poll_if_due(ctx) {
+            ctx.request_repaint_after(delay);
         }
 
-        let outer_radius = 18.0_f32;
-        let mood = if !self.state.service_available || self.state.snapshot.fatal.is_some() {
-            crate::theme::BackdropMood::Offline
-        } else if self.state.snapshot.paused {
-            crate::theme::BackdropMood::Paused
-        } else {
-            crate::theme::BackdropMood::Active
-        };
+        let now = Instant::now();
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.last_input_at = now;
+        }
+        if ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::F8,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        }) {
+            self.aurora_motion = !self.aurora_motion;
+        }
+
+        let mood = backdrop_mood(&self.state);
+        crate::theme::set_active_mood(ctx, mood);
+
+        let idle_secs = self.last_input_at.elapsed().as_secs_f32();
+        let speed = aurora_background_speed(idle_secs);
+        let focused = ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false));
+        let dragging_or_scrolling =
+            ctx.input(|i| i.pointer.any_down() || i.raw_scroll_delta != egui::Vec2::ZERO);
+        if self.aurora_motion && speed > 0.0_f32 && focused && !dragging_or_scrolling {
+            let since_step = now.duration_since(self.last_aurora_step);
+            if since_step >= Duration::from_millis(33) {
+                let dt = since_step.as_secs_f32().min(0.2_f32);
+                self.aurora_phase =
+                    (self.aurora_phase + dt * 0.34_f32 * speed) % std::f32::consts::TAU;
+                self.last_aurora_step = now;
+            }
+            let frame_ms = if idle_secs < 4.0_f32 { 33 } else { 112 };
+            ctx.request_repaint_after(Duration::from_millis(frame_ms));
+        }
+        self.last_frame_at = now;
+
+        let tone = ctx.animate_value_with_time(
+            egui::Id::new("silk_aurora_tone"),
+            crate::theme::mood_tone(mood),
+            0.46,
+        );
 
         let mut pending = None;
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
+            .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                crate::theme::paint_window_backdrop(
-                    ui.painter(),
-                    ctx.screen_rect(),
-                    outer_radius,
-                    mood,
-                );
-
                 let total_rect = ui.max_rect();
-                let gap = 14.0_f32;
-                let sidebar_w = 212.0_f32.min(total_rect.width() * 0.34_f32);
+                let effective_open = self.sidebar_open && total_rect.width() >= 680.0_f32;
+                let expand = ctx.animate_bool_with_time(
+                    egui::Id::new("silk_sidebar_expand"),
+                    effective_open,
+                    0.22,
+                );
+                let sidebar_w = (64.0_f32 + 160.0_f32 * expand)
+                    .min((total_rect.width() * 0.30_f32).max(64.0_f32));
+                let content_pad = if total_rect.width() < 860.0_f32 {
+                    14.0_f32
+                } else {
+                    20.0_f32
+                };
                 let sidebar_rect = egui::Rect::from_min_max(
                     total_rect.min,
                     egui::pos2(total_rect.left() + sidebar_w, total_rect.bottom()),
                 );
                 let content_rect = egui::Rect::from_min_max(
-                    egui::pos2(sidebar_rect.right() + gap, total_rect.top()),
-                    total_rect.max,
+                    egui::pos2(
+                        sidebar_rect.right() + content_pad,
+                        total_rect.top() + 16.0_f32,
+                    ),
+                    egui::pos2(
+                        total_rect.right() - content_pad,
+                        total_rect.bottom() - 12.0_f32,
+                    ),
                 );
 
-                // Floating Liquid Glass sidebar.
+                // Collapsible translucent Silk sidebar.
                 let mut sidebar_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(sidebar_rect)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
-                if let Some(a) = views::render_sidebar(&mut sidebar_ui, &mut self.state, mood) {
+                if let Some(a) = views::render_sidebar_with_toggle(
+                    &mut sidebar_ui,
+                    &mut self.state,
+                    mood,
+                    Some(&mut self.sidebar_open),
+                ) {
                     pending = Some(a);
                 }
 
-                // Right main glass canvas.
+                // Main Silk content column.
                 let mut main_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(content_rect)
@@ -718,8 +1297,8 @@ impl eframe::App for AdaptiveDpiApp {
                         Some(("Нет связи", crate::theme::ACCENT_RED))
                     }
                 };
-                crate::theme::render_titlebar_drag_strip(&mut main_ui, header_title, status_pill);
-                main_ui.add_space(6.0_f32);
+                crate::theme::render_silk_header(&mut main_ui, header_title, status_pill);
+                main_ui.add_space(10.0_f32);
 
                 if let Some(a) =
                     views::render_busy_banner(&mut main_ui, &self.state, self.cancel_flag.is_some())
@@ -733,7 +1312,7 @@ impl eframe::App for AdaptiveDpiApp {
                     .show(&mut main_ui, |ui| {
                         let tab_action = match self.state.active_tab {
                             crate::model::NavTab::Overview => {
-                                views::render_overview_tab(ui, &self.state, mood)
+                                views::render_overview_tab(ui, &mut self.state, mood)
                             }
                             crate::model::NavTab::ClashVerge => {
                                 views::render_clash_tab(ui, &mut self.state)
@@ -755,9 +1334,63 @@ impl eframe::App for AdaptiveDpiApp {
                     });
             });
 
+        if let Some(preview_action) = views::render_issue_report_preview(ctx, &self.state) {
+            if pending.is_none() {
+                pending = Some(preview_action);
+            }
+        }
+
         if let Some(action) = pending {
             self.handle_action(ctx, action);
         }
+
+        if let Some(toast) = &self.toast {
+            let elapsed = now.duration_since(toast.created_at).as_secs_f32();
+            let total = toast.duration.as_secs_f32();
+            if elapsed >= total {
+                self.toast = None;
+            } else {
+                let fade_in = (elapsed / 0.18_f32).clamp(0.0_f32, 1.0_f32);
+                let fade_out = ((total - elapsed) / 0.35_f32).clamp(0.0_f32, 1.0_f32);
+                let alpha = fade_in.min(fade_out);
+                crate::theme::render_toast(ctx, &toast.message, toast.color, alpha);
+                ctx.request_repaint_after(Duration::from_millis(
+                    if fade_in < 1.0 || fade_out < 1.0 {
+                        16
+                    } else {
+                        120
+                    },
+                ));
+            }
+        }
+
+        [self.aurora_phase, 1.0_f32, tone, 0.97_f32]
+    }
+}
+
+fn action_slot_for_cli(action: CliAction) -> ActionSlot {
+    match action {
+        CliAction::ClashStatus
+        | CliAction::ClashSetup
+        | CliAction::ClashRestore
+        | CliAction::ClashRestoreFromBackup => ActionSlot::Clash,
+        CliAction::Calibrate | CliAction::CalibrateApply => ActionSlot::Calibrate,
+        CliAction::DoctorIssue => ActionSlot::Expert,
+        CliAction::UpdateCheck
+        | CliAction::UpdateApply
+        | CliAction::UpdateSetup
+        | CliAction::DomainsAdd
+        | CliAction::DomainsRemove => ActionSlot::Settings,
+        CliAction::Status
+        | CliAction::ListSelection
+        | CliAction::StartService
+        | CliAction::StopService
+        | CliAction::Pause
+        | CliAction::Resume
+        | CliAction::AutostartStatus
+        | CliAction::AutostartEnable
+        | CliAction::AutostartDisable
+        | CliAction::Diagnose => ActionSlot::Overview,
     }
 }
 

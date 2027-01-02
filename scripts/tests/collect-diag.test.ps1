@@ -192,13 +192,13 @@ Basic information should stay intact
                 return (New-CaptureResult -ExitCode 0 -StdOut '{"outcome":"ok","path":"C:\\Users\\Alice\\AppData\\Roaming","unc":"\\\\fileserver\\teamshare\\Users\\Alice\\AppData","peer":"203.0.113.10","note":"Authorization: Bearer doctor-secret-token-1","version":"1.2.0"}')
             }
             if ($Arguments -eq 'status --json') {
-                return (New-CaptureResult -ExitCode 0 -StdOut '{"state":"running","pipeline":"attached","peer":"203.0.113.10","ipv6":"2001:db8::1","version":"1.2.0"}')
+                return (New-CaptureResult -ExitCode 0 -StdOut '{"state":"running","pipeline":"attached","peer":"203.0.113.10","ipv6":"2001:db8::1","version":"1.2.0","domains":["youtube.com","example.com"]}')
             }
             if ($Arguments -eq 'doctor --local --json') {
                 return (New-CaptureResult -ExitCode 1 -StdOut '{"verdict":"degraded","service":{"state":"running"}}')
             }
             if ($Arguments -eq 'diagnose --suite --json') {
-                return (New-CaptureResult -ExitCode 0 -StdOut '{"service":{"state":"running"},"entries":[],"summary":{"total":0,"ok":0,"blocked":0,"inconclusive":0,"control_ok":true,"headline":"ok"}}')
+                return (New-CaptureResult -ExitCode 0 -StdOut '{"schema_version":1,"service":{"state":"running"},"entries":[{"domain":"example.com","verdict":"ok"},{"domain":"youtube.com","verdict":"tls_failed"},{"domain":"discord.com","verdict":"tcp_refused"}],"summary":{"total":3,"ok":1,"failed":2,"likely_blocked":1,"blocked":1,"inconclusive":0,"control_ok":true,"headline":"ok"}}')
             }
             if ($Arguments -eq 'log-tail 200 --json') {
                 return (New-CaptureResult -ExitCode 0 -StdOut '{"stored":1,"lines":[{"line":"token=tail-secret-token"}]}')
@@ -256,6 +256,25 @@ Basic information should stay intact
         Assert-Equal '\\<host>\<share>\Users\<user>\AppData' $document.sections.doctor.document.unc 'JSON UNC must be masked while keeping its trailing path'
         Assert-Equal 1 $document.sections.doctor_local.exit_code 'doctor --local exit code must be kept'
         Assert-True ($null -ne $document.sections.log_tail.document) 'log-tail JSON must be parsed into a document'
+        Assert-True (-not $rawJson.Contains('youtube.com')) 'user domain youtube.com must be pseudonymized in JSON bundle'
+        Assert-True (-not $rawJson.Contains('discord.com')) 'user domain discord.com must be pseudonymized in JSON bundle'
+        Assert-True ($rawJson.Contains('example.com')) 'control domain example.com must stay readable'
+        Assert-Equal '<DOMAIN-1>' $document.sections.status.document.domains[0] 'status domain must become <DOMAIN-1>'
+        Assert-Equal 'example.com' $document.sections.status.document.domains[1] 'control domain in status must stay readable'
+        Assert-Equal '<DOMAIN-1>' $document.sections.diagnose_suite.document.entries[1].domain 'repeated domain across status and diagnose must keep alias <DOMAIN-1>'
+        Assert-Equal '<DOMAIN-2>' $document.sections.diagnose_suite.document.entries[2].domain 'second domain must become <DOMAIN-2>'
+
+        $emptyOut = Protect-DiagnosticDomainsInJson -JsonText '{"entries":[],"domains":[]}' -SectionName 'diagnose_suite'
+        $emptyDoc = ConvertFrom-Json -InputObject $emptyOut
+        Assert-True ($emptyDoc.entries -is [System.Array] -and $emptyDoc.entries.Count -eq 0) 'empty entries must remain JSON array'
+        Assert-True ($emptyDoc.domains -is [System.Array] -and $emptyDoc.domains.Count -eq 0) 'empty domains must remain JSON array'
+
+        $singleOut = Protect-DiagnosticDomainsInJson -JsonText '{"entries":[{"domain":"xn--e1afmkfd.xn--p1ai","verdict":"ok"}],"domains":["youtube.com"]}' -SectionName 'diagnose_suite'
+        Assert-True (-not $singleOut.Contains('xn--e1afmkfd.xn--p1ai')) 'punycode domain must be pseudonymized'
+        Assert-True (-not $singleOut.Contains('youtube.com')) 'single domain array element must be pseudonymized'
+        $singleDoc = ConvertFrom-Json -InputObject $singleOut
+        Assert-True ($singleDoc.entries -is [System.Array] -and $singleDoc.entries.Count -eq 1) 'single-element entries must remain JSON array'
+        Assert-True ($singleDoc.domains -is [System.Array] -and $singleDoc.domains.Count -eq 1) 'single-element domains must remain JSON array'
 
         $global:collectDiagFail = $true
         $failFile = Join-Path $root 'diag-fail.txt'

@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_fixture_has_valid_tcp_checksum_and_is_unsupported() {
+    fn ipv6_fixture_has_valid_tcp_checksum_and_parses() {
         let record = ipv6_tcp();
         let bytes = record.bytes.as_slice();
         let mut pseudo = Vec::new();
@@ -311,10 +311,9 @@ mod tests {
         pseudo.extend_from_slice(&20u32.to_be_bytes());
         pseudo.extend_from_slice(&[0, 0, 0, 6]);
         assert_eq!(checksum16(&[&pseudo, &bytes[40..]]), 0);
-        assert!(matches!(
-            PacketView::parse(bytes, &record.addr),
-            Err(adpi_packet::ParseError::Unsupported)
-        ));
+        let view = PacketView::parse(bytes, &record.addr).expect("IPv6 TCP parses");
+        assert!(view.is_ipv6());
+        assert!(view.is_tcp());
     }
 
     #[test]
